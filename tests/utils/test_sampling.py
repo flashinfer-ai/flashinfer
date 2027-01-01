@@ -2530,6 +2530,186 @@ def test_top_p_renorm_probs_per_request(batch_size, vocab_size):
     )
 
 
+def test_top_p_renorm_probs_blackwell_integer_air_dispatch(monkeypatch):
+    # Stock AIR prefers integer-histogram AIR on SM10.0 and SM10.3 for inputs
+    # with 2048 <= vocab_size < 2**20 (the split-mantissa range, across fp32,
+    # bf16, and fp16 since the op casts probs to float32), while preserving
+    # float-histogram workspace sizing for narrower rows (which C++ routes to
+    # ternary search), rows >= 2**20 (64-bit CAS atomics), and other arches.
+    recorded = []
+
+    class _FakeSamplingModule:
+        def top_p_renorm_probs(
+            self, probs, maybe_top_p_arr, top_p_val, use_integer_air, workspace
+        ):
+            recorded.append(
+                (
+                    tuple(probs.shape),
+                    probs.dtype,
+                    maybe_top_p_arr is not None,
+                    use_integer_air,
+                    workspace.numel(),
+                )
+            )
+            return probs
+
+    monkeypatch.setattr(
+        flashinfer.sampling, "get_sampling_module", lambda: _FakeSamplingModule()
+    )
+    monkeypatch.setattr(
+        flashinfer.sampling,
+        "_top_p_renorm_probs_specialized",
+        lambda *args, **kwargs: None,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    max_split = 1 << 20
+    probs_2047 = torch.empty(4, 2047, dtype=torch.float32, device=device)
+    probs_2048 = torch.empty(4, 2048, dtype=torch.float32, device=device)
+    probs_bf16 = torch.empty(4, 2048, dtype=torch.bfloat16, device=device)
+    probs_fp16 = torch.empty(4, 2048, dtype=torch.float16, device=device)
+    probs_split_hi = torch.empty(1, max_split - 1, dtype=torch.float32, device=device)
+    probs_split_eq = torch.empty(1, max_split, dtype=torch.float32, device=device)
+    probs_split_gt = torch.empty(1, max_split + 1, dtype=torch.float32, device=device)
+    top_p_arr = torch.full((4,), 0.95, dtype=torch.float32, device=device)
+
+    for cap, expected_wide in [
+        ((10, 0), True),
+        ((10, 3), True),
+        ((9, 0), False),
+        ((8, 0), False),
+        ((12, 0), False),
+    ]:
+        monkeypatch.setattr(
+            flashinfer.sampling, "get_compute_capability", lambda dev, _cap=cap: _cap
+        )
+        recorded.clear()
+
+        # Lower boundary 2048 (scalar and per-row top_p); read recorded[-1] so
+        # FLASHINFER_TEST_TORCH_COMPILE=1 warmup+compiled calls stay compatible.
+        flashinfer.sampling.top_p_renorm_probs(probs_2048, 0.95)
+        rec_2048_scalar = recorded[-1]
+        assert rec_2048_scalar[:4] == ((4, 2048), torch.float32, False, expected_wide)
+
+        flashinfer.sampling.top_p_renorm_probs(probs_2048, top_p_arr)
+        rec_2048_arr = recorded[-1]
+        assert rec_2048_arr[:4] == ((4, 2048), torch.float32, True, expected_wide)
+
+        # Narrow row (< 2048) never allocates extra uint64 histogram workspace,
+        # even when is_deterministic=True is explicitly requested.
+        flashinfer.sampling.top_p_renorm_probs(probs_2047, 0.95)
+        rec_2047_default = recorded[-1]
+        flashinfer.sampling.top_p_renorm_probs(probs_2047, 0.95, is_deterministic=True)
+        rec_2047_det = recorded[-1]
+        assert rec_2047_default[3] is False
+        assert rec_2047_det[3] is True
+        assert rec_2047_det[4] == rec_2047_default[4]
+
+        # Upper boundary around MAX_SPLIT_MANTISSA_LEN (2**20): auto-selection stops
+        # at 2**20, while explicit is_deterministic=True still selects integer AIR.
+        flashinfer.sampling.top_p_renorm_probs(probs_split_hi, 0.95)
+        assert recorded[-1][3] is expected_wide
+        flashinfer.sampling.top_p_renorm_probs(probs_split_eq, 0.95)
+        rec_split_eq_default = recorded[-1]
+        assert rec_split_eq_default[3] is False
+        flashinfer.sampling.top_p_renorm_probs(
+            probs_split_eq, 0.95, is_deterministic=True
+        )
+        rec_split_eq_det = recorded[-1]
+        assert rec_split_eq_det[3] is True
+        assert rec_split_eq_det[4] - rec_split_eq_default[4] == 8192
+        flashinfer.sampling.top_p_renorm_probs(probs_split_gt, 0.95)
+        assert recorded[-1][3] is False
+
+        # BF16 and FP16 inputs are upcast to float32 inside the op and take the
+        # same integer-histogram AIR dispatch and workspace sizing as float32.
+        flashinfer.sampling.top_p_renorm_probs(probs_bf16, 0.95)
+        rec_bf16 = recorded[-1]
+        assert rec_bf16[:4] == ((4, 2048), torch.bfloat16, False, expected_wide)
+        assert rec_bf16[4] == rec_2048_scalar[4]
+
+        flashinfer.sampling.top_p_renorm_probs(probs_fp16, 0.95)
+        rec_fp16 = recorded[-1]
+        assert rec_fp16[:4] == ((4, 2048), torch.float16, False, expected_wide)
+        assert rec_fp16[4] == rec_2048_scalar[4]
+
+        # Explicit is_deterministic=True always uses integer AIR on all arches.
+        flashinfer.sampling.top_p_renorm_probs(probs_2048, 0.95, is_deterministic=True)
+        rec_2048_det = recorded[-1]
+        assert rec_2048_det[3] is True
+        assert rec_2048_det[4] - rec_2048_scalar[4] == (
+            0 if expected_wide else 4 * 8192
+        )
+
+    # Non-CUDA and index-less CUDA devices do not select integer AIR by default.
+    cpu_probs = torch.empty(4, 2048, dtype=torch.float32, device="cpu")
+    assert flashinfer.sampling._use_integer_air_top_p(cpu_probs, False) is False
+
+    class _IndexlessCudaTensor:
+        is_cuda = True
+        device = torch.device("cuda")
+
+        def size(self, dim):
+            return 2048
+
+    assert (
+        flashinfer.sampling._use_integer_air_top_p(_IndexlessCudaTensor(), False)
+        is False
+    )
+
+
+@pytest.mark.parametrize("is_deterministic", [False, True])
+def test_top_p_renorm_probs_signed_zero_padding_vanishing_rows(is_deterministic):
+    # -0.0f padding in vanishing rows must contribute 0 mass (not a negative
+    # implicit-bit mass when calcFloatValue reconstructs the -0.0f radix bucket).
+    device = torch.device("cuda", torch.cuda.current_device())
+    vocab_size = 2048
+    probs = torch.zeros((2, vocab_size), dtype=torch.float32, device=device)
+    probs[1].fill_(-0.0)
+    probs[:, 0] = 2.0**-120
+    probs[:, 1] = 2.0**-121
+    assert torch.signbit(probs[1, 2:]).all()
+
+    out = flashinfer.sampling.top_p_renorm_probs(
+        probs, 0.9, is_deterministic=is_deterministic
+    )
+    assert torch.isfinite(out).all()
+    assert torch.equal(out[0], out[1])
+    assert int((out[1] > 0).sum().item()) == 2
+    assert out[1, 0].item() == 2.0**-120
+    assert out[1, 1].item() == 2.0**-121
+
+
+@pytest.mark.parametrize("is_deterministic", [False, True])
+def test_top_p_renorm_probs_nan_entries_match_float_air(is_deterministic):
+    # Multiple NaNs in the all-ones exponent bucket must reconstruct as NaN
+    # without carrying into the sign bit, matching float-histogram AIR (NaN
+    # positions excluded; all finite positive entries kept on NaN-tainted rows;
+    # all-NaN rows stay all zero).
+    device = torch.device("cuda", torch.cuda.current_device())
+    vocab_size = 4096
+    g = torch.Generator(device=device).manual_seed(23)
+    base = torch.softmax(
+        torch.randn((2, vocab_size), generator=g, device=device) * 3.0, dim=-1
+    )
+    probs = torch.zeros((3, vocab_size), dtype=torch.float32, device=device)
+    probs[:2] = base
+    probs[0, 3] = float("nan")
+    probs[0, 2050] = float("nan")
+    probs[1, 17] = float("nan")
+    probs[2].fill_(float("nan"))
+
+    out = flashinfer.sampling.top_p_renorm_probs(
+        probs, 0.5, is_deterministic=is_deterministic
+    )
+    assert torch.isfinite(out).all()
+    assert out[0, 3].item() == 0.0 and out[0, 2050].item() == 0.0
+    assert int((out[0] > 0).sum().item()) == vocab_size - 2
+    assert out[1, 17].item() == 0.0
+    assert int((out[1] > 0).sum().item()) == vocab_size - 1
+    assert not out[2].any()
+
+
 # top_p_renorm_probs on compute capability 10.3 (B300 / GB300): float32 ``probs`` with a per-row
 # float32 ``top_p`` tensor and ``is_deterministic=False`` are served by a thread-block-cluster
 # kernel (``flashinfer/_top_p_renorm_specialized.py``) for the exact (batch_size, vocab_size)
@@ -3850,6 +4030,123 @@ def test_top_p_renorm_probs_specialized_other_compute_capability(
         _top_p_renorm_specialized._reject_reason(probs, top_p, False)
         == "compute_capability"
     )
+
+
+def test_top_p_renorm_probs_blackwell_integer_air_runtime(
+    top_p_specialized_enabled, monkeypatch
+):
+    device = torch.device("cuda", torch.cuda.current_device())
+    cap = flashinfer.utils.get_compute_capability(device)
+    if cap not in ((10, 0), (10, 3)):
+        pytest.skip("SM10.0 / SM10.3 integer-histogram AIR preference test")
+
+    # Full dispatch predicate traces cleanly under torch.compile(fullgraph=True,
+    # dynamic=True) across both width bounds and low-precision dtypes.
+    def _predicate_fn(p):
+        return p[:, :1].float() + (
+            1.0 if flashinfer.sampling._use_integer_air_top_p(p, False) else 0.0
+        )
+
+    compiled_pred = torch.compile(
+        _predicate_fn, backend="eager", fullgraph=True, dynamic=True
+    )
+    for width, dtype, expected in [
+        (2047, torch.float32, 0.0),
+        (2048, torch.float32, 1.0),
+        (2048, torch.bfloat16, 1.0),
+        (2048, torch.float16, 1.0),
+        ((1 << 20) - 1, torch.float32, 1.0),
+        (1 << 20, torch.float32, 0.0),
+    ]:
+        probe = torch.zeros(1, width, dtype=dtype, device=device)
+        assert compiled_pred(probe).item() == expected
+
+    # Non-allowlisted wide shape: default path uses integer-histogram AIR, matches
+    # explicit is_deterministic=True bitwise and fp64 reference, and is CUDA-graph safe.
+    vocab_size = 4096
+
+    def _make_cases(seed):
+        g = torch.Generator(device=device).manual_seed(seed)
+        rows = [
+            torch.softmax(
+                torch.randn(vocab_size, generator=g, device=device) * 4.0, dim=-1
+            ),
+            torch.full((vocab_size,), 1.0 / vocab_size, device=device),
+        ]
+        tie_row = torch.zeros(vocab_size, device=device)
+        tie_row[:1000] = 1e-3
+        rows.append(tie_row)
+        sparse_row = torch.zeros(vocab_size, device=device)
+        sparse_row[:4] = torch.tensor([0.4, 0.3, 0.2, 0.1], device=device)
+        rows.append(sparse_row)
+        return torch.stack(rows)
+
+    probs = _make_cases(seed=7)
+    top_p = torch.tensor([0.95, 0.5, 0.5, 0.701], device=device)
+
+    out_default = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+    out_repeat = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+    out_det = flashinfer.sampling.top_p_renorm_probs(
+        probs, top_p, is_deterministic=True
+    )
+    assert torch.equal(out_default, out_repeat)
+    assert torch.equal(out_default, out_det)
+    assert torch.isfinite(out_default).all()
+    torch.testing.assert_close(
+        out_default.cpu(),
+        _top_p_specialized_reference(probs.cpu(), top_p.cpu()),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+    # Low-precision inputs (fp16/bf16) take integer AIR by default, return
+    # float32 outputs, and match explicit is_deterministic=True bitwise.
+    for low_dtype in (torch.float16, torch.bfloat16):
+        low_probs = probs.to(low_dtype)
+        out_low_default = flashinfer.sampling.top_p_renorm_probs(low_probs, top_p)
+        out_low_det = flashinfer.sampling.top_p_renorm_probs(
+            low_probs, top_p, is_deterministic=True
+        )
+        assert out_low_default.dtype == torch.float32
+        assert torch.equal(out_low_default, out_low_det)
+        assert torch.isfinite(out_low_default).all()
+
+    # Capture a CUDA graph, then mutate both probs and top_p before replaying so
+    # stale captured outputs cannot satisfy the assertion.
+    s = torch.cuda.Stream(device=device)
+    s.wait_stream(torch.cuda.current_stream(device=device))
+    with torch.cuda.stream(s):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out_graph = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+    torch.cuda.current_stream(device=device).wait_stream(s)
+
+    new_probs = _make_cases(seed=19)
+    new_top_p = torch.tensor([0.8, 0.25, 0.75, 0.699], device=device)
+    probs.copy_(new_probs)
+    top_p.copy_(new_top_p)
+    graph.replay()
+    torch.cuda.synchronize(device=device)
+    expected_replayed = flashinfer.sampling.top_p_renorm_probs(
+        new_probs, new_top_p, is_deterministic=True
+    )
+    assert torch.equal(out_graph, expected_replayed)
+
+    # On SM10.3, allowlisted shapes still prefer the specialized cluster kernel
+    # unless disabled by FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1.
+    if cap == (10, 3):
+        spec_probs, spec_top_p = _top_p_specialized_inputs(5, 154880, seed=11)
+        spec_probs, spec_top_p = spec_probs.to(device), spec_top_p.to(device)
+        before = _top_p_specialized_stats()["dispatch_count"]
+        flashinfer.sampling.top_p_renorm_probs(spec_probs, spec_top_p)
+        assert _top_p_specialized_stats()["dispatch_count"] == before + 1
+
+        monkeypatch.setenv(_TOP_P_SPECIALIZED_KILL_SWITCH, "1")
+        out_fallback = flashinfer.sampling.top_p_renorm_probs(spec_probs, spec_top_p)
+        out_fallback_det = flashinfer.sampling.top_p_renorm_probs(
+            spec_probs, spec_top_p, is_deterministic=True
+        )
+        assert torch.equal(out_fallback, out_fallback_det)
 
 
 @pytest.mark.parametrize("batch_size", [1, 19, 99, 989])
