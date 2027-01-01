@@ -312,6 +312,41 @@ __device__ __forceinline__ void load_kv(
   }
 }
 
+// Prefetch a KV tile into L2. Parts with ~100KB of shared memory per SM only fit one KV stage, so
+// load_kv cannot overlap the computation; prefetching ahead removes the DRAM latency from that
+// serialized load without using shared memory.
+template <typename KTraits>
+__device__ __forceinline__ void prefetch_kv(
+    const typename KTraits::DTypeKV* ckv, const typename KTraits::DTypeKV* kpe,
+    const typename KTraits::IdType* indices, const uint32_t ckv_stride_n,
+    const uint32_t ckv_stride_page, const uint32_t kpe_stride_n, const uint32_t kpe_stride_page,
+    const uint32_t packed_kv_bound, const uint32_t packed_block_iter_base,
+    const uint_fastdiv& block_size) {
+  constexpr uint32_t ELEMS_PER_LINE = 128 / sizeof(typename KTraits::DTypeKV);
+  constexpr uint32_t CKV_LINES = ceil_div(KTraits::HEAD_DIM_CKV, ELEMS_PER_LINE);
+  constexpr uint32_t KPE_LINES = ceil_div(KTraits::HEAD_DIM_KPE, ELEMS_PER_LINE);
+  constexpr uint32_t LINES_PER_ROW = CKV_LINES + KPE_LINES;
+  constexpr uint32_t NUM_LINES = KTraits::CTA_TILE_KV * LINES_PER_ROW;
+  const uint32_t thread_id = (threadIdx.z * 4 + threadIdx.y) * 32 + threadIdx.x;
+
+#pragma unroll
+  for (uint32_t i = 0; i < ceil_div(NUM_LINES, KTraits::NUM_THREADS); ++i) {
+    const uint32_t idx = i * KTraits::NUM_THREADS + thread_id;
+    const uint32_t line = idx / KTraits::CTA_TILE_KV;
+    const uint32_t packed_block_iter = packed_block_iter_base + idx % KTraits::CTA_TILE_KV;
+    if (line >= LINES_PER_ROW || packed_block_iter >= packed_kv_bound) continue;
+    uint32_t q, r;
+    block_size.divmod(packed_block_iter, q, r);
+    const int64_t page = indices[q];
+    // Select the address first: one prefetch instruction measured faster than one per branch.
+    const typename KTraits::DTypeKV* addr =
+        line < CKV_LINES
+            ? ckv + page * ckv_stride_page + r * ckv_stride_n + line * ELEMS_PER_LINE
+            : kpe + page * kpe_stride_page + r * kpe_stride_n + (line - CKV_LINES) * ELEMS_PER_LINE;
+    prefetch_L2(addr);
+  }
+}
+
 template <typename KTraits>
 __device__ __forceinline__ void repack_fp8_kv_to_bf16(
     typename KTraits::SharedStorage* smem_storage, const uint32_t stage_idx, float ckv_scale,
@@ -1139,6 +1174,12 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchMLAPagedAttentionKe
     // loop without mask
 #pragma unroll 1
     for (; kv_tile_idx + 1 > NUM_STAGES; --kv_tile_idx) {
+      if constexpr (NUM_STAGES == 1) {
+        // the next tile is loaded at the end of this iteration; start moving it into L2 now
+        prefetch_kv<KTraits>(ckv, kpe, kv_indices, ckv_stride_n, ckv_stride_page, kpe_stride_n,
+                             kpe_stride_page, packed_kv_bound,
+                             block_iter_base + (kv_tile_idx - 1) * CTA_TILE_KV, block_size);
+      }
       cp_async::wait_group<NUM_STAGES - 1>();
       __syncthreads();
 
