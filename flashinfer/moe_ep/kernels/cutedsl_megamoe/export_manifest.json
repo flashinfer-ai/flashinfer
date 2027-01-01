@@ -326,7 +326,7 @@
     "sources/helpers/ptx_helpers.py": "e0f67ff4198ade8719806e31ff0a9da466e267034865ce7aee67edec1463fbb3",
     "sources/helpers/route_reset.py": "f19120e211ff9c7a067e80f90911bee423a80b766eb9b663f0b6a68b40470a15",
     "sources/helpers/smem_workspace.py": "a78573368bc45c8f9c11ccb5b81867d0467d214c4a8ab86546499c9746dee318",
-    "sources/helpers/software_sync.py": "11e7d29f0ce87c914bd2faab6c3869a268a7c25956a33679dd492b66d3b55ff4",
+    "sources/helpers/software_sync.py": "56bf807a99cf11f351c0ea9fe83b5ed44b9a1ccf7676c73a87a12225e373f6a5",
     "sources/helpers/topk_reduce.py": "ac838e36a0858cf6329c2e57e5380cede781f601d96fdd254f534fc8e4377b53",
     "sources/helpers/topk_reduce_dedup.py": "2aa79b4beb4cb91a3a4d8b94adcaec3d006f72af25be11fdc9578c9512d7f3d6",
     "sources/helpers/utils.py": "2704729dacd8439d9b751cc50ac09bebc46275831aa25372eae8e1c1b97bb829",
