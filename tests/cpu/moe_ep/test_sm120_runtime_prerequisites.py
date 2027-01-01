@@ -61,3 +61,8 @@ def test_unknown_numa_is_a_prerequisite_failure():
 def test_unrelated_failures_are_not_skipped(message):
     with pytest.raises(RuntimeError, match=message):
         _MODULE.prerequisite_reason(lambda: None, fail(message), 0)
+
+
+def test_no_dist_has_no_prerequisite_reason(monkeypatch):
+    monkeypatch.setenv("MEGA_NO_DIST", "1")
+    assert _MODULE.runtime_prerequisite_reason(0) is None
