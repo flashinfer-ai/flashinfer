@@ -2307,8 +2307,22 @@ class BatchDecodeWithPagedKVCacheWrapper:
         if seq_lens is not None:
             seq_lens = seq_lens.contiguous()
 
+        if page_size <= 0:
+            raise ValueError(f"page_size must be positive, got {page_size}")
         indptr_host = indptr.to("cpu")
         last_page_len_host = last_page_len.to("cpu")
+        if batch_size > 0:
+            num_pages_host = indptr_host[1 : batch_size + 1] - indptr_host[:batch_size]
+            non_empty = num_pages_host > 0
+            lpl = last_page_len_host[:batch_size]
+            if bool(
+                ((lpl < 0) | (lpl > page_size)).any()
+                or (non_empty & (lpl < 1)).any()
+            ):
+                raise ValueError(
+                    f"last_page_len must satisfy 1 <= last_page_len <= page_size ({page_size}) "
+                    "for non-empty requests (and 0 <= last_page_len <= page_size otherwise)."
+                )
         if seq_lens is None:
             kv_lens_arr_host = get_seq_lens(indptr_host, last_page_len_host, page_size)
         else:
@@ -2974,8 +2988,22 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 "BatchDecodeWithPagedKVCacheWrapper only supports window_right != 0 "
                 "with backend='cute-dsl'"
             )
+        if page_size <= 0:
+            raise ValueError(f"page_size must be positive, got {page_size}")
         indptr_host = indptr.to("cpu")
         last_page_len_host = last_page_len.to("cpu")
+        if batch_size > 0:
+            num_pages_host = indptr_host[1 : batch_size + 1] - indptr_host[:batch_size]
+            non_empty = num_pages_host > 0
+            lpl = last_page_len_host[:batch_size]
+            if bool(
+                ((lpl < 0) | (lpl > page_size)).any()
+                or (non_empty & (lpl < 1)).any()
+            ):
+                raise ValueError(
+                    f"last_page_len must satisfy 1 <= last_page_len <= page_size ({page_size}) "
+                    "for non-empty requests (and 0 <= last_page_len <= page_size otherwise)."
+                )
         if seq_lens is None:
             kv_lens_arr_host = get_seq_lens(indptr_host, last_page_len_host, page_size)
         else:
