@@ -73,6 +73,7 @@ from tests.cake.test_helpers.cake_package import cake_package
 pkg = cake_package("cake_gdp")
 cake_build = cake_package("cake_gdp", "cake_build")
 loader = cake_package("cake_gdp", "cake_jit")
+qk_l2norm = cake_package("cake_gdp", "_qk_l2norm")
 cake_chunk_gated_delta_product = pkg.cake_chunk_gated_delta_product
 is_cake_gdp_prefill_supported = pkg.is_cake_gdp_prefill_supported
 
@@ -690,6 +691,61 @@ def test_int64_metadata() -> None:
 
 
 def test_qk_l2norm_in_kernel() -> None:
+    _run_and_check(
+        Case(lens=(257, 64, 1), H=6, n=3, initial="given", l2norm=True, seed=11)
+    )
+
+
+def _l2norm_fp32(x: torch.Tensor) -> torch.Tensor:
+    """The normalization of the q / k pre-pass: ``x * rsqrt(sum(x^2) + eps)`` in FP32, rounded once to BF16."""
+    y = x.float()
+    return (y * torch.rsqrt((y * y).sum(-1, keepdim=True) + L2NORM_EPS)).to(
+        torch.bfloat16
+    )
+
+
+def _assert_within_one_bf16_ulp(
+    name: str, actual: torch.Tensor, expected: torch.Tensor
+) -> None:
+    """BF16 rows equal to the FP32 reference within one BF16 ulp (the reference's rsqrt and summation order may
+    differ in the last FP32 bits)."""
+    assert actual.dtype == torch.bfloat16 and actual.is_contiguous(), name
+    a, e = actual.float(), expected.float()
+    ulp = torch.where(
+        e == 0,
+        torch.zeros_like(e),
+        torch.ldexp(torch.ones_like(e), torch.frexp(e)[1] - 8),
+    )
+    assert ((a - e).abs() <= ulp).all(), f"{name}: max diff {(a - e).abs().max()}"
+    assert (a != e).float().mean() < 1e-3, (
+        f"{name}: {(a != e).float().mean():.2e} of the values differ"
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_the_l2norm_pre_pass_matches_the_fp32_normalization(dtype: torch.dtype) -> None:
+    g = torch.Generator(device=_device()).manual_seed(31)
+    for T, H in ((1, 1), (3, 5), (257, 6), (4099, 20)):
+        q = (torch.randn(T, H, K, generator=g, device=_device()) * 7).to(dtype)
+        k = (torch.randn(T * 3, H, K, generator=g, device=_device()) * 0.01).to(dtype)
+        q[0, 0].zero_()
+        q_out, k_out = qk_l2norm.qk_l2norm(q, k, _arch())
+        _assert_within_one_bf16_ulp(f"q T={T} H={H}", q_out, _l2norm_fp32(q))
+        _assert_within_one_bf16_ulp(f"k T={T} H={H}", k_out, _l2norm_fp32(k))
+        assert torch.equal(q_out[0, 0], torch.zeros_like(q_out[0, 0]))
+        # strided: q and k as head slices of one [3T, 2H + 1, K] projection buffer, rows read in place
+        wide = torch.randn(T * 3, 2 * H + 1, K, generator=g, device=_device()).to(dtype)
+        qs, ks = wide[:T, :H], wide[:, H + 1 :]
+        q_s, k_s = qk_l2norm.qk_l2norm(qs, ks, _arch())
+        q_d, k_d = qk_l2norm.qk_l2norm(qs.contiguous(), ks.contiguous(), _arch())
+        assert torch.equal(q_s, q_d) and torch.equal(k_s, k_d)
+
+
+def test_qk_l2norm_in_kernel_runs_the_pre_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    def torch_l2norm(x: torch.Tensor) -> torch.Tensor:
+        raise AssertionError("the FP32 torch normalization ran instead of the pre-pass")
+
+    monkeypatch.setattr(pkg, "_l2norm", torch_l2norm)
     _run_and_check(
         Case(lens=(257, 64, 1), H=6, n=3, initial="given", l2norm=True, seed=11)
     )
