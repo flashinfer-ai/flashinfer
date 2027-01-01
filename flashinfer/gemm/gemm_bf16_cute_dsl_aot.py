@@ -20,7 +20,8 @@ import functools
 
 from ..jit.cute_dsl_aot import CuteDslAOTOperation
 
-_ARCHS = frozenset({"sm100a", "sm103a"})
+_ARCHS = frozenset({"sm100a", "sm103a", "sm120a"})
+_SPLITK_ARCHS = frozenset({"sm100a", "sm103a"})
 _MODULES = {
     "direct": "bf16_gemm_direct",
     "warp_splitk": "bf16_gemm_warp_splitk",
@@ -32,11 +33,11 @@ def _request(family: str, form) -> dict:
     """``params`` of a precompile request, as the runners name them."""
     common = dict(dtype="torch.bfloat16", use_pdl=True)
     if family == "direct":
-        n, k, tactic = form
-        return dict(common, n=n, k=k, tactic=tactic)
+        k, tactic = form
+        return dict(common, k=k, tactic=tactic)
     if family == "warp_splitk":
-        n, k, tactic = form
-        return dict(common, n=n, k=k, tactic=tactic, has_bias=False)
+        k, tactic = form
+        return dict(common, k=k, tactic=tactic, has_bias=False)
     tactic, leading_dims, arch = form
     return dict(
         common, tactic=tactic, has_bias=False, leading_dims=leading_dims, arch=arch
@@ -110,5 +111,7 @@ BF16_CUTE_DSL_AOT_OPERATIONS = (
     CuteDslAOTOperation(
         _MODULES["warp_splitk"], _ARCHS, _warp_splitk_configs, make_bf16_spec
     ),
-    CuteDslAOTOperation(_MODULES["splitk"], _ARCHS, _splitk_configs, make_bf16_spec),
+    CuteDslAOTOperation(
+        _MODULES["splitk"], _SPLITK_ARCHS, _splitk_configs, make_bf16_spec
+    ),
 )

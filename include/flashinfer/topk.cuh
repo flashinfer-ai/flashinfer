@@ -1536,7 +1536,9 @@ cudaError_t RadixTopKMaskLogitsMultiCTA(DType* logits, DType* masked_logits, IdT
                                         cudaStream_t stream = 0) {
   using OrderedType = typename RadixTopKTraits<DType>::OrderedType;
   constexpr uint32_t BLOCK_THREADS = 1024;
-  const uint32_t vec_size = std::gcd(16 / sizeof(DType), vocab_size);
+  uint32_t vec_size = std::gcd(16 / sizeof(DType), vocab_size);
+  vec_size = ReduceVecSizeForPointerAlignment(logits, vec_size);
+  vec_size = ReduceVecSizeForPointerAlignment(masked_logits, vec_size);
 
   // Get device properties
   int device;
@@ -1886,7 +1888,9 @@ cudaError_t RadixTopKRenormProbMultiCTA(DType* probs, DType* renormed_prob, IdTy
                                         bool deterministic = false, cudaStream_t stream = 0) {
   using OrderedType = typename RadixTopKTraits<DType>::OrderedType;
   constexpr uint32_t BLOCK_THREADS = 1024;
-  const uint32_t vec_size = std::gcd(16 / sizeof(DType), vocab_size);
+  uint32_t vec_size = std::gcd(16 / sizeof(DType), vocab_size);
+  vec_size = ReduceVecSizeForPointerAlignment(probs, vec_size);
+  vec_size = ReduceVecSizeForPointerAlignment(renormed_prob, vec_size);
 
   // Get device properties
   int device;
@@ -2215,7 +2219,8 @@ cudaError_t RadixTopKMultiCTA(DType* input, IdType* output_indices, DType* outpu
                               bool deterministic, cudaStream_t stream = 0) {
   using OrderedType = typename RadixTopKTraits<DType>::OrderedType;
   constexpr uint32_t BLOCK_THREADS = 1024;
-  const uint32_t vec_size = std::gcd(16 / sizeof(DType), vocab_size);
+  const uint32_t vec_size =
+      ReduceVecSizeForPointerAlignment(input, std::gcd(16 / sizeof(DType), vocab_size));
 
   int device;
   FLASHINFER_CUDA_CALL(cudaGetDevice(&device));

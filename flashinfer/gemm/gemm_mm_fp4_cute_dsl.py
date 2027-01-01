@@ -35,12 +35,18 @@ def _blockscaled_gemm_cache_key_files() -> tuple:
         epilogue_utils,
     )
 
+    # By path: importing the SM107 kernel needs a CuTe DSL with Rubin support.
+    sm107 = os.path.join(
+        os.path.dirname(dense_blockscaled_gemm_sm100.__file__),
+        "dense_blockscaled_gemm_sm107.py",
+    )
     return (
         __file__,
         dense_blockscaled_gemm_sm100.__file__,
         dense_blockscaled_gemm_sm100_common.__file__,
         dense_blockscaled_gemm_sm100_splitk.__file__,
         dense_blockscaled_gemm_sm103.__file__,
+        sm107,
         epilogue_utils.__file__,
     )
 
@@ -349,6 +355,7 @@ def _mm_mxfp8_sm120_cache_key(
     use_tma_store,
     enable_pdl,
     out_dtype,
+    raster_along_m,
 ):
     """In-memory and on-disk specialization key for SM120 (b12x) mm_mxfp8."""
     return (
@@ -361,6 +368,7 @@ def _mm_mxfp8_sm120_cache_key(
         use_tma_store,
         enable_pdl,
         out_dtype,
+        raster_along_m,
     )
 
 
@@ -376,6 +384,7 @@ def _mxfp8_sm120_kernel_disk_name(cache_key, batch_size, max_active_clusters):
         use_tma_store,
         enable_pdl,
         out_dtype,
+        raster_along_m,
     ) = cache_key
     tma = "x" if use_tma_store is None else int(use_tma_store)
     dtype = str(out_dtype).removeprefix("torch.")
@@ -384,6 +393,7 @@ def _mxfp8_sm120_kernel_disk_name(cache_key, batch_size, max_active_clusters):
         f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
         f"_swap{int(swap_ab)}_pf{int(use_prefetch)}_{kernel_type}"
         f"_tma{tma}_pdl{int(enable_pdl)}_{dtype}"
+        f"_rm{int(raster_along_m)}"
         f"_b{batch_size}_mac{max_active_clusters}"
     )
 
@@ -400,6 +410,19 @@ def _blockscaled_mxfp8_sm120_cache_key_files() -> tuple:
         dense_blockscaled_gemm_sm120_b12x.__file__,
         cute_dsl_utils.__file__,
         gemm_mm_mxfp8_cute_dsl.__file__,
+    )
+
+
+def _blockscaled_fp4_sm120_cache_key_files() -> tuple:
+    """Source files whose content invalidates the on-disk SM120 b12x mm_fp4 kernels."""
+    from ..cute_dsl import utils as cute_dsl_utils
+    from .kernels import dense_blockscaled_gemm_sm120_b12x
+
+    # cute_dsl.utils builds the kernel's scale-factor shared-memory layouts.
+    return (
+        __file__,
+        dense_blockscaled_gemm_sm120_b12x.__file__,
+        cute_dsl_utils.__file__,
     )
 
 
@@ -423,6 +446,18 @@ def _make_blockscaled_gemm_compile_fn(
     import cutlass.cute as cute
 
     from cutlass.cute.runtime import make_ptr
+
+    from .kernels.dense_blockscaled_gemm_sm103 import (
+        Sm103BlockScaledPersistentDenseGemmKernel,
+    )
+
+    c_assumed_align = (
+        32
+        if isinstance(gemm, Sm103BlockScaledPersistentDenseGemmKernel)
+        and not gemm.use_tma_store
+        and not swap_ab
+        else 16
+    )
 
     # The kernels type max_active_clusters as Constexpr (public classes, other
     # callers). Only the top-level annotation decides what becomes a launch
@@ -481,14 +516,14 @@ def _make_blockscaled_gemm_compile_fn(
                 c_cutlass_dtype,
                 (sym_n, sym_m),
                 stride_order=(0, 1),
-                assumed_align=16,
+                assumed_align=c_assumed_align,
             )
         else:
             c_fake = cute.runtime.make_fake_compact_tensor(
                 c_cutlass_dtype,
                 (sym_m, sym_n),
                 stride_order=(1, 0),
-                assumed_align=16,
+                assumed_align=c_assumed_align,
             )
 
         a_sf_ptr = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, 16)
@@ -588,19 +623,13 @@ def _prepare_alpha_for_launch(
 _SM100_SPLITK_KERNEL_TYPE = "sm100sk"
 
 
-def make_mm_fp4_sm100_kernel(cache_key):
-    """The SM100 persistent or cluster split-K kernel for an mm_fp4 cache key.
+def make_mm_fp4_kernel(cache_key):
+    """The kernel for an mm_fp4 cache key: SM100 persistent or cluster split-K,
+    or the SM103 / SM107 persistent kernel the runner adds on SM107.
 
     Shared by the runner, the precompile workers and the jit-cache export, so
     one name always maps to one kernel.
     """
-    from .kernels.dense_blockscaled_gemm_sm100 import (
-        Sm100BlockScaledPersistentDenseGemmKernel,
-    )
-    from .kernels.dense_blockscaled_gemm_sm100_splitk import (
-        Sm100BlockScaledSplitKGemmKernel,
-    )
-
     (
         sf_vec_size,
         mma_tiler_mn,
@@ -614,12 +643,43 @@ def make_mm_fp4_sm100_kernel(cache_key):
         per_token_alpha,
         l2_policy,
     ) = cache_key
+    if kernel_type == "sm107":
+        from .kernels.dense_blockscaled_gemm_sm107 import (
+            Sm107BlockScaledPersistentDenseGemmKernel,
+        )
+
+        # The use_tma_store slot carries (inst_m, inst_n, inst_k, tiler_k,
+        # prefetch_dist).
+        inst_m, inst_n, inst_k, tiler_k, prefetch_dist = use_tma_store
+        return Sm107BlockScaledPersistentDenseGemmKernel(
+            sf_vec_size,
+            (inst_m, inst_n, inst_k),
+            (*mma_tiler_mn, tiler_k),
+            cluster_shape_mn,
+            prefetch_dist=prefetch_dist,
+        )
+    if kernel_type == "sm103":
+        from .kernels.dense_blockscaled_gemm_sm103 import (
+            Sm103BlockScaledPersistentDenseGemmKernel,
+        )
+
+        return Sm103BlockScaledPersistentDenseGemmKernel(
+            sf_vec_size, mma_tiler_mn, cluster_shape_mn, use_tma_store, enable_pdl
+        )
+
+    from .kernels.dense_blockscaled_gemm_sm100 import (
+        Sm100BlockScaledPersistentDenseGemmKernel,
+    )
+    from .kernels.dense_blockscaled_gemm_sm100_splitk import (
+        Sm100BlockScaledSplitKGemmKernel,
+    )
+
     if kernel_type == _SM100_SPLITK_KERNEL_TYPE:
         return Sm100BlockScaledSplitKGemmKernel(
             sf_vec_size, mma_tiler_mn, int(use_tma_store), enable_pdl, per_token_alpha
         )
     if kernel_type != "sm100":
-        raise ValueError(f"not an SM100 mm_fp4 kernel: {kernel_type}")
+        raise ValueError(f"not an mm_fp4 kernel type: {kernel_type}")
     # The use_tma_store slot of an "sm100" tactic carries the MMA K
     # instructions per stage (None -> 4, 8 -> K tile 512).
     return Sm100BlockScaledPersistentDenseGemmKernel(
@@ -638,7 +698,7 @@ def make_mm_fp4_sm100_kernel(cache_key):
 
 
 def make_mm_fp4_compile_fn(cache_key):
-    """``cute.compile`` closure for one SM100 mm_fp4 specialization.
+    """``cute.compile`` closure for one mm_fp4 specialization.
 
     M/N/K, the scale-factor extents and the occupancy are launch arguments, so
     no GPU is needed and the result serves every shape and SKU.
@@ -650,7 +710,7 @@ def make_mm_fp4_compile_fn(cache_key):
     sf_vec_size, _, _, swap_ab = cache_key[:4]
     out_dtype, per_token_alpha = cache_key[8:10]
     return _make_blockscaled_gemm_compile_fn(
-        make_mm_fp4_sm100_kernel(cache_key),
+        make_mm_fp4_kernel(cache_key),
         ab_cutlass_dtype=cutlass.Uint8,
         sf_dtype=cutlass.Float8E4M3FN if sf_vec_size == 16 else cutlass.Float8E8M0FNU,
         c_cutlass_dtype=torch_to_cutlass_dtype(out_dtype),
@@ -888,6 +948,8 @@ def precompile_mm_fp4_tactics(
         cute_dsl_cache_disabled,
     )
 
+    if os.environ.get("FLASHINFER_DISABLE_JIT"):
+        return  # workers would compile and publish kernels
     if cute_dsl_cache_disabled():
         return  # workers hand kernels to the parent via the disk cache
     if _get_mm_fp4_cute_dsl_compile_workers() <= 1:
@@ -911,7 +973,7 @@ def precompile_mm_fp4_tactics(
             kernel_type,
             _use_tma_store,
         ) = tactic
-        if kernel_type != "sm100":
+        if kernel_type not in ("sm100", "sm103", "sm107"):
             continue
         cluster_size = cluster_shape_mn[0] * cluster_shape_mn[1]
         if budget is not None and cluster_size > budget:

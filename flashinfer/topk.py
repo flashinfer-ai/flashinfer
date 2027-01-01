@@ -851,13 +851,15 @@ def is_cub_topk_beneficial(
 
 
 def is_cub_page_table_transform_beneficial(
-    algo, num_rows, d, dtype, tie_break, dsa_graph_safe, clusters_eligible
+    algo, num_rows, d, dtype, tie_break, dsa_graph_safe, clusters_eligible, sm90=False
 ):
     """Whether the CUB backend is expected to outperform the native backends for a
     fused page-table transform call. Based on benchmarks collected from
     `bench_topk.py` on a B200. See
     https://gist.github.com/NaderAlAwar/4038e4c44365b93737a55add0e6ec1b5
-    for benchmark results.
+    for benchmark results. ``sm90`` selects the graphed thresholds recalibrated
+    on an H200 with the same benchmark, see
+    https://gist.github.com/Rockyeast/c90a9fb1be5f18d77c7fed6ca414438f.
     """
     if algo == "cub":
         return True
@@ -876,11 +878,18 @@ def is_cub_page_table_transform_beneficial(
                     return d <= 512 or d >= 16384
                 if num_rows < 128:
                     return d <= 4096 or d >= 16384
-                if num_rows < 256:
+                if sm90 or num_rows < 256:
                     return d <= 4096 or d >= 262144
                 return d >= 262144
 
+            if sm90:
+                return (num_rows < 128 and (d <= 256 or d >= 16384)) or d >= 131072
             return (num_rows < 128 and (d <= 256 or d >= 32768)) or d >= 262144
+
+        # Lower the crossover only for small batches. At 128+ rows, keep
+        # CUB for long fp32 rows where small k still benefits.
+        if sm90 and num_rows <= 16:
+            return d >= (16384 if fp32 else 32768)
 
         if fp32:
             return d >= (32768 if num_rows < 128 else 262144)
@@ -921,13 +930,15 @@ def is_cub_page_table_transform_beneficial(
 
 
 def is_cub_ragged_transform_beneficial(
-    algo, num_rows, d, dtype, tie_break, dsa_graph_safe, clusters_eligible
+    algo, num_rows, d, dtype, tie_break, dsa_graph_safe, clusters_eligible, sm90=False
 ):
     """Whether the CUB backend is expected to outperform the native backends for a
     fused ragged transform call. Based on benchmarks collected from
     `bench_topk.py` on a B200. See
     https://gist.github.com/NaderAlAwar/4038e4c44365b93737a55add0e6ec1b5
-    for the benchmark results.
+    for the benchmark results. ``sm90`` selects the graphed thresholds
+    recalibrated on an H200 with the same benchmark, see
+    https://gist.github.com/Rockyeast/c90a9fb1be5f18d77c7fed6ca414438f.
     """
     if algo == "cub":
         return True
@@ -936,6 +947,16 @@ def is_cub_ragged_transform_beneficial(
     tie = tie_break != TopKTieBreak.NONE
 
     if dsa_graph_safe or torch.cuda.is_current_stream_capturing():
+        if sm90:
+            # Keep the 32K crossover below 128 rows without tie-break.
+            # For larger batches, causal lengths favor native at 32K even
+            # with 16-bit tie-break. CUB wins again at 64K and beyond.
+            if tie:
+                return num_rows < 128 or d <= 8192 or d >= 65536
+            if num_rows < 128:
+                return d >= 32768
+            return (fp32 and d <= 8192) or d >= 65536
+
         if tie:
             if fp32:
                 if num_rows == 1:
@@ -1350,6 +1371,7 @@ def top_k_page_table_transform(
         tie_break,
         dsa_graph_safe,
         clusters_eligible,
+        sm90=get_compute_capability(input.device)[0] == 9,
     )
     if not use_cub:
         use_cub = _resolve_topk_fallback(
@@ -1551,6 +1573,7 @@ def top_k_ragged_transform(
         tie_break,
         dsa_graph_safe,
         clusters_eligible,
+        sm90=get_compute_capability(input.device)[0] == 9,
     )
     if not use_cub:
         use_cub = _resolve_topk_fallback(

@@ -45,7 +45,7 @@ def test_chain_correction_uses_residual_mass(source):
         )
     else:
         path = (
-            Path(__file__).parents[1]
+            Path(__file__).parents[2]
             / "trace/fi_trace_out/chain_speculative_sampling_v32000.json"
         )
         definition = json.loads(path.read_text())

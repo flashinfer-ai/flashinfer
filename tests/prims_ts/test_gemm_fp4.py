@@ -2,12 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import replace
+from functools import partial
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from flashinfer.gemm import fp4_linear, fp4_linear_swiglu, fp4_qkv_qknorm_rope
+from flashinfer.gemm import (
+    fp4_linear,
+    fp4_linear_swiglu,
+    fp4_qkv_qknorm_rope,
+    fp8_linear,
+)
 from flashinfer.prims_ts.gemm import (
     prepare_fp4_linear,
     prepare_fp4_linear_swiglu,
@@ -15,6 +21,7 @@ from flashinfer.prims_ts.gemm import (
 )
 from flashinfer.prims_ts.gemm.api import PreparedFp4Linear, _launch, _load_kernel
 from flashinfer.prims_ts.gemm.config import PrimsTsGemmConfig
+from flashinfer.prims_ts.utils import is_prims_ts_arch_available
 from flashinfer.utils import get_compute_capability
 from tests.prims_ts.gemm_fp4_reference import (
     dequantize_nvfp4,
@@ -26,13 +33,18 @@ from tests.prims_ts.gemm_fp4_reference import (
 def _require_gemm_gpu():
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
-    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
+    capability = get_compute_capability(torch.device("cuda"))
+    if capability not in ((10, 0), (10, 3), (10, 7)):
         pytest.skip("requires SM100, SM103, or SM107")
+    if not is_prims_ts_arch_available(*capability):
+        pytest.skip("the installed CuTe DSL cannot target this GPU")
 
 
 def _require_sm103(reason):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         pytest.skip(reason)
+    if not is_prims_ts_arch_available(10, 3):
+        pytest.skip("the installed CuTe DSL cannot target this GPU")
 
 
 def _fp4_problem(m=8192, n=8192, k=8192):
@@ -540,3 +552,246 @@ def test_nvfp4_overlap_epilogue_warp_config_isolation():
     assert base != wide
     assert _load_kernel(base).num_epilogue_warps == 4
     assert _load_kernel(wide).num_epilogue_warps == 8
+
+
+def test_scalar_constant_in_cuda_graph_capture(monkeypatch):
+    # A kernel constant first requested during capture: the capture must not
+    # fail or share its tensor with eager calls, and a replay fills the tensor.
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from flashinfer.prims_ts.gemm import api
+
+    monkeypatch.setattr(api, "_SCALAR_CACHE", {})
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.zeros(1, device=device)  # initialize CUDA before the capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = api._scalar(device, 2.5)
+    eager = api._scalar(device, 2.5)
+    assert eager is not captured
+    assert eager.item() == 2.5
+    # A second value gets its own constant.
+    assert api._scalar(device, 3.5).item() == 3.5
+    graph.replay()
+    torch.cuda.synchronize()
+    assert captured.item() == 2.5
+
+
+def test_scalar_device_without_index_is_current_device(monkeypatch):
+    # torch.device("cuda") and the current device's index share one cache
+    # entry and one tensor.
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from flashinfer.prims_ts.gemm import api
+
+    monkeypatch.setattr(api, "_SCALAR_CACHE", {})
+    plain = api._scalar(torch.device("cuda"), 2.5)
+    indexed = api._scalar(torch.device("cuda", torch.cuda.current_device()), 2.5)
+    assert plain is indexed
+
+
+def test_scaled_output_factor_in_cuda_graph_capture(monkeypatch):
+    # The output factor for a caller's scale, first requested during capture,
+    # must not be cached: a later eager call would use the graph's memory as
+    # its output.
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from flashinfer.prims_ts.gemm import api
+
+    monkeypatch.setattr(api, "_SCALED_OUTPUT_FACTOR_CACHE", {})
+    scale = torch.full((1,), 0.5, device="cuda", dtype=torch.float32)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = api._scaled_output_factor(scale, 4.0)
+    eager = api._scaled_output_factor(scale, 4.0)
+    assert eager.data_ptr() != captured.data_ptr()
+    assert eager.item() == 2.0
+    graph.replay()
+    torch.cuda.synchronize()
+    assert captured.item() == 2.0
+
+
+@pytest.mark.parametrize("operand", ["nvfp4", "fp8"])
+def test_functional_call_with_new_constants_in_cuda_graph(operand, monkeypatch):
+    # The kernel constants are first requested during capture. The replay
+    # matches an eager call bit for bit.
+    _require_gemm_gpu()
+    from flashinfer.prims_ts.gemm import api
+
+    scale = torch.full((1,), 0.25, device="cuda", dtype=torch.float32)
+    if operand == "nvfp4":
+        a, asf, b, bsf = _fp4_problem(256, 512, 1024)
+        sfa, sfb = _swizzled(asf, bsf)
+        call = partial(fp4_linear_swiglu, a, sfa, 5.0, b, sfb, 1.0)
+        call = partial(call, out_dtype=torch.uint8, output_quant_scale=scale)
+    else:
+        fp8 = torch.float8_e4m3fn
+        torch.manual_seed(7)
+        a = (torch.randn((128, 128), device="cuda") / 5).to(fp8)
+        b = (torch.randn((512, 128), device="cuda") / 5).to(fp8)
+        a_scale = torch.rand((128,), device="cuda") + 0.25
+        b_scale = torch.rand((512,), device="cuda") + 0.25
+        call = partial(fp8_linear, a, b, a_scale, b_scale)
+        call = partial(call, out_dtype=fp8, output_quant_scale=scale)
+    expected = call()
+    monkeypatch.setattr(api, "_SCALAR_CACHE", {})
+    monkeypatch.setattr(api, "_SCALED_OUTPUT_FACTOR_CACHE", {})
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = call()
+    graph.replay()
+    torch.cuda.synchronize()
+    if operand == "fp8":
+        captured, expected = [captured.view(torch.uint8)], [expected.view(torch.uint8)]
+    for got, want in zip(captured, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+def test_nvfp4_swiglu_default_output_scale_in_cuda_graph():
+    # NVFP4 output (SwiGLU, its only entry point) without output_quant_scale,
+    # captured after one eager call: the replayed payload and scales match
+    # the eager call bit for bit.
+    _require_gemm_gpu()
+    a, asf, b, bsf = _fp4_problem(256, 512, 1024)
+    sfa, sfb = _swizzled(asf, bsf)
+    linear = prepare_fp4_linear_swiglu(b, sfb, 1.0, 1.0, out_dtype=torch.uint8)
+    expected = linear(a, sfa)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = linear(a, sfa)
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(captured[0], expected[0], rtol=0, atol=0)
+    torch.testing.assert_close(captured[1], expected[1], rtol=0, atol=0)
+
+
+# The refused capture records no work, so torch warns that the graph is empty.
+@pytest.mark.filterwarnings("ignore:The CUDA Graph is empty")
+@pytest.mark.parametrize("default_scale", [True, False])
+def test_nvfp4_output_projection_prepared_in_capture_raises(default_scale):
+    # Preparing during capture is refused in two cases. The default output
+    # scale needs a host copy. A new global scale needs a new constant, also
+    # when an eager call has cached the constant of another one.
+    _require_gemm_gpu()
+    a, asf, b, bsf = _fp4_problem(256, 512, 1024)
+    sfa, sfb = _swizzled(asf, bsf)
+    scale = torch.full((1,), 3.0, device="cuda", dtype=torch.float32)
+    kwargs = {"out_dtype": torch.uint8, "output_quant_scale": scale}
+    fp4_linear_swiglu(a, sfa, 5.0, b, sfb, 1.0, **kwargs)
+    global_scale = 5.0123  # used by no eager call
+    if default_scale:
+        global_scale = 5.0
+        kwargs["output_quant_scale"] = None
+    graph = torch.cuda.CUDAGraph()
+    with (
+        pytest.raises(RuntimeError, match="outside CUDA graph capture"),
+        torch.cuda.graph(graph),
+    ):
+        prepare_fp4_linear_swiglu(b, sfb, global_scale, 1.0, **kwargs)
+
+
+def test_scaled_output_factor_cached_entry_not_used_in_capture(monkeypatch):
+    # A factor cached by an eager call must not be returned during capture:
+    # every replay would then write that eager tensor.
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from flashinfer.prims_ts.gemm import api
+
+    monkeypatch.setattr(api, "_SCALED_OUTPUT_FACTOR_CACHE", {})
+    scale = torch.full((1,), 0.5, device="cuda", dtype=torch.float32)
+    eager = api._scaled_output_factor(scale, 4.0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = api._scaled_output_factor(scale, 4.0)
+    assert captured.data_ptr() != eager.data_ptr()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert captured.item() == 2.0 and eager.item() == 2.0
+
+
+@pytest.mark.parametrize("eager_first", [True, False])
+def test_scaled_output_factor_of_prepared_projection_in_capture(
+    eager_first, monkeypatch
+):
+    # A prepared projection keeps its factor. An eager call with the same
+    # scale, before or after the capture, fills it without a replay.
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from flashinfer.prims_ts.gemm import api
+
+    monkeypatch.setattr(api, "_SCALED_OUTPUT_FACTOR_CACHE", {})
+    scale = torch.full((1,), 3.0, device="cuda", dtype=torch.float32)
+    if eager_first:
+        api._scaled_output_factor(scale, 5.0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        kept = api._scaled_output_factor(scale, 5.0, reuse_in_capture=True)
+    if not eager_first:
+        api._scaled_output_factor(scale, 5.0)
+    assert kept.item() == 15.0
+
+
+def test_nvfp4_output_projection_prepared_in_capture_with_cached_scales(monkeypatch):
+    # The caller passes an output scale, and the eager call below fills the
+    # caches. Preparing inside a capture then works. The projection matches
+    # an eager call before the graph replays and in the replay.
+    _require_gemm_gpu()
+    from flashinfer.prims_ts.gemm import api
+
+    # Empty caches, so only the eager call below can have filled them.
+    monkeypatch.setattr(api, "_SCALAR_CACHE", {})
+    monkeypatch.setattr(api, "_SCALED_OUTPUT_FACTOR_CACHE", {})
+    a, asf, b, bsf = _fp4_problem(256, 512, 1024)
+    sfa, sfb = _swizzled(asf, bsf)
+    scale = torch.full((1,), 3.0, device="cuda", dtype=torch.float32)
+    kwargs = {"out_dtype": torch.uint8, "output_quant_scale": scale}
+    expected = fp4_linear_swiglu(a, sfa, 5.0, b, sfb, 1.0, **kwargs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        linear = prepare_fp4_linear_swiglu(b, sfb, 5.0, 1.0, **kwargs)
+        captured = linear(a, sfa)
+    for got, want in zip(linear(a, sfa), expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+    graph.replay()
+    torch.cuda.synchronize()
+    for got, want in zip(captured, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+def test_nvfp4_output_projection_prepared_in_capture_with_new_scale(monkeypatch):
+    # Eager calls have used these global scales, but not this output scale
+    # tensor. Preparing inside a capture is accepted. The replay matches an
+    # eager call, also after the scale changes.
+    _require_gemm_gpu()
+    from flashinfer.prims_ts.gemm import api
+
+    monkeypatch.setattr(api, "_SCALAR_CACHE", {})
+    monkeypatch.setattr(api, "_SCALED_OUTPUT_FACTOR_CACHE", {})
+    a, asf, b, bsf = _fp4_problem(256, 512, 1024)
+    sfa, sfb = _swizzled(asf, bsf)
+    scale = torch.full((1,), 3.0, device="cuda", dtype=torch.float32)
+    kwargs = {"out_dtype": torch.uint8, "output_quant_scale": scale}
+    # Eager references for two scale values, each with its own scale tensor.
+    expected = {
+        value: fp4_linear_swiglu(
+            a,
+            sfa,
+            5.0,
+            b,
+            sfb,
+            1.0,
+            out_dtype=torch.uint8,
+            output_quant_scale=torch.full_like(scale, value),
+        )
+        for value in (3.0, 7.0)
+    }
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        linear = prepare_fp4_linear_swiglu(b, sfb, 5.0, 1.0, **kwargs)
+        captured = linear(a, sfa)
+    for value, reference in expected.items():
+        scale.fill_(value)
+        graph.replay()
+        torch.cuda.synchronize()
+        for got, want in zip(captured, reference, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)

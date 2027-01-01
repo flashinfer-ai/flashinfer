@@ -21,7 +21,11 @@ from ..fused_moe.utils import (
 )
 from ..utils import _get_stream_cache_buf, get_compute_capability, get_device_sm_count
 from .gemm_base import _check_cute_dsl_availability
-from .gemm_bf16_fp4 import _cute_dsl_uses_sm100_layout, _unswizzle_sf_128x4
+from .gemm_bf16_fp4 import (
+    _check_bf16_fp4_dense_layout,
+    _cute_dsl_uses_sm100_layout,
+    _unswizzle_sf_128x4,
+)
 from .gemm_mm_fp4_cute_dsl import _prepare_alpha_for_launch
 
 
@@ -438,6 +442,26 @@ def _prepare_cute_dsl_sm100(
         sf_vec_size=block_size,
     )
     return b.contiguous(), weight_sf, alpha
+
+
+@functools.lru_cache(maxsize=1024)
+def _prepared_sm100_sf_layout(n: int, k: int, block_size: int) -> Tuple[tuple, tuple]:
+    """Shape and strides of the b_descale view _prepare_cute_dsl_sm100 returns."""
+    from ..cute_dsl.utils import convert_sf_to_mma_layout, get_mma_sf_shape
+
+    # convert_sf_to_mma_layout only views and permutes its input, so a meta
+    # tensor gives the layout without allocating or reading storage.
+    numel = 1
+    for d in get_mma_sf_shape(n, k, 1, block_size):
+        numel *= d
+    view = convert_sf_to_mma_layout(
+        torch.empty(numel, dtype=torch.uint8, device="meta"),
+        m=n,
+        k=k,
+        num_groups=1,
+        sf_vec_size=block_size,
+    )
+    return tuple(view.shape), view.stride()
 
 
 def _prepare_cute_dsl(
@@ -944,8 +968,7 @@ def _compute_cute_dsl_sm100(
             "a, b, and b_descale must be on the same CUDA device; got "
             f"{a.device}, {b.device}, and {b_descale.device}."
         )
-    if not a.is_contiguous() or not b.is_contiguous():
-        raise ValueError("SM100 cute-dsl requires contiguous a and b tensors.")
+    _check_bf16_fp4_dense_layout("cute-dsl", a=a, b=b)
     if a.dtype != torch.bfloat16:
         raise TypeError(
             f"SM100 cute-dsl currently requires a bfloat16 activation; got {a.dtype}."
@@ -968,6 +991,24 @@ def _compute_cute_dsl_sm100(
             f"a.shape[1]={k} but b.shape={tuple(b.shape)} encodes K="
             f"{int(b.shape[1]) * 2}"
         )
+    # The launch passes b_descale.data_ptr(), so the kernel reads the raw storage.
+    # Only the layout prepare_bf16_fp4_weights returns is accepted: the shape and
+    # strides that convert_sf_to_mma_layout gives for (n, k, block_size).
+    # Only shape and strides are checked. The dtype of b_descale is not checked
+    # (prepare_bf16_fp4_weights does not check it either), and neither is its
+    # byte order. A .contiguous() copy that is prepared again gets the expected
+    # shape and strides. It passes this check, but its 128x4 order is lost.
+    sf_shape, sf_stride = _prepared_sm100_sf_layout(n, k, block_size)
+    if (tuple(b_descale.shape), b_descale.stride()) != (sf_shape, sf_stride):
+        raise ValueError(
+            "SM100 cute-dsl takes b_descale only as returned by "
+            "prepare_bf16_fp4_weights(..., backend='cute-dsl'): expected shape "
+            f"{sf_shape} with stride {sf_stride}, got shape "
+            f"{tuple(b_descale.shape)} with stride {b_descale.stride()}. "
+            "Pass the returned b_descale unchanged. A .contiguous() or flattened "
+            "copy of it can lose its 128x4 storage order, and preparing such a "
+            "copy again does not restore that order."
+        )
     if out is None:
         out = torch.empty((m, n), device=a.device, dtype=out_dtype)
     else:
@@ -975,11 +1016,11 @@ def _compute_cute_dsl_sm100(
             raise ValueError(f"out shape {tuple(out.shape)} != expected {(m, n)}")
         if out.dtype != out_dtype:
             raise TypeError(f"out dtype {out.dtype} != requested out_dtype {out_dtype}")
-        if out.device != a.device or not out.is_contiguous():
+        if out.device != a.device:
             raise ValueError(
-                "out must be contiguous and on the same device as a; got "
-                f"device={out.device}, contiguous={out.is_contiguous()}."
+                f"out must be on the same device as a; got device={out.device}."
             )
+        _check_bf16_fp4_dense_layout("cute-dsl", out=out)
 
     alpha_for_launch = _prepare_bf16_fp4_alpha(alpha, a.device)
     tuner = AutoTuner.get()
@@ -1213,6 +1254,7 @@ def _compute_cute_dsl(
             enable_pdl,
         )
 
+    _check_bf16_fp4_dense_layout("cute-dsl", a=a, b=b, out=out)
     if b.dtype != torch.int32:
         raise TypeError(
             f"cute-dsl backend expects the packed int32 weight from "

@@ -1443,7 +1443,8 @@ def sampling_from_logits(
         Sampled categories, shape (batch_size,). It's equivalent to sampling from
         :attr:`logits` after applying softmax. Under ``batch_invariant=True`` a row whose weights do
         not sum to a positive finite number (a row of ``-inf`` logits, or with a NaN) draws ``-1``, and with
-        ``return_logprob`` the pair ``(samples, logp)`` is returned.
+        ``return_logprob`` the pair ``(samples, logp)`` is returned. On the default path, a row that
+        contains NaN returns its largest NaN index.
 
     Examples
     --------

@@ -964,7 +964,9 @@ def _chain_speculative_sampling_reference(
     """Deterministic chain speculative sampling: accept draft[i] iff
     target_prob[draft[i]] >= draft_prob[draft[i]]. On rejection, take
     the mode of the positive target-minus-draft residual. A fully
-    accepted chain uses the target distribution for its bonus token."""
+    accepted chain uses the target distribution for its bonus token.
+    If both probabilities are zero, this rule accepts the token while
+    the kernel's strict inequality rejects it."""
     B, S = draft_token_ids.shape
     dp = draft_probs.to(torch.float32)
     tp = target_probs.to(torch.float32)
