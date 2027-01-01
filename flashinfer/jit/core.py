@@ -5,9 +5,10 @@ import json
 import logging
 import os
 import platform
+import queue
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import (
@@ -109,34 +110,112 @@ class FlashInferJITLogger(logging.Logger):
 logger = FlashInferJITLogger("flashinfer.jit")
 
 
-def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
-    """Append one build's wall time to ``FLASHINFER_JIT_BUILD_LOG`` as JSONL.
+_artifact_log_queue: queue.Queue[tuple[str, bytes]] = queue.Queue(maxsize=256)
+_artifact_log_lock = threading.Lock()
+_artifact_log_worker: threading.Thread | None = None
 
-    Lets CI attribute compile time to each toolchain. A single ``O_APPEND``
-    write of one short line keeps concurrent test processes from
-    interleaving records. Builds that find everything up to date (ninja
-    no-ops) are recorded too; their near-zero times show up as such.
-    """
+
+def _reset_artifact_log_after_fork() -> None:
+    # The parent's worker does not survive in the child, and its locks may be held.
+    global _artifact_log_queue, _artifact_log_lock, _artifact_log_worker
+    _artifact_log_queue = queue.Queue(maxsize=256)
+    _artifact_log_lock = threading.Lock()
+    _artifact_log_worker = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_artifact_log_after_fork)
+
+
+def _append_jit_event(log_path: str, line: bytes) -> None:
+    # A single O_APPEND write keeps concurrent processes from interleaving records.
+    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        written = os.write(fd, line)
+        if 0 < written < len(line):
+            # A peer may have appended already. Only try to end the partial
+            # line, never retry the JSON suffix. The newline may be all we lost.
+            written += os.write(fd, b"\n")
+        if written != len(line):
+            raise OSError("short write to JIT build log")
+    finally:
+        os.close(fd)
+
+
+def _write_artifact_log(events: queue.Queue[tuple[str, bytes]]) -> None:
+    while True:
+        path, line = events.get()
+        try:
+            _append_jit_event(path, line)
+        except OSError:
+            # Artifact telemetry is best-effort; do not block on another log sink.
+            pass
+        finally:
+            events.task_done()
+
+
+def _enqueue_artifact_log(log_path: str, line: bytes) -> None:
+    global _artifact_log_worker
+    # The worker may run after a chdir. Preserve symlinks and ".." in the path.
+    if not os.path.isabs(log_path):
+        try:
+            log_path = os.path.join(os.getcwd(), log_path)
+        except OSError:
+            return
+    if _artifact_log_worker is None:
+        with _artifact_log_lock:
+            if _artifact_log_worker is None:
+                worker = threading.Thread(
+                    target=_write_artifact_log,
+                    args=(_artifact_log_queue,),
+                    name="flashinfer-artifact-log",
+                    daemon=True,
+                )
+                try:
+                    worker.start()
+                except (OSError, RuntimeError):
+                    return
+                _artifact_log_worker = worker
+    with suppress(queue.Full):
+        _artifact_log_queue.put_nowait((log_path, line))
+
+
+def _record_jit_event(
+    event: str, name: str, seconds: float, *, background: bool = False, **fields: Any
+) -> None:
+    """Record a timing event, optionally without log filesystem I/O on the caller."""
     log_path = os.environ.get("FLASHINFER_JIT_BUILD_LOG")
     if not log_path:
         return
     line = json.dumps(
         {
-            "toolchain": toolchain,
+            "event": event,
+            **fields,
             "name": name,
             "seconds": round(seconds, 3),
             "pid": os.getpid(),
             "time": round(time.time(), 3),
         }
     )
+    encoded = (line + "\n").encode()
+    if background:
+        _enqueue_artifact_log(log_path, encoded)
+        return
     try:
-        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        try:
-            os.write(fd, (line + "\n").encode())
-        finally:
-            os.close(fd)
+        _append_jit_event(log_path, encoded)
     except OSError as e:
         logger.warning_once("Cannot write JIT build log %s: %s", log_path, str(e))
+
+
+def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
+    """Include ninja no-ops so CI can count up-to-date modules."""
+    _record_jit_event("build", name, seconds, toolchain=toolchain)
+
+
+def _record_lock_wait(name: str, waited: float) -> None:
+    # Ignore uncontended acquisitions (FileLock polls every 50 ms by default).
+    if waited >= 0.05:
+        _record_jit_event("lock_wait", name, waited, background=True)
 
 
 def refresh_current_compilation_context() -> CompilationContext:
@@ -386,9 +465,11 @@ class JitSpec(abc.ABC):
 
         try:
             lock = FileLock(self.lock_path, thread_local=False)
+            started = time.perf_counter()
             lock.acquire()
         except OSError as e:  # creating tmp/ or opening the lock file
             return self._build_and_load_without_lock(e)
+        waited = time.perf_counter() - started
         try:
             # Another process may have built the artifact while we waited.
             cached = self.try_load()
@@ -399,6 +480,8 @@ class JitSpec(abc.ABC):
             return self.load()
         finally:
             lock.release()
+            # Telemetry must not extend the artifact lock's critical section.
+            _record_lock_wait(self.name, waited)
 
     def _build_and_load_without_lock(self, error: OSError) -> Any:
         """Called when the build lock cannot be taken, e.g. a read-only JIT dir."""
@@ -598,6 +681,7 @@ class JitSpecNvcc(JitSpec):
             loaded_modules = []
             for artifact in artifacts:
                 try:
+                    started = time.perf_counter()
                     module = self.load(artifact.path)
                 except Exception as e:
                     logger.warning(
@@ -605,6 +689,12 @@ class JitSpecNvcc(JitSpec):
                         "Trying another provider or falling back to JIT build."
                     )
                     continue
+                _record_jit_event(
+                    "aot_load",
+                    self.name,
+                    time.perf_counter() - started,
+                    background=True,
+                )
                 if artifact.cuda_architectures is None:
                     return module
                 loaded_modules.append((artifact, module))
@@ -625,9 +715,17 @@ class JitSpecNvcc(JitSpec):
         return None
 
     def _build_and_load_jit_fallback(self) -> Any:
-        with FileLock(self.lock_path, thread_local=False):
+        started = time.perf_counter()
+        lock = FileLock(self.lock_path, thread_local=False)
+        lock.acquire()
+        waited = time.perf_counter() - started
+        try:
             self._timed_build()
             return self.load()
+        finally:
+            lock.release()
+            # Telemetry must not delay a peer waiting for this artifact.
+            _record_lock_wait(self.name, waited)
 
     def build(self, verbose: Optional[bool] = None, need_lock: bool = False) -> None:
         if os.environ.get("FLASHINFER_DISABLE_JIT"):
