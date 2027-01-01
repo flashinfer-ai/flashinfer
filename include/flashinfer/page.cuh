@@ -316,11 +316,24 @@ __device__ __forceinline__ void nvfp4_append_quantize_block(
     const uint32_t dim_base, uint8_t* __restrict__ packed_out, uint8_t* __restrict__ sf_out) {
   float values[16];
   float amax = 0.0f;
+  bool has_nan = false;
 #pragma unroll
   for (uint32_t i = 0; i < 16; ++i) {
     const float value = nvfp4_append_to_float(input[input_base + dim_base + i]);
     values[i] = value;
+    // Bitwise IEEE-754 NaN check so -use_fast_math cannot fold it away.
+    has_nan |= (__float_as_uint(value) & 0x7fffffffu) > 0x7f800000u;
     amax = fmaxf(amax, fabsf(value));
+  }
+
+  if (has_nan) {
+    // E2M1 has no NaN encoding; propagate NaN via the E4M3FN block scale (0x7f).
+    *sf_out = 0x7fu;
+#pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) {
+      packed_out[i] = 0;
+    }
+    return;
   }
 
   float sf_value = 0.0f;
