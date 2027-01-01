@@ -133,7 +133,11 @@ _MXFP8_NARROW_N_MAX = 1536
 
 
 def _mxfp8_tile_k(mma_tiler_mn: Tuple[int, int]) -> int:
-    """Keep the K step fixed for each MXFP8 tile in the tactic cache."""
+    """32-column tiles use BK256, all other MXFP8 tiles use BK128.
+
+    The kernel does not mask a partial K tile, so K must be a multiple
+    of the selected step.
+    """
     return 256 if mma_tiler_mn[1] == 32 else 128
 
 
@@ -3082,6 +3086,18 @@ class DenseGemmKernel:
 
 
 _ALPHA_ONE_CACHE: dict = {}
+
+
+def _sm120_mxfp8_default_tile(
+    m: int, n: int, k: int, sm_count: int
+) -> Optional[Tuple[int, int]]:
+    """Prefer 32 columns when the extra CTAs still fit in one wave."""
+    # M=1 already uses a 16-row tile. Keep BK128 for short reductions.
+    if 1 < m <= 32 and n <= min(_MXFP8_NARROW_N_MAX, 32 * sm_count) and k >= 1024:
+        tile = (16 if m <= 16 else 32, 32)
+        if k % _mxfp8_tile_k(tile) == 0:
+            return tile
+    return None
 
 
 def _select_default_mma_tiler_mn(

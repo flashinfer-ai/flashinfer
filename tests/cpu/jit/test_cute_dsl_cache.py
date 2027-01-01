@@ -1554,6 +1554,48 @@ def test_sm120_b12x_runner_raster_order(monkeypatch, op, tactic, m, expected):
     assert args[-3:] == (None, None, None)
 
 
+@pytest.mark.parametrize(
+    "minor,m,n,k,budget,expected",
+    [
+        (0, 1, 1024, 2048, 32, (16, 64, 128)),
+        (0, 2, 1024, 1024, 32, (16, 32, 256)),
+        (0, 16, 1024, 2048, 32, (16, 32, 256)),
+        (0, 17, 1024, 2048, 32, (32, 32, 256)),
+        (0, 17, 1024, 2048, 31, (64, 64, 128)),
+        (0, 17, 1025, 1024, 32, (64, 64, 128)),
+        (0, 32, 1536, 3584, 48, (32, 32, 256)),
+        (0, 32, 1537, 3584, 64, (32, 128, 128)),
+        (0, 33, 1536, 3584, 48, (64, 64, 128)),
+        (0, 16, 1024, 768, 32, (64, 64, 128)),
+        (0, 16, 1024, 1152, 32, (64, 64, 128)),
+        (1, 17, 1024, 2048, 32, (64, 64, 128)),
+    ],
+)
+def test_sm120_b12x_mxfp8_default_tile(monkeypatch, minor, m, n, k, budget, expected):
+    """The untuned runner must compile the selected tile under the active SM budget."""
+    from flashinfer.gemm import gemm_mm_mxfp8_cute_dsl as module
+    from flashinfer.utils import sm_budget
+
+    calls = []
+
+    def fake_compile(cache, key, make_kernel, **kwargs):
+        calls.append((key[1], make_kernel().tile_shape_mnk))
+        return (lambda *args: None), budget
+
+    monkeypatch.setattr(module, "get_device_index", lambda device: 0)
+    monkeypatch.setattr(module, "get_device_sm_count", lambda device: 64)
+    monkeypatch.setattr(module, "_compile_block_scaled_gemm", fake_compile)
+    a = torch.empty(m, k, dtype=torch.float8_e4m3fn)
+    b = torch.empty(n, k, dtype=a.dtype)
+    out = torch.empty(m, n, dtype=torch.bfloat16)
+    sa = torch.empty(128 * k // 32, dtype=torch.uint8)
+    sb = torch.empty(((n + 127) // 128) * 128 * k // 32, dtype=torch.uint8)
+    runner = module._b12x_gemm_mxfp8_runner(12, minor, False, out.dtype)
+    with sm_budget(budget):
+        runner.forward([a, b.T, sa, sb, out.dtype, out, None], tactic=-1)
+    assert calls == [(expected[:2], expected)]
+
+
 def test_mm_mxfp8_sm120_source_fingerprint_covers_kernel():
     from flashinfer.cute_dsl import utils as cute_dsl_utils
     from flashinfer.gemm.kernels import dense_blockscaled_gemm_sm120_b12x

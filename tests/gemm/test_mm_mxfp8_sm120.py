@@ -98,6 +98,7 @@ def test_mm_mxfp8_sm120_tail_n_tactics_and_graph(out_dtype):
         (1, 129, 768, 16),
         (16, 1024, 2048, 16),
         (17, 1025, 512, 32),
+        (17, 1025, 1024, 32),
         (32, 1536, 256, 32),
         (33, 1024, 256, None),
         (16, 1537, 256, None),
@@ -121,6 +122,8 @@ def test_mm_mxfp8_sm120_narrow_tactic(m, n, k, tile_m, out_dtype):
         return
     (tactic,) = narrow
     assert tactic[0] == (tile_m, 32)
+    runner.forward(inputs)
+    torch.testing.assert_close(out, reference.to(out_dtype), rtol=0, atol=0)
     runner.forward(inputs, tactic=tactic)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
