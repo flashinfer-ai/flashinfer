@@ -1825,3 +1825,27 @@ def test_trtllm_moe_apply_keeps_original_for_num_active_tokens(monkeypatch):
     getattr(core, attr)(**call_kwargs, num_active_tokens=count)
     assert calls == ["solution", "original"]
     assert ta.stats().get(MOE_FP8_API, {}).get("fallback_num_active_tokens", 0) == 1
+
+
+@pytest.mark.cpu_only
+def test_cute_dsl_moe_apply_keeps_original_for_tuning_routes(monkeypatch):
+    import functools
+    import importlib
+
+    pytest.importorskip("cutlass")
+    moe = importlib.import_module("flashinfer.fused_moe.cute_dsl.fused_moe")
+    routes = torch.tensor([[[1, 0]]], dtype=torch.int32)
+
+    @functools.wraps(moe.cute_dsl_fused_moe)
+    def cpu_original(*args, **kwargs):
+        return kwargs["tune_expert_routes"]
+
+    monkeypatch.setattr(moe, "cute_dsl_fused_moe", cpu_original)
+    assert ta.enable_apply({"cute_dsl_fused_moe": lambda **kwargs: None})
+    assert moe.cute_dsl_fused_moe(tune_expert_routes=routes) is routes
+    assert (
+        sum(
+            stats.get("fallback_tune_expert_routes", 0) for stats in ta.stats().values()
+        )
+        == 1
+    )

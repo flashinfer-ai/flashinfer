@@ -4023,6 +4023,57 @@ class TestCuteDslFusedMoeFunctional:
             )
             assert_w4a16_bits(result, reference)
 
+    def test_autotune_with_expert_routes(self, monkeypatch):
+        """Profile a skewed assignment, then run with the original routing."""
+        from flashinfer import autotune, cute_dsl_fused_moe
+        from flashinfer.autotuner import AutoTuner
+        from flashinfer.fused_moe.cute_dsl._inputs_helper import CuteDslMoEInputsHelper
+
+        n, experts, top_k = 64, 8, 2
+        tensors = create_moe_tensors(n, 256, 512, experts, experts, top_k)
+        kwargs = {
+            key: tensors[key]
+            for key in (
+                "x",
+                "x_sf",
+                "token_selected_experts",
+                "token_final_scales",
+                "w1_weight",
+                "w1_weight_sf",
+                "w1_alpha",
+                "fc2_input_scale",
+                "w2_weight",
+                "w2_weight_sf",
+                "w2_alpha",
+            )
+        }
+        kwargs.update(num_experts=experts, top_k=top_k)
+        routes = (
+            torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+            .expand(1, n, top_k)
+            .contiguous()
+        )
+        observed = []
+        hook = CuteDslMoEInputsHelper.inputs_pre_hook
+
+        def record(helper, inputs):
+            profiled = hook(helper, inputs)
+            observed.append(profiled[2].clone())
+            return profiled
+
+        monkeypatch.setattr(CuteDslMoEInputsHelper, "inputs_pre_hook", record)
+        monkeypatch.setenv("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0")
+        AutoTuner.get().clear_cache()
+        original = kwargs["token_selected_experts"].clone()
+        with autotune(True):
+            tuned = cute_dsl_fused_moe(**kwargs, tune_expert_routes=routes)
+        assert observed
+        for profile in observed:
+            assert torch.equal(profile, routes[0, : profile.size(0)])
+        assert torch.equal(kwargs["token_selected_experts"], original)
+        cached = cute_dsl_fused_moe(**kwargs)
+        torch.testing.assert_close(tuned.float(), cached.float(), atol=2e-2, rtol=2e-2)
+
     @pytest.mark.parametrize("quant_mode", _MOE_QUANT_MODES)
     @pytest.mark.parametrize(
         "swiglu_alpha,swiglu_beta,swiglu_limit",

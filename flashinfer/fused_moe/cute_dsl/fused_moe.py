@@ -2370,6 +2370,7 @@ def cute_dsl_fused_moe(
     clamped_relu2_limit: Optional[torch.Tensor] = None,
     swap_ab: bool = False,
     routing_weights_before_fc2: bool = False,
+    tune_expert_routes: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     r"""Run a fused MoE forward pass using CuTe-DSL block-scaled kernels.
 
@@ -2487,6 +2488,14 @@ def cute_dsl_fused_moe(
           ``fc2_input_scale`` must have been built for the same recipe.
     tactic : Optional[Tuple]
         Tactic tuple, or ``None`` for auto-selection via the runtime tuner.
+    tune_expert_routes : Optional[torch.Tensor]
+        Optional int32 global expert IDs of shape ``[samples, rows, top_k]``
+        for W4A4 and W4A8 autotuning on SM10x. Each profiled bucket of
+        ``n`` tokens uses the first ``n`` rows of sample zero. Supply enough
+        rows for the largest bucket, with distinct IDs in ``[0, num_experts)``
+        per token. By default, profiling uses a balanced assignment.
+        Samples do not change forward routing or invalidate cached tactics.
+        Incompatible with an explicit ``tactic``.
     localized_weights : Optional[list]
         Per-locality-domain W4A4 weight-shard dictionaries. Supplying these
         enables localized execution; exactly two equal-width shards are required.
@@ -2584,8 +2593,17 @@ def cute_dsl_fused_moe(
         Output tensor of shape ``[num_tokens, hidden_size]``.
     """
     quant_mode = _canonicalize_quant_mode(quant_mode)
+    if tune_expert_routes is not None:
+        if quant_mode not in ("w4a4", "w4a8"):
+            raise ValueError("tune_expert_routes requires W4A4 or W4A8")
+        if tactic is not None:
+            raise ValueError(
+                "tune_expert_routes cannot be used with an explicit tactic"
+            )
     recipe_kwargs = _cute_dsl_recipe_kwargs(nvfp4_4over6, quant_mode, per_token_scale)
     if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 8:
+        if tune_expert_routes is not None:
+            raise ValueError("tune_expert_routes is unsupported on SM8x")
         from ..w4a16_moe_sm80 import sm8x_cute_dsl_fused_moe_nvfp4
 
         return sm8x_cute_dsl_fused_moe_nvfp4(locals())
@@ -2675,6 +2693,7 @@ def cute_dsl_fused_moe(
             routing_weights_before_fc2=routing_weights_before_fc2,
             use_per_token_activation=use_per_token_activation,
             quant_mode=quant_mode,
+            tune_expert_routes=tune_expert_routes,
             use_cuda_graph=autotune_use_cuda_graph or swap_ab,
             swap_ab=swap_ab,
         )
@@ -2831,6 +2850,7 @@ def cute_dsl_fused_moe_nvfp4(
     autotune_use_cuda_graph: bool = False,
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
     clamped_relu2_limit: Optional[torch.Tensor] = None,
+    tune_expert_routes: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     r"""Run a fused MoE forward pass using the CuTe-DSL NVFP4 kernels.
 
@@ -2885,6 +2905,7 @@ def cute_dsl_fused_moe_nvfp4(
         autotune_use_cuda_graph=autotune_use_cuda_graph,
         nvfp4_4over6=nvfp4_4over6,
         clamped_relu2_limit=clamped_relu2_limit,
+        tune_expert_routes=tune_expert_routes,
     )
 
 

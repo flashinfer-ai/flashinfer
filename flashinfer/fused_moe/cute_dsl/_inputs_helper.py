@@ -40,18 +40,18 @@ tensorrt_llm/_torch/modules/fused_moe/fused_moe_cute_dsl.py.
 """
 
 import math
-from typing import List
+from typing import List, Optional
 
 import torch
 
 
 class CuteDslMoEInputsHelper:
-    """Generates a balanced approx-max-load distribution for autotune profiling.
+    """Prepare expert assignments for autotune profiling.
 
     Used as ``TuningConfig(inputs_pre_hook=helper.inputs_pre_hook, ...)`` in
     the CuteDSL MoE autotune setup. The hook intercepts profile-time inputs
     after the autotuner synthesizes them and replaces ``token_selected_experts``
-    with a deterministic balanced assignment.
+    with a caller-provided assignment or a deterministic balanced one.
 
     Args:
         num_experts: Total number of experts in the MoE layer.
@@ -63,6 +63,8 @@ class CuteDslMoEInputsHelper:
         seed: Seed for reproducibility (default 515, matches trt-llm).
         tse_idx: Position of ``token_selected_experts`` in the runner's
             input list (default 2, the ``CuteDslMoEWrapper.run`` layout).
+        routes: Optional int32 global expert IDs of shape ``[samples, rows, top_k]``.
+            Each bucket uses a prefix of the first sample.
     """
 
     def __init__(
@@ -73,6 +75,7 @@ class CuteDslMoEInputsHelper:
         local_expert_offset: int = 0,
         seed: int = 515,
         tse_idx: int = 2,
+        routes: Optional[torch.Tensor] = None,
     ):
         self.num_experts = num_experts
         self.top_k = top_k
@@ -80,6 +83,14 @@ class CuteDslMoEInputsHelper:
         self.local_expert_offset = local_expert_offset
         self.seed = seed
         self.tse_idx = tse_idx
+        if routes is not None:
+            if routes.dtype != torch.int32:
+                raise TypeError("tune_expert_routes must have dtype int32")
+            if routes.ndim != 3 or routes.numel() == 0 or routes.size(2) != top_k:
+                raise ValueError(
+                    f"tune_expert_routes must have nonempty shape [samples, rows, top_k={top_k}]"
+                )
+        self.routes = routes
 
     def generate_num_tokens_per_expert(
         self, num_tokens: int, approx_max_load: bool = False
@@ -181,9 +192,7 @@ class CuteDslMoEInputsHelper:
         return token_selected_experts.to(device=device, dtype=dtype)
 
     def inputs_pre_hook(self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
-        """Replace random ``token_selected_experts`` with rejection-sampled
-        balanced approx-max-load assignment. All other inputs pass through
-        unchanged.
+        """Replace only ``token_selected_experts`` for the current profile.
 
         ``self.tse_idx`` locates ``token_selected_experts`` in the runner's
         input list. The default (2) matches the ``CuteDslMoEWrapper.run``
@@ -197,6 +206,31 @@ class CuteDslMoEInputsHelper:
         """
         token_selected_experts = inputs[self.tse_idx]
         num_tokens = token_selected_experts.size(0)
+
+        if self.routes is not None:
+            if self.routes.size(1) < num_tokens:
+                raise ValueError(
+                    f"tune_expert_routes needs at least {num_tokens} rows for this bucket"
+                )
+            # Validate only the populated prefix, before timing any tactics.
+            # Keep global IDs, including experts owned by other ranks.
+            prefix = self.routes[0, :num_tokens]
+            ids = prefix.sort(dim=-1).values
+            invalid = (ids[:, 0] < 0) | (ids[:, -1] >= self.num_experts)
+            invalid |= (ids[:, 1:] == ids[:, :-1]).any(dim=1)
+            if invalid.any().item():
+                raise ValueError(
+                    "tune_expert_routes must contain distinct global expert IDs "
+                    f"in [0, {self.num_experts}) per token"
+                )
+            out = list(inputs)
+            out[self.tse_idx] = prefix.to(
+                device=token_selected_experts.device,
+                dtype=token_selected_experts.dtype,
+                copy=True,
+                memory_format=torch.contiguous_format,
+            )
+            return out
 
         per_expert = self.generate_num_tokens_per_expert(
             num_tokens, approx_max_load=True
