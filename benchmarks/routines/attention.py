@@ -201,34 +201,48 @@ def _cudnn_frontend_at_least(major, minor):
     return installed >= (major, minor)
 
 
-def _windowed_metric_seq_lens(q_lens, kv_lens, window_left, causal):
-    """Effective KV lengths for tflops / TB/s under a left sliding window.
+def _attention_tflops_and_kv_lens(
+    q_lens,
+    kv_lens,
+    head_dim_qk,
+    head_dim_vo,
+    num_qo_heads,
+    causal,
+    ms,
+    *,
+    window_left,
+    decode=False,
+):
+    """Return TFLOP/s and the distinct KV lengths to charge for bandwidth.
 
-    Query row j of a request sits at position p = kv_len - q_len + j (bottom-right
-    aligned) and attends keys [max(0, p - window_left), p] (causal) or
-    [max(0, p - window_left), kv_len) (non-causal). Returns
-    ``(flops_kv_lens, bytes_kv_lens)``: the first, used with causal=False, makes
-    q_len * kv equal the attended (query, key) pairs; the second is the number of
-    distinct keys any row reads, min(kv_len, q_len + window_left).
+    The dense benchmark routines ensure Q <= K for each request.
     """
-    flops_kv = []
-    for q_len, kv_len in zip(q_lens.tolist(), kv_lens.tolist(), strict=False):
-        pos = kv_len - q_len + torch.arange(q_len, dtype=torch.float64)
-        lo = torch.clamp(pos - window_left, min=0)
-        hi = pos + 1 if causal else torch.full_like(pos, kv_len)
-        flops_kv.append(float((hi - lo).sum()) / max(q_len, 1))
-    bytes_kv = torch.minimum(kv_lens, q_lens + window_left)
-    return torch.tensor(flops_kv, dtype=torch.float64), bytes_kv
+    if window_left < 0 and not (decode and causal):
+        # Preserve the prefill convention of charging half the Q x Q suffix.
+        tflops = attention_tflops_per_sec_with_actual_seq_lens(
+            q_lens, kv_lens, head_dim_qk, head_dim_vo, num_qo_heads, causal, ms
+        )
+        return tflops, kv_lens
 
+    # Count visible pairs in integers, without rounding a per-row average.
+    q = q_lens.to(torch.int64)
+    kv = kv_lens.to(torch.int64)
+    if window_left >= 0:
+        # Only the last Q + window_left keys can be read. Within that suffix,
+        # the left edge skips 1, 2, ..., n keys in the last n query rows.
+        kv = torch.minimum(kv, q + window_left)
+        n = (kv - 1 - window_left).clamp_min(0)
+        pairs = q * kv - n * (n + 1) // 2
+    else:
+        pairs = q * kv
+    if causal:
+        # The last Q keys align with the queries. Only keys strictly above
+        # this diagonal are masked on the right.
+        pairs -= q * (q - 1) // 2
 
-def _metric_seq_lens(args, q_lens, kv_lens, causal):
-    """(q, kv for flops, causal for flops, kv for bytes); identity without a window."""
-    if args.window_left < 0:
-        return q_lens, kv_lens, causal, kv_lens
-    flops_kv, bytes_kv = _windowed_metric_seq_lens(
-        q_lens, kv_lens, args.window_left, causal
-    )
-    return q_lens, flops_kv, False, bytes_kv
+    flops = 2 * pairs.sum().item() * num_qo_heads * (head_dim_qk + head_dim_vo)
+    tflops = flops / ms / 1e9 if not math.isnan(ms) else 0.0
+    return tflops, kv
 
 
 def _make_sinks(args, num_qo_heads, device):
@@ -672,7 +686,7 @@ def parse_attention_args(line, parser):
         "--causal",
         action="store_true",
         default=False,
-        help="Enable bottom-right causal masking for backends that support it.",
+        help="Enable bottom-right causal masking for dense prefill.",
     )
     parser.add_argument(
         "--spec_dec_mask",
@@ -680,11 +694,10 @@ def parse_attention_args(line, parser):
         choices=["causal", "full"],
         default="causal",
         help=(
-            "Draft-block mask for speculative decode (--s_qo > 1) in decode tests. "
-            "'causal': draft token i attends to draft tokens j <= i (standard "
-            "speculative decoding, the default). 'full': every draft token attends "
-            "to all draft tokens (e.g. DFlash-style drafters). The KV prefix is "
-            "always fully visible."
+            "Draft mask for FMHA decode with --s_qo > 1. 'causal' (default) "
+            "allows draft keys through the current token. 'full' allows all "
+            "draft keys. In both modes --window_left can restrict access to "
+            "the KV prefix and earlier draft keys."
         ),
     )
     parser.add_argument(
@@ -798,9 +811,10 @@ def parse_attention_args(line, parser):
         type=int,
         default=-1,
         help=(
-            "Dense decode/prefill: left sliding-window size (-1 disables). Backends "
-            "without sliding-window support are skipped. tflops and TB/s count only "
-            "the in-window keys (min(kv_len, window_left + 1) per query row)."
+            "Left window for dense decode and prefill (-1 disables it). For "
+            "zero-based row j at p = kv_len - q_len + j, a window W >= 0 "
+            "keeps keys from max(0, p - W) through p for causal attention or "
+            "through kv_len - 1 for full-mask decode or non-causal prefill."
         ),
     )
     parser.add_argument(
@@ -968,10 +982,13 @@ def sample_actual_seq_lens(max_seqlen, batch_size, device, random_actual_seq_len
 def generate_speculative_mask(batch_size, q_seq_len, device, mask_mode="causal"):
     """Packed draft-block mask for speculative decode (q_len > 1).
 
-    mask_mode "causal": draft token i attends to draft tokens j <= i;
-    "full": every draft token attends to all draft tokens. The KV prefix is
-    always fully visible. Returns [batch_size, q_seq_len,
-    ceil(q_seq_len / 32) * 2] uint16 (bit-packed, as decode APIs expect).
+    In "causal" mode, row i allows draft keys j <= i. In "full" mode it
+    allows all draft keys. The packed mask covers only the draft block.
+    The backend applies the left window separately to both the KV prefix
+    and the draft block.
+
+    Returns a bit-packed uint16 tensor of shape
+    [batch_size, q_seq_len, ceil(q_seq_len / 32) * 2].
     """
     num_packed_masks_per_token = (q_seq_len + 31) // 32
     q_indices = torch.arange(q_seq_len, device=device, dtype=torch.int32).unsqueeze(1)
@@ -1222,8 +1239,18 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
                 "prims-ts",
                 "requires an integral Q/KV head ratio between 1 and 128",
             )
+        elif args.window_left > 2**31 - 2:
+            # PrimTS represents the inclusive window (window_left + 1) as Int32.
+            _drop_backend(backends, "prims-ts", "requires --window_left <= 2**31 - 2")
 
     if speculative_decode and spec_dec_mask_mode == "full":
+        # PrimTS uses a dense mask here. Single-token decode stays causal.
+        if args.window_left >= 0:
+            _drop_backend(
+                backends,
+                "prims-ts",
+                "does not support --window_left with --spec_dec_mask full",
+            )
         while "trtllm-gen" in backends:
             _drop_backend(
                 backends,
@@ -1960,21 +1987,19 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
             std_time = np.std(backend_times[backend])
             actual_seq_lens_kv_flat = actual_seq_lens_kv.flatten().to("cpu")
             actual_seq_lens_q_flat = torch.full_like(actual_seq_lens_kv_flat, s_qo)
-            # With --window_left the metrics count only the in-window keys.
-            metric_q, metric_kv, metric_causal, metric_bytes_kv = _metric_seq_lens(
-                args, actual_seq_lens_q_flat, actual_seq_lens_kv_flat, effective_causal
-            )
-            tflops = attention_tflops_per_sec_with_actual_seq_lens(
-                metric_q,
-                metric_kv,
+            tflops, metric_bytes_kv = _attention_tflops_and_kv_lens(
+                actual_seq_lens_q_flat,
+                actual_seq_lens_kv_flat,
                 head_dim_qk,
                 head_dim_vo,
                 num_qo_heads,
-                metric_causal,
+                effective_causal,
                 median_time,
+                window_left=args.window_left,
+                decode=True,
             )
             tb_per_sec = attention_tb_per_sec_with_actual_seq_lens(
-                metric_q,
+                actual_seq_lens_q_flat,
                 metric_bytes_kv,
                 head_dim_qk,
                 head_dim_vo,
@@ -3187,21 +3212,18 @@ def testBatchPrefillWithPagedKVCacheWrapper(args):
             std_time = np.std(backend_times[backend])
             actual_seq_lens_q_flat = actual_seq_lens_q.flatten().to("cpu")
             actual_seq_lens_kv_flat = actual_seq_lens_kv.flatten().to("cpu")
-            # With --window_left the metrics count only the in-window keys.
-            metric_q, metric_kv, metric_causal, metric_bytes_kv = _metric_seq_lens(
-                args, actual_seq_lens_q_flat, actual_seq_lens_kv_flat, causal
-            )
-            tflops = attention_tflops_per_sec_with_actual_seq_lens(
-                metric_q,
-                metric_kv,
+            tflops, metric_bytes_kv = _attention_tflops_and_kv_lens(
+                actual_seq_lens_q_flat,
+                actual_seq_lens_kv_flat,
                 head_dim_qk,
                 head_dim_vo,
                 num_qo_heads,
-                metric_causal,
+                causal,
                 median_time,
+                window_left=args.window_left,
             )
             tb_per_sec = attention_tb_per_sec_with_actual_seq_lens(
-                metric_q,
+                actual_seq_lens_q_flat,
                 metric_bytes_kv,
                 head_dim_qk,
                 head_dim_vo,
@@ -4209,21 +4231,18 @@ def testBatchPrefillWithRaggedKVCacheWrapper(args):
             std_time = np.std(backend_times[backend])
             actual_seq_lens_q_flat = actual_seq_lens_q.flatten().to("cpu")
             actual_seq_lens_kv_flat = actual_seq_lens_kv.flatten().to("cpu")
-            # With --window_left the metrics count only the in-window keys.
-            metric_q, metric_kv, metric_causal, metric_bytes_kv = _metric_seq_lens(
-                args, actual_seq_lens_q_flat, actual_seq_lens_kv_flat, causal
-            )
-            tflops = attention_tflops_per_sec_with_actual_seq_lens(
-                metric_q,
-                metric_kv,
+            tflops, metric_bytes_kv = _attention_tflops_and_kv_lens(
+                actual_seq_lens_q_flat,
+                actual_seq_lens_kv_flat,
                 head_dim_qk,
                 head_dim_vo,
                 num_qo_heads,
-                metric_causal,
+                causal,
                 median_time,
+                window_left=args.window_left,
             )
             tb_per_sec = attention_tb_per_sec_with_actual_seq_lens(
-                metric_q,
+                actual_seq_lens_q_flat,
                 metric_bytes_kv,
                 head_dim_qk,
                 head_dim_vo,
