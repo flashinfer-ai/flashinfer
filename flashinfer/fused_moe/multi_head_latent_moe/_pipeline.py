@@ -72,7 +72,17 @@ def check_pipeline(x, weights, bias, group, *, chunk_rows, top_k, route_scale, o
 
 
 def run_pipeline(
-    x, weights, bias, group, *, chunk_rows, top_k, route_scale, overlap=True
+    x,
+    weights,
+    bias,
+    group,
+    *,
+    chunk_rows,
+    top_k,
+    route_scale,
+    overlap=True,
+    during_dispatch=None,
+    during_return=None,
 ):
     """Exchange [local rows, all heads, D] for [all rows, local heads, D].
 
@@ -82,6 +92,11 @@ def run_pipeline(
     after its producer and joined only after launching the next projection.
     Work.wait() inserts a stream dependency on CUDA. All ranks must issue
     identical collective sequences. NVFP4 input gain is per chunk.
+
+    Optional zero-argument callbacks enqueue independent local work on the
+    caller stream once per invocation, after the first dispatch and last
+    return respectively, before waiting on NCCL. They must not issue
+    collectives or depend on exchanged data. Chunk overlap is independent.
     """
     world = dist.get_world_size(group)
     heads = weights.router3.shape[1]
@@ -120,6 +135,8 @@ def run_pipeline(
     chunks = x.split(chunk_rows)
     pending = None
     incoming = dispatch(chunks[0])
+    if during_dispatch is not None:
+        during_dispatch()
     for i, rows in enumerate(chunks):
         work, received = incoming
         if overlap and i + 1 < len(chunks):
@@ -130,6 +147,8 @@ def run_pipeline(
             local, weights, bias, top_k=top_k, route_scale=route_scale
         )
         returned = exchange(result.view(world, len(rows), heads, dim))
+        if i == len(chunks) - 1 and during_return is not None:
+            during_return()
         if pending is not None:
             finish(pending)
         pending = (i * chunk_rows, *returned)

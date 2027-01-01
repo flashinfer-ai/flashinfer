@@ -17,6 +17,22 @@ from flashinfer.fused_moe.multi_head_latent_moe._pipeline import (
 )
 
 
+def make_local_expert(rows):
+    # Model independent local work without introducing any extra collectives.
+    def rand(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16) * 0.01
+
+    x = rand(rows, 6144)
+    gate_up = rand(6144, 4096)
+    down = rand(2048, 6144)
+
+    def run():
+        gate, up = (x @ gate_up).chunk(2, dim=-1)
+        return (torch.nn.functional.silu(gate) * up) @ down
+
+    return run
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -28,6 +44,11 @@ def main():
     )
     parser.add_argument("--paired", action="store_true")
     parser.add_argument("--repeat", type=int, default=10)
+    parser.add_argument(
+        "--local-experts",
+        action="store_true",
+        help="Compare serial and overlapped scheduling of two local BF16 SwiGLU branches (6144/2048).",
+    )
     args = parser.parse_args()
     if min(args.rows, args.chunk_rows, args.repeat) < 1:
         parser.error("positive counts required")
@@ -49,8 +70,13 @@ def main():
         )
         x = x.view(args.rows, 2 * world, 512)
 
-        def run(chunk, overlap):
-            return run_pipeline(
+        if args.local_experts:
+            torch.manual_seed(442 + rank)
+            first, last = make_local_expert(args.rows), make_local_expert(args.rows)
+
+        def run(chunk, overlap, hide_local=False):
+            outputs = []
+            routed = run_pipeline(
                 x,
                 weights,
                 bias,
@@ -59,7 +85,14 @@ def main():
                 top_k=8,
                 route_scale=5.16,
                 overlap=overlap,
+                during_dispatch=(lambda: outputs.append(first()))
+                if hide_local
+                else None,
+                during_return=(lambda: outputs.append(last())) if hide_local else None,
             )
+            if args.local_experts and not hide_local:
+                outputs.extend((first(), last()))
+            return routed, outputs
 
         if world > 1:
             invalid = [
@@ -116,7 +149,30 @@ def main():
         dist.all_gather(parts, local, group=group)
         reference = torch.cat([part.chunk(world)[rank] for part in parts], dim=1)
         del parts, all_rows, local
-        whole, serial, pipelined = [run(*m) for m in modes]
+        (whole, local_outputs), (serial, _), (pipelined, _) = [run(*m) for m in modes]
+        labels = ["whole", "serial chunks", "pipeline"]
+        if args.local_experts:
+            for chunk, overlap, expected, label in (
+                (args.rows, False, whole, "whole + overlap"),
+                (args.chunk_rows, True, pipelined, "pipeline + overlap"),
+            ):
+                modes.append((chunk, overlap, True))
+                labels.append(label)
+                actual, outputs = run(*modes[-1])
+                ok = (
+                    torch.equal(actual, expected)
+                    and len(outputs) == 2
+                    and all(
+                        torch.equal(a, b)
+                        for a, b in zip(outputs, local_outputs, strict=True)
+                    )
+                )
+                failed = torch.tensor(int(not ok), device=x.device)
+                dist.all_reduce(failed)
+                if failed.item():
+                    raise RuntimeError(f"local overlap output mismatch ({label})")
+            del actual, outputs, expected
+        del local_outputs, _
         mismatch = torch.tensor(
             [
                 not torch.equal(serial, pipelined),
@@ -129,10 +185,12 @@ def main():
         dist.all_reduce(mismatch, op=dist.ReduceOp.MAX)
         if mismatch[0] or mismatch[2] or (args.quantization != "nvfp4" and mismatch[1]):
             raise RuntimeError(f"distributed output mismatch {mismatch.tolist()}")
+        del whole, serial, pipelined, reference
         timings = []
+        indices = range(len(modes))
         for step in range(args.repeat):
-            values = [0.0] * 3
-            for j in range(3) if step % 2 == 0 else reversed(range(3)):
+            values = [0.0] * len(modes)
+            for j in indices if step % 2 == 0 else reversed(indices):
                 dist.barrier()
                 start, end = (
                     torch.cuda.Event(enable_timing=True),
@@ -148,7 +206,7 @@ def main():
         dist.all_reduce(times, op=dist.ReduceOp.MAX)
         if rank == 0:
             print(
-                "max-rank median ms (whole, serial chunks, pipeline)",
+                f"max-rank median ms ({', '.join(labels)})",
                 [statistics.median(row) for row in times.T.tolist()],
                 "whole differs",
                 bool(mismatch[1]),
