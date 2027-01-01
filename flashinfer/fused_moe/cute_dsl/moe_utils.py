@@ -645,6 +645,39 @@ def _moe_output_memset_on_stream(
 # ============================ moe_sort ============================
 
 
+_moe_sort_module = None
+_moe_sort_func = None
+_device_major_cc_cache: Dict[Optional[int], int] = {}
+
+
+def _alloc_moe_sort_slab(
+    num_tokens: int,
+    top_k: int,
+    max_num_tiles: int,
+    max_num_permuted_tokens: int,
+    device,
+):
+    """Allocate all six int32 moe_sort buffers as 128B-aligned views of one slab."""
+    a_tiles = (max_num_tiles + 31) & ~31
+    exp_elems = num_tokens * top_k
+    a_exp = (exp_elems + 31) & ~31
+    a_perm = (max_num_permuted_tokens + 31) & ~31
+    o1 = a_tiles
+    o2 = o1 + a_tiles
+    o3 = o2 + a_exp
+    o4 = o3 + a_perm
+    o5 = o4 + 32
+    slab = torch.empty((o5 + 32,), dtype=torch.int32, device=device)
+    return (
+        slab[0:max_num_tiles],
+        slab[o1 : o1 + max_num_tiles],
+        slab[o2 : o2 + exp_elems].view(num_tokens, top_k),
+        slab[o3 : o3 + max_num_permuted_tokens],
+        slab[o4 : o4 + 1],
+        slab[o5 : o5 + 1],
+    )
+
+
 def allocate_moe_sort_buffers(
     num_tokens: int,
     num_experts: int,
@@ -700,25 +733,23 @@ def allocate_moe_sort_buffers(
         num_tokens, top_k, num_local_experts, tile_tokens_dim
     )
 
+    (
+        tile_idx_to_expert_idx,
+        tile_idx_to_mn_limit,
+        expanded_idx_to_permuted_idx,
+        permuted_idx_to_expanded_idx,
+        total_num_padded_tokens,
+        num_non_exiting_tiles,
+    ) = _alloc_moe_sort_slab(
+        num_tokens, top_k, max_num_tiles, max_num_permuted_tokens, device
+    )
     return {
-        "out_tile_idx_to_expert_idx": torch.empty(
-            (max_num_tiles,), dtype=torch.int32, device=device
-        ),
-        "out_tile_idx_to_mn_limit": torch.empty(
-            (max_num_tiles,), dtype=torch.int32, device=device
-        ),
-        "out_expanded_idx_to_permuted_idx": torch.empty(
-            (num_tokens, top_k), dtype=torch.int32, device=device
-        ),
-        "out_permuted_idx_to_expanded_idx": torch.empty(
-            (max_num_permuted_tokens,), dtype=torch.int32, device=device
-        ),
-        "out_total_num_padded_tokens": torch.empty(
-            (1,), dtype=torch.int32, device=device
-        ),
-        "out_num_non_exiting_tiles": torch.empty(
-            (1,), dtype=torch.int32, device=device
-        ),
+        "out_tile_idx_to_expert_idx": tile_idx_to_expert_idx,
+        "out_tile_idx_to_mn_limit": tile_idx_to_mn_limit,
+        "out_expanded_idx_to_permuted_idx": expanded_idx_to_permuted_idx,
+        "out_permuted_idx_to_expanded_idx": permuted_idx_to_expanded_idx,
+        "out_total_num_padded_tokens": total_num_padded_tokens,
+        "out_num_non_exiting_tiles": num_non_exiting_tiles,
     }
 
 
@@ -872,45 +903,57 @@ def moe_sort(
     # cluster spanning several routing tiles, which would require
     # rounded/padded metadata entries, are rejected before moe_sort (see
     # rubin_moe_cluster_covers_one_tile).
-    if out_tile_idx_to_expert_idx is not None:
-        tile_idx_to_expert_idx = out_tile_idx_to_expert_idx
-    else:
-        tile_idx_to_expert_idx = torch.empty(
-            (max_num_tiles,), dtype=torch.int32, device=device
+    if (
+        out_tile_idx_to_expert_idx is None
+        and out_tile_idx_to_mn_limit is None
+        and out_expanded_idx_to_permuted_idx is None
+        and out_permuted_idx_to_expanded_idx is None
+        and out_total_num_padded_tokens is None
+        and out_num_non_exiting_tiles is None
+    ):
+        (
+            tile_idx_to_expert_idx,
+            tile_idx_to_mn_limit,
+            expanded_idx_to_permuted_idx,
+            permuted_idx_to_expanded_idx,
+            total_num_padded_tokens_tensor,
+            num_non_exiting_tiles,
+        ) = _alloc_moe_sort_slab(
+            num_tokens, top_k, max_num_tiles, max_num_permuted_tokens, device
         )
-
-    if out_tile_idx_to_mn_limit is not None:
-        tile_idx_to_mn_limit = out_tile_idx_to_mn_limit
     else:
-        tile_idx_to_mn_limit = torch.empty(
-            (max_num_tiles,), dtype=torch.int32, device=device
+        tile_idx_to_expert_idx = (
+            out_tile_idx_to_expert_idx
+            if out_tile_idx_to_expert_idx is not None
+            else torch.empty((max_num_tiles,), dtype=torch.int32, device=device)
         )
-
-    if out_expanded_idx_to_permuted_idx is not None:
-        expanded_idx_to_permuted_idx = out_expanded_idx_to_permuted_idx
-    else:
-        expanded_idx_to_permuted_idx = torch.empty(
-            (num_tokens, top_k), dtype=torch.int32, device=device
+        tile_idx_to_mn_limit = (
+            out_tile_idx_to_mn_limit
+            if out_tile_idx_to_mn_limit is not None
+            else torch.empty((max_num_tiles,), dtype=torch.int32, device=device)
         )
-
-    if out_permuted_idx_to_expanded_idx is not None:
-        permuted_idx_to_expanded_idx = out_permuted_idx_to_expanded_idx
-    else:
-        permuted_idx_to_expanded_idx = torch.empty(
-            (max_num_permuted_tokens,), dtype=torch.int32, device=device
+        expanded_idx_to_permuted_idx = (
+            out_expanded_idx_to_permuted_idx
+            if out_expanded_idx_to_permuted_idx is not None
+            else torch.empty((num_tokens, top_k), dtype=torch.int32, device=device)
         )
-
-    if out_total_num_padded_tokens is not None:
-        total_num_padded_tokens_tensor = out_total_num_padded_tokens
-    else:
-        total_num_padded_tokens_tensor = torch.empty(
-            (1,), dtype=torch.int32, device=device
+        permuted_idx_to_expanded_idx = (
+            out_permuted_idx_to_expanded_idx
+            if out_permuted_idx_to_expanded_idx is not None
+            else torch.empty(
+                (max_num_permuted_tokens,), dtype=torch.int32, device=device
+            )
         )
-
-    if out_num_non_exiting_tiles is not None:
-        num_non_exiting_tiles = out_num_non_exiting_tiles
-    else:
-        num_non_exiting_tiles = torch.empty((1,), dtype=torch.int32, device=device)
+        total_num_padded_tokens_tensor = (
+            out_total_num_padded_tokens
+            if out_total_num_padded_tokens is not None
+            else torch.empty((1,), dtype=torch.int32, device=device)
+        )
+        num_non_exiting_tiles = (
+            out_num_non_exiting_tiles
+            if out_num_non_exiting_tiles is not None
+            else torch.empty((1,), dtype=torch.int32, device=device)
+        )
 
     # Expert counts buffer, required by the cooperative and multi-kernel routing
     # paths. The block, dynamic-block and (SM90+ only) single-cluster kernels
@@ -919,7 +962,12 @@ def moe_sort(
     # Required size: 2 * num_experts. The kernel zeros this internally via
     # launchInitExpertCounts before reading, so no Python-side init is needed
     # (matching trt-llm's torch::empty allocation pattern).
-    expert_counts_min_tokens = 1024 if get_compute_capability(device)[0] >= 9 else 4
+    dev_idx = device.index
+    major_cc = _device_major_cc_cache.get(dev_idx)
+    if major_cc is None:
+        major_cc = get_compute_capability(device)[0]
+        _device_major_cc_cache[dev_idx] = major_cc
+    expert_counts_min_tokens = 1024 if major_cc >= 9 else 4
     if num_tokens > expert_counts_min_tokens:
         expert_counts = torch.empty(
             (2 * num_experts,), dtype=torch.int32, device=device
@@ -928,9 +976,16 @@ def moe_sort(
     else:
         expert_counts_ptr = 0  # Will be set to nullptr in kernel
 
-    # Get the JIT module and call the kernel
+    # Get the JIT module and cache the TVM-FFI function per module identity
+    # (preserves monkeypatching of _get_moe_utils_module in unit tests).
+    global _moe_sort_module, _moe_sort_func
     module = _get_moe_utils_module()
-    func = module["flashinfer_moe_sort"]
+    if _moe_sort_module is module and _moe_sort_func is not None:
+        func = _moe_sort_func
+    else:
+        func = module["flashinfer_moe_sort"]
+        _moe_sort_module = module
+        _moe_sort_func = func
 
     # Get PyTorch's current stream for CUDA graph compatibility
     cuda_stream_ptr = (

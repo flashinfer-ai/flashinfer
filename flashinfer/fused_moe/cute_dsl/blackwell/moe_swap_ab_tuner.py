@@ -54,6 +54,9 @@ DEFAULT_SWAP_AB_MOE_TACTIC = (
 )
 
 
+_CANONICAL_SWAP_AB_TACTIC_CACHE: dict[Tuple, Tuple] = {}
+
+
 def canonicalize_swap_ab_tactic(tactic: Any) -> Tuple:
     """Canonicalize the swap-AB tactic from Python or JSON.
 
@@ -62,6 +65,10 @@ def canonicalize_swap_ab_tactic(tactic: Any) -> Tuple:
     Always returns the 5-tuple ``(tile_size, gemm1, gemm2, k_steps_pair,
     use_dynamic)``.
     """
+    if type(tactic) is tuple:
+        cached = _CANONICAL_SWAP_AB_TACTIC_CACHE.get(tactic)
+        if cached is not None:
+            return cached
     if not isinstance(tactic, (tuple, list)) or len(tactic) not in (4, 5):
         raise ValueError(
             "swap-AB tactic must be (tile_size, gemm1, gemm2, k_steps_pair)"
@@ -91,7 +98,13 @@ def canonicalize_swap_ab_tactic(tactic: Any) -> Tuple:
         for depth in k_steps
     ):
         raise ValueError("Blackwell K-step depths must be None (automatic), 4, or 8")
-    return (tile_size, gemm1, gemm2, k_steps, use_dynamic)
+    canonical = (tile_size, gemm1, gemm2, k_steps, use_dynamic)
+    if type(tactic) is tuple and len(_CANONICAL_SWAP_AB_TACTIC_CACHE) < 4096:
+        try:
+            _CANONICAL_SWAP_AB_TACTIC_CACHE[tactic] = canonical
+        except TypeError:
+            pass
+    return canonical
 
 
 def get_valid_swap_ab_tactics(runner, inputs: List[torch.Tensor]) -> List[Tuple]:
