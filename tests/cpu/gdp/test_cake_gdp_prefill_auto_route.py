@@ -658,6 +658,21 @@ def test_auto_falls_back_when_cake_route_or_state_form_unavailable(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_backend_value_is_validated():
+    args = _qualified_call()
+    args["backend"] = "cutlass"
+    with pytest.raises(
+        ValueError, match='"auto", "cudnn", "cake" or "triton_sm12x"'
+    ) as info:
+        chunk_gated_delta_product(**args)
+    assert "'cutlass'" in str(info.value)
+
+    args.update(backend="cake", cu_seqlens=None)
+    with pytest.raises(ValueError, match="cu_seqlens is required"):
+        chunk_gated_delta_product(**args)
+
+
+@pytest.mark.cpu_only
 def test_triton_sm12x_rejects_checkpoint_options():
     args = _qualified_call(H=4)
     args["backend"] = "triton_sm12x"
