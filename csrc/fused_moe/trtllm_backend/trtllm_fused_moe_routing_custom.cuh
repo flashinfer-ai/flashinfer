@@ -717,6 +717,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
             params.mPtrCtaIdxXyToMnLimit[ctaOffsetPerExpert[e] + cta] = min(mnLimit1, mnLimit2);
             initRoutingTilePadding(params.mPtrPermutedIdxToTokenIdx, min(mnLimit1, mnLimit2),
                                    mnLimit1);
+            initRoutingExpandedIdxPadding(params, min(mnLimit1, mnLimit2), mnLimit1);
           }
         }
       }
@@ -1242,6 +1243,7 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
         }
         params.mPtrCtaIdxXyToMnLimit[ctaOffset + cta] = min(mnLimit1, mnLimit2);
         initRoutingTilePadding(params.mPtrPermutedIdxToTokenIdx, min(mnLimit1, mnLimit2), mnLimit1);
+        initRoutingExpandedIdxPadding(params, min(mnLimit1, mnLimit2), mnLimit1);
       }
     }
     if (params.mPtrNumTokensPerExpert != nullptr) {
@@ -1576,6 +1578,7 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
             params.mPtrPermutedIdxToTokenIdx[row] = -1;
           }
         }
+        initRoutingExpandedIdxPadding(params, rowsEnd, firstRow + numCta * tile);
       }
       if (params.mPtrNumTokensPerExpert != nullptr) {
         params.mPtrNumTokensPerExpert[threadIdxX] = count;
