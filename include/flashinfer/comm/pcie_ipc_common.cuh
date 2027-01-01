@@ -26,6 +26,9 @@
 #define FLASHINFER_COMM_PCIE_IPC_COMMON_CUH_
 
 #include <cuda_runtime.h>
+#if defined(__CUDACC__)
+#include <cuda/atomic>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -162,30 +165,50 @@ __device__ __forceinline__ void store_global_u4(uint4* address, uint4 value) {
 }
 
 // Retire one call-level staging generation after every CTA has selected its slot.
-// The counter uses atomicInc so changing gridDim between calls is safe.
+// Arrival is ordered with GPU-scope acquire-release RMWs so every CTA's slot load
+// happens-before the final arriving CTA advances call_epoch, while resetting the
+// arrival counter to 0 keeps changing gridDim between calls safe.
 __device__ __forceinline__ void retire_call_epoch(uint32_t* self_signal, size_t call_epoch_word,
                                                   size_t call_blocks_arrived_word) {
+#if defined(__CUDA_ARCH__)
   if (threadIdx.x == blockDim.x - 1) {
     uint32_t* arrived = self_signal + call_blocks_arrived_word;
     const uint32_t last = static_cast<uint32_t>(gridDim.x - 1);
-    const uint32_t prior = atomicInc(arrived, last);
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_device> arrived_ref(*arrived);
+    const uint32_t prior = arrived_ref.fetch_add(1U, cuda::memory_order_acq_rel);
     if (prior == last) {
+      arrived_ref.store(0U, cuda::memory_order_relaxed);
       uint32_t* call_epoch = self_signal + call_epoch_word;
-      store_global_u32(call_epoch, load_relaxed_gpu_u32(call_epoch) + 1U);
+      cuda::atomic_ref<uint32_t, cuda::thread_scope_device> epoch_ref(*call_epoch);
+      epoch_ref.store(epoch_ref.load(cuda::memory_order_relaxed) + 1U, cuda::memory_order_relaxed);
     }
   }
+#else
+  (void)self_signal;
+  (void)call_epoch_word;
+  (void)call_blocks_arrived_word;
+#endif
 }
 
 __device__ __forceinline__ uint32_t select_staging_slot(uint32_t* self_signal,
                                                         size_t call_epoch_word,
                                                         size_t call_blocks_arrived_word) {
   __shared__ uint32_t slot;
+#if defined(__CUDA_ARCH__)
   if (threadIdx.x == 0) {
-    slot = load_relaxed_gpu_u32(self_signal + call_epoch_word) & 1U;
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_device> epoch_ref(
+        *(self_signal + call_epoch_word));
+    slot = epoch_ref.load(cuda::memory_order_relaxed) & 1U;
   }
   __syncthreads();
   retire_call_epoch(self_signal, call_epoch_word, call_blocks_arrived_word);
   return slot;
+#else
+  (void)self_signal;
+  (void)call_epoch_word;
+  (void)call_blocks_arrived_word;
+  return slot;
+#endif
 }
 
 }  // namespace common

@@ -2284,7 +2284,7 @@ inline cudaError_t launch(Kernel kernel, dim3 grid, dim3 block, cudaStream_t str
 // Preconditions the caller must have validated: world_size in {2,4,8}; the
 // (world_size, variant) pair appears above; 0 < blocks <= max_blocks;
 // 0 < threads <= 1024; numel and max_numel both divisible by the 16-byte pack
-// width; numel * elem_size <= max_payload_bytes; and blocks % 4 == 0 for
+// width; 0 <= numel <= max_numel; and blocks % 4 == 0 for
 // (8, kStaged), since that kernel derives its chunk from blockIdx.x & 3.
 template <typename T>
 cudaError_t all_reduce(const T* input, T* output, int64_t numel, const PeerViews& views, int rank,

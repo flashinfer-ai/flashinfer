@@ -290,8 +290,8 @@ void pcie_ipc_all_reduce(fptr_t handle, TensorView inp, TensorView out, int64_t 
   const int64_t elem_size = get_element_size(inp);
   TVM_FFI_ICHECK_EQ(elem_size, h->elem_size)
       << "dtype element size " << elem_size << " does not match the workspace's " << h->elem_size;
-  TVM_FFI_ICHECK_LE(static_cast<size_t>(numel * elem_size), h->layout.max_payload_bytes)
-      << "payload exceeds the workspace capacity";
+  TVM_FFI_ICHECK_GE(numel, 0) << "numel must be non-negative";
+  TVM_FFI_ICHECK_LE(numel, h->max_numel) << "payload exceeds the workspace capacity";
 
   const int64_t pack_elems = 16 / elem_size;
   TVM_FFI_ICHECK_EQ(numel % pack_elems, 0)
