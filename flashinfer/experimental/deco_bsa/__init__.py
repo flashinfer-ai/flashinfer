@@ -98,6 +98,11 @@ def attention(buffers, indices, skip_mass, skip_mean):
     out = torch.empty_like(buffers["q4"], dtype=torch.bfloat16)
     b, s, h, _ = out.shape
     lse = torch.empty((b, h, s), dtype=torch.float32, device=out.device)
+    return _attention_into(buffers, indices, skip_mass, skip_mean, out, lse)
+
+
+def _attention_into(buffers, indices, skip_mass, skip_mean, out, lse):
+    """Run on prepared operands with caller-owned output and LSE buffers."""
     if get_compute_capability(out.device) == (12, 0):
         from . import sm120
 

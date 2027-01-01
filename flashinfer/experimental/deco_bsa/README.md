@@ -133,6 +133,7 @@ python benchmarks/experimental/bench_sparse_deco.py --batch-size 1 --seq-len 409
 
 The benchmark measures eager attention with CUDA events. Dense DeCo and
 the default sparse path consume the same prepared Q, K and V tensors.
+All DeCo cases reuse preallocated output buffers, including the sparse LSE.
 The raw-V option uses a separately prepared V. Quantization, mask selection,
 communication and CUDA graph replay are outside the timing region.
 Run the graph tests separately to check capture and replay.

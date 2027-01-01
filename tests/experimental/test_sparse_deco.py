@@ -546,6 +546,22 @@ class TestSparseDeco:
     @pytest.mark.parametrize(
         "skip_mass,skip_mean", itertools.product((False, True), repeat=2)
     )
+    def test_preallocated_outputs(self, skip_mass, skip_mean):
+        from flashinfer.experimental.deco_bsa import _attention_into, attention, prepare
+
+        q, k, v, ids = _inputs(3, 2)
+        buf = prepare(q, k, v, None, skip_mean)
+        out = torch.full_like(q, torch.nan)
+        lse = torch.full((2, 2, 384), torch.nan, device=q.device)
+        for rows in (ids, ids.flip(2)):
+            expected, z = attention(buf, rows, skip_mass, skip_mean)
+            result, logsum = _attention_into(buf, rows, skip_mass, skip_mean, out, lse)
+            assert result is out and logsum is lse
+            assert torch.equal(out, expected) and torch.equal(lse, z)
+
+    @pytest.mark.parametrize(
+        "skip_mass,skip_mean", itertools.product((False, True), repeat=2)
+    )
     def test_graph(self, skip_mass, skip_mean):
         q, k, v, ids = _inputs(4, 2)
 
@@ -568,6 +584,48 @@ class TestSparseDeco:
             torch.testing.assert_close(out, expected, atol=0, rtol=0)
             torch.testing.assert_close(lse, z, atol=0, rtol=0)
         torch.cuda.current_stream().wait_stream(stream)
+
+    def test_sm120_selected_flags(self):
+        from flashinfer.experimental.deco_bsa import attention, prepare
+
+        q, k, v, ids = _inputs(3, 2)
+        if get_compute_capability(q.device) != (12, 0):
+            pytest.skip("SM120 V flags")
+        buf = prepare(q, k, v, None, False)
+        ids.copy_(torch.tensor([[0, 1], [0, 2], [0, 1]], device=q.device))
+        # Both secondary tiles have low mass. Only row 1 of head (0, 1)
+        # reads the flagged tile, so only that row must disable skipping.
+        buf["score_scale"].fill_(1 / 16)
+        buf["v8_scale"].fill_(1)
+        buf["q4"].fill_(0x22)
+        buf["k4"].zero_()
+        buf["k4"][:, 128:].fill_(0xAA)
+        buf["q_sf"].fill_(0x38)
+        buf["k_sf"].fill_(0x38)
+        buf["v8"].zero_()
+        buf["v8"][:, 128:].fill_(448)
+        buf["v_mean"].zero_()
+        buf["v_flags"].zero_()
+        full, z = attention(buf, ids, False, False)
+        assert (full > 0).all()
+        buf["v_flags"][0, 1, 2] = 1
+        row = (0, slice(128, 256), 1)
+        expected = torch.zeros_like(full)
+        expected[row] = full[row]
+        actual, lse = attention(buf, ids, True, False)
+        assert torch.equal(actual, expected) and torch.equal(lse, z)
+
+        buf["v8"].view(torch.uint8)[0, 256:, 1].fill_(0x7F)
+        actual, lse = attention(buf, ids, True, False)
+        expected[row] = torch.nan
+        torch.testing.assert_close(actual, expected, equal_nan=True, atol=0, rtol=0)
+        assert torch.equal(lse, z)
+
+        # Flag gathering must be in bounds even for malformed indices.
+        ids[0, 0, 0] = torch.tensor([-(2**31), 2**31 - 1], device=q.device)
+        actual, lse = attention(buf, ids, True, False)
+        assert actual[0, :128, 0].isnan().all() and lse[0, 0, :128].isnan().all()
+        assert actual[0, 128:, 0].eq(0).all()
 
     @pytest.mark.parametrize("skip_mean", [False, True])
     def test_low_mass_fragments(self, skip_mean):

@@ -44,6 +44,7 @@ from ...cute_dsl.attention.deco_attention.runtime import (
 from ...cute_dsl.attention.deco_attention.sm120 import fp8pv
 from ...cute_dsl.attention.deco_attention.sm120.fp8pv import kernel as K
 from ...cute_dsl.attention.deco_attention.sm120.fp8pv.layout import (
+    CNT_OFF,
     EP,
     K_BYTES,
     K_STEPS,
@@ -167,13 +168,16 @@ def prepare_raw_v(q, k, v, workspace, module):
     return buf
 
 
+def _clamp_tile(t, nt):
+    return cutlass.min(cutlass.max(t, Int32(0)), nt - 1)
+
+
 @cute.jit
 def _tile(base, j, n, nt):
     # Invalid rows are signalled in the epilogue. Even on a bad row, never
     # submit an out-of-bounds TMA, including the final V-only phase.
     pos = cutlass.min(cutlass.max(j, Int32(0)), n - 1)
-    t = load_invariant(Int32, base + Int64(pos) * 4)
-    return cutlass.min(cutlass.max(t, Int32(0)), nt - 1)
+    return _clamp_tile(load_invariant(Int32, base + Int64(pos) * 4), nt)
 
 
 def _mean_bank(st, j):
@@ -534,11 +538,45 @@ def _grouped_phases(st, sm, base, n, nt):
 
 
 @cute.jit
+def _start_ring(st, ops, base, n, nt, head):
+    # As in dense start_ring, publish the barriers and counters before
+    # the first TMA. The row validation reduction synchronizes the CTA.
+    _, _, _, flags_ptr, tiles = ops
+    st.tma = K.make_tma_views(st.sp, *tiles, st.hh, st.bb)
+    if st.tidx == 0:
+        for stage in cutlass.range_constexpr(STAGES):
+            cute.arch.mbarrier_init(sptr(Int64, st.fbar + stage * 8), 1)
+            cute.arch.store(sptr(Int32, st.smem + CNT_OFF + stage * 4), Int32(0))
+        cute.arch.mbarrier_init_fence()
+
+    flags = flags_ptr.toint() + Int64(head) * nt * 4
+    bad, nonfinite = Int32(0), Int32(0)
+    for i in cutlass.range(st.tidx, n, NTHR):
+        val = load_invariant(Int32, base + Int64(i) * 4)
+        prev = load_invariant(Int32, base + Int64(cutlass.max(i - 1, Int32(0))) * 4)
+        bad |= Int32((val < 0) | (val >= nt) | ((i > 0) & (prev >= val)))
+        # The grouped path always executes every PV MMA. Only paths with
+        # quarter skipping need to check selected tiles for nonfinite V.
+        if cutlass.const_expr(not st.grouped):
+            tile = _clamp_tile(val, nt)
+            nonfinite |= load_invariant(Int32, flags + Int64(tile) * 4)
+    bad = Int32(K.barrier_cta_red(bad != 0, 0, K.BarrierRedux.OR, thread_count=NTHR))
+    if cutlass.const_expr(not st.grouped):
+        st.vnan = cute.arch.make_warp_uniform(
+            Int32(
+                K.barrier_cta_red(
+                    nonfinite != 0, 0, K.BarrierRedux.OR, thread_count=NTHR
+                )
+            )
+        )
+    return bad
+
+
+@cute.jit
 def _phases(
     st, ops, base, n, S, H, skip_mass: cutlass.Constexpr, raw: cutlass.Constexpr
 ):
     nt = S // KT
-    K.start_ring(st, ops, H, nt)
     if st.warp == 4:
         _issue(st, base, Int32(0), 0, n, nt, raw)
         _issue(st, base, Int32(1), 1, n, nt, raw)
@@ -613,14 +651,9 @@ def attn_kernel(
     st.grouped = not raw and not skip_mass
     st.maddr = vm_ptr.toint() + Int64(bid // nt) * nt * VM_BYTES
     base = ids_ptr.toint() + Int64(bid) * n * 4
-    bad = Int32(0)
-    for i in cutlass.range(st.tidx, n, NTHR):
-        val = load_invariant(Int32, base + Int64(i) * 4)
-        prev = load_invariant(Int32, base + Int64(cutlass.max(i - 1, Int32(0))) * 4)
-        bad |= Int32((val < 0) | (val >= nt) | ((i > 0) & (prev >= val)))
-    bad = Int32(K.barrier_cta_red(bad != 0, 0, K.BarrierRedux.OR, thread_count=NTHR))
     tiles = (tma_atom_k, tma_k, tma_atom_v, tma_v, tma_atom_s, tma_s, tma_atom_m, tma_m)
     ops = (q_ptr, qsf_ptr, ss_ptr, flags_ptr, tiles)
+    bad = _start_ring(st, ops, base, n, nt, bid // nt)
     sm = _phases(st, ops, base, n, S, H, skip_mass, raw)
     for i in cutlass.range_constexpr(2):
         total = _sum4(sm[2 + i])

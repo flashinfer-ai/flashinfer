@@ -144,7 +144,7 @@ def main():
         deco_attention_run,
         deco_attention_workspace_size,
     )
-    from flashinfer.experimental.deco_bsa import attention, prepare
+    from flashinfer.experimental.deco_bsa import _attention_into, prepare
 
     size = deco_attention_workspace_size(b, s, h, q.device, "fp8")
     # Prepare once. Dense and sparse consume the very same quantized tensors.
@@ -153,7 +153,10 @@ def main():
     operands = deco_attention_prepare(q, k, v, workspace, "fp8")
     buffers = operands.operands.buffers
     out = torch.empty_like(q)
+    lse = torch.empty((b, h, s), device=q.device, dtype=torch.float32)
+    # All cases run sequentially on the same stream.
     cases["dense"] = partial(deco_attention_run, operands, out)
+    attention = partial(_attention_into, out=out, lse=lse)
     if args.switches:
         raw = prepare(q, k, v, torch.empty_like(workspace), True)
     # Nested random masks, sorted into key order. Index construction is untimed.
