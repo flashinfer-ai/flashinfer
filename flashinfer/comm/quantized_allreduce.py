@@ -191,7 +191,8 @@ def _fp8_blockscale_2shot_kernel(
     FP8_MAX: tl.constexpr,
     P2P_PHASE3: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
+    grid_stride = tl.num_programs(0).to(tl.int64) * stride_per_program
     input_ptr = tl.multiple_of(input_ptr, 16)
     output_ptr = tl.multiple_of(output_ptr, 16)
     ptrs = buf_ptrs_dev.to(tl.pointer_type(tl.uint64))
@@ -237,7 +238,7 @@ def _fp8_blockscale_2shot_kernel(
                 mask=mask_1d,
             )
 
-        block_start += tl.num_programs(0) * stride_per_program
+        block_start += grid_stride
 
     # Barrier 1
     symm_mem_sync(
@@ -310,7 +311,7 @@ def _fp8_blockscale_2shot_kernel(
         result_bf16 = tl.reshape(acc_2d, [BLOCK_SIZE]).to(tl.bfloat16)
         tl.store(output_ptr + offsets, result_bf16, mask=mask)
 
-        block_start += tl.num_programs(0) * stride_per_program
+        block_start += grid_stride
 
     # Barrier 2
     symm_mem_sync(
@@ -357,7 +358,7 @@ def _fp8_blockscale_2shot_kernel(
                     result_bf16 = tl.reshape(result_2d, [BLOCK_SIZE]).to(tl.bfloat16)
                     tl.store(output_ptr + offsets, result_bf16, mask=mask)
 
-            block_start += tl.num_programs(0) * stride_per_program
+            block_start += grid_stride
     else:
         block_start = pid * stride_per_program
         while block_start < numel:
@@ -384,7 +385,7 @@ def _fp8_blockscale_2shot_kernel(
                     result_bf16 = tl.reshape(result_2d, [BLOCK_SIZE]).to(tl.bfloat16)
                     tl.store(output_ptr + offsets, result_bf16, mask=mask)
 
-            block_start += tl.num_programs(0) * stride_per_program
+            block_start += grid_stride
 
 
 _cache: dict = {}
