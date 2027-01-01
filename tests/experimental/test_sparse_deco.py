@@ -54,15 +54,33 @@ def _reference(buf, ids, skip_mass, skip_mean):
     anchor = torch.full_like(mass, -torch.inf)
     bi = torch.arange(b, device=ids.device)[:, None, None]
     hi = torch.arange(h, device=ids.device)[None, :, None]
-    for index in ids.long().unbind(-1):
+    if sm120:
+        j = torch.arange(128, device=ids.device)
+        # The four 8-key groups have lane rotations 0, 4, 3, 7 in
+        # logical key order. Match both levels of the half2 sum tree.
+        perm = j ^ (j // 16 % 2 * 3) ^ (j // 8 % 2 * 4)
+    pending = pending_mean = None
+    for step, index in enumerate(ids.long().unbind(-1)):
         block = (bi, hi, index)
         score = (q @ k[block].transpose(-1, -2)) * buf["score_scale"]
         maximum = score.amax(-1)
         # Both paths use lazy rescaling and I-ExpCast. Interpolate in the
         # bit pattern of a half, then round the landed values to E4M3.
-        new = torch.where(maximum > anchor + shift, maximum, anchor)
-        bias = ((15 + shift - new[..., None]) * 1024).round()
-        bits = (score * 1024 + bias).round()
+        move = maximum > anchor + shift
+        if sm120:
+            # A warp checks overflow in rounded half bits, and only
+            # then computes exact peaks for its sixteen query rows.
+            limit = (
+                maximum.double() * 1024
+                + ((15 + shift - anchor.double()) * 1024).round()
+            ).round()
+            overflow = (limit > (15 + 2 * shift) * 1024).unflatten(-1, (8, 16)).any(-1)
+            move &= overflow.repeat_interleave(16, -1)
+        new = torch.where(move, maximum, anchor)
+        # A subnormal FMA rounds directly onto the integer grid. FP32
+        # addition followed by round() can round twice near a midpoint.
+        bias = ((15 + shift - new[..., None].double()) * 1024).round()
+        bits = (score.double() * 1024 + bias).round()
         p = bits.clamp(0, 0x7BFF).short().view(torch.float16).float()
         p = p.to(torch.float8_e4m3fn).float()
         alpha = torch.exp2(anchor - new)
@@ -71,12 +89,21 @@ def _reference(buf, ids, skip_mass, skip_mean):
         if sm120:
             # The warp builds its normalizer in half2 and casts the
             # reduce-scattered 16-key sums to BF16 for the means MMA.
-            x = p.half().unflatten(-1, (4, 2, 2, 4, 2))
+            x = p.index_select(-1, perm).half().unflatten(-1, (4, 2, 2, 4, 2))
+            x = x[..., 0, :, :] + x[..., 1, :, :]
             x = x[..., 0] + x[..., 1]
-            x = x[..., 0, :] + x[..., 1, :]
             lo = x[..., 0] + x[..., 2]
             upper = x[..., 1] + x[..., 3]
-            correction = (lo + upper).bfloat16().float().sum((-1, -2))
+            parts = (lo + upper).bfloat16().float()
+            correction = parts.sum((-1, -2))
+            if not skip_mean:
+                if step % 2:
+                    # Means are accumulated in pairs. The first step's
+                    # pending sums are rounded again after rescaling.
+                    scaled = pending * alpha[..., None, None]
+                    residual = (scaled.bfloat16().float() - scaled).sum((-1, -2))
+                else:
+                    pending, pending_mean = parts, means[block].float()
             a, b1, c, d = x.unbind(-3)
             weight = ((a + b1) + (c + d)).float().sum((-1, -2))
         mass = mass * alpha
@@ -84,11 +111,18 @@ def _reference(buf, ids, skip_mass, skip_mean):
             rows = 16 if sm120 else 128
             fragments = p.reshape(b, h, n, -1, rows, 4, 32)
             threshold = 0.0008 * mass.reshape(b, h, n, -1, rows, 1)
-            active = (fragments.sum(-1) > threshold).any(-2, keepdim=True)
+            sums = (
+                parts.sum(-1).reshape_as(fragments[..., 0])
+                if sm120
+                else fragments.sum(-1)
+            )
+            active = (sums > threshold).any(-2, keepdim=True)
             p = (fragments * active[..., None]).reshape_as(p)
         pv = p @ v[block]
         if not skip_mean:
             pv += correction[..., None] * means.float()[block].unsqueeze(-2)
+            if sm120 and step % 2:
+                pv += residual[..., None] * pending_mean.unsqueeze(-2)
         out = out * alpha[..., None] + pv
         mass += weight
         anchor = new
@@ -134,6 +168,65 @@ class TestSparseDeco:
         torch.testing.assert_close(out.float(), expected, rtol=0.005, atol=0.001)
         torch.testing.assert_close(lse, z, rtol=1e-5, atol=5e-4)
 
+    @pytest.mark.parametrize(
+        "b,h,n,keep",
+        [(1, 1, 2, 1), (3, 1, 7, 4), (1, 3, 11, 5), (1, 8, 13, 3), (2, 1, 33, 9)],
+    )
+    def test_packed(self, b, h, n, keep):
+        from flashinfer.experimental.deco_bsa import attention, prepare
+
+        # Cover the range of legal E2M1 nibbles, including signed zeros
+        # and half-way rounding in the first tile's I-ExpCast bias.
+        torch.manual_seed(589)
+        x = torch.zeros(b, n * 128, h, 128, device="cuda", dtype=torch.bfloat16)
+        buf = prepare(x, x, x, None, False)
+        for key in ("q4", "k4"):
+            buf[key].random_(0, 256)
+        for key in ("q_sf", "k_sf"):
+            buf[key].random_(0, 3).mul_(8).add_(40)
+        buf["score_scale"].fill_(1 / 32)
+        buf["v8_scale"].fill_(1 / 32)
+        buf["v8"].copy_(torch.randn_like(x) * 32)
+        means = buf["v_mean"]
+        mu = torch.randn(b, h, n, 128, device=x.device, dtype=x.dtype) * 8
+        means.copy_(mu.repeat_interleave(8, 2) if "v_flags" in buf else mu)
+        ids = (
+            torch.rand(b, h, n, n, device=x.device)
+            .topk(keep)
+            .indices.sort()
+            .values.int()
+        )
+        ref, z = _reference(buf, ids, False, False)
+        out, lse = attention(buf, ids, False, False)
+        torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=5e-3)
+        torch.testing.assert_close(lse, z, atol=5e-5, rtol=1e-5)
+        again, z2 = attention(buf, ids, False, False)
+        assert torch.equal(again, out) and torch.equal(lse, z2)
+
+    @pytest.mark.parametrize("b,n,h", [(1, 1, 1), (8, 17, 1), (3, 5, 7), (1, 16, 8)])
+    def test_v_encoding(self, b, n, h):
+        from flashinfer.experimental.deco_bsa import prepare
+        from flashinfer.deco import (
+            deco_attention_prepare,
+            deco_attention_workspace_size,
+        )
+
+        torch.manual_seed(17)
+        q, k, v = torch.randn(
+            3, b, n * 128, h, 128, device="cuda", dtype=torch.bfloat16
+        )
+        v[:, ::5, :, 0] = 0
+        v[0, :128, 0, 1] = 2**16
+        v[..., 2] = 0
+        sz = deco_attention_workspace_size(b, n * 128, h, q.device, "fp8")
+        w = torch.empty(sz, dtype=torch.uint8, device=q.device)
+        ref = deco_attention_prepare(q, k, v, w, "fp8").operands.buffers
+        got = prepare(q, k, v, None, False)
+        for name in ("v_mean", "v8", "v8_scale", "score_scale", "q_sf", "k_sf"):
+            assert torch.equal(
+                ref[name].view(torch.uint8), got[name].view(torch.uint8)
+            ), name
+
     def test_long_lists(self):
         # Stress repeated reuse of the K/V stages and the last, odd step.
         # With zero logits each complete block has equal weight.
@@ -163,6 +256,30 @@ class TestSparseDeco:
         )
         torch.testing.assert_close(lse, torch.full_like(lse, keep * 128).log())
 
+    def test_invalid_final_index(self):
+        # Each CTA must continue validation beyond the first thread
+        # sweep. An invalid tail must not poison adjacent query blocks.
+        from flashinfer.experimental.deco_bsa import prepare, attention
+
+        n, keep = 449, 443
+        v = torch.ones(1, n * 128, 1, 128, device="cuda", dtype=torch.bfloat16)
+        buf = prepare(v, v, v, None, False)
+        ids = (
+            torch.arange(keep, dtype=torch.int32, device=v.device)
+            .expand(1, 1, n, keep)
+            .contiguous()
+        )
+        ids[0, 0, -2, -1] = 2**31 - 1
+        ids[0, 0, 1, -1] = -(2**31)
+        out, z = attention(buf, ids, False, False)
+        bad = torch.zeros(n, dtype=torch.bool, device=v.device)
+        bad[[1, -2]] = True
+        bad = bad.repeat_interleave(128)
+        assert torch.isnan(out[0, bad]).all() and torch.isnan(z[0, 0, bad]).all()
+        assert (
+            torch.isfinite(out[0, ~bad]).all() and torch.isfinite(z[0, 0, ~bad]).all()
+        )
+
     def test_invalid_lists(self):
         q, k, v, ids = _inputs(4, 2)
         ids[0, 0, :, :] = torch.tensor(
@@ -172,12 +289,15 @@ class TestSparseDeco:
         assert out[0, :, 0].isnan().all() and lse[0, 0].isnan().all()
         assert out[0, :, 1].isfinite().all() and lse[0, 1].isfinite().all()
 
-    def test_graph(self):
+    @pytest.mark.parametrize(
+        "skip_mass,skip_mean", itertools.product((False, True), repeat=2)
+    )
+    def test_graph(self, skip_mass, skip_mean):
         q, k, v, ids = _inputs(4, 2)
 
         def run():
             return sparse_deco_attention(
-                q, k, v, ids, pv_mass_skip=True, skip_v_mean_compensation=True
+                q, k, v, ids, pv_mass_skip=skip_mass, skip_v_mean_compensation=skip_mean
             )
 
         stream = torch.cuda.Stream()
@@ -248,5 +368,21 @@ class TestSparseDeco:
             sparse_deco_attention(q, k, v, ids[..., :0])
         with pytest.raises(ValueError, match="divisible by 128"):
             sparse_deco_attention(q[:, :-1], k, v, ids)
+        for bad in (
+            ids[0],
+            ids.expand(2, 2, 3, 2).transpose(1, 2),
+            ids[..., :1],
+            ids.repeat(1, 1, 1, 2),
+        ):
+            with pytest.raises(ValueError, match="block_indices"):
+                sparse_deco_attention(q, k, v, bad)
+        with pytest.raises(ValueError, match="workspace"):
+            sparse_deco_attention(
+                q,
+                k,
+                v,
+                ids,
+                workspace=torch.empty(1, device=q.device, dtype=torch.uint8),
+            )
         with pytest.raises(ValueError, match="BF16"):
             sparse_deco_attention(q, k.float(), v, ids)

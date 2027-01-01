@@ -405,7 +405,11 @@ __global__ __launch_bounds__(384) void sparse_kernel(const __grid_constant__ Par
         for (int c = 0; c < 32; c += 2) {
           float2 value = make_float2(__uint_as_float(pv[c]), __uint_as_float(pv[c + 1]));
           if constexpr (!SkipMean) {
-            float2 mean = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(s.mean + j + c));
+            // BF16 occupies the high bits of FP32. Expand a packed
+            // pair with shifts, avoiding a conversion per channel.
+            unsigned pair = *reinterpret_cast<const unsigned*>(s.mean + j + c);
+            float2 mean =
+                make_float2(__uint_as_float(pair << 16), __uint_as_float(pair & 0xffff0000));
             value = muladd(mean, weight, value);
           }
           acc[(j + c) / 2] = muladd(acc[(j + c) / 2], alpha, value);

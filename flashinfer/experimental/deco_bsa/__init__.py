@@ -54,12 +54,10 @@ def prepare(q, k, v, workspace, skip_mean):
     if workspace is None:
         size = deco.workspace_size(b, s, h, q.device, "fp8", rank=32)
         workspace = torch.empty(size, dtype=torch.uint8, device=q.device)
-    if skip_mean:
-        if get_compute_capability(q.device) == (12, 0):
-            from .sm120 import prepare_raw_v
-        else:
-            from .raw_v import prepare_raw_v
-
+    cc = get_compute_capability(q.device)
+    # One independently reordered head per batch entry leaves only 16
+    # active lanes in the generic V pass. Parallelize over full tiles.
+    if skip_mean or (cc != (12, 0) and h == 1):
         if (
             workspace.device != q.device
             or workspace.dtype != torch.uint8
@@ -67,9 +65,13 @@ def prepare(q, k, v, workspace, skip_mean):
             or not workspace.is_contiguous()
         ):
             raise ValueError("expected contiguous 1D uint8 workspace on q.device")
-        return prepare_raw_v(
-            q, k, v, workspace, _module(get_compute_capability(q.device))
-        )
+        if cc == (12, 0):
+            from .sm120 import prepare_raw_v
+
+            return prepare_raw_v(q, k, v, workspace, _module(cc))
+        from .raw_v import prepare_v
+
+        return prepare_v(q, k, v, workspace, _module(cc), skip_mean)
     return deco.prepare(q, k, v, workspace, pv="fp8", rank=32).buffers
 
 

@@ -28,7 +28,9 @@ The kernel reuses rank-32 DeCo preparation. NVFP4 QK includes 64 compensation
 channels. Online softmax uses DeCo's I-ExpCast and lazy rescaling with four
 binades of headroom. The normalizer, natural-log LSE and V mean correction
 use the E4M3 probabilities of the FP8 PV product. SM100 and SM103 use
-tcgen05. SM120 gathers selected K, V, scale and mean tiles with TMA and
+tcgen05. For H=1 they also split the V scan over more threads, preserving
+the dense token reduction order, the BF16 mean and the global V scale.
+SM120 gathers selected K, V, scale and mean tiles with TMA and
 reuses dense DeCo's warp-level MMAs. SM120 reduces each tile's probabilities
 in FP16 and rounds the 16-key sums for mean correction to BF16. Expect
 small numerical differences across backends and KV traversal orders.
@@ -46,8 +48,25 @@ Both switches default to false and can be combined.
   correction. This can reduce accuracy on channels with a large offset.
 
 Run `python benchmarks/experimental/bench_sparse_deco.py --flash --switches`
-for five exact sparsities. The benchmark uses precomputed nested random masks.
-It reports GPU time from BF16 inputs and separately times attention on prepared
+to time a 10-second video shape. Its 63 latent frames of 45 by 80 tokens
+give 226,800 video tokens, of which 1,771 complete blocks (226,688 tokens)
+enter this benchmark. The 112 remaining tokens and all non-video tokens
+are outside its scope. Eight independently permuted heads are represented
+as batch entries with one head each. This is a synthetic kernel benchmark.
+
+The benchmark uses precomputed nested random masks. Each query block gets
+an independent list. It rounds the requested counts to the nearest block
+and reports the actual sparsity. Use `--batch-size`, `--seq-len` (a positive
+multiple of 128) and `--heads` to test other shapes. For example, these
+commands cover a shorter video, multiple heads, and exactly divisible counts.
+
+```bash
+python benchmarks/experimental/bench_sparse_deco.py --seq-len 115200
+python benchmarks/experimental/bench_sparse_deco.py --batch-size 1 --seq-len 57344 --heads 8
+python benchmarks/experimental/bench_sparse_deco.py --batch-size 1 --seq-len 40960 --heads 4
+```
+
+The benchmark reports GPU time from BF16 inputs and separately times attention on prepared
 operands. Install FlashAttention-4 for `--flash`. On SM90 that option runs
 only the separate FA3 and FA4 comparison and requires an FA3-enabled
 `sgl_kernel` installation.

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reuse DeCo's Q/K preparation with uncentered E4M3 values."""
+"""Reuse DeCo's Q/K preparation with specialized E4M3 V encoding."""
 
 from collections.abc import Callable
 
@@ -27,7 +27,7 @@ from ...cute_dsl.attention.deco_attention.tcgen05.fp8pv import prep
 _hosts: dict[tuple[torch.device, bool], Callable] = {}
 
 
-def prepare_raw_v(q, k, v, workspace, module):
+def prepare_v(q, k, v, workspace, module, skip_mean):
     b, s, h, _ = q.shape
     device = q.device
     nsm = runtime.num_sms(device)
@@ -73,5 +73,7 @@ def prepare_raw_v(q, k, v, workspace, module):
         )
     fn(*tensors, *sizes, 0)
 
-    module.encode_raw_v(v, buf["v8"].view(torch.uint8), buf["v8_scale"])
+    module.encode_v(
+        v, buf["v8"].view(torch.uint8), buf["v_mean"], buf["v8_scale"], skip_mean
+    )
     return buf

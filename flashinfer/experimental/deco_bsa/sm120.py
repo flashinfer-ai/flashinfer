@@ -145,7 +145,9 @@ def prepare_raw_v(q, k, v, workspace, module):
         current_stream(dev),
     )
     buf["v_flags"].zero_()
-    module.encode_raw_v(v, buf["v8"].view(torch.uint8), buf["v8_scale"])
+    module.encode_v(
+        v, buf["v8"].view(torch.uint8), buf["v_mean"], buf["v8_scale"], True
+    )
     return buf
 
 
