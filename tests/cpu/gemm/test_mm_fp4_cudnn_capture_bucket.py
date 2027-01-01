@@ -95,12 +95,15 @@ def sm121_fp4(request, monkeypatch):
     )
     monkeypatch.setattr(gemm_base, "_check_cudnn_fp4_availability", lambda: None)
     monkeypatch.setattr(gemm_base, "_check_cute_dsl_arch", _reject_cute_dsl_arch)
-    # backend_requirement holds the original checker from decoration time.
-    monkeypatch.setattr(
+    # Keep auto on cuDNN even when CuTe DSL makes b12x eligible on SM121.
+    # backend_requirement holds the original checkers from decoration time.
+    for requirement in (
         gemm_base._cutlass_gemm_fp4_requirement,
-        "is_compute_capability_supported",
-        lambda _: False,
-    )
+        gemm_base._b12x_gemm_fp4_requirement,
+    ):
+        monkeypatch.setattr(
+            requirement, "is_compute_capability_supported", lambda _: False
+        )
     monkeypatch.setattr(
         gemm_base,
         "_get_stream_cache_buf",

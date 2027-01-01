@@ -60,6 +60,25 @@ def _mock_sm100_cudnn(monkeypatch, *, override_shape_available: bool):
     monkeypatch.setattr(gemm_base, "_check_cudnn_fp4_availability", lambda: None)
 
 
+def test_auto_fp4_keeps_per_token_alpha_candidate(monkeypatch):
+    _mock_sm100_cudnn(monkeypatch, override_shape_available=True)
+    monkeypatch.setattr(gemm_base, "_check_cute_dsl_availability", lambda: None)
+    monkeypatch.setattr(gemm_base, "_check_cute_dsl_arch", lambda device: None)
+    monkeypatch.setattr(gemm_base, "_get_stream_cache_buf", lambda *_: None)
+    monkeypatch.delenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", raising=False)
+    a, b, a_descale, b_descale, _ = _nvfp4_cpu_operands()
+
+    class Selected(Exception):
+        pass
+
+    def select(*args):
+        raise Selected
+
+    monkeypatch.setattr(gemm_base, "_cute_dsl_gemm_fp4_runner", select)
+    with pytest.raises(Selected):
+        mm_fp4(a, b, a_descale, b_descale, torch.ones(a.size(0)), backend="auto")
+
+
 def test_cudnn_fp4_rejects_noncontiguous_out_before_cudnn_9_23_1(monkeypatch):
     a, b, a_descale, b_descale, alpha = _nvfp4_cpu_operands()
     buf = torch.zeros((16, 64), dtype=torch.bfloat16)

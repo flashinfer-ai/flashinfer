@@ -11529,6 +11529,10 @@ def _fp4_short_scale_problem(
     )
 
 
+def _is_packed_fp4_scale(matrix: torch.Tensor) -> bool:
+    return matrix.is_contiguous() or (matrix.ndim == 2 and matrix.t().is_contiguous())
+
+
 def _fp4_scale_byte_order_problem(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -11537,7 +11541,7 @@ def _fp4_scale_byte_order_problem(
     block_size: int,
     a_is_128x4: bool = True,
 ) -> Optional[str]:
-    """Describe a 128x4 block-scale tensor that is a transposed copy of the quantizer output.
+    """Check storage, packing and byte order for pointer-based FP4 scale reads.
 
     The CUTLASS, b12x and TRT-LLM backends, and CuTe DSL on SM100, read the scale
     tensors' bytes from the data pointer in the order fp4 quantization writes
@@ -11551,19 +11555,18 @@ def _fp4_scale_byte_order_problem(
     ``(c, r)`` looks the same as the first copy and is rejected too. This check
     looks only at 2-D shapes and strides. A tensor of another rank whose other
     dimensions have size 1, such as a batch of one, is checked as the 2-D matrix
-    it holds; other layouts are left to the backend. A's scales
-    are checked only when ``a_is_128x4``; TRT-LLM can take them in its 8x4
-    layout.
+    it holds. Only check A for a transposed copy when ``a_is_128x4``;
+    TRT-LLM can take A scales in its 8x4 layout.
 
     The storage check ``_fp4_short_scale_check`` runs first. It rejects a scale
     tensor with fewer bytes behind its data pointer than the backend reads,
-    whatever its rank.
+    whatever its rank. Gaps between rows would be read as scale values, so
+    both inputs must be packed, including TRT-LLM's 8x4 A scales.
     One limit remains: a tensor of the full size with its scales in a different
     order looks the same in shape, strides and storage, so neither check can
     see it.
 
-    Returns ``None`` when neither scale tensor is a transposed copy or too short,
-    else a message.
+    Returns ``None`` on success, otherwise an error message.
     """
     sf_m, sf_n, sf_k = _calculate_block_scale_dims(
         a.shape[0], b.shape[1], a.shape[1] * 2, block_size
@@ -11583,6 +11586,8 @@ def _fp4_scale_byte_order_problem(
         return short
     a_matrix = _fp4_scale_matrix(a_descale)
     b_matrix = _fp4_scale_matrix(b_descale)
+    if not (_is_packed_fp4_scale(a_matrix) and _is_packed_fp4_scale(b_matrix)):
+        return "Expected packed scale buffers without gaps between rows."
     problems = []
     if a_is_128x4 and _fp4_transposed_copy(a_matrix, sf_m, sf_k):
         problems.append(
@@ -12013,6 +12018,15 @@ def _b12x_gemm_fp4_requirement(
             "b12x FP4 GEMM requires the contraction dim K to be a multiple of 32 "
             f"(TMA 16-byte alignment). Got K={real_k}."
         )
+    # The kernel reconstructs packed layouts from pointers, ignoring strides.
+    if not _is_contiguous_a_column_major_b(a, b):
+        if backend != "b12x":
+            return False
+        raise ValueError("b12x FP4 GEMM requires contiguous a and b.T.")
+    if out is not None and not out.is_contiguous():
+        if backend != "b12x":
+            return False
+        raise ValueError("b12x FP4 GEMM requires a contiguous output tensor.")
     _check_sm12x_blockscaled_alignment("b12x", a, b, a_descale, b_descale, out)
     problem = _fp4_scale_byte_order_problem(a, b, a_descale, b_descale, block_size)
     if problem is not None:
@@ -13323,7 +13337,9 @@ def _b12x_gemm_fp4_runner(
                 use_tma_store is not False and n % (128 // c_cutlass_dtype.width) == 0
             )
 
-            kernel_a, kernel_b = a, b.T
+            # The compiled signature expects bytes for both packed FP4 dtypes.
+            kernel_a = a if a.dtype == torch.uint8 else a.view(torch.uint8)
+            kernel_b = b.T if b.dtype == torch.uint8 else b.T.view(torch.uint8)
             kernel_a_sf, kernel_b_sf = a_descale, b_descale.T
 
             sf_m = (m + 127) // 128
@@ -13444,12 +13460,13 @@ def _heuristic_func_mm_fp4(
     batch_invariant: bool = False,
 ):
     r"""
-    Heuristic function for mm_fp4 backend selection. Routes to either cudnn or cutlass.
+    Order eligible mm_fp4 backends for automatic selection.
     Note: trtllm is not considered in the backend selection because it requires a specific
     input quantization (swizzling/shuffling) that differs from the preparation used
     for cudnn and cutlass backends.
 
-    Logic for which comes first:
+    Prefer eligible b12x kernels on SM120 and for NVFP4 on SM121.
+    For the cuDNN and CUTLASS candidates:
     - If cuda version is 12 - use cutlass.
     - If cuda version is 13 and cudnn version is less than 9.15 - use cutlass.
     - If cuda version is 13 and cudnn version is 9.15 or greater:
@@ -13484,15 +13501,12 @@ def _heuristic_func_mm_fp4(
         return ["cute-dsl"]
 
     cuda_version = get_cuda_version()
-    # Get compute capability to distinguish between SM100 (10.0) and SM103 (10.3)
     major, minor = get_compute_capability(a.device)
     is_sm107 = major == 10 and minor == 7
     is_sm103 = major == 10 and minor == 3
     is_sm120 = major == 12 and minor == 0
 
     # SM120 prefers b12x from CUDA 12.9 for NVFP4 and CUDA 13 for MXFP4.
-    # SM121 (GB10) is intentionally excluded from automatic selection because
-    # cutlass/cudnn are faster in most cases; b12x remains explicitly selectable.
     b12x_cuda_supported = (
         cuda_version >= _MIN_B12X_CUDA_VERSION
         if use_nvfp4
@@ -13523,6 +13537,10 @@ def _heuristic_func_mm_fp4(
         candidate_backends = ("cutlass", "cudnn")
     if CUTE_DSL_AVAILABLE and "cutedsl_low_latency" in suitable_backends:
         candidate_backends = (*candidate_backends, "cutedsl_low_latency")
+    # GB10 measurements in #3170 cover NVFP4 only. Keep the existing
+    # fallback order when b12x is ineligible (e.g. 8x4 scale factors).
+    if (major, minor) == (12, 1) and use_nvfp4 and b12x_cuda_supported:
+        candidate_backends = ("b12x", *candidate_backends)
     # Filter and return only supported backends
     return [c for c in candidate_backends if c in suitable_backends]
 
@@ -13860,6 +13878,8 @@ def mm_fp4(
 
     out: Optional[torch.Tensor]
         Out tensor, shape (m, n), bf16 or fp16, defaults to ``None``.
+        Must be contiguous for ``backend="b12x"``. For strided outputs,
+        ``backend="auto"`` skips b12x.
         Must be contiguous for ``backend="cudnn"`` when the cuDNN override-shape
         path is unavailable (cuDNN < 9.23.1); ``backend="auto"`` then skips cuDNN.
 
@@ -13871,9 +13891,11 @@ def mm_fp4(
 
     backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "cutedsl_low_latency", "b12x", "cake", "auto"]
         Backend to use, defaults to ``"auto"``. On SM120, ``"auto"`` prefers
-        ``"b12x"`` (NVFP4 only), then ``"cutlass"``, then ``"cudnn"``. On other
-        architectures, ``"auto"`` selects between ``"cudnn"`` and ``"cutlass"``
-        based on the current CUDA and cuDNN versions. The ``"trtllm"`` and
+        eligible ``"b12x"`` kernels (NVFP4 from CUDA 12.9, MXFP4 from CUDA 13),
+        then ``"cutlass"``, then ``"cudnn"``. On SM121 (GB10), ``"auto"`` prefers
+        ``"b12x"`` for eligible NVFP4 inputs only. The usual CUDA and cuDNN
+        version checks order the remaining cuDNN and CUTLASS candidates.
+        The ``"trtllm"`` and
         ``"cute-dsl"`` backends are never auto-selected because they require
         different weight preparation. The ``"cutedsl_low_latency"`` backend is the last
         heuristic candidate for eligible SM100/SM103 problems and requires
@@ -13925,6 +13947,10 @@ def mm_fp4(
     -----
     On SM120 and SM121, b12x and cuDNN require nonempty, 16-byte aligned inputs,
     scales and output. b12x requires 32-byte alignment for ``a`` and ``b``.
+
+    On these devices, b12x and CUTLASS require contiguous ``a``, ``b.T`` and
+    output. Backends that read scales by pointer require packed scale buffers
+    without gaps between rows.
 
     For NVFP4 with cuDNN or CUTLASS, use the 128x4 scale layout for both
     operands with ``nvfp4_quantize(..., do_shuffle=False)``. For MXFP4 with
