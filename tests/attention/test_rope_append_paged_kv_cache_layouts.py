@@ -361,3 +361,30 @@ def test_gqa_append_rejects_unaligned_v_rows(kv_layout):
     with pytest.raises(ValueError, match="v_cache"):
         _append(q, k, v, rope_dim, rope, batch, (k_cache, v_cache), kv_layout)
     _check_gqa_append(64, 64, kv_layout)
+
+
+@pytest.mark.parametrize("case", ["strided_last_dim", "mismatched_dtype", "wrong_dim"])
+def test_gqa_append_rejects_invalid_v_input(case):
+    """The GQA/MHA kernel reads consecutive elements of q's dtype across each
+    V head of width rope_dim + no_rope_dim."""
+    _skip_unless_fp8()
+    rope_dim, no_rope_dim = 64, 64
+    num_qo_heads, num_kv_heads = 8, 2
+    head_dim = rope_dim + no_rope_dim
+    batch = _append_batch()
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    q = _randn(gen, batch.nnz, num_qo_heads, head_dim)
+    k = _randn(gen, batch.nnz, num_kv_heads, head_dim)
+    page = (_NUM_PAGES, _PAGE_SIZE, num_kv_heads, head_dim)
+    caches = (_poisoned(*page).view(_FP8), _poisoned(*page).view(_FP8))
+    rope = _rope(head_dim, rope_dim)
+    if case == "strided_last_dim":
+        v = _randn(gen, batch.nnz, num_kv_heads, 2 * head_dim)[..., ::2]
+    elif case == "mismatched_dtype":
+        v = _randn(gen, batch.nnz, num_kv_heads, head_dim).float()
+    else:
+        v = _randn(gen, batch.nnz, num_kv_heads, head_dim - 16)
+
+    with pytest.raises(RuntimeError):
+        _append(q, k, v, rope_dim, rope, batch, caches)
+    _check_gqa_append(64, 64, "NHD")
