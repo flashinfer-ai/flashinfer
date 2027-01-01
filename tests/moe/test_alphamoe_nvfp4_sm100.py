@@ -1341,7 +1341,6 @@ def test_alphamoe_nvfp4_aligned_moe_negative_expert_ids(block_m: int):
     for m in (1, 8):
         n, k, num_experts, top_k = 256, 256, 256, 8
         case = _make_case(
-            f"neg_decode_m{m}_b{block_m}",
             m,
             n,
             k,
@@ -1405,7 +1404,6 @@ def test_alphamoe_nvfp4_aligned_moe_negative_expert_ids(block_m: int):
 
     # 2. Batch Family B path (M=64) with explicit -1 blocks before expert 0.
     batch_case = _make_case(
-        f"neg_batch_m64_b{block_m}",
         64,
         256,
         256,
