@@ -1970,6 +1970,16 @@ __device__ __forceinline__ void logits_transform(
   }
 }
 
+// Right-align an exclusive query boundary with KV, relative to this chunk.
+// Count back from the end so leading queries before key 0 and a partial last
+// query tile both saturate without unsigned wraparound.
+__device__ __forceinline__ uint32_t causal_kv_end(uint32_t qo_len, uint32_t kv_len, uint32_t qo_end,
+                                                  uint32_t chunk_start) {
+  const uint32_t qo_tail = sub_if_greater_or_zero(qo_len, qo_end);
+  const uint32_t kv_tail = sub_if_greater_or_zero(kv_len, chunk_start);
+  return sub_if_greater_or_zero(kv_tail, qo_tail);
+}
+
 template <typename KTraits, typename Params>
 __device__ __forceinline__ void logits_mask(
     const Params& params, typename KTraits::AttentionVariant variant, const uint32_t batch_idx,
@@ -2783,13 +2793,13 @@ __device__ __forceinline__ void SinglePrefillWithKVCacheDevice(
       smem_t<SWIZZLE_MODE_KV> k_smem(smem_storage.k_smem),
           v_smem(KTraits::USE_KV_SHARED_SMEM ? smem_storage.k_smem : smem_storage.v_smem);
 
-      const uint32_t num_iterations = ceil_div(
-          MASK_MODE == MaskMode::kCausal
-              ? min(chunk_size, sub_if_greater_or_zero(
-                                    kv_len - qo_len + ceil_div(((bx + 1) * CTA_TILE_Q), group_size),
-                                    chunk_start))
-              : chunk_size,
-          CTA_TILE_KV);
+      const uint32_t num_iterations =
+          ceil_div(MASK_MODE == MaskMode::kCausal
+                       ? min(chunk_size, causal_kv_end(qo_len, kv_len,
+                                                       ceil_div((bx + 1) * CTA_TILE_Q, group_size),
+                                                       chunk_start))
+                       : chunk_size,
+                   CTA_TILE_KV);
 
       const uint32_t window_iteration =
           ceil_div(sub_if_greater_or_zero(kv_len + ceil_div((bx + 1) * CTA_TILE_Q, group_size),
@@ -2798,9 +2808,8 @@ __device__ __forceinline__ void SinglePrefillWithKVCacheDevice(
 
       const uint32_t mask_iteration =
           (MASK_MODE == MaskMode::kCausal
-               ? min(chunk_size,
-                     sub_if_greater_or_zero(
-                         kv_len + ceil_div((bx * CTA_TILE_Q), group_size) - qo_len, chunk_start))
+               ? min(chunk_size, causal_kv_end(qo_len, kv_len,
+                                               ceil_div(bx * CTA_TILE_Q, group_size), chunk_start))
                : chunk_size) /
           CTA_TILE_KV;
 
@@ -3554,14 +3563,11 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
         block.sync();
       }
 
-      const uint32_t num_iterations = ceil_div(
-          (MASK_MODE == MaskMode::kCausal
-               ? min(chunk_size,
-                     sub_if_greater_or_zero(
-                         kv_len - qo_len + ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size),
-                         chunk_start))
-               : chunk_size),
-          CTA_TILE_KV);
+      const uint32_t num_iterations =
+          ceil_div(MASK_MODE == MaskMode::kCausal
+                       ? min(chunk_size, causal_kv_end(qo_len, kv_len, qo_upper_bound, chunk_start))
+                       : chunk_size,
+                   CTA_TILE_KV);
 
       const uint32_t window_iteration = ceil_div(
           sub_if_greater_or_zero(kv_len + ceil_div((qo_tile_idx + 1) * CTA_TILE_Q, group_size),
@@ -3571,9 +3577,8 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
       const uint32_t mask_iteration =
           (MASK_MODE == MaskMode::kCausal
                ? min(chunk_size,
-                     sub_if_greater_or_zero(
-                         kv_len + ceil_div((qo_tile_idx * CTA_TILE_Q), group_size) - qo_len,
-                         chunk_start))
+                     causal_kv_end(qo_len, kv_len, ceil_div(qo_tile_idx * CTA_TILE_Q, group_size),
+                                   chunk_start))
                : chunk_size) /
           CTA_TILE_KV;
 
@@ -4590,44 +4595,27 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
         cp_async::commit_group();
       }
 
+      constexpr bool causal =
+          MASK_MODE == MaskMode::kCausal || MASK_MODE == MaskMode::kMultiItemScoring;
+      const uint32_t mask_start = causal_kv_end(
+          qo_len, kv_len, ceil_div(qo_tile_idx * CTA_TILE_Q, group_size), chunk_start);
+      const uint32_t kv_limit =
+          causal ? min(chunk_size, causal_kv_end(qo_len, kv_len, qo_upper_bound, chunk_start))
+                 : chunk_size;
+      uint32_t num_iterations = ceil_div(kv_limit, CTA_TILE_KV);
       uint32_t num_iterations_prefix;
       uint32_t num_iterations_mask;
-      uint32_t num_iterations = 0;
-
-      if constexpr (MASK_MODE != MaskMode::kMultiItemScoring) {
-        num_iterations = ceil_div(
-            (MASK_MODE == MaskMode::kCausal
-                 ? min(chunk_size,
-                       sub_if_greater_or_zero(
-                           kv_len - qo_len + ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size),
-                           chunk_start))
-                 : chunk_size),
-            CTA_TILE_KV);
-      } else if constexpr (MASK_MODE == MaskMode::kMultiItemScoring) {
+      if constexpr (MASK_MODE == MaskMode::kMultiItemScoring) {
         num_iterations_prefix = ceil_div(
-            min(min(chunk_size,
-                    sub_if_greater_or_zero(
-                        kv_len - qo_len + ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size),
-                        chunk_start)),
+            min(kv_limit,
                 sub_if_greater_or_zero(__ldg(maybe_prefix_len_ptr + request_idx), chunk_start)),
             CTA_TILE_KV);
-        num_iterations_mask =
-            max(min(chunk_size,
-                    sub_if_greater_or_zero(
-                        sub_if_greater_or_zero(
-                            kv_len - qo_len + ceil_div((qo_tile_idx * CTA_TILE_Q), group_size),
-                            __ldg(maybe_max_item_len_ptr + request_idx)),
-                        chunk_start)) /
-                    (CTA_TILE_KV),
-                num_iterations_prefix);
-
-        num_iterations = max(
-            num_iterations_mask,
-            ceil_div(min(chunk_size, sub_if_greater_or_zero(
-                                         kv_len - qo_len +
-                                             ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size),
-                                         chunk_start)),
-                     CTA_TILE_KV));
+        num_iterations_mask = max(
+            min(chunk_size,
+                sub_if_greater_or_zero(mask_start, __ldg(maybe_max_item_len_ptr + request_idx))) /
+                CTA_TILE_KV,
+            num_iterations_prefix);
+        num_iterations = max(num_iterations_mask, num_iterations);
       }
 
       const uint32_t window_iteration = ceil_div(
@@ -4636,13 +4624,7 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
           CTA_TILE_KV);
 
       const uint32_t mask_iteration =
-          (MASK_MODE == MaskMode::kCausal || MASK_MODE == MaskMode::kMultiItemScoring
-               ? min(chunk_size,
-                     sub_if_greater_or_zero(
-                         kv_len + ceil_div((qo_tile_idx * CTA_TILE_Q), group_size) - qo_len,
-                         chunk_start))
-               : chunk_size) /
-          CTA_TILE_KV;
+          (causal ? min(chunk_size, mask_start) : chunk_size) / CTA_TILE_KV;
 
 #pragma unroll 1
       for (uint32_t iter = 0; iter < num_iterations;
