@@ -34,3 +34,17 @@ def gen_qsa_sparse_paged_module() -> JitSpec:
             supported_major_versions=[8, 9, 12]
         ),
     )
+
+
+def gen_qsa_sparse_paged_sm90_nvfp4_module() -> JitSpec:
+    # Uses SM90 stmatrix.trans; compiled only for SM90a.
+    return gen_jit_spec(
+        "qsa_sparse_paged_sm90_nvfp4",
+        [
+            jit_env.FLASHINFER_CSRC_DIR / "qsa_sparse_paged_sm90_nvfp4.cu",
+            jit_env.FLASHINFER_CSRC_DIR / "qsa_sparse_paged_sm90_nvfp4_jit_binding.cu",
+        ],
+        extra_cuda_cflags=current_compilation_context.get_nvcc_flags_list(
+            supported_major_versions=[9]
+        ),
+    )
