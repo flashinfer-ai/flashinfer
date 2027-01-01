@@ -291,6 +291,12 @@ def test_cudnn_decode_invalid_offsets_fail_on_device(name, capture):
     # A device assertion invalidates its CUDA context: isolate negative cases.
     code = """
 import runpy, sys, torch
+_real_assert_async = torch._assert_async
+def _mark_offset_assert(condition, message):
+    if "only supports dense offsets" in str(message):
+        print("OFFSET_ASSERT_STAGE", flush=True)
+    return _real_assert_async(condition, message)
+torch._assert_async = _mark_offset_assert
 run, offsets, *_ = runpy.run_path(sys.argv[1])["_dense_offset_case"]()
 run()
 torch.cuda.synchronize()
@@ -299,9 +305,11 @@ if sys.argv[3] == "True":
     with torch.cuda.graph(graph):
         run()
     offsets[sys.argv[2]][0] = 1
+    print("INVALID_OFFSET_STAGE", flush=True)
     graph.replay()
 else:
     offsets[sys.argv[2]][0] = 1
+    print("INVALID_OFFSET_STAGE", flush=True)
     run()
 torch.cuda.synchronize()
 """
@@ -313,7 +321,20 @@ torch.cuda.synchronize()
     )
     log = result.stdout + result.stderr
     assert result.returncode != 0, log
-    assert f"{name}: the cuDNN decode path only supports dense offsets" in log, log
+    stage = log.find("INVALID_OFFSET_STAGE")
+    assert stage != -1, log
+    assert "OFFSET_ASSERT_STAGE" in log[:stage], log
+    invalid_log = log[stage:]
+    assert (
+        f"{name}: the cuDNN decode path only supports dense offsets" in invalid_log
+        or (
+            "TensorCompare.cu" in invalid_log
+            and (
+                "_assert_async_cuda_kernel" in invalid_log
+                or "input[0] != 0" in invalid_log
+            )
+        )
+    ), log
 
 
 @pytest.mark.parametrize("batch_size", [8, 16, 32])
