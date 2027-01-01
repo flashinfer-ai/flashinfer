@@ -19,6 +19,9 @@ from .core import JitSpec, gen_jit_spec
 
 
 def gen_quantization_module() -> JitSpec:
+    # Build without -use_fast_math so per_token_group_quant_8bit keeps IEEE
+    # float32 subnormals when eps is small or zero; the other kernels in this
+    # module (packbits, csf_scales) are integer-only.
     return gen_jit_spec(
         "quantization",
         [
@@ -26,4 +29,5 @@ def gen_quantization_module() -> JitSpec:
             jit_env.FLASHINFER_CSRC_DIR / "csf_scales.cu",
             jit_env.FLASHINFER_CSRC_DIR / "flashinfer_quantization_binding.cu",
         ],
+        use_fast_math=False,
     )
