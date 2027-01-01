@@ -97,22 +97,35 @@ def child(args):
             a, w.T, scale, ws, out=out, out_dtype=torch.bfloat16, backend="cute-dsl"
         )
 
-    tuner = AutoTuner.get()
-    configs = Path(os.environ["FLASHINFER_WORKSPACE_BASE"]) / "winners.json"
-    if args.load_winners:
-        assert tuner.load_configs(str(configs))
+    # Only disk_warm seeds cached_winners. Other cases must still profile
+    # even when they share a compiled-kernel workspace with a previous case.
+    persist = args.child_case == "disk_warm" or args.load_winners
+    cache_root = Path(os.environ["FLASHINFER_WORKSPACE_BASE"]) / "winners"
     torch.cuda.synchronize()
     start = time.perf_counter()
-    with flashinfer.autotune(tuning_buckets=buckets):
+    with flashinfer.autotune_v2(
+        mode="replay" if args.load_winners else "tune",
+        cache_scope="context",
+        strict_replay=args.load_winners,
+        persistent_cache=persist,
+        cache_root=cache_root,
+        tuning_buckets=buckets,
+    ):
         run(m)
     torch.cuda.synchronize()
     tune_wall = time.perf_counter() - start
     if args.load_winners:
         assert counts["profile_calls"] == 0, "saved winners unexpectedly retuned"
-    tuner.save_configs(str(configs))
     # Keep the override active during replay so bucket key identities match.
     validations = []
-    with flashinfer.autotune(False, tuning_buckets=buckets):
+    with flashinfer.autotune_v2(
+        mode="replay",
+        cache_scope="context",
+        strict_replay=args.load_winners,
+        persistent_cache=persist,
+        cache_root=cache_root,
+        tuning_buckets=buckets,
+    ):
         for rows in buckets:
             output = run(rows)
             graph = torch.cuda.CUDAGraph()

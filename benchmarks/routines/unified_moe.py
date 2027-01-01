@@ -16,7 +16,7 @@ from torch.nn import functional as F
 
 import flashinfer
 from flashinfer import ActivationType
-from flashinfer.autotuner import AutoTuner, autotune
+from flashinfer.autotuner import AutoTuner
 from flashinfer.fused_moe import (
     ActivationConfig,
     BackendOptions,
@@ -93,6 +93,7 @@ from flashinfer.tllm_enums import RoutingMethodType
 from flashinfer.utils import get_compute_capability
 
 from .flashinfer_benchmark_utils import (
+    benchmark_autotune,
     dtype_str_to_torch_dtype,
     enum_type,
     get_device,
@@ -834,7 +835,7 @@ def _set_b12x_benchmark_swiglu(runner, activation, args, device) -> None:
 def _choose_tactic(args, runner, inputs: list[torch.Tensor]):
     if not args.autotune and args.autotune_cache is None:
         return -1
-    with autotune(args.autotune, cache=args.autotune_cache):
+    with benchmark_autotune(args.autotune, args.autotune_cache):
         _, tactic = AutoTuner.get().choose_one(
             custom_op=f"moe_{runner.backend_key}",
             runners=[runner],

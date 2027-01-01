@@ -1,6 +1,7 @@
 import argparse
 import torch
 
+from flashinfer import autotune, autotune_v2
 from flashinfer.testing.utils import set_seed
 from flashinfer.utils import (
     BackendSupportedError,
@@ -495,6 +496,14 @@ benchmark_apis = {
         "BlockSparseAttentionWrapper",
     ],
 }
+
+
+def benchmark_autotune(tune: bool, cache_root: str | None):
+    """Attach a managed store for subsequent timing only when requested."""
+    if not cache_root:
+        # Plain autotune can nest inside the testlist's memory-only v2 scope.
+        return autotune(tune)
+    return autotune_v2(mode="tune" if tune else "replay", cache_root=cache_root)
 
 
 def print_perf_metrics(backend, median_time, std_time, tflops, tb_per_sec):
