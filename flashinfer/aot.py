@@ -33,7 +33,10 @@ from packaging.version import Version
 from .compilation_context import CompilationContext
 from .jit import JitSpec, build_jit_specs
 from .jit import env as jit_env
-from .jit.activation import act_func_def_str, gen_act_and_mul_module
+from .jit.activation import (
+    act_func_def_str,
+    gen_act_and_mul_module,
+)
 from .jit.allreduce_fusion_ws2_specialized import (
     gen_allreduce_fusion_ws2_specialized_module,
 )

@@ -29,15 +29,34 @@ namespace flashinfer {
 
 namespace activation {
 
+template <float (*Fn)(const float&)>
+struct ActAndMul {
+  __device__ __forceinline__ float operator()(float x, float y) const { return Fn(x) * y; }
+};
+
+struct SiTUAndMul {
+  float beta, inv_beta, linear_beta, inv_linear_beta;
+
+  __device__ __forceinline__ static float clip(float x, float scale, float inv_scale) {
+    return scale * math::tanh(x * inv_scale);
+  }
+
+  __device__ __forceinline__ float operator()(float x, float y) const {
+    const float gate = clip(x, beta, inv_beta);
+    const float up = linear_beta > 0.f ? clip(y, linear_beta, inv_linear_beta) : y;
+    return gate * (up / (1.f + __expf(-x)));
+  }
+};
+
 // vec_size must divide d: every vectorized access below (the x half at
 // offset, the y half at offset + d, and the output row at token_idx * d) is
 // then aligned to vec_size * sizeof(T) bytes. The launcher picks the largest
 // power of two that satisfies this, so d = 3420 (Qwen2.5-VL) runs with
 // vec_size = 4 instead of faulting on a 16-byte load at an 8-byte address.
-template <typename T, float (*Activation)(const float&), uint32_t vec_size>
+template <typename T, typename Activation, uint32_t vec_size>
 __global__ __launch_bounds__(256) void act_and_mul_kernel(T* __restrict__ out,
-                                                          const T* __restrict__ input,
-                                                          const int d) {
+                                                          const T* __restrict__ input, const int d,
+                                                          Activation activation) {
   const int64_t token_idx = blockIdx.x;
   const int64_t thread_idx = threadIdx.x;
   const int64_t stride = blockDim.x;
@@ -54,7 +73,7 @@ __global__ __launch_bounds__(256) void act_and_mul_kernel(T* __restrict__ out,
     y_vec.cast_load(input + offset + d + idx * vec_size);
 #pragma unroll
     for (uint32_t i = 0; i < vec_size; ++i) {
-      out_vec[i] = Activation(x_vec[i]) * y_vec[i];
+      out_vec[i] = activation(x_vec[i], y_vec[i]);
     }
     out_vec.cast_store(out + token_idx * d + idx * vec_size);
   }
@@ -69,10 +88,11 @@ __global__ __launch_bounds__(256) void act_and_mul_kernel(T* __restrict__ out,
 // (blockIdx.x = row * split + chunk), and each thread issues kUnroll independent
 // loads per half before computing, instead of one dependent round trip per loop
 // iteration. Same vec_size alignment requirement as above.
-template <typename T, float (*Activation)(const float&), uint32_t vec_size, uint32_t kUnroll>
+template <typename T, typename Activation, uint32_t vec_size, uint32_t kUnroll>
 __global__ __launch_bounds__(256) void act_and_mul_split_kernel(T* __restrict__ out,
                                                                 const T* __restrict__ input,
-                                                                const int d, const uint32_t split) {
+                                                                const int d, const uint32_t split,
+                                                                Activation activation) {
   const uint32_t row = blockIdx.x / split;
   const uint32_t num_vecs = d / vec_size;
   const uint32_t stride = blockDim.x * split;
@@ -102,7 +122,7 @@ __global__ __launch_bounds__(256) void act_and_mul_split_kernel(T* __restrict__ 
       y_vec.cast_from(y_raw[k]);
 #pragma unroll
       for (uint32_t i = 0; i < vec_size; ++i) {
-        out_vec[i] = Activation(x_vec[i]) * y_vec[i];
+        out_vec[i] = activation(x_vec[i], y_vec[i]);
       }
       out_vec.cast_store(out_ptr + (idx + k * stride) * vec_size);
     }
@@ -115,7 +135,7 @@ __global__ __launch_bounds__(256) void act_and_mul_split_kernel(T* __restrict__ 
       y_vec.cast_load(y_ptr + idx * vec_size);
 #pragma unroll
       for (uint32_t i = 0; i < vec_size; ++i) {
-        out_vec[i] = Activation(x_vec[i]) * y_vec[i];
+        out_vec[i] = activation(x_vec[i], y_vec[i]);
       }
       out_vec.cast_store(out_ptr + idx * vec_size);
     }

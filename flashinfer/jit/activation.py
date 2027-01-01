@@ -26,6 +26,7 @@ activation_templ = r"""
 #include <flashinfer/activation.cuh>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <climits>
 #include <type_traits>
 #include "tvm_ffi_utils.h"
 
@@ -35,12 +36,39 @@ using namespace flashinfer;
 
 {{ act_func_def }}
 
+{% if act_func_name == "situ" %}
+void {{ func_name }}(TensorView out, TensorView input, double beta, double linear_beta, bool enable_pdl) {
+  CHECK_INPUT(input);
+  CHECK_INPUT(out);
+  CHECK_DEVICE(input, out);
+  CHECK_SAME_DTYPE(input, out);
+  TVM_FFI_ICHECK(input.ndim() > 0 && input.size(input.ndim() - 1) % 2 == 0);
+  TVM_FFI_ICHECK_EQ(input.numel(), 2 * out.numel());
+  const activation::SiTUAndMul act{float(beta), float(1.0 / beta), float(linear_beta),
+                                   linear_beta > 0 ? float(1.0 / linear_beta) : 0.f};
+{% else %}
 void {{ func_name }}(TensorView out, TensorView input, bool enable_pdl) {
-  int d = input.size(input.ndim() -1) / 2;
-  int64_t num_tokens = input.numel() / input.size(input.ndim() -1);
-  dim3 grid(num_tokens);
+  const activation::ActAndMul<{{ act_func_name }}> act{};
+{% endif %}
+  const int64_t numel = input.numel();
+  if (!numel) return;
+  const int64_t packed_width = input.size(input.ndim() - 1);
+  const int64_t num_tokens = numel / packed_width;
+  // Check before narrowing to the kernel's int width or dim3's unsigned grid.x.
+  // All supported CUDA devices allow at most 2^31 - 1 blocks along x.
+  TVM_FFI_ICHECK_LE(packed_width / 2, INT_MAX) << "act_and_mul half-width exceeds int32";
+  TVM_FFI_ICHECK_LE(num_tokens, INT_MAX) << "act_and_mul row count exceeds CUDA grid-x limit";
+  const int d = static_cast<int>(packed_width / 2);
+  using Act = std::remove_const_t<decltype(act)>;
+  const uintptr_t src = reinterpret_cast<uintptr_t>(input.data_ptr());
+  const uintptr_t dst = reinterpret_cast<uintptr_t>(out.data_ptr());
+{% if act_func_name == "situ" %}
+  TVM_FFI_ICHECK(dst >= src + input.numel() * sizeof(half) ||
+                 src >= dst + out.numel() * sizeof(half))
+      << "SiTU output must not overlap input";
+{% endif %}
 
-  cudaSetDevice(out.device().device_id);
+  ffi::CUDADeviceGuard guard(out.device().device_id);
   int num_sms_attr = 0;
   cudaError_t sm_count_err = cudaDeviceGetAttribute(&num_sms_attr, cudaDevAttrMultiProcessorCount,
                                                     out.device().device_id);
@@ -91,18 +119,18 @@ void {{ func_name }}(TensorView out, TensorView input, bool enable_pdl) {
       }
       if (split == 1 && !unroll) {
         auto kernel =
-            flashinfer::activation::act_and_mul_kernel<c_type, {{ act_func_name }}, vec_size>;
+            flashinfer::activation::act_and_mul_kernel<c_type, Act, vec_size>;
         cudaLaunchKernelEx(&config, kernel, static_cast<c_type*>(out.data_ptr()),
-                           static_cast<c_type*>(input.data_ptr()), d);
+                           static_cast<c_type*>(input.data_ptr()), d, act);
         return;
       }
       config.gridDim = static_cast<uint32_t>(num_tokens * split);
       auto kernel = unroll ? flashinfer::activation::act_and_mul_split_kernel<
-                                 c_type, {{ act_func_name }}, vec_size, 2>
+                                 c_type, Act, vec_size, 2>
                            : flashinfer::activation::act_and_mul_split_kernel<
-                                 c_type, {{ act_func_name }}, vec_size, 1>;
+                                 c_type, Act, vec_size, 1>;
       cudaLaunchKernelEx(&config, kernel, static_cast<c_type*>(out.data_ptr()),
-                         static_cast<c_type*>(input.data_ptr()), d, split);
+                         static_cast<c_type*>(input.data_ptr()), d, split, act);
     };
 
     // Use the widest vector that divides d. The y half of a row starts d
@@ -111,11 +139,13 @@ void {{ func_name }}(TensorView out, TensorView input, bool enable_pdl) {
     // alignment (d = 3420 in fp16: byte offset 6840, only 8-byte aligned)
     // and the 16-byte loads fault. Power-of-two dims keep the full width.
     constexpr uint32_t max_vec_size = 16 / sizeof(c_type);
-    if (d % max_vec_size == 0) {
+    // Sliced contiguous tensors may start at a misaligned storage offset.
+    const auto alignment = ((src | dst) / sizeof(c_type)) | d;
+    if (alignment % max_vec_size == 0) {
       launch(std::integral_constant<uint32_t, max_vec_size>{});
-    } else if (d % 4 == 0) {
+    } else if (alignment % 4 == 0) {
       launch(std::integral_constant<uint32_t, 4>{});
-    } else if (d % 2 == 0) {
+    } else if (alignment % 2 == 0) {
       launch(std::integral_constant<uint32_t, 2>{});
     } else {
       launch(std::integral_constant<uint32_t, 1>{});
@@ -160,6 +190,7 @@ __device__ __forceinline__ float gelu_tanh(const float& val) {
 
 act_func_def_str = {
     "silu": silu_def_cu_str,
+    "situ": "",  # Binary functor defined in activation.cuh.
     "gelu": gelu_def_cu_str,
     "gelu_tanh": gelu_def_tanh_cu_str,
 }

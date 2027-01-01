@@ -27,6 +27,7 @@ from .trace.templates.activation import (
     gelu_tanh_and_mul_trace,
     silu_and_mul_scaled_nvfp4_experts_quantize_trace,
     silu_and_mul_trace,
+    situ_and_mul_trace,
 )
 from .utils import (
     device_support_pdl,
@@ -128,6 +129,117 @@ def silu_and_mul(
         input,
         enable_pdl,
     )
+    return out
+
+
+@functools.cache
+def _get_situ_and_mul_module():
+    module = gen_act_and_mul_module("situ").build_and_load()
+
+    @register_custom_op("flashinfer::situ_and_mul", mutates_args=("out",))
+    def run(
+        out: torch.Tensor,
+        input: torch.Tensor,
+        beta: float,
+        linear_beta: float,
+        enable_pdl: bool,
+    ) -> None:
+        module.situ_and_mul(out, input, beta, linear_beta, enable_pdl)
+
+    @register_fake_op("flashinfer::situ_and_mul")
+    def fake(
+        out: torch.Tensor,
+        input: torch.Tensor,
+        beta: float,
+        linear_beta: float,
+        enable_pdl: bool,
+    ) -> None:
+        pass
+
+    return run
+
+
+@flashinfer_api(trace=situ_and_mul_trace)
+def situ_and_mul(
+    input: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    enable_pdl: Optional[bool] = None,
+    *,
+    beta: float = 1.0,
+    linear_beta: Optional[float] = None,
+) -> torch.Tensor:
+    r"""Fused SiTU gate and multiplication for a packed gate/up projection.
+
+    For gate x and up projection y, computes
+    ``beta * tanh(x / beta) * sigmoid(x) * y`` in float32.
+    A positive linear_beta replaces y with ``linear_beta * tanh(y / linear_beta)``.
+
+    Parameters
+    ----------
+    input : torch.Tensor
+        Contiguous CUDA FP16 or BF16 tensor of shape (..., 2 * H).
+        For nonempty inputs, H and the product of the leading dimensions
+        must each be at most 2**31 - 1.
+    out : Optional[torch.Tensor]
+        Contiguous output buffer of shape (..., H) matching input dtype and device.
+        Must not overlap the input.
+    enable_pdl : Optional[bool]
+        Enable programmatic dependent launch when supported.
+
+    beta : float
+        Gate soft-clipping scale in [2**-126, 2**126].
+    linear_beta : Optional[float]
+        Up-projection scale in the same range. None disables clipping.
+
+    Notes
+    -----
+    Like the other gated activations this uses CUDA fast math. Subnormal
+    float32 intermediates and results may flush to zero.
+
+    Returns
+    -------
+    torch.Tensor
+        The gated projection of shape (..., H).
+    """
+    if input.ndim == 0 or not input.is_cuda or not input.is_contiguous():
+        raise ValueError("Expected a contiguous CUDA input with at least one dimension")
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError("SiTU requires float16 or bfloat16 input")
+    _check_act_and_mul_input(input)
+    if not 2.0**-126 <= beta <= 2.0**126 or (
+        linear_beta is not None and not 2.0**-126 <= linear_beta <= 2.0**126
+    ):
+        raise ValueError("SiTU scales must be in [2**-126, 2**126]")
+    # Reject unsupported launches before allocating a potentially huge output.
+    width = input.shape[-1] // 2
+    numel = input.numel()
+    if numel:
+        if width > 2**31 - 1:
+            raise ValueError("SiTU half-width exceeds the signed int32 limit")
+        if numel // (2 * width) > 2**31 - 1:
+            raise ValueError("SiTU row count exceeds the CUDA grid-x limit")
+    shape = input.shape[:-1] + (width,)
+    if out is None:
+        out = input.new_empty(shape)
+    elif (
+        out.shape != shape
+        or out.dtype != input.dtype
+        or out.device != input.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "Expected contiguous out with matching shape, dtype and device"
+        )
+    if numel:
+        if enable_pdl is None:
+            enable_pdl = device_support_pdl(input.device)
+        _get_situ_and_mul_module()(
+            out,
+            input,
+            beta,
+            linear_beta if linear_beta is not None else 0.0,
+            enable_pdl,
+        )
     return out
 
 

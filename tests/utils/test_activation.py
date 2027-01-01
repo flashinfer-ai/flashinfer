@@ -138,5 +138,27 @@ def test_act_and_mul_cuda_graph():
     torch.testing.assert_close(y2, y2_ref, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("act", ["silu", "gelu", "gelu_tanh"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("offset", [1, 2, 4])
+def test_act_and_mul_offset_view(act, dtype, offset):
+    # Contiguous views starting 1, 2, or 4 elements into storage must select a
+    # vector width compatible with both input and output pointer alignment.
+    num_tokens, dim = 4, 64
+    fn = getattr(flashinfer.activation, f"{act}_and_mul")
+    tol = 1e-2 if dtype == torch.bfloat16 else 2e-3
+
+    x_buf = torch.randn(num_tokens * 2 * dim + offset, device="cuda", dtype=dtype)
+    x = x_buf[offset:].view(num_tokens, 2 * dim)
+    out_buf = torch.empty(num_tokens * dim + offset, device="cuda", dtype=dtype)
+    out = out_buf[offset:].view(num_tokens, dim)
+
+    y_ref = (_ACT_REFS[act](x[:, :dim].float()) * x[:, dim:].float()).to(dtype)
+    torch.testing.assert_close(fn(x), y_ref, rtol=tol, atol=tol)
+    y_out = fn(x, out=out)
+    assert y_out.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(out, y_ref, rtol=tol, atol=tol)
+
+
 if __name__ == "__main__":
     test_fused_silu_mul(128, 1, 1, True)
