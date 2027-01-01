@@ -518,19 +518,22 @@ def gen_attention(
         from .jit.attention import gen_batch_prefill_attention_sink_module
 
         for dtype in f16_dtype_:
-            for backend in ["fa2"] + (["fa3"] if has_sm90 else []):
-                for use_swa in [True, False]:
-                    yield gen_batch_prefill_attention_sink_module(
-                        backend=backend,
-                        dtype_q=dtype,
-                        dtype_kv=dtype,
-                        dtype_o=dtype,
-                        dtype_idx=torch.int32,
-                        head_dim_qk=64,
-                        head_dim_vo=64,
-                        pos_encoding_mode=0,
-                        use_sliding_window=use_swa,
-                    )
+            # As in gen_fa2, fa2 also reads an FP8 KV cache with a 16-bit query.
+            variants = [("fa2", kv) for kv in [dtype] + f8_dtype_]
+            if has_sm90:
+                variants.append(("fa3", dtype))
+            for (backend, dtype_kv), use_swa in product(variants, [True, False]):
+                yield gen_batch_prefill_attention_sink_module(
+                    backend=backend,
+                    dtype_q=dtype,
+                    dtype_kv=dtype_kv,
+                    dtype_o=dtype,
+                    dtype_idx=torch.int32,
+                    head_dim_qk=64,
+                    head_dim_vo=64,
+                    pos_encoding_mode=0,
+                    use_sliding_window=use_swa,
+                )
 
     # fmha_cutlass_sm100a
     # NOTE: currently there's only one uri.
