@@ -25,6 +25,7 @@ from ..jit.cpp_ext import get_cuda_version
 from ..utils import (
     get_device_index,
     get_device_sm_count,
+    get_sm_budget,
     sm_budget_cache_key,
     supported_compute_capability,
 )
@@ -118,10 +119,12 @@ def _b12x_gemm_mxfp8_runner(
 
     from .kernels.dense_blockscaled_gemm_sm120_b12x import (
         Sm120B12xBlockScaledDenseGemmKernel,
+        _DenseGemmPlan,
         _MXFP8_NARROW_N_MAX,
         _default_raster_along_m,
         _mxfp8_tile_k,
         _select_default_dense_gemm_plan,
+        _sm120_mxfp8_default_tile,
     )
 
     from ..cute_dsl.utils import torch_to_cutlass_dtype
@@ -134,11 +137,17 @@ def _b12x_gemm_mxfp8_runner(
     c_cutlass_dtype = torch_to_cutlass_dtype(out_dtype)
 
     def _default_dense_plan(m, n, real_k, device):
+        sm_count = get_device_sm_count(device)
+        if (sm_major, sm_minor) == (12, 0):
+            available_sms = min(sm_count, get_sm_budget() or sm_count)
+            tile = _sm120_mxfp8_default_tile(m, n, real_k, available_sms)
+            if tile is not None:
+                return _DenseGemmPlan(tile, load_path="tma", swap_ab=False)
         return _select_default_dense_gemm_plan(
             m,
             n,
             real_k,
-            get_device_sm_count(device),
+            sm_count,
             is_mxfp8=True,
             expected_m=m,
         )
@@ -202,12 +211,12 @@ def _b12x_gemm_mxfp8_runner(
             ]:
                 _add(mma_tiler_mn, swap_ab=False)
 
-            # Also include the default-path tile so the tuner can't pick worse
-            # than static.
+            # Include the static plan. The 32-column case is added below.
             plan = _default_dense_plan(m, n, real_k, a.device)
-            _add(plan.mma_tiler_mn, swap_ab=plan.swap_ab)
-            # Expose more CTAs for short, narrow projections. The 32-column
-            # tile uses BK256, which needs whole K tiles.
+            if plan.mma_tiler_mn[1] != 32:
+                _add(plan.mma_tiler_mn, swap_ab=plan.swap_ab)
+            # Prefetch showed no consistent gain on SM120. Keep the extra
+            # tuning cost to one 32-column candidate per shape.
             if m <= 32 and n <= _MXFP8_NARROW_N_MAX:
                 tile_m = 16 if m <= 16 else 32
                 _add((tile_m, 32), swap_ab=False, prefetch_options=(False,))
