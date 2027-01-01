@@ -13,11 +13,11 @@ import torch.distributed as dist
 from ...api_logging import flashinfer_experimental_api
 from ...comm.pcie_ipc_collectives._lifecycle import joint_check
 from .config import (
-    CE_RING_MIN_TOKENS,
     CE_RING_TP8_FUSED_MIN_TOKENS,
     Sm12xMoETpConfig,
     _canonical_weights,
     _validate_plan,
+    ce_ring_min_tokens,
     is_ce_ring_plan,
     plan_row_bands,
     supports_colband_ce,
@@ -165,7 +165,9 @@ class Sm12xMoETpLayer:
             num_sms=self.num_sms,
             activation=cfg.activation.type,
         )
-        if tokens >= CE_RING_MIN_TOKENS and supports_colband_ce(cfg.hidden_size, 4):
+        if tokens >= ce_ring_min_tokens(self.world_size) and supports_colband_ce(
+            cfg.hidden_size, 4
+        ):
             if cfg.output_layout == "replicated" and self.world_size > 2:
                 row_bands = (
                     4
@@ -205,8 +207,9 @@ class Sm12xMoETpLayer:
                 self.world_size == 8 and tokens < CE_RING_TP8_FUSED_MIN_TOKENS
             ) or (
                 cfg.output_layout == "replicated"
-                and self.world_size > 2
+                and self.world_size == 4
                 and tokens < CE_RING_TP8_FUSED_MIN_TOKENS
+                and not (2048 <= tokens < 4096)
             )
             num_bands = 1 if use_b1 else 4
             return {

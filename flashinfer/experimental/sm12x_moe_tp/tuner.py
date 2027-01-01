@@ -13,8 +13,8 @@ import torch.distributed as dist
 from ...autotuner import AutoTuner, autotune
 from ...autotuner.protocol import TuningResult
 from .config import (
-    CE_RING_MIN_TOKENS,
     _validate_plan,
+    ce_ring_min_tokens,
     supports_colband_ce,
 )
 
@@ -146,9 +146,9 @@ class _TpTuningProtocol:
                 (bm, width, 1)
                 for bm, width in itertools.product((8, 16), (512, 1024, 2048))
             ]
-            if tokens >= CE_RING_MIN_TOKENS and supports_colband_ce(
-                layer.config.hidden_size, 4
-            ):
+            if tokens >= ce_ring_min_tokens(
+                getattr(layer, "world_size", 2)
+            ) and supports_colband_ce(layer.config.hidden_size, 4):
                 if layer.config.output_layout == "replicated" and layer.world_size > 2:
                     candidates = [
                         (128, layer.config.hidden_size, rb)

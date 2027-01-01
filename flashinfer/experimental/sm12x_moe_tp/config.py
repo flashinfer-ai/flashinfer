@@ -25,7 +25,12 @@ def _keys(value, expected, name):
 
 
 CE_RING_MIN_TOKENS = 1024
+CE_RING_TP8_MIN_TOKENS = 512
 CE_RING_TP8_FUSED_MIN_TOKENS = 12288
+
+
+def ce_ring_min_tokens(world_size: int) -> int:
+    return CE_RING_TP8_MIN_TOKENS if world_size == 8 else CE_RING_MIN_TOKENS
 
 
 def _is_power_of_two(value: int) -> bool:
