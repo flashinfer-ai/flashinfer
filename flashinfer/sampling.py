@@ -15,8 +15,9 @@ limitations under the License.
 """
 
 import functools
+from math import gcd
 from numbers import Real
-from threading import Lock
+from threading import Lock, get_ident
 from types import SimpleNamespace
 from typing import Optional, Tuple, Union
 import torch
@@ -47,8 +48,10 @@ from .trace.templates.sampling import (
 )
 from .utils import (
     _get_cache_buf,
+    _get_current_raw_stream,
     backend_requirement,
     device_support_pdl,
+    get_compute_capability,
     get_default_generators,
     register_custom_op,
     register_fake_op,
@@ -57,6 +60,61 @@ from .utils import (
 
 
 _rng_state_lock = Lock()
+
+# Match SamplingFromLogits in sampling.cuh. Each partial is a float and a uint32.
+_SPLIT_VOCAB_MAX_BATCH = 32
+_SPLIT_VOCAB_MIN_TILES = 16
+_SPLIT_VOCAB_MAX_SPLITS = 32
+_SPLIT_VOCAB_WORKSPACE_BYTES = _SPLIT_VOCAB_MAX_BATCH * _SPLIT_VOCAB_MAX_SPLITS * 8
+
+
+@functools.lru_cache(maxsize=128)
+def _split_vocab_has_enough_tiles(device: torch.device, vocab_size: int) -> bool:
+    # All logits reach the binding as float32. A partial last tile counts.
+    block_threads = 1024 if get_compute_capability(device)[0] >= 8 else 512
+    tile_size = block_threads * gcd(4, vocab_size)
+    return vocab_size > (_SPLIT_VOCAB_MIN_TILES - 1) * tile_size
+
+
+@functools.lru_cache(maxsize=16)
+def _cached_split_vocab_workspace(
+    device_index: int, stream_ptr: int, thread_id: int
+) -> torch.Tensor:
+    # Keyed by (device, stream, thread) so concurrent host threads sharing a
+    # stream cannot interleave split/reduce launches over the same partials.
+    # All uses are on the allocation stream, so eviction needs no synchronization.
+    return torch.empty(
+        _SPLIT_VOCAB_WORKSPACE_BYTES, dtype=torch.uint8, device=device_index
+    )
+
+
+def _split_vocab_workspace(
+    device: torch.device, batch_size: int, vocab_size: int
+) -> Optional[torch.Tensor]:
+    if not 0 < batch_size <= _SPLIT_VOCAB_MAX_BATCH:
+        return None
+    if not _split_vocab_has_enough_tiles(device, vocab_size):
+        return None
+
+    # Capture state is local to the current device. A graph can replay on a
+    # different stream, so its scratch must come from its own capture pool.
+    index = device.index
+    if index == torch.cuda.current_device():
+        capturing = torch.cuda.is_current_stream_capturing()
+    else:
+        with torch.cuda.device(device):
+            capturing = torch.cuda.is_current_stream_capturing()
+    if capturing:
+        return torch.empty(
+            _SPLIT_VOCAB_WORKSPACE_BYTES, dtype=torch.uint8, device=device
+        )
+
+    stream_ptr = (
+        _get_current_raw_stream(index)
+        if _get_current_raw_stream is not None
+        else torch.cuda.current_stream(device).cuda_stream
+    )
+    return _cached_split_vocab_workspace(index, stream_ptr, get_ident())
 
 
 def get_seed_and_offset(
@@ -297,16 +355,18 @@ def get_sampling_module():
         # to float32
         logits = logits.float()
         batch_size = indices.size(0) if indices is not None else logits.size(0)
+        vocab_size = logits.size(1)
         out_dtype = indices.dtype if indices is not None else torch.int32
         samples = torch.empty(batch_size, dtype=out_dtype, device=device)
         if seed is None or offset is None:
             seed, offset = get_seed_and_offset(
-                batch_size * logits.size(1), generator, device
+                batch_size * vocab_size, generator, device
             )
 
         maybe_seed_arr, seed_val, maybe_offset_arr, offset_val = (
             _validate_and_convert_seed_offset(seed, offset, device, batch_size)
         )
+        workspace = _split_vocab_workspace(device, batch_size, vocab_size)
 
         module.sampling_from_logits(
             logits,
@@ -317,6 +377,7 @@ def get_sampling_module():
             seed_val,
             maybe_offset_arr,
             offset_val,
+            workspace,
         )
         return samples
 
