@@ -331,7 +331,9 @@ Inputs outside the classes raise ``BatchInvariantUnsupportedError``; nothing fal
 back. ``flashinfer.batch_invariant.mla.plan(device, num_qo_heads, q_dtype=...,
 qk_rope_head_dim=..., softmax_scale=...)`` returns the same class as a
 ``SparseMLAPlan`` for callers that plan once: ``plan.run(query, kv_cache, indices,
-lengths)`` checks its arguments, ``plan.launch(...)`` does not, and
+lengths)`` checks its arguments and ``plan.launch(...)`` skips FlashInfer validation.
+Both use ``cudnn.ops.sparse_mla_forward`` from cuDNN Frontend 1.36 or later.
+Warm up with a nonempty call before CUDA graph capture.
 ``flashinfer.batch_invariant.mla.clear_plans()`` forgets the cached plans (captured
 graphs keep replaying). ``out`` and ``lse`` must not share memory with an input. The
 contract (list layout, live counts, scales, CUDA graphs, refused arguments, and what a

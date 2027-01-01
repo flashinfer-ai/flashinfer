@@ -3,14 +3,13 @@
 Bitwise only. The default tier covers every guarantee on the GLM-5.3 and GLM-5.3-Flash shapes;
 ``FLASHINFER_MLA_BI_NIGHTLY=1`` (set by hand, no CI lane sets it) repeats it at batches of 256 and 512, a 2,304-row
 prefill, more head counts and the remaining dtype / layout pairs. The device-free tests (registry, fingerprint, list
-arithmetic, Lean cases) run everywhere.
+arithmetic, provider availability) run everywhere.
 """
 
 import gc
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 
@@ -19,7 +18,7 @@ import pytest
 import torch
 
 import flashinfer.batch_invariant as bi
-from flashinfer.batch_invariant.mla import cases, lean_cases, spec
+from flashinfer.batch_invariant.mla import cases, spec
 from flashinfer.batch_invariant.mla.classes import OPERATORS
 
 NIGHTLY = os.environ.get("FLASHINFER_MLA_BI_NIGHTLY", "0") == "1"
@@ -28,11 +27,6 @@ needs_device = pytest.mark.skipif(
     or not bi.is_supported_device(torch.device("cuda"), spec.MLA_ARCHS),
     reason="needs a CUDA device of SM100 / SM103 / SM107 with the CuTe DSL",
 )
-LAKE = shutil.which("lake") or os.path.expanduser("~/.elan/bin/lake")
-needs_lake = pytest.mark.skipif(
-    not os.path.exists(LAKE), reason="Lean toolchain (elan / lake) not installed"
-)
-
 SCALE = cases.SOFTMAX_SCALE
 TOPK = 2048
 #: (dtype, head_dim, heads): GLM-5.3 RoPE rows at 64 and 8 heads, GLM-5.3-Flash NoPE rows at 16 heads.
@@ -206,7 +200,7 @@ def join(*parts):
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# Device-free: registry, fingerprint, list arithmetic, Lean cases
+# Device-free: registry, fingerprint, list arithmetic, provider availability
 # --------------------------------------------------------------------------------------------------------------------
 
 
@@ -236,48 +230,34 @@ def test_classes_are_registered():
         bi.fingerprint(OPERATORS[0], dtype=torch.float16, head_dim=576)
 
 
-def test_fingerprint_covers_the_kernel_sources():
-    files = spec.term_source_files()
-    for needed in (
-        "mla_decode/throughput_2cta/kernel.py",
-        "mla_decode/throughput_2cta/resources.py",
-        "mla_decode/throughput_2cta/tasks.py",
-        "mla_decode/helpers/sparse_indices.py",
-        "mla_decode/helpers/math.py",
-    ):
-        assert needed in files
-    assert len(set(files)) == len(files)
-    assert not any(
-        "sparse_policy" in f or "throughput_latency_1cta" in f for f in files
-    )
-    root = os.path.dirname(spec.__file__)
-    assert all(os.path.isfile(os.path.join(root, "kernel", f)) for f in files)
-    assert spec.source_digest() == spec.KERNEL_DIGEST, (
-        "flashinfer/batch_invariant/mla/kernel changed: reproduce the recorded digests, then update KERNEL_DIGEST"
-    )
+def test_fingerprint_tracks_provider_and_compiler(monkeypatch):
+    versions = {"nvidia-cudnn-frontend": "1.36.0", "nvidia-cutlass-dsl": "4.8.0"}
+    monkeypatch.setattr(bi, "_dist_version", versions.__getitem__)
+    fingerprint = spec.spec_fingerprint.__wrapped__
+    first = fingerprint("bf16", 576)
+    versions["nvidia-cudnn-frontend"] = "1.36.1"
+    second = fingerprint("bf16", 576)
+    versions["nvidia-cutlass-dsl"] = "4.9.0"
+    assert len({first, second, fingerprint("bf16", 576)}) == 3
 
 
-def test_kernel_copy_is_self_contained():
-    """The class owns its kernel sources: no file of the package names the ``prims_ts`` attention tree in code."""
-    import ast
+def test_missing_cudnn_entry_is_a_typed_refusal(monkeypatch):
+    from flashinfer.batch_invariant import mla
 
-    root = os.path.dirname(spec.__file__)
-    for base, _, names in os.walk(root):
-        for name in names:
-            if not name.endswith(".py"):
-                continue
-            path = os.path.join(base, name)
-            with open(path) as f:
-                tree = ast.parse(f.read())
-            for node in ast.walk(tree):
-                modules = []
-                if isinstance(node, ast.ImportFrom):
-                    modules.append(node.module or "")
-                elif isinstance(node, ast.Import):
-                    modules += [a.name for a in node.names]
-                for module in modules:
-                    assert "attention" not in module.split("."), (path, module)
-                    assert not module.startswith("flashinfer.prims_ts"), (path, module)
+    monkeypatch.setitem(sys.modules, "cudnn.ops", None)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="sparse_mla_forward"):
+        mla.SparseMLAPlan(torch.device("cuda", 0), 8, torch.bfloat16, 64, SCALE, 1.0)
+
+
+@needs_device
+def test_unsupported_cudnn_runtime_is_a_typed_refusal(monkeypatch):
+    import cudnn.frost
+
+    from flashinfer.batch_invariant import mla
+
+    monkeypatch.setattr(cudnn.frost, "cutedsl_runtime_available", lambda cc: False)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="CuTe DSL"):
+        mla.SparseMLAPlan(torch.device("cuda"), 8, torch.bfloat16, 64, SCALE, 1.0)
 
 
 def test_list_arithmetic():
@@ -315,35 +295,6 @@ def test_case_inputs_are_exact_and_reproducible():
         assert float(exact.float()) != float(exact), "the score must not fit fp32"
 
 
-def test_generated_lean_cases_are_current():
-    with open(lean_cases.CASES_PATH, encoding="utf-8") as f:
-        committed = f.read()
-    assert committed == lean_cases.render(), (
-        "regenerate with: python -m flashinfer.batch_invariant.mla.lean_cases"
-    )
-    assert "sorry" not in committed and "native_decide" not in committed
-
-
-def test_placement_mirror_matches_the_lean_statements():
-    """The Python mirror of ``MlaSparse.lean`` (``call_nth``, ``chunked_eq_call``, ``grouped_eq_call``,
-    ``padded_prefix``) on a symbolic row term: a check of the mirror, not of the kernel."""
-    term = lambda q, keys: ("row", q, tuple(keys))
-    rows = [(f"q{i}", [f"k{i}.{j}" for j in range(i % 4)]) for i in range(9)]
-    alone = [lean_cases.place_decode(term, row) for row in rows]
-    assert lean_cases.place_batch(term, rows) == alone
-    assert lean_cases.place_batch(term, rows[::-1]) == alone[::-1]
-    assert lean_cases.place_prefill(term, rows) == alone
-    for cut in range(len(rows) + 1):
-        assert lean_cases.place_chunked(term, rows, [cut, len(rows) - cut]) == alone
-    assert lean_cases.place_mtp(term, [rows[:2], rows[2:3], rows[3:]]) == [
-        alone[:2],
-        alone[2:3],
-        alone[3:],
-    ]
-    padded = rows[:3] + [("pad", [])] * 5
-    assert lean_cases.place_batch(term, padded)[:3] == alone[:3]
-
-
 def test_unsupported_device_raises_before_any_kernel():
     from flashinfer.batch_invariant import mla
 
@@ -355,39 +306,6 @@ def test_unsupported_device_raises_before_any_kernel():
             qk_rope_head_dim=64,
             softmax_scale=SCALE,
         )
-
-
-@needs_lake
-def test_lean_model_matches_python_spec():
-    env = dict(
-        os.environ,
-        ELAN_NO_OVERRIDE_NOTICE="1",
-        PATH=os.path.dirname(LAKE) + os.pathsep + os.environ["PATH"],
-    )
-
-    def lake(*args, timeout):
-        return subprocess.run(
-            [LAKE, *args],
-            cwd=lean_cases.LEAN_DIR,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-
-    r = lake("build", "BIKernels.MlaSparse", "BIKernels.MlaSparseCases", timeout=3600)
-    assert r.returncode == 0, "Lean proofs failed:\n" + (r.stdout + r.stderr)[-4000:]
-    r = lake("build", "mlasparseconformance", timeout=1800)
-    assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
-    r = lake("exe", "mlasparseconformance", timeout=600)
-    assert r.returncode == 0, r.stderr[-2000:]
-    lean = [line for line in r.stdout.splitlines() if line.startswith("mla")]
-    assert lean == lean_cases.conformance_lines()
-
-
-# --------------------------------------------------------------------------------------------------------------------
-# Device: the flag selects the pinned schedule and leaves the default path alone
-# --------------------------------------------------------------------------------------------------------------------
 
 
 _ISOLATION = """
@@ -431,24 +349,37 @@ def test_flagged_path_does_not_load_the_default_kernel_or_policy():
 
 
 @needs_device
-def test_planned_kernel_state_is_the_recorded_state():
-    from flashinfer.batch_invariant.mla import engine
+def test_plan_delegates_to_cudnn_and_reuses_destinations(monkeypatch):
+    import cudnn.ops
 
-    state = {}
-    for dtype in spec.DTYPES:
-        for rope in (64, 0):
-            for heads in (1, 8, 16, 64, 128):
-                kernel = engine.build_kernel(torch.device("cuda"), heads, dtype, rope)
-                got = {name: getattr(kernel, name) for name in spec.KERNEL_STATE}
-                assert got == spec.KERNEL_STATE, (dtype, rope, heads)
-                profile = spec.PROFILES[dtype]
-                assert kernel.sparse_gather_warps == profile["gather_issue_warps"]
-                assert kernel.sparse_kv_stages == profile.get("kv_pipeline_stages", 0)
-                state[dtype, rope, heads] = kernel.compile_signature()
-    cfg = ("e4m3", 576, 64)
-    planned = make_wrapper(cfg).plan
-    assert planned.kernel.compile_signature() == state["e4m3", 64, 64]
-    assert make_wrapper(cfg).plan is planned
+    from flashinfer.batch_invariant import mla
+
+    cfg = CONFIGS[0]
+    pool, targets, _ = shared(cfg)
+    rows = targets.take(range(2))
+    _, dim, heads = cfg
+    calls = []
+
+    def forward(query, kv_cache, indices, lengths, **kwargs):
+        assert kwargs["batch_invariant"] is True
+        assert query.shape == (2, heads, dim) and query.data_ptr() == rows.q.data_ptr()
+        assert kv_cache.ndim == 2 and kv_cache.data_ptr() == pool.kv.data_ptr()
+        assert indices is rows.indices and lengths is rows.lengths
+        calls.append((kwargs["output"].data_ptr(), kwargs["lse"].data_ptr()))
+        kwargs["output"].fill_(7)
+        kwargs["lse"].fill_(3)
+
+    monkeypatch.setattr(cudnn.ops, "sparse_mla_forward", forward)
+    plan = mla.SparseMLAPlan(rows.q.device, heads, rows.q.dtype, dim - 512, SCALE, 1.0)
+    out = torch.empty((2, heads, 512), device=rows.q.device, dtype=torch.bfloat16)
+    for _ in range(2):
+        assert plan.run(rows.q, pool.kv, rows.indices, rows.lengths, out=out) is out
+    assert calls[0] == calls[1] and calls[0][0] == out.data_ptr()
+    assert (out == 7).all()
+    lse = torch.empty((2, heads), device=rows.q.device, dtype=torch.float32)
+    plan.run(rows.q, pool.kv, rows.indices, rows.lengths, out=out, lse=lse)
+    assert calls[-1] == (out.data_ptr(), lse.data_ptr())
+    assert (lse == 3).all()
 
 
 @needs_device
@@ -565,15 +496,12 @@ def test_reruns_and_replans_repeat(cfg):
     for _ in range(3):
         again = run_batch(batch, wrapper)
         assert same_bits(again[0], first[0]) and same_bits(again[1], first[1])
-    from flashinfer.batch_invariant.mla import engine
+    from flashinfer.batch_invariant import mla
 
-    dtype, head_dim, _ = cfg
     old = wrapper.plan
-    rebuilt = engine.SparseMLAPlan(
-        old.device, old.num_qo_heads, old.q_dtype, head_dim - 512, SCALE, 1.0
-    )
-    assert rebuilt._compiled is not old._compiled
-    wrapper.plan = rebuilt
+    mla.clear_plans()
+    wrapper = make_wrapper(cfg)
+    assert wrapper.plan is not old
     replanned = run_batch(batch, wrapper)
     assert same_bits(replanned[0], first[0]) and same_bits(replanned[1], first[1])
     assert same_bits(first[0][: len(targets)], ref_out)
@@ -591,7 +519,7 @@ def test_recorded_digests():
     wrong = sorted(k for k in cases.DIGESTS if got.get(k) != cases.DIGESTS[k])
     assert not wrong and set(got) == set(cases.DIGESTS), (
         f"{wrong}: the table was recorded with {cases.RECORDED_WITH}; this run has nvidia-cutlass-dsl "
-        f"{spec._dsl_version()} on CUDA {torch.version.cuda}. The approximate exp2 / log2 / reciprocal and two "
+        f"{bi._dist_version('nvidia-cutlass-dsl')} on CUDA {torch.version.cuda}. The approximate exp2 / log2 / reciprocal and two "
         "fused multiply-adds are the compiler's choice, so a new toolchain can move the bits."
     )
 

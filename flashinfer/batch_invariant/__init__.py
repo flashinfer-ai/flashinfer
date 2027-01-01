@@ -1389,10 +1389,9 @@ def fingerprint(op: str, **dims) -> str:
 
     ``trtllm_batch_decode_with_kv_cache_mla`` and ``trtllm_prefill_with_kv_cache_mla`` (sparse MLA on SM100 / SM103 /
     SM107) take the Q / KV ``dtype`` (``torch.float8_e4m3fn`` or ``torch.bfloat16``) and ``head_dim`` (576 for RoPE rows,
-    512 for NoPE rows): the classes ``mla.sparse.<dtype>.d<head_dim>`` are a two-CTA sparse MLA kernel on one pinned
-    schedule whose sources the classes own (``flashinfer/batch_invariant/mla/kernel``), and the receipt digests that
-    schedule, those sources and the installed ``nvidia-cutlass-dsl`` version. The head count, the list width, the batch
-    and the call shape (prefill, chunk, decode, multi-token) are not dimensions.
+    512 for NoPE rows): the classes ``mla.sparse.<dtype>.d<head_dim>`` use ``cudnn.ops.sparse_mla_forward``.
+    The receipt covers the pinned schedule and the installed cuDNN Frontend and CuTe DSL versions.
+    The head count, list width, batch size and call shape (prefill, chunk, decode, multi-token) are not dimensions.
 
     >>> fingerprint("mm_bf16", N=4096, K=4096, arch="sm_100")  # doctest: +SKIP
     'gemm-cudnn-bf16-sm100-...'
