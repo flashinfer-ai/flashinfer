@@ -1115,6 +1115,51 @@ def test_layernorm_quant_invalid_inputs(backend, monkeypatch):
         )
 
 
+@pytest.mark.parametrize(
+    "unaligned_arg",
+    ["input", "gamma", "beta", "out"],
+)
+@pytest.mark.parametrize("quant_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_layernorm_quant_cuda_unaligned(unaligned_arg, quant_dtype, monkeypatch):
+    """CUDA LayerNormQuant must fall back to scalar loads/stores when any buffer
+    is not aligned for vec_size=2 vectorized accesses."""
+    monkeypatch.setattr(flashinfer.norm, "_USE_CUDA_NORM", True)
+    torch.manual_seed(0)
+    batch_size, hidden_size = 4, 128
+
+    if unaligned_arg == "input":
+        x = torch.randn(batch_size * hidden_size + 1, dtype=torch.bfloat16, device="cuda")[
+            1:
+        ].view(batch_size, hidden_size)
+    else:
+        x = torch.randn(batch_size, hidden_size, dtype=torch.bfloat16, device="cuda")
+
+    if unaligned_arg == "gamma":
+        gamma = torch.randn(hidden_size + 1, dtype=torch.float32, device="cuda")[1:]
+    else:
+        gamma = torch.randn(hidden_size, dtype=torch.float32, device="cuda")
+
+    if unaligned_arg == "beta":
+        beta = torch.randn(hidden_size + 1, dtype=torch.float32, device="cuda")[1:]
+    else:
+        beta = torch.randn(hidden_size, dtype=torch.float32, device="cuda")
+
+    if unaligned_arg == "out":
+        out = torch.empty(batch_size * hidden_size + 1, dtype=quant_dtype, device="cuda")[
+            1:
+        ].view(batch_size, hidden_size)
+    else:
+        out = torch.empty((batch_size, hidden_size), dtype=quant_dtype, device="cuda")
+
+    scale = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+    flashinfer.norm.layernorm_quant(out, x, gamma, beta, scale)
+    y_ref = layer_norm_quant(x, gamma, beta, 1.0, quant_dtype, round_to_input=True)
+
+    from flashinfer.trace import default_check
+
+    assert default_check([y_ref], [out], max_mismatch_pct=1.0, min_cos_sim=None)
+
+
 # =============================================================================
 # Regression tests for int32 stride overflow
 # =============================================================================

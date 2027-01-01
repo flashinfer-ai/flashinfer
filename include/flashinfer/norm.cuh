@@ -1216,9 +1216,17 @@ cudaError_t LayerNormQuant(T* input, Tw* gemma, Tw* beta, QuantT* out_quant, flo
   block.x = 32 * ((block.x + 31) / 32);
 
   constexpr size_t vec_size = 2;
+  using Tp = typename packed_as<T, vec_size>::type;
+  using Twp = typename packed_as<Tw, vec_size>::type;
+  using QuantTp = typename packed_as<QuantT, vec_size>::type;
   const size_t shmem_size = hidden_dim * sizeof(T);
-  bool const use_vec_type = (hidden_dim % vec_size == 0) &&
-                            (std::is_same<T, half>::value || std::is_same<T, __nv_bfloat16>::value);
+  bool const use_vec_type =
+      (hidden_dim % vec_size == 0) &&
+      (std::is_same<T, half>::value || std::is_same<T, __nv_bfloat16>::value) &&
+      reinterpret_cast<uintptr_t>(input) % alignof(Tp) == 0 &&
+      reinterpret_cast<uintptr_t>(gemma) % alignof(Twp) == 0 &&
+      reinterpret_cast<uintptr_t>(beta) % alignof(Twp) == 0 &&
+      reinterpret_cast<uintptr_t>(out_quant) % alignof(QuantTp) == 0;
 
   // Per-tensor scaling path: the non-quantized output is never written and the
   // fp8 cast saturates, so no extra clamp is needed.
@@ -1230,8 +1238,6 @@ cudaError_t LayerNormQuant(T* input, Tw* gemma, Tw* beta, QuantT* out_quant, flo
   bool use_diff_of_squares = false;
 
   if (use_vec_type) {
-    using Tp = typename packed_as<T, vec_size>::type;
-    using Twp = typename packed_as<Tw, vec_size>::type;
     // QuantT stays scalar here; the kernel re-packs it via
     // packed_as<QuantT, num_elems<Tp>::value> to match the vectorized T.
     dispatch_layernorm_type(
