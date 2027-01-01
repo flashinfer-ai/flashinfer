@@ -57,20 +57,33 @@ def output_dests(template: Any) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+def _declared_tensor(desc: Any, namespace: dict[str, Any], param: str) -> Any:
+    """Resolve one template input from the argument the API was called with.
+
+    Replay must read a declaration exactly as the trace wrote it, or a call the
+    trace describes is one the solution cannot be handed. ``_get_tensor`` is
+    that one reading — it knows a tuple form, and the plain-tensor form a
+    descriptor opts into with ``tensor_ok`` — so the four resolvers here share
+    it instead of each spelling the rule out again.
+    """
+    from flashinfer.trace.template import _get_tensor  # noqa: PLC0415
+
+    tuple_idx = getattr(desc, "tuple_idx", None)
+    if tuple_idx is None:
+        # Not a tuple declaration: the argument is the value, scalar or tensor.
+        return namespace.get(param)
+    return _get_tensor(namespace, param, tuple_idx, getattr(desc, "tensor_ok", False))
+
+
 def _resolve_input(desc: Any, namespace: dict[str, Any]) -> Any:
     """Resolve one template input descriptor against the call namespace,
     handling tuple params (e.g. ``paged_kv_cache=(k, v)``)."""
     param = getattr(desc, "param", None) or None
     # param may be None when the json_key itself is the param; caller passes the
     # json_key fallback via the loop below.
-    val = namespace.get(param) if param is not None else None
-    tuple_idx = getattr(desc, "tuple_idx", None)
-    if tuple_idx is not None and val is not None:
-        if isinstance(val, (tuple, list)) and len(val) > tuple_idx:
-            val = val[tuple_idx]
-        else:
-            val = None
-    return val
+    if param is None:
+        return None
+    return _declared_tensor(desc, namespace, param)
 
 
 def build_candidate_kwargs(template: Any, namespace: dict[str, Any]) -> dict[str, Any]:
@@ -82,15 +95,11 @@ def build_candidate_kwargs(template: Any, namespace: dict[str, Any]) -> dict[str
     out: dict[str, Any] = {}
     for json_key, desc in template.inputs.items():
         param = getattr(desc, "param", None) or json_key
-        val = namespace.get(param)
+        if namespace.get(param) is None:
+            continue
+        val = _declared_tensor(desc, namespace, param)
         if val is None:
             continue
-        tuple_idx = getattr(desc, "tuple_idx", None)
-        if tuple_idx is not None:
-            if isinstance(val, (tuple, list)) and len(val) > tuple_idx:
-                val = val[tuple_idx]
-            else:
-                continue
         out[json_key] = val
     return out
 
@@ -102,15 +111,7 @@ def ordered_input_values(template: Any, namespace: dict[str, Any]) -> list[Any]:
     out: list[Any] = []
     for json_key, desc in template.inputs.items():
         param = getattr(desc, "param", None) or json_key
-        val = namespace.get(param)
-        tuple_idx = getattr(desc, "tuple_idx", None)
-        if tuple_idx is not None and val is not None:
-            val = (
-                val[tuple_idx]
-                if isinstance(val, (tuple, list)) and len(val) > tuple_idx
-                else None
-            )
-        out.append(val)
+        out.append(_declared_tensor(desc, namespace, param))
     return out
 
 
@@ -132,14 +133,7 @@ def extract_input_dtypes(
         if getattr(desc, "optional", False):
             continue
         param = getattr(desc, "param", None) or json_key
-        val = namespace.get(param)
-        tuple_idx = getattr(desc, "tuple_idx", None)
-        if tuple_idx is not None and val is not None:
-            val = (
-                val[tuple_idx]
-                if isinstance(val, (tuple, list)) and len(val) > tuple_idx
-                else None
-            )
+        val = _declared_tensor(desc, namespace, param)
         if isinstance(val, torch.Tensor):
             out[json_key] = _dtype_str(val.dtype)
     return frozenset(out.items())
