@@ -1,4 +1,5 @@
 #pragma once
+#include <cfloat>
 template <class T, class Fragment, class Plan>
 __forceinline__ __device__ void rescale_output_fragment(Fragment& output, Plan& plan, int lane) {
 #pragma unroll
@@ -28,6 +29,6 @@ __forceinline__ __device__ float2 raw_pair_weights(float local_max, float local_
   const float a = raw_exp_weight(local_max, local_sum, maximum);
   const float b = raw_exp_weight(peer_max, peer_sum, maximum);
   const float denominator = a * local_sum + b * peer_sum;
-  const float inv = denominator > 0.0f ? 1.0f / denominator : 0.0f;
+  const float inv = denominator >= FLT_MIN ? 1.0f / denominator : 0.0f;
   return make_float2(a * inv, b * inv);
 }
