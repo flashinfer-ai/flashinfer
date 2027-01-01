@@ -2401,15 +2401,16 @@ def test_moe_fp8_block_scaling_fused_quant_and_workspace():
             assert cos > 0.999, f"Cosine similarity too low: {cos}"
 
         # Empty local EP rank (ep_size=2, ep_rank=1 with all tokens routed to rank 0):
-        # exercises padEmptyFp8BlockScaleMoeInput on the fused FP8 + scale layout.
+        # use T=11 (> small-T cutoff 8) so this continues to exercise
+        # padEmptyFp8BlockScaleMoeInput on the grouped FP8 + scale layout.
         if is_gated:
             half_e = num_experts // 2
-            x_ep = torch.randn(7, hidden_size, dtype=otype, device="cuda")
-            sel_ep = torch.zeros((7, top_k), dtype=torch.int32, device="cuda")
+            x_ep = torch.randn(11, hidden_size, dtype=otype, device="cuda")
+            sel_ep = torch.zeros((11, top_k), dtype=torch.int32, device="cuda")
             sel_ep[:, 1] = (
                 1  # both experts in [0, half_e) -> 0 local tokens on ep_rank=1
             )
-            rw_ep = torch.full((7, top_k), 0.5, dtype=torch.float32, device="cuda")
+            rw_ep = torch.full((11, top_k), 0.5, dtype=torch.float32, device="cuda")
             out_ep = torch.ones_like(x_ep)
             fused_moe.cutlass_fused_moe(
                 x_ep,
@@ -2513,7 +2514,7 @@ def test_moe_fp8_block_scaling_dynamic_expected_m():
     w2_dequant = dequantize_block(w2_quant, w2_scales, otype, w2_weight.shape)
 
     # Run large M first (expected_m = 512 * 4 / 32 = 64 >= 32, normal tile), then
-    # small M (expected_m = 64 * 4 / 32 = 8 < 32 and 1 * 4 / 32 = 1, SwapAB tile).
+    # small M (expected_m = 64 * 4 / 32 = 8 < 32, SwapAB tile; T = 1 uses the direct path).
     for batch_size in (512, 64, 1, 256):
         x = torch.randn(batch_size, hidden_size, dtype=otype, device="cuda") * 0.5
         selected_experts = torch.stack(
@@ -2568,6 +2569,693 @@ def test_moe_fp8_block_scaling_dynamic_expected_m():
         assert cos > 0.999, (
             f"Cosine similarity too low for batch_size={batch_size}: {cos}"
         )
+
+
+_SM90_FP8_BS_SMALLT_SKIP = pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] != 9 or not is_cuda_version_at_least("12.8"),
+    reason="SM90 FP8 block-scale small-T path requires SM90 and CUDA 12.8+",
+)
+
+
+def _fp8_block_scale_moe_fp32_ref(
+    x: torch.Tensor,
+    w31_quant: torch.Tensor,
+    w31_scales: torch.Tensor,
+    w2_quant: torch.Tensor,
+    w2_scales: torch.Tensor,
+    selected_experts: torch.Tensor,
+    routing_weights: torch.Tensor | None,
+    ep_size: int = 1,
+    ep_rank: int = 0,
+    enable_alltoall: bool = False,
+    initial_output: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """DeepSeek 1x128 FP8-activation + 128x128 FP8-weight reference for block-scale MoE."""
+    num_tokens, hidden_size = x.shape
+    num_local_experts = w31_quant.shape[0]
+    inter_size = w2_quant.shape[2]
+    start_expert = ep_rank * num_local_experts
+    end_expert = start_expert + num_local_experts
+    skip_nonlocal_write = ep_size > 1 and enable_alltoall
+
+    if skip_nonlocal_write and initial_output is not None:
+        ref_out = initial_output.clone()
+    else:
+        ref_out = torch.zeros((num_tokens, hidden_size), dtype=x.dtype, device=x.device)
+
+    x_q, x_s = per_token_group_quant_fp8(x, group_size=128)
+    x_dq = (x_q.float().view(num_tokens, -1, 128) * x_s.unsqueeze(-1)).reshape(
+        num_tokens, hidden_size
+    )
+
+    sel_cpu = selected_experts.cpu().tolist()
+    active_ids = sorted(
+        {
+            gid - start_expert
+            for row in sel_cpu
+            for gid in row
+            if start_expert <= gid < end_expert
+        }
+    )
+    if active_ids:
+        idx_t = torch.tensor(active_ids, dtype=torch.long, device=x.device)
+        w31_active = dequantize_block(
+            w31_quant[idx_t],
+            w31_scales[idx_t],
+            torch.float32,
+            (len(active_ids), 2 * inter_size, hidden_size),
+        )
+        w2_active = dequantize_block(
+            w2_quant[idx_t],
+            w2_scales[idx_t],
+            torch.float32,
+            (len(active_ids), hidden_size, inter_size),
+        )
+        w31_deq_cache = {eid: w31_active[i] for i, eid in enumerate(active_ids)}
+        w2_deq_cache = {eid: w2_active[i] for i, eid in enumerate(active_ids)}
+    else:
+        w31_deq_cache = {}
+        w2_deq_cache = {}
+
+    for t in range(num_tokens):
+        acc = torch.zeros(hidden_size, dtype=torch.float32, device=x.device)
+        any_local = False
+        x_t = x_dq[t]
+        for k_idx, gid in enumerate(sel_cpu[t]):
+            if not (start_expert <= gid < end_expert):
+                continue
+            any_local = True
+            eid = gid - start_expert
+            fc1 = x_t @ w31_deq_cache[eid].T
+            up, gate = fc1.chunk(2, dim=-1)
+            h_bf16 = (F.silu(gate) * up).to(x.dtype).unsqueeze(0)
+            h_q, h_s = per_token_group_quant_fp8(h_bf16, group_size=128)
+            h_dq = (h_q.float().view(1, -1, 128) * h_s.unsqueeze(-1)).reshape(
+                inter_size
+            )
+            out_e = h_dq @ w2_deq_cache[eid].T
+            scale = (
+                1.0 if routing_weights is None else routing_weights[t, k_idx].float()
+            )
+            acc = acc + scale * out_e
+        if any_local or not skip_nonlocal_write:
+            ref_out[t] = acc.to(x.dtype)
+    return ref_out
+
+
+def _make_random_fp8_block_weights(
+    num_local_experts: int,
+    hidden_size: int,
+    inter_size: int,
+    device: str = "cuda",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Generate FP8 E4M3 weights with randomized [128, 128] FP32 block scales."""
+    w31_q = (
+        torch.randn(
+            num_local_experts,
+            2 * inter_size,
+            hidden_size,
+            dtype=torch.float16,
+            device=device,
+        )
+        * 12.0
+    ).to(torch.float8_e4m3fn)
+    w2_q = (
+        torch.randn(
+            num_local_experts,
+            hidden_size,
+            inter_size,
+            dtype=torch.float16,
+            device=device,
+        )
+        * 12.0
+    ).to(torch.float8_e4m3fn)
+    # Vary per-block scales across ~20x to exercise block-scale indexing.
+    w31_s = torch.exp(
+        torch.empty(
+            num_local_experts,
+            ceil_div(2 * inter_size, 128),
+            ceil_div(hidden_size, 128),
+            dtype=torch.float32,
+            device=device,
+        ).uniform_(-5.5, -2.5)
+    )
+    w2_s = torch.exp(
+        torch.empty(
+            num_local_experts,
+            ceil_div(hidden_size, 128),
+            ceil_div(inter_size, 128),
+            dtype=torch.float32,
+            device=device,
+        ).uniform_(-5.5, -2.5)
+    )
+    return w31_q.contiguous(), w31_s.contiguous(), w2_q.contiguous(), w2_s.contiguous()
+
+
+def _make_random_routing(
+    batch_size: int,
+    num_experts: int,
+    top_k: int,
+    weighted: bool = True,
+    device: str = "cuda",
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    selected_experts = torch.stack(
+        [torch.randperm(num_experts, device=device)[:top_k] for _ in range(batch_size)]
+    ).to(torch.int32)
+    routing_weights = (
+        F.softmax(
+            torch.randn((batch_size, top_k), dtype=torch.float32, device=device), dim=1
+        )
+        if weighted
+        else None
+    )
+    return selected_experts, routing_weights
+
+
+def _assert_per_token_close(
+    out: torch.Tensor,
+    ref: torch.Tensor,
+    label: str = "",
+    rtol: float = 5e-2,
+    min_cos: float = 0.999,
+) -> None:
+    assert torch.isfinite(out).all(), f"{label}: non-finite output"
+    for t in range(out.shape[0]):
+        out_t = out[t].float()
+        ref_t = ref[t].float()
+        ref_max = ref_t.abs().max().item()
+        if ref_max == 0.0:
+            assert torch.equal(out[t], torch.zeros_like(out[t])), (
+                f"{label} token {t}: expected exact zeros"
+            )
+            continue
+        cos = F.cosine_similarity(out_t, ref_t, dim=0).item()
+        assert cos > min_cos, (
+            f"{label} token {t}: cosine similarity {cos:.6f} <= {min_cos}"
+        )
+        rel_l2 = (out_t - ref_t).norm().item() / max(ref_t.norm().item(), 1e-12)
+        assert rel_l2 < rtol, (
+            f"{label} token {t}: relative L2 error {rel_l2:.5f} >= {rtol}"
+        )
+        abs_tol = max(2e-2, rtol * ref_max)
+        torch.testing.assert_close(out[t], ref[t], rtol=rtol, atol=abs_tol)
+
+
+def _run_and_check_smallt(
+    x: torch.Tensor,
+    selected_experts: torch.Tensor,
+    routing_weights: torch.Tensor | None,
+    w31_q: torch.Tensor,
+    w31_s: torch.Tensor,
+    w2_q: torch.Tensor,
+    w2_s: torch.Tensor,
+    *,
+    ep_size: int = 1,
+    ep_rank: int = 0,
+    enable_alltoall: bool = False,
+    enable_pdl: bool | None = None,
+    use_fused_finalize: bool | None = None,
+    workspace_buffer: torch.Tensor | None = None,
+    initial_output: torch.Tensor | None = None,
+    label: str = "",
+) -> torch.Tensor:
+    ref = _fp8_block_scale_moe_fp32_ref(
+        x,
+        w31_q,
+        w31_s,
+        w2_q,
+        w2_s,
+        selected_experts,
+        routing_weights,
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+        enable_alltoall=enable_alltoall,
+        initial_output=initial_output,
+    )
+    out = initial_output.clone() if initial_output is not None else torch.empty_like(x)
+    fused_moe.cutlass_fused_moe(
+        x.contiguous(),
+        selected_experts.contiguous(),
+        routing_weights.contiguous() if routing_weights is not None else None,
+        w31_q,
+        w2_q,
+        x.dtype,
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+        enable_alltoall=enable_alltoall,
+        use_deepseek_fp8_block_scale=True,
+        quant_scales=[w31_s, w2_s],
+        output=out,
+        enable_pdl=enable_pdl,
+        use_fused_finalize=use_fused_finalize,
+        workspace_buffer=workspace_buffer,
+    )
+    _assert_per_token_close(out, ref, label=label)
+    return out
+
+
+def _cuda_kernel_names(call) -> list[str] | None:
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.cuda.synchronize()
+    try:
+        prof = profile(activities=[ProfilerActivity.CUDA])
+        prof.__enter__()
+    except Exception:  # noqa: BLE001 - profiler unavailable on this host
+        call()
+        torch.cuda.synchronize()
+        return None
+    try:
+        call()
+        torch.cuda.synchronize()
+    finally:
+        prof.__exit__(None, None, None)
+    names = [
+        e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA
+    ]
+    return names or None
+
+
+@_SM90_FP8_BS_SMALLT_SKIP
+@pytest.mark.parametrize(
+    "case_name,num_experts,top_k,hidden_size,inter_size,batch_sizes",
+    [
+        ("dsv3_tp8", 256, 8, 7168, 256, (1, 2, 4)),
+        ("glm_tp8", 256, 9, 6144, 256, (1, 4)),
+        ("medium_lanes32", 16, 4, 2048, 1024, (1, 2)),
+        ("small_k1_lanes8", 16, 1, 384, 128, (1, 2, 8)),
+        ("non512_lanes8", 16, 4, 640, 384, (1, 4, 8)),
+        ("max_topk16", 32, 16, 512, 256, (1, 4)),
+        ("streaming_hb_exact", 16, 12, 512, 2048, (1, 2)),
+        ("streaming_hb_partial", 16, 8, 512, 2560, (1, 2)),
+    ],
+)
+def test_moe_fp8_block_scaling_smallt_shapes(
+    case_name, num_experts, top_k, hidden_size, inter_size, batch_sizes
+):
+    torch.manual_seed(700)
+    otype = torch.bfloat16
+    w31_q, w31_s, w2_q, w2_s = _make_random_fp8_block_weights(
+        num_experts, hidden_size, inter_size
+    )
+
+    for batch_size in batch_sizes:
+        x = torch.randn(batch_size, hidden_size, dtype=otype, device="cuda") * 0.5
+        x[0, :128] *= 64.0
+        if hidden_size >= 256:
+            x[0, 128:256] *= 1e-4
+        if batch_size >= 2:
+            x[-1].zero_()
+
+        selected_experts, routing_weights = _make_random_routing(
+            batch_size, num_experts, top_k
+        )
+        _run_and_check_smallt(
+            x,
+            selected_experts,
+            routing_weights,
+            w31_q,
+            w31_s,
+            w2_q,
+            w2_s,
+            label=f"{case_name} T={batch_size}",
+        )
+
+
+@_SM90_FP8_BS_SMALLT_SKIP
+@pytest.mark.parametrize("enable_alltoall", [False, True])
+def test_moe_fp8_block_scaling_smallt_ep_and_unweighted(enable_alltoall):
+    torch.manual_seed(909)
+    otype = torch.bfloat16
+    ep_size = 4
+    num_local_experts = 8
+    full_num_experts = ep_size * num_local_experts
+    top_k = 8
+    hidden_size = 2048
+    inter_size = 512
+
+    w31_q, w31_s, w2_q, w2_s = _make_random_fp8_block_weights(
+        num_local_experts, hidden_size, inter_size
+    )
+
+    for batch_size in (1, 4, 8):
+        x = torch.randn(batch_size, hidden_size, dtype=otype, device="cuda") * 0.4
+        selected_experts, routing_weights = _make_random_routing(
+            batch_size,
+            full_num_experts,
+            top_k,
+            weighted=(batch_size not in (1, 8)),
+        )
+        # Route token 0 exclusively to rank 0 so rank 2 has zero local experts for token 0.
+        selected_experts[0] = torch.arange(top_k, dtype=torch.int32, device="cuda")
+
+        for ep_rank in (0, 2):
+            sentinel = torch.full_like(x, 3.25)
+            out = _run_and_check_smallt(
+                x,
+                selected_experts,
+                routing_weights,
+                w31_q,
+                w31_s,
+                w2_q,
+                w2_s,
+                ep_size=ep_size,
+                ep_rank=ep_rank,
+                enable_alltoall=enable_alltoall,
+                use_fused_finalize=False,
+                initial_output=sentinel,
+                label=f"ep_rank={ep_rank} a2a={enable_alltoall} T={batch_size}",
+            )
+            # With alltoall enabled, non-local rows must preserve the caller's sentinel;
+            # otherwise they are zero-filled.
+            if ep_rank == 2:
+                expected_row0 = (
+                    sentinel[0] if enable_alltoall else torch.zeros_like(out[0])
+                )
+                assert torch.equal(out[0], expected_row0)
+
+            if batch_size == 4 and ep_rank == 0:
+                out_repeat = _run_and_check_smallt(
+                    x,
+                    selected_experts,
+                    routing_weights,
+                    w31_q,
+                    w31_s,
+                    w2_q,
+                    w2_s,
+                    ep_size=ep_size,
+                    ep_rank=ep_rank,
+                    enable_alltoall=enable_alltoall,
+                    use_fused_finalize=False,
+                    initial_output=sentinel,
+                    label="determinism_repeat",
+                )
+                assert torch.equal(out, out_repeat)
+
+
+@_SM90_FP8_BS_SMALLT_SKIP
+@pytest.mark.parametrize("enable_pdl", [False, True])
+@pytest.mark.parametrize(
+    "batch_size,num_experts,top_k,hidden_size,inter_size",
+    [
+        (1, 256, 8, 7168, 256),
+        (4, 256, 9, 6144, 256),
+    ],
+)
+def test_moe_fp8_block_scaling_smallt_cuda_graph(
+    enable_pdl, batch_size, num_experts, top_k, hidden_size, inter_size
+):
+    torch.manual_seed(2026)
+    otype = torch.bfloat16
+    w31_q, w31_s, w2_q, w2_s = _make_random_fp8_block_weights(
+        num_experts, hidden_size, inter_size
+    )
+
+    # Persistent device buffers mutated in place across replays of the captured graph.
+    x_buf = torch.randn(batch_size, hidden_size, dtype=otype, device="cuda") * 0.5
+    sel_buf, rw_buf = _make_random_routing(batch_size, num_experts, top_k)
+    assert rw_buf is not None
+    out_buf = torch.empty_like(x_buf)
+
+    ws_bytes = fused_moe.cutlass_fused_moe_workspace_size(
+        batch_size,
+        hidden_size,
+        inter_size,
+        num_experts,
+        top_k,
+        x_dtype=otype,
+        weight_dtype=torch.float8_e4m3fn,
+        output_dtype=otype,
+        use_deepseek_fp8_block_scale=True,
+        device=x_buf.device,
+    )
+    workspace = torch.empty(ws_bytes, dtype=torch.uint8, device="cuda")
+
+    def run_once():
+        fused_moe.cutlass_fused_moe(
+            x_buf,
+            sel_buf,
+            rw_buf,
+            w31_q,
+            w2_q,
+            otype,
+            use_deepseek_fp8_block_scale=True,
+            quant_scales=[w31_s, w2_s],
+            output=out_buf,
+            enable_pdl=enable_pdl,
+            workspace_buffer=workspace,
+        )
+
+    run_once()
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_once()
+
+    for replay_idx in range(2):
+        torch.manual_seed(3000 + replay_idx)
+        x_buf.copy_(
+            torch.randn(batch_size, hidden_size, dtype=otype, device="cuda") * 0.5
+        )
+        new_sel, new_rw = _make_random_routing(batch_size, num_experts, top_k)
+        assert new_rw is not None
+        sel_buf.copy_(new_sel)
+        rw_buf.copy_(new_rw)
+        out_buf.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+
+        ref = _fp8_block_scale_moe_fp32_ref(
+            x_buf, w31_q, w31_s, w2_q, w2_s, sel_buf, rw_buf
+        )
+        _assert_per_token_close(
+            out_buf,
+            ref,
+            label=f"cuda_graph replay={replay_idx} T={batch_size} pdl={enable_pdl}",
+        )
+
+
+@_SM90_FP8_BS_SMALLT_SKIP
+@pytest.mark.parametrize(
+    "case_name,num_experts,top_k,hidden_size,inter_size,batch_size,expect_direct",
+    [
+        # 5 * 8 * 3 * 7168 * 256 = 210 MiB <= 224 MiB cutoff -> direct path
+        ("dsv3_tp8_t5_direct", 256, 8, 7168, 256, 5, True),
+        # 6 * 8 * 3 * 7168 * 256 = 252 MiB > 224 MiB cutoff -> falls back to grouped GEMM
+        ("dsv3_tp8_t6_fallback", 256, 8, 7168, 256, 6, False),
+        # 8 * 8 * 3 * 7168 * 256 = 336 MiB > 224 MiB cutoff -> falls back to grouped GEMM
+        ("dsv3_tp8_t8_fallback", 256, 8, 7168, 256, 8, False),
+        # 1 * 8 * 3 * 7168 * 2048 = 336 MiB > 224 MiB cutoff -> falls back to grouped GEMM
+        ("dsv3_ep8_t1_fallback", 32, 8, 7168, 2048, 1, False),
+        # T=9 > kMaxTokens (8) -> falls back to grouped GEMM
+        ("token_cutoff_t9_fallback", 16, 4, 2048, 512, 9, False),
+    ],
+)
+def test_moe_fp8_block_scaling_smallt_budget_and_dispatch(
+    case_name, num_experts, top_k, hidden_size, inter_size, batch_size, expect_direct
+):
+    torch.manual_seed(1234 + batch_size)
+    otype = torch.bfloat16
+    w31_q, w31_s, w2_q, w2_s = _make_random_fp8_block_weights(
+        num_experts, hidden_size, inter_size
+    )
+    x = torch.randn(batch_size, hidden_size, dtype=otype, device="cuda") * 0.5
+    selected_experts, routing_weights = _make_random_routing(
+        batch_size, num_experts, top_k
+    )
+    assert routing_weights is not None
+
+    out = _run_and_check_smallt(
+        x,
+        selected_experts,
+        routing_weights,
+        w31_q,
+        w31_s,
+        w2_q,
+        w2_s,
+        label=case_name,
+    )
+    names = _cuda_kernel_names(
+        lambda: fused_moe.cutlass_fused_moe(
+            x.contiguous(),
+            selected_experts.contiguous(),
+            routing_weights.contiguous(),
+            w31_q,
+            w2_q,
+            otype,
+            use_deepseek_fp8_block_scale=True,
+            quant_scales=[w31_s, w2_s],
+            output=out,
+        )
+    )
+    if names is not None:
+        hit_direct = any("sm90_fp8_bs_smallt" in name for name in names)
+        assert hit_direct == expect_direct, (
+            f"{case_name}: expected direct={expect_direct}, got kernels={names}"
+        )
+
+
+@_SM90_FP8_BS_SMALLT_SKIP
+def test_moe_fp8_block_scaling_smallt_workspace_monotonic_and_parity():
+    torch.manual_seed(1400)
+    otype = torch.bfloat16
+    device = torch.device("cuda")
+
+    # Crossing token-count cutoff (T=8 direct vs T=9 grouped) and budget cutoff (T=5 vs T=6).
+    for num_experts, top_k, hidden_size, inter_size, token_counts, alloc_t, run_ts in [
+        (8, 1, 2048, 1024, (1, 2, 4, 8, 9, 16), 9, (1, 8, 9)),
+        (256, 8, 7168, 256, (1, 4, 5, 6, 8, 9), 6, (1, 5, 6)),
+    ]:
+        ws_sizes = [
+            fused_moe.cutlass_fused_moe_workspace_size(
+                t,
+                hidden_size,
+                inter_size,
+                num_experts,
+                top_k,
+                x_dtype=otype,
+                weight_dtype=torch.float8_e4m3fn,
+                output_dtype=otype,
+                use_deepseek_fp8_block_scale=True,
+                device=device,
+            )
+            for t in token_counts
+        ]
+        for prev_t, next_t, prev_ws, next_ws in zip(
+            token_counts[:-1],
+            token_counts[1:],
+            ws_sizes[:-1],
+            ws_sizes[1:],
+            strict=True,
+        ):
+            assert next_ws >= prev_ws, (
+                f"non-monotonic workspace for E={num_experts},k={top_k},H={hidden_size},"
+                f"I={inter_size}: T={prev_t} ({prev_ws} B) > T={next_t} ({next_ws} B)"
+            )
+
+        alloc_ws = ws_sizes[token_counts.index(alloc_t)]
+        workspace = torch.empty(alloc_ws, dtype=torch.uint8, device=device)
+        w31_q, w31_s, w2_q, w2_s = _make_random_fp8_block_weights(
+            num_experts, hidden_size, inter_size
+        )
+        max_run_t = max(run_ts)
+        x_all = torch.randn(max_run_t, hidden_size, dtype=otype, device=device) * 0.5
+        sel_all, rw_all = _make_random_routing(max_run_t, num_experts, top_k)
+        assert rw_all is not None
+        outputs = {}
+        for t in run_ts:
+            outputs[t] = _run_and_check_smallt(
+                x_all[:t],
+                sel_all[:t],
+                rw_all[:t],
+                w31_q,
+                w31_s,
+                w2_q,
+                w2_s,
+                workspace_buffer=workspace,
+                label=f"monotonic E={num_experts} T={t} alloc_T={alloc_t}",
+            )
+        # Direct-vs-grouped parity on shared tokens using the same weights and routing.
+        direct_t = run_ts[-2]
+        grouped_t = run_ts[-1]
+        _assert_per_token_close(
+            outputs[direct_t],
+            outputs[grouped_t][:direct_t],
+            label=f"direct_vs_grouped E={num_experts} T={direct_t}_vs_{grouped_t}",
+        )
+
+
+@_SM90_FP8_BS_SMALLT_SKIP
+def test_moe_fp8_block_scaling_smallt_large_scale_zero_dot_and_inf():
+    otype = torch.bfloat16
+    num_experts, hidden_size, inter_size = 2, 256, 256
+    device = "cuda"
+
+    w31_q = torch.zeros(
+        num_experts, 2 * inter_size, hidden_size, dtype=torch.float16, device=device
+    ).to(torch.float8_e4m3fn)
+    w2_q = torch.zeros(
+        num_experts, hidden_size, inter_size, dtype=torch.float16, device=device
+    ).to(torch.float8_e4m3fn)
+    w31_s = torch.ones(
+        num_experts,
+        2 * inter_size // 128,
+        hidden_size // 128,
+        dtype=torch.float32,
+        device=device,
+    )
+    w2_s = torch.ones(
+        num_experts,
+        hidden_size // 128,
+        inter_size // 128,
+        dtype=torch.float32,
+        device=device,
+    )
+
+    # Token 0 -> expert 0: FC1 sees amax=2^80 with w31_s=2^52 and opposing +/-1 weights across
+    # lanes 0 and 1 (exact zero block dot product; scaling before block reduction would give NaN).
+    # Token 1 -> expert 1: FC1 outputs 2^80 at inter indices 0 and 16 so FC2 sees amax=2^80 with
+    # w2_s=2^52 and opposing +/-1 weights across lanes 0 and 1 (exact zero block dot product).
+    fp8_pos1 = torch.tensor(1.0, dtype=torch.float8_e4m3fn, device=device)
+    fp8_neg1 = torch.tensor(-1.0, dtype=torch.float8_e4m3fn, device=device)
+    x = torch.zeros(2, hidden_size, dtype=otype, device=device)
+    x[0, 0] = float(2**80)
+    x[0, 16] = float(2**80)
+    w31_q[0, :, 0] = fp8_pos1
+    w31_q[0, :, 16] = fp8_neg1
+    w31_s[0].fill_(float(2**52))
+
+    x[1, 0] = 1.0
+    for idx in (0, 16):
+        w31_q[1, idx, 0] = fp8_pos1
+        w31_q[1, inter_size + idx, 0] = fp8_pos1
+    w31_s[1].fill_(float(2**40))
+    w2_q[1, :, 0] = fp8_pos1
+    w2_q[1, :, 16] = fp8_neg1
+    w2_s[1].fill_(float(2**52))
+
+    sel = torch.tensor([[0], [1]], dtype=torch.int32, device=device)
+    rw = torch.ones((2, 1), dtype=torch.float32, device=device)
+    out = torch.empty_like(x)
+    fused_moe.cutlass_fused_moe(
+        x,
+        sel,
+        rw,
+        w31_q,
+        w2_q,
+        otype,
+        use_deepseek_fp8_block_scale=True,
+        quant_scales=[w31_s, w2_s],
+        output=out,
+    )
+    assert torch.isfinite(out).all(), f"unexpected non-finite output: {out}"
+    assert torch.equal(out, torch.zeros_like(out))
+
+    # +Inf activations must not silently saturate to finite 448.0.
+    w31_ones = torch.ones(
+        num_experts, 2 * inter_size, hidden_size, dtype=torch.float16, device=device
+    ).to(torch.float8_e4m3fn)
+    w2_ones = torch.ones(
+        num_experts, hidden_size, inter_size, dtype=torch.float16, device=device
+    ).to(torch.float8_e4m3fn)
+    s_ones_31 = torch.ones_like(w31_s)
+    s_ones_2 = torch.ones_like(w2_s)
+    x_inf = torch.zeros(1, hidden_size, dtype=otype, device=device)
+    x_inf[0, 0] = float("inf")
+    out_inf = torch.empty_like(x_inf)
+    fused_moe.cutlass_fused_moe(
+        x_inf,
+        sel[:1],
+        rw[:1],
+        w31_ones,
+        w2_ones,
+        otype,
+        use_deepseek_fp8_block_scale=True,
+        quant_scales=[s_ones_31, s_ones_2],
+        output=out_inf,
+    )
+    assert not torch.isfinite(out_inf).all()
 
 
 def quant_mxfp4_batches(a, num_experts):

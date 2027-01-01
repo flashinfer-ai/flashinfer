@@ -54,6 +54,7 @@
 #include "flashinfer/trtllm/common/config.h"
 #include "moe_kernels.h"
 #include "moe_util_kernels.h"
+#include "sm90_fp8_blockscale_smallt_moe.cuh"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/dataType.h"
 #include "tensorrt_llm/common/envUtils.h"
@@ -3702,6 +3703,18 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX, 
       deepseek_fc_workspace_size =
           std::max(deepseek_fc1_workspace_size, deepseek_fc2_workspace_size);
     }
+#if defined(ENABLE_BF16) && defined(ENABLE_FP8) && defined(COMPILE_HOPPER_TMA_GEMMS)
+    if constexpr (std::is_same_v<T, __nv_bfloat16> && std::is_same_v<InputType, __nv_bfloat16> &&
+                  std::is_same_v<WeightType, __nv_fp8_e4m3> &&
+                  std::is_same_v<OutputType, __nv_bfloat16>) {
+      if (activation_type == ActivationType::Swiglu) {
+        size_t const smallt_ws = sm90_fp8_bs_smallt::requiredWorkspaceBytes(
+            num_rows, hidden_size, inter_size, experts_per_token);
+        overlapped_gemm1_gemm2_outputs_size =
+            std::max(overlapped_gemm1_gemm2_outputs_size, smallt_ws);
+      }
+    }
+#endif
   }
 
   size_t map_offset = 0;
@@ -4890,13 +4903,43 @@ void CutlassMoeFCRunner<
   bool use_awq = quant_params.groupwise.fc1.act_scales && quant_params.groupwise.fc2.act_scales &&
                  !use_wfp4a16;
   int const num_experts_per_node = full_num_experts / parallelism_config.ep_size;
+  int start_expert = num_experts_per_node * parallelism_config.ep_rank;
+  int end_expert = start_expert + num_experts_per_node;
+
+#if defined(ENABLE_BF16) && defined(ENABLE_FP8) && defined(COMPILE_HOPPER_TMA_GEMMS)
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && std::is_same_v<InputType, __nv_bfloat16> &&
+                std::is_same_v<WeightType, __nv_fp8_e4m3> &&
+                std::is_same_v<OutputType, __nv_bfloat16>) {
+    if (use_deepseek_fp8_block_scale && !min_latency_mode && !use_lora && !use_awq &&
+        !use_mxfp8_act_scaling && !fp32_final_output_ && input_sf == nullptr &&
+        num_active_tokens_ptr == nullptr && fc1_expert_biases == nullptr &&
+        fc2_expert_biases == nullptr &&
+        fc1_activation_type.activation_type == ActivationType::Swiglu &&
+        fc1_activation_type.swiglu_alpha == nullptr && fc1_activation_type.swiglu_beta == nullptr &&
+        fc1_activation_type.swiglu_limit == nullptr &&
+        quant_params.fp8_block_scaling.fc1_scales_ptrs != nullptr &&
+        quant_params.fp8_block_scaling.fc2_scales_ptrs != nullptr &&
+        unpadded_hidden_size == hidden_size && parallelism_config.cluster_size == 1 &&
+        moe_gemm_runner_.getSM() == 90) {
+      // Direct FC2 reduces local experts sequentially without atomics, so it remains
+      // deterministic even when use_fused_finalize_ is false.
+      bool const skip_nonlocal_write = (parallelism_config.ep_size > 1 && enable_alltoall);
+      if (sm90_fp8_bs_smallt::tryLaunch(
+              input_activations, fc1_expert_weights, quant_params.fp8_block_scaling.fc1_scales_ptrs,
+              fc2_expert_weights, quant_params.fp8_block_scaling.fc2_scales_ptrs,
+              token_selected_experts, token_topk_unpermuted_scales, final_output, workspace_ptr,
+              num_rows, hidden_size, inter_size, num_experts_per_node, start_expert,
+              experts_per_token, skip_nonlocal_write, enable_pdl, stream)) {
+        sync_check_cuda_error(stream);
+        return;
+      }
+    }
+  }
+#endif
 
   configureWsPtrs(workspace_ptr, num_rows, hidden_size, inter_size, num_experts_per_node,
                   experts_per_token, fc1_activation_type, parallelism_config, use_lora,
                   use_deepseek_fp8_block_scale, use_mxfp8_act_scaling, min_latency_mode, use_awq);
-
-  int start_expert = num_experts_per_node * parallelism_config.ep_rank;
-  int end_expert = start_expert + num_experts_per_node;
 
   // Rows past the last expert offset hold no token of this rank: with EP they belong to other
   // ranks, with a device token count they lie beyond it.
