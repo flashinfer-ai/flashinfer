@@ -131,13 +131,13 @@ def kernel_cake_mxfp4_situ_moe_258d09e3bdc0b94a6873(W: cutlass.GridConstant[Tens
     _zero_fill_words = cute.make_tensor(zero_fill_words, _flat_layout)
     _zero_fill_counters = cute.make_tensor(zero_fill_counters, _flat_layout)
     _zero_fill_other_tiles = cute.make_tensor(zero_fill_other_tiles, _flat_layout)
-    c_stage = cute.recast_ptr(smem_raw + 1024, swizzle_=cute.make_swizzle(4, 2, 3), dtype=cutlass.Uint8)
+    c_stage = cute.recast_ptr(smem_raw + 1024, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Uint8)
     _c_stage = cute.make_tensor(c_stage, _flat_layout)
     c_stage_addr = smem + 1024
-    act = cute.recast_ptr(smem_raw + 25600, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Uint8)
+    act = cute.recast_ptr(smem_raw + 25600, swizzle_=cute.make_swizzle(0, 4, 3), dtype=cutlass.Uint8)
     _act = cute.make_tensor(act, _flat_layout)
     act_addr = smem + 25600
-    w = cute.recast_ptr(smem_raw + 123904, swizzle_=cute.make_swizzle(4, 3, 3), dtype=cutlass.Uint8)
+    w = cute.recast_ptr(smem_raw + 123904, swizzle_=cute.make_swizzle(3, 4, 3), dtype=cutlass.Uint8)
     _w = cute.make_tensor(w, _flat_layout)
     w_addr = smem + 123904
     act_sf = cute.recast_ptr(smem_raw + 222208, dtype=cutlass.Uint8)
