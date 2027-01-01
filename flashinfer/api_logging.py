@@ -2533,6 +2533,7 @@ def flashinfer_api(
                     if "Wrapper" in class_name or class_name in [
                         "BatchMLAPagedAttentionWrapper",
                         "MoELayer",
+                        "MultiHeadLatentMoELayer",
                         "NVFP4KVMaterializer",
                         "MNNVLCuteDSLAllGatherDualNormWorkspace",
                         "MNNVLCuteDSLAllGatherNormQuantWorkspace",

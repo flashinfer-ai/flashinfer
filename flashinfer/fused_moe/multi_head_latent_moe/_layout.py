@@ -55,9 +55,11 @@ def unchunk_gate_up(w13: torch.Tensor, chunk: int) -> tuple[torch.Tensor, torch.
 
 # Both the trace schema and runtime validation consume these physical layouts.
 # Scaled dot products group 128 rows of scales into 32 x 4 x 4 byte tiles.
-def quantized_layout(backend, precision, *, gate_bound=False):
+def quantized_layout(backend, precision, *, gate_bound=False, heads=2):
     """Yield (name, physical shape, dtype) in prepared tensor order."""
-    groups, dim, inter = 2 * 256, 512, 2048
+    if isinstance(heads, bool) or not isinstance(heads, int) or heads < 1:
+        raise ValueError(f"heads must be a positive int, got {heads!r}")
+    groups, dim, inter = heads * 256, 512, 2048
     projections = (("gate_up", 2 * inter, dim), ("down", dim, inter))
     if precision == "fp8":
         for name, rows, width in projections:
