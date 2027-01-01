@@ -1,32 +1,24 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Bounded-memory, collective Torch oracle for offline qualification."""
+"""Bounded-memory Torch reference for collective MegaMoE tuning."""
 
 from __future__ import annotations
+
+from functools import partial
 
 import torch
 import torch.distributed as dist
 
+from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.comm import prepare_local
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.kernel_helpers import (
     compute_megamoe_reference_block_scaled,
 )
 
 
-def sampled_reference(
-    symm_buffer, l1, l2, num_tokens: int, *, process_group=None, sample_size=64
-):
-    """Reference evenly spaced rows using actual staged bytes.
-
-    Samples of two or more rows include both endpoints; a one-row sample uses row 0.
-
-    Each rank evaluates its local experts for one source rank at a time.
-    Communication and FP32 expert scratch are bounded by ``sample_size`` and
-    one expert, independent of the session's token capacity and expert count.
-    """
-    cfg = symm_buffer.config
+def _sample_inputs(symm_buffer, num_tokens, sample_size):
     count = min(sample_size, num_tokens)
     indices = (
-        torch.arange(count, device="cuda", dtype=torch.int64)
+        torch.arange(count, device=symm_buffer.x.device, dtype=torch.int64)
         * max(num_tokens - 1, 0)
         // max(count - 1, 1)
     )
@@ -53,20 +45,36 @@ def sampled_reference(
             target[:count].view(torch.uint8).copy_(source.view(torch.uint8)[indices])
         else:
             target[:count].copy_(source[indices])
-    expected = None
-    for source_rank in range(cfg.world_size):
-        payload = [t.clone() for t in local]
-        if cfg.world_size > 1:
-            global_source = (
-                dist.get_global_rank(process_group, source_rank)
-                if process_group is not None
-                else source_rank
-            )
-            for tensor in payload:
-                dist.broadcast(
-                    tensor.view(torch.uint8), src=global_source, group=process_group
-                )
-        partial = compute_megamoe_reference_block_scaled(
+    # Include receive allocations in the pre-broadcast error check.
+    incoming = (
+        [torch.empty_like(t) for t in local]
+        if symm_buffer.config.world_size > 1
+        else []
+    )
+    return indices, local, incoming
+
+
+def sampled_reference(
+    symm_buffer, l1, l2, num_tokens: int, *, process_group=None, sample_size=64
+):
+    """Reference evenly spaced rows using actual staged bytes.
+
+    Samples of two or more rows include both endpoints; a one-row sample uses row 0.
+
+    Each rank evaluates its local experts for one source rank at a time.
+    Communication and FP32 expert scratch are bounded by ``sample_size`` and
+    one expert, independent of the session's token capacity and expert count.
+    """
+    cfg = symm_buffer.config
+    indices, local, incoming = prepare_local(
+        lambda: _sample_inputs(symm_buffer, num_tokens, sample_size),
+        cfg.world_size,
+        process_group,
+        phase="sampled reference staging",
+    )
+
+    def compute_partial(payload):
+        return compute_megamoe_reference_block_scaled(
             payload[0],
             payload[1],
             payload[2],
@@ -90,22 +98,52 @@ def sampled_reference(
             situ_linear_beta=cfg.situ_linear_beta,
             swiglu_alpha=getattr(cfg, "swiglu_alpha", None),
             swiglu_beta=getattr(cfg, "swiglu_beta", None),
-            fc1_activation_per_token_scale=payload[4] if scale is not None else None,
+            fc1_activation_per_token_scale=payload[4] if len(payload) == 5 else None,
             fc1_alpha=getattr(symm_buffer, "fc1_alpha", None),
             fc2_alpha=getattr(symm_buffer, "fc2_alpha", None),
             fc1_norm_const=getattr(symm_buffer, "fc1_norm_const", None),
         )
+
+    expected = None
+    for source_rank in range(cfg.world_size):
+        payload = local if source_rank == cfg.rank else incoming
+        if cfg.world_size > 1:
+            global_source = (
+                dist.get_global_rank(process_group, source_rank)
+                if process_group is not None
+                else source_rank
+            )
+            for tensor in payload:
+                dist.broadcast(
+                    tensor.view(torch.uint8), src=global_source, group=process_group
+                )
+        # A local exception must reach every peer before any rank enters reduce.
+        contribution = prepare_local(
+            partial(compute_partial, payload),
+            cfg.world_size,
+            process_group,
+            phase=f"sampled reference for source EP rank {source_rank}",
+        )
         if cfg.world_size > 1:
             dist.reduce(
-                partial, dst=global_source, op=dist.ReduceOp.SUM, group=process_group
+                contribution,
+                dst=global_source,
+                op=dist.ReduceOp.SUM,
+                group=process_group,
             )
         if source_rank == cfg.rank:
-            expected = partial[:count]
+            expected = contribution[: indices.numel()]
     assert expected is not None
-    if getattr(cfg, "shared_expert", None) is not None:
-        shared = _sampled_shared_reference(symm_buffer, indices)
-        expected += shared.to(torch.bfloat16).float()
-    return indices, expected.to(torch.bfloat16)
+
+    def finish():
+        if getattr(cfg, "shared_expert", None) is not None:
+            shared = _sampled_shared_reference(symm_buffer, indices)
+            expected.add_(shared.to(torch.bfloat16).float())
+        return expected.to(torch.bfloat16)
+
+    return indices, prepare_local(
+        finish, cfg.world_size, process_group, phase="sampled reference output"
+    )
 
 
 def _sampled_shared_reference(symm_buffer, indices):

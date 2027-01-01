@@ -39,15 +39,6 @@ class Workspace(SimpleNamespace):
 def test_reference_row_sampling_under_model_default_dtype(
     monkeypatch, dtype, num_tokens, sample_size
 ):
-    def on_cpu(factory):
-        def call(*args, **kwargs):
-            kwargs["device"] = "cpu"
-            return factory(*args, **kwargs)
-
-        return call
-
-    monkeypatch.setattr(torch, "arange", on_cpu(torch.arange))
-    monkeypatch.setattr(torch, "linspace", on_cpu(torch.linspace))
     config = SimpleNamespace(
         rank=0,
         world_size=1,
@@ -811,6 +802,74 @@ def test_genphase_auto_ignores_fixed_profile_count(monkeypatch, tmp_path):
     read.assert_not_called()
 
 
+def _check_sampled_reference_agreement(cfg, group):
+    from flashinfer.moe_ep import Sm100SharedExpertConfig
+
+    workspace = Workspace(
+        config=cfg,
+        x=torch.full((2, 1), cfg.rank + 1, dtype=torch.uint8),
+        x_sf=torch.ones((2, 1), dtype=torch.uint8),
+        topk_idx=torch.zeros((2, 1), dtype=torch.int32),
+        topk_weights=torch.ones((2, 1)),
+    )
+    weights = (torch.zeros((1, 1, 1)), torch.zeros((1, 1, 1)))
+
+    def sample():
+        return correctness.sampled_reference(
+            workspace, weights, weights, 2, process_group=group, sample_size=2
+        )
+
+    def reference(inputs, *args, **kwargs):
+        # Fail on just one peer, after the first source has reduced successfully.
+        if cfg.rank == 0 and inputs[0, 0].item() == 2:
+            raise KeyError("missing user")
+        return inputs.float()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("MEGA_NO_DIST", raising=False)
+        with patch.context() as staging:
+            if cfg.rank == 1:
+                staging.delattr(workspace, "topk_weights")
+            with pytest.raises(
+                RuntimeError, match="staging.*1: AttributeError.*topk_weights"
+            ):
+                sample()
+
+        patch.setattr(correctness, "compute_megamoe_reference_block_scaled", reference)
+        reduce = Mock(wraps=torch.distributed.reduce)
+        patch.setattr(torch.distributed, "reduce", reduce)
+        with pytest.raises(
+            RuntimeError,
+            match="source EP rank 1 failed on EP ranks: 0: KeyError.*missing user",
+        ):
+            sample()
+        reduce.assert_called_once()
+
+        # The subgroup must still be usable after both ranks report the failure.
+        patch.setattr(
+            correctness,
+            "compute_megamoe_reference_block_scaled",
+            lambda x, *a, **k: x.float(),
+        )
+        _, expected = sample()
+        torch.testing.assert_close(expected, workspace.x.bfloat16() * cfg.world_size)
+
+        workspace.config = dataclasses.replace(
+            cfg, shared_expert=Sm100SharedExpertConfig(128)
+        )
+
+        def shared(*args):
+            if cfg.rank == 1:
+                raise ValueError("shared expert failed")
+            return torch.zeros_like(expected)
+
+        patch.setattr(correctness, "_sampled_shared_reference", shared)
+        with pytest.raises(
+            RuntimeError, match="output.*1: ValueError.*shared expert failed"
+        ):
+            sample()
+
+
 def _subgroup_worker(rank, rendezvous):
     from datetime import timedelta
     import torch.distributed as dist
@@ -832,7 +891,7 @@ def _subgroup_worker(rank, rendezvous):
             world_size=3,
             timeout=timedelta(seconds=30),
         )
-        group = dist.new_group([1, 2])
+        group = dist.new_group([1, 2], timeout=timedelta(seconds=30))
         try:
             if rank:
                 cfg = Sm100GenphaseMoeConfig(
@@ -844,6 +903,7 @@ def _subgroup_worker(rank, rendezvous):
                     rank=rank - 1,
                     world_size=2,
                 )
+                _check_sampled_reference_agreement(cfg, group)
                 candidates = tuning.sm100_genphase_candidates(
                     cfg, sm_count=148, live_tokens=8
                 )

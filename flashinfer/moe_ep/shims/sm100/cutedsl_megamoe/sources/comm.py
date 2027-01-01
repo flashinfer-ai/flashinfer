@@ -46,7 +46,10 @@ def prepare_local(
         # Do not retain successful peers' temporary local tensors in this
         # exception's traceback. Existing symmetric owners are untouched.
         result = None
-        raise RuntimeError(f"MegaMoE {phase} failed on EP ranks: {errors}")
+        failures = ", ".join(
+            f"{rank}: {message}" for rank, message in enumerate(errors) if message
+        )
+        raise RuntimeError(f"MegaMoE {phase} failed on EP ranks: {failures}")
     return cast(_Prepared, result)
 
 
