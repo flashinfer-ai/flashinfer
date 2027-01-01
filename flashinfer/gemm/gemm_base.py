@@ -15668,6 +15668,83 @@ def group_gemm_fp8_nt_groupwise(
     return out
 
 
+def _validate_group_gemm_devices(
+    a, b, a_scale, b_scale, m_indptr, out=None, alpha=None
+):
+    if a.device.type != "cuda":
+        raise ValueError(f"a must be a CUDA tensor, but got {a.device}")
+    for name, tensor in (
+        ("b", b),
+        ("a_scale", a_scale),
+        ("b_scale", b_scale),
+        ("m_indptr", m_indptr),
+    ):
+        if tensor.device != a.device:
+            raise ValueError(
+                f"{name} must be on the same device as a, but got "
+                f"{name}.device={tensor.device}, a.device={a.device}"
+            )
+    if out is not None and out.device != a.device:
+        raise ValueError(
+            f"out must be on the same device as a, but got "
+            f"out.device={out.device}, a.device={a.device}"
+        )
+    if alpha is not None and alpha.device != a.device:
+        raise ValueError(
+            f"alpha must be on the same device as a, but got "
+            f"alpha.device={alpha.device}, a.device={a.device}"
+        )
+
+
+def _validate_group_gemm_ranks(a, b, a_scale, b_scale, m_indptr):
+    for name, tensor, expected_ndim in (
+        ("a", a, 2),
+        ("b", b, 3),
+        ("a_scale", a_scale, 2),
+        ("b_scale", b_scale, 3),
+    ):
+        if tensor.ndim != expected_ndim:
+            raise ValueError(
+                f"{name} must be a {expected_ndim}D tensor, but got {tensor.ndim}D"
+            )
+    if m_indptr.ndim != 1 or m_indptr.shape[0] < 1:
+        raise ValueError(
+            f"m_indptr must be a non-empty 1D tensor, but got shape {tuple(m_indptr.shape)}"
+        )
+
+
+def _validate_group_gemm_scales(
+    a, a_scale, b_scale, num_groups, n, k, scale_granularity_k
+):
+    sf_k = k // scale_granularity_k
+    min_a_scale_rows = (
+        ((a.shape[0] + 127 * num_groups) // 128) * 128
+        if (a.shape[0] > 0 and num_groups > 0)
+        else 0
+    )
+    if a_scale.shape[0] < min_a_scale_rows:
+        raise ValueError(
+            f"a_scale must have at least {min_a_scale_rows} rows, but got {a_scale.shape[0]}"
+        )
+    if a_scale.shape[1] != sf_k:
+        raise ValueError(
+            f"a_scale.shape[1] must equal {sf_k}, but got {a_scale.shape[1]}"
+        )
+    expected_b_scale_rows = ((n + 127) // 128) * 128
+    if b_scale.shape[0] != num_groups:
+        raise ValueError(
+            f"b_scale.shape[0] must equal num_groups ({num_groups}), but got {b_scale.shape[0]}"
+        )
+    if b_scale.shape[1] != expected_b_scale_rows:
+        raise ValueError(
+            f"b_scale.shape[1] must equal {expected_b_scale_rows}, but got {b_scale.shape[1]}"
+        )
+    if b_scale.shape[2] != sf_k:
+        raise ValueError(
+            f"b_scale.shape[2] must equal {sf_k}, but got {b_scale.shape[2]}"
+        )
+
+
 @supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _check_group_gemm_mxfp8_mxfp4_nt_groupwise_problem_size(
     a: torch.Tensor,
@@ -15697,6 +15774,9 @@ def _check_group_gemm_mxfp8_mxfp4_nt_groupwise_problem_size(
         raise ValueError(f"m_indptr must be a int32 tensor, but got {m_indptr.dtype}")
     if swap_ab not in [True, False]:
         raise ValueError(f"swap_ab must be a boolean value, but got {swap_ab}")
+
+    _validate_group_gemm_devices(a, b, a_scale, b_scale, m_indptr, out=out)
+    _validate_group_gemm_ranks(a, b, a_scale, b_scale, m_indptr)
 
     if is_sm12x_supported(a.device):
         if mma_sm not in [1]:
@@ -15754,6 +15834,10 @@ def _check_group_gemm_mxfp8_mxfp4_nt_groupwise_problem_size(
     if k % align_k != 0:
         raise ValueError(f"k must be a multiple of {align_k}, but got k={k}")
 
+    _validate_group_gemm_scales(
+        a, a_scale, b_scale, num_groups, n, k, scale_granularity_k=32
+    )
+
     out_shape = (a.shape[0], n)
     if out is not None:
         if out.shape != out_shape:
@@ -15797,9 +15881,12 @@ def group_gemm_mxfp8_mxfp4_nt_groupwise(
 
     a_scale: torch.Tensor
         Column-major scale tensor for a, shape ``(cum_m_padded, k // 32)``, data type is ``torch.uint8``.
+        ``cum_m_padded >= ((cum_m + 127 * batch_size) // 128) * 128``: each group ``i``'s
+        swizzled 128x4 scales start at row ``((m_indptr[i] + 127 * i) // 128) * 128``.
 
     b_scale: torch.Tensor
         Row-major scale tensor for b, shape ``(batch_size, n_padded, k // 32)``, data type is ``torch.uint8``.
+        ``n_padded == ((n + 127) // 128) * 128``.
 
     m_indptr: torch.Tensor
         The indptr of the segment lengths, shape ``(batch_size + 1,)``, data type is ``torch.int32``.
@@ -15853,6 +15940,9 @@ def group_gemm_mxfp8_mxfp4_nt_groupwise(
     out_shape = (a.shape[0], n)
     if out is None:
         out = torch.empty(out_shape, dtype=out_dtype, device=a.device)
+
+    if a.shape[0] == 0 or b.shape[0] == 0:
+        return out
 
     if get_compute_capability(a.device)[0] == 8:
         from .fp8_gemm_sm8x import sm8x_group_gemm_mxfp8_mxfp4_nt_groupwise
@@ -15952,6 +16042,9 @@ def _check_group_gemm_nvfp4_nt_groupwise_problem_size(
     if swap_ab not in [True, False]:
         raise ValueError(f"swap_ab must be a boolean value, but got {swap_ab}")
 
+    _validate_group_gemm_devices(a, b, a_scale, b_scale, m_indptr, out=out, alpha=alpha)
+    _validate_group_gemm_ranks(a, b, a_scale, b_scale, m_indptr)
+
     # Determine out_dtype if not specified
     if out is None:
         if out_dtype is None:
@@ -15970,10 +16063,6 @@ def _check_group_gemm_nvfp4_nt_groupwise_problem_size(
     if alpha is not None:
         if alpha.dtype != torch.float32:
             raise ValueError(f"alpha must be a float32 tensor, but got {alpha.dtype}")
-        if alpha.device != a.device:
-            raise ValueError(
-                f"alpha must be on the same device as a, but got alpha.device={alpha.device}, a.device={a.device}"
-            )
         if alpha.numel() != 0 and alpha.shape != (num_groups,):
             raise ValueError(
                 f"alpha must be a empty or have shape {(num_groups,)}, but got alpha.shape={alpha.shape}"
@@ -15982,20 +16071,6 @@ def _check_group_gemm_nvfp4_nt_groupwise_problem_size(
     if b.shape[0] != num_groups:
         raise ValueError(
             f"b.shape[0] must equal num_groups (m_indptr.shape[0] - 1), but got b.shape[0]={b.shape[0]}, num_groups={num_groups}"
-        )
-
-    # Check b, a_scale, and b_scale are all on the same device
-    if b.device != a.device:
-        raise ValueError(
-            f"b must be on the same device as a, but got b.device={b.device}, a.device={a.device}"
-        )
-    if a_scale.device != a.device:
-        raise ValueError(
-            f"a_scale must be on the same device as a, but got a_scale.device={a_scale.device}, a.device={a.device}"
-        )
-    if b_scale.device != b.device:
-        raise ValueError(
-            f"b_scale must be on the same device as b, but got b_scale.device={b_scale.device}, b.device={b.device}"
         )
 
     n = b.shape[1]
@@ -16013,6 +16088,10 @@ def _check_group_gemm_nvfp4_nt_groupwise_problem_size(
         raise ValueError(f"n must be a multiple of {align_n}, but got n={n}")
     if k % align_k != 0:
         raise ValueError(f"k must be a multiple of {align_k}, but got k={k}")
+
+    _validate_group_gemm_scales(
+        a, a_scale, b_scale, num_groups, n, k, scale_granularity_k=16
+    )
 
     out_shape = (a.shape[0], n)
     if out is not None:
@@ -16057,9 +16136,12 @@ def group_gemm_nvfp4_nt_groupwise(
 
     a_scale: torch.Tensor
         Column-major scale tensor for a, shape ``(cum_m_padded, k // 16)``, data type is ``torch.uint8``.
+        ``cum_m_padded >= ((cum_m + 127 * batch_size) // 128) * 128``: each group ``i``'s
+        swizzled 128x4 scales start at row ``((m_indptr[i] + 127 * i) // 128) * 128``.
 
     b_scale: torch.Tensor
         Row-major scale tensor for b, shape ``(batch_size, n_padded, k // 16)``, data type is ``torch.uint8``.
+        ``n_padded == ((n + 127) // 128) * 128``.
 
     m_indptr: torch.Tensor
         The indptr of the segment lengths, shape ``(batch_size + 1,)``, data type is ``torch.int32``.
@@ -16097,14 +16179,6 @@ def group_gemm_nvfp4_nt_groupwise(
     Each value in ``m_indptr`` should be padded to a multiple of 4 before calling this function,
     to accommodate the kernel's requirement.
     """
-    int_workspace_buffer = _get_stream_cache_buf(
-        "group_gemm_nvfp4_nt_groupwise_int_workspace", DEFAULT_WORKSPACE_SIZE, a.device
-    )
-    float_workspace_buffer = _get_stream_cache_buf(
-        "group_gemm_nvfp4_nt_groupwise_float_workspace",
-        DEFAULT_WORKSPACE_SIZE,
-        a.device,
-    )
     # Determine out_dtype if not specified
     if out is None:
         if out_dtype is None:
@@ -16119,6 +16193,18 @@ def group_gemm_nvfp4_nt_groupwise(
     out_shape = (a.shape[0], n)
     if out is None:
         out = torch.empty(out_shape, dtype=out_dtype, device=a.device)
+
+    if a.shape[0] == 0 or b.shape[0] == 0:
+        return out
+
+    int_workspace_buffer = _get_stream_cache_buf(
+        "group_gemm_nvfp4_nt_groupwise_int_workspace", DEFAULT_WORKSPACE_SIZE, a.device
+    )
+    float_workspace_buffer = _get_stream_cache_buf(
+        "group_gemm_nvfp4_nt_groupwise_float_workspace",
+        DEFAULT_WORKSPACE_SIZE,
+        a.device,
+    )
 
     if alpha is None:
         # empty torch tensor

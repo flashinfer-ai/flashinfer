@@ -75,15 +75,13 @@ def _quantize_nvfp4_group_inputs(
     num_groups = a_float.shape[0]
     sf_k = a_scale_chunks[0].shape[1]
     m_indptr_cpu = m_indptr.cpu().tolist()
-    # Compute total padded rows needed
-    last_group = num_groups - 1
-    last_sf_m_offset = (
-        (m_indptr_cpu[last_group] + last_group * (alignment - 1))
-        // alignment
-        * alignment
+    # Compute total padded rows needed, matching the worst-case CUDA-graph-safe
+    # requirement enforced by group_gemm_nvfp4_nt_groupwise.
+    total_sf_rows = (
+        ((m_indptr_cpu[-1] + num_groups * (alignment - 1)) // alignment * alignment)
+        if (m_indptr_cpu[-1] > 0 and num_groups > 0)
+        else 0
     )
-    last_sf_rows = a_scale_chunks[last_group].shape[0]
-    total_sf_rows = last_sf_m_offset + last_sf_rows
     a_scale_padded = torch.zeros(
         (total_sf_rows, sf_k), dtype=a_scale_chunks[0].dtype, device=a_float.device
     )
