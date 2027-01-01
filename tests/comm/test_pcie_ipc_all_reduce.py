@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import logging
 import os
-import warnings
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -1098,6 +1099,28 @@ def test_pcie_ipc_tune_respects_a_small_max_blocks(
     )
 
 
+@contextmanager
+def _capture_warning_logs(logger: logging.Logger):
+    records: list[logging.LogRecord] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno == logging.WARNING:
+                records.append(record)
+
+    handler = Capture()
+    level = logger.level
+    logger.addHandler(handler)
+    try:
+        if logger.getEffectiveLevel() > logging.WARNING:
+            logger.setLevel(logging.WARNING)
+        yield records
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+        logger.setLevel(level)
+
+
 def _untuned_warning_worker(
     world_size: int, rank: int, init_method: str, tmpdir: str
 ) -> None:
@@ -1131,16 +1154,12 @@ def _untuned_warning_worker(
                 tune_cache=path,
             )
 
-        def _untuned_warnings(fn):
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
+        def _untuned_warnings(fn) -> list[logging.LogRecord]:
+            from flashinfer.comm import pcie_ipc_ar as comm_ar
+
+            with _capture_warning_logs(comm_ar.logger) as records:
                 fn()
-            return [
-                w
-                for w in caught
-                if "PCIe IPC all-reduce" in str(w.message)
-                and issubclass(w.category, UserWarning)
-            ]
+            return [r for r in records if "PCIe IPC all-reduce" in r.getMessage()]
 
         ws = _build()
         first = _untuned_warnings(lambda: ws.all_reduce(_tune_input(1, device)))
@@ -1181,7 +1200,7 @@ def _untuned_warning_worker(
         )
         mismatch = _untuned_warnings(lambda: ws.all_reduce(_tune_input(1, device)))
         assert len(mismatch) == 1, mismatch
-        assert "holds no entry for this workspace" in str(mismatch[0].message)
+        assert "holds no entry for this workspace" in mismatch[0].getMessage()
     finally:
         if ws is not None:
             ws.destroy()
@@ -1288,6 +1307,7 @@ def _stray_tuning_worker(
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
         from flashinfer.autotuner import autotune, get_autotune_process_group
+        from flashinfer.comm import pcie_ipc_tuning as comm_tuning
 
         assert get_autotune_process_group() is None
         ws = comm.PcieIpcAllReduceWorkspace(
@@ -1297,7 +1317,7 @@ def _stray_tuning_worker(
             profile="rootcplx",
             tune_batches=(1, 2),
         )
-        with pytest.warns(RuntimeWarning, match="no matching"), autotune(True):
+        with _capture_warning_logs(comm_tuning.logger) as records, autotune(True):
             for batch in (1, 2):
                 inp = _tune_input(batch, device)
                 ref = inp.clone()
@@ -1309,6 +1329,7 @@ def _stray_tuning_worker(
                 assert int(wrong.item()) == 0, batch
                 # The seed's answer, unchanged: nothing was searched.
                 assert ws.tuned_launch_config(inp) == ws.launch_config(inp)
+        assert any("no matching" in r.getMessage() for r in records)
         dist.barrier(group=group)
     finally:
         if ws is not None:

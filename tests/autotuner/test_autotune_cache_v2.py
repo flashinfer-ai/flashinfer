@@ -11,6 +11,8 @@ No GPU is required — profiling is monkeypatched and inputs are CPU tensors.
 
 import contextlib
 import json
+import logging
+import re
 from dataclasses import replace
 
 import pytest
@@ -1520,7 +1522,7 @@ def test_retuning_different_runner_returns_new_winner(cache_root, monkeypatch):
 
 @pytest.mark.parametrize("unknown_policy", [False, True])
 def test_pcie_lookup_without_tune_group_reuses_managed_entry(
-    cache_root, monkeypatch, unknown_policy
+    cache_root, monkeypatch, unknown_policy, caplog
 ):
     from flashinfer.comm.pcie_ipc_ar import PcieIpcAllReduceWorkspace
     from flashinfer.comm.pcie_ipc_policy import IpcLaunchConfig, IpcVariant
@@ -1562,12 +1564,25 @@ def test_pcie_lookup_without_tune_group_reuses_managed_entry(
         "flashinfer.comm.pcie_ipc_ar.dist.all_reduce", lambda *a, **k: None
     )
     seed = IpcLaunchConfig(8, 64, IpcVariant.UNSTAGED)
+    monkeypatch.setattr("flashinfer.comm.pcie_ipc_tuning._no_tune_group_warned", False)
     with autotune_v2(), autotune(cuda_graph_profile_replays=20):
-        for _ in range(2):
-            with pytest.warns(RuntimeWarning, match="no matching.*process group"):
+        for i in range(2):
+            caplog.clear()
+            with caplog.at_level(
+                logging.WARNING, logger="flashinfer.comm.pcie_ipc_tuning"
+            ):
                 assert workspace._resolve_tuned(inputs[0], seed, tuner) == (
                     IpcLaunchConfig(16, 256, IpcVariant.STAGED)
                 )
+            matching = [
+                r
+                for r in caplog.records
+                if re.search(r"no matching.*process group", r.getMessage())
+            ]
+            if i == 0:
+                assert len(matching) == 1
+            else:
+                assert matching == []
         assert tuner._winner_cache()
     assert calls == []
 

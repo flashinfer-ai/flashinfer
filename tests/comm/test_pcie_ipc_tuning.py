@@ -24,6 +24,7 @@ consequences, and one of the consequences is a hang.
 import ast
 import inspect
 import json
+import logging
 import textwrap
 from types import SimpleNamespace
 
@@ -780,7 +781,9 @@ def test_pack_config_is_injective_over_the_candidate_space() -> None:
             assert packed.setdefault(key, config) == config
 
 
-def test_unrelated_autotune_context_preserves_workspace_cache(monkeypatch) -> None:
+def test_unrelated_autotune_context_preserves_workspace_cache(
+    monkeypatch, caplog
+) -> None:
     """Global tuning without a matching group must look up, not profile.
 
     A caller may wrap model warmup in an autotune context that replaces the
@@ -800,8 +803,8 @@ def test_unrelated_autotune_context_preserves_workspace_cache(monkeypatch) -> No
             self.loaded = []
             self.lookups = 0
 
-        def load_configs(self, path: str) -> None:
-            self.loaded.append(path)
+        def load_configs(self, path: str, *, group) -> None:
+            self.loaded.append((path, group))
 
         def search_cache(self, *args, **kwargs):
             self.lookups += 1
@@ -829,11 +832,20 @@ def test_unrelated_autotune_context_preserves_workspace_cache(monkeypatch) -> No
     )
     tuner = Tuner()
     seed = IpcLaunchConfig(8, 64, IpcVariant.UNSTAGED)
-    result = workspace._resolve_tuned(torch.empty(4, 4096), seed, tuner)
-
-    assert tuner.loaded == [workspace._tune_cache]
-    assert tuner.lookups == 1
-    assert result == IpcLaunchConfig(16, 256, IpcVariant.STAGED)
+    monkeypatch.setattr(tuning, "_no_tune_group_warned", False)
+    with caplog.at_level(logging.WARNING, logger="flashinfer.comm.pcie_ipc_tuning"):
+        for count in (1, 2):
+            result = workspace._resolve_tuned(torch.empty(4, 4096), seed, tuner)
+            assert result == IpcLaunchConfig(16, 256, IpcVariant.STAGED)
+            assert tuner.loaded == [(workspace._tune_cache, workspace.group)] * count
+            assert tuner.lookups == count
+            assert (
+                sum(
+                    "no matching autotune process group" in r.getMessage()
+                    for r in caplog.records
+                )
+                == 1
+            )
 
 
 @pytest.mark.parametrize("world_size", [2, 4, 8])
