@@ -14,6 +14,9 @@ from flashinfer.fp4_quantization import (
     e2m1_and_ufp8sf_scale_to_float,
 )
 
+# test_xqa_batch_decode_nvfp4_kv_pool_past_32gib peaks above 32 GiB.
+pytestmark = pytest.mark.gpu_exclusive
+
 DTYPE_MAP = {
     "fp16": torch.float16,
     "bf16": torch.bfloat16,
@@ -1233,6 +1236,81 @@ def test_xqa_batch_decode_nvfp4_kv(
         rtol=1e-1,
         atol=1e-1,
     )
+
+
+@pytest.mark.skipif(
+    get_compute_capability(torch.device(device="cuda"))[0] not in [12],
+    reason="XQA with NVFP4 KV is only supported on SM120/SM121 GPUs",
+)
+@pytest.mark.parametrize("q_len_per_req", [1, 4])
+def test_xqa_batch_decode_nvfp4_kv_pool_past_32gib(q_len_per_req):
+    """A page's position in a large KV pool must not change the output.
+
+    One 256 KiB block holds one page of every layer, so a page's scale factors sit
+    2**15 heads (of 8 bytes) after the previous page's. From page 2**17, 32 GiB into
+    the pool, page index times stride no longer fits in 32 bits.
+    """
+    block_bytes = 256 * 1024
+    first_page = 2**32 // (block_bytes // 8)
+    batch_size, page_size, num_kv_heads, head_grp_size, head_dim = 2, 64, 2, 4, 128
+    torch.manual_seed(0)
+
+    q_lens, _, seq_lens = generate_seq_lens_decode(batch_size, q_len_per_req, 300)
+    q, q_scale, _ = create_query_tensor(
+        q_lens, num_kv_heads * head_grp_size, head_dim, "bf16"
+    )
+    kv_cache, k_sf, v_sf, k_global_scale, v_global_scale, _ = create_kv_cache(
+        batch_size, seq_lens, page_size, num_kv_heads, head_dim, "nvfp4", "bf16", "HND"
+    )
+    page_table, _, _ = create_page_table(batch_size, seq_lens, page_size)
+    parts = [kv_cache[:, 0], kv_cache[:, 1], k_sf, v_sf]
+    num_pages = kv_cache.shape[0]
+
+    pool_bytes = (first_page + num_pages) * block_bytes
+    if torch.cuda.mem_get_info()[0] < pool_bytes + 2 * 1024**3:
+        pytest.skip("Needs a KV pool larger than 32 GiB")
+    pool = torch.empty(pool_bytes, dtype=torch.uint8, device=GPU_DEVICE)
+    # A wrapped offset lands in the first pages: make their scale factors NaN.
+    pool[: num_pages * block_bytes] = 0x7F
+
+    views, offset = [], 0
+    for part in parts:
+        _, heads, tokens, width = part.shape
+        view = pool.as_strided(
+            (first_page + num_pages, heads, tokens, width),
+            (block_bytes, tokens * width, width, 1),
+            offset,
+        ).view(part.dtype)
+        view[first_page:] = part
+        views.append(view)
+        offset += heads * tokens * width
+
+    mask = (
+        generate_spec_dec_mask(batch_size, q_len_per_req, GPU_DEVICE, "causal")
+        if q_len_per_req > 1
+        else None
+    )
+
+    def decode(data, scale_factors, pages):
+        return flashinfer.decode.xqa_batch_decode_with_kv_cache(
+            q.contiguous(),
+            data,
+            torch.zeros(workspace_size, dtype=torch.int8, device=GPU_DEVICE),
+            pages,
+            seq_lens.to(GPU_DEVICE),
+            torch.max(seq_lens).item(),
+            q_scale * k_global_scale / head_dim**0.5,
+            v_global_scale,
+            kv_layout="HND",
+            q_len_per_req=q_len_per_req,
+            mask=mask,
+            kv_cache_sf=scale_factors,
+        )
+
+    expected = decode(tuple(parts[:2]), tuple(parts[2:]), page_table)
+    output = decode(tuple(views[:2]), tuple(views[2:]), page_table + first_page)
+    assert expected.isfinite().all()
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
