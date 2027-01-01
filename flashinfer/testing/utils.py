@@ -287,8 +287,13 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
     assert ndim in [2, 3], f"x.ndim must be 2 or 3, but got {ndim}"
     assert ndim == len(scale_shape) == len(tile_shape)
 
-    fp8_info = torch.finfo(torch.float8_e4m3fn)
-    fp8_amax = torch.tensor(fp8_info.max, device=x.device, dtype=torch.float32)
+    fp8_amax = torch.finfo(torch.float8_e4m3fn).max
+
+    def _tile_scale(abs_max: torch.Tensor) -> torch.Tensor:
+        # A scalar divisor leaves BF16/FP16 maxima in their original dtype.
+        # Promote before division and log2 to avoid rounding down a scale.
+        scale = abs_max.float().clamp(min=1e-4) / fp8_amax
+        return torch.pow(2.0, torch.ceil(torch.log2(scale)))
 
     if ndim == 2:
         s0, s1 = scale_shape
@@ -328,9 +333,8 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
             x_tiled = rearrange(
                 x_work, "(s0 t0) (s1 t1) -> s0 s1 t0 t1", s0=s0, s1=s1, t0=t0, t1=t1
             )
-            abs_max = reduce(x_tiled.abs(), "s0 s1 t0 t1 -> s0 s1", "max").clamp(1e-4)
-            x_scale = abs_max / fp8_amax
-            x_scale = torch.pow(2.0, torch.ceil(torch.log2(x_scale.abs())))
+            abs_max = reduce(x_tiled.abs(), "s0 s1 t0 t1 -> s0 s1", "max")
+            x_scale = _tile_scale(abs_max)
 
             # Broadcast scales back to the original tensor shape
             scales_repeated = repeat(x_scale, "s0 s1 -> (s0 t0) (s1 t1)", t0=t0, t1=t1)
@@ -339,9 +343,8 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
             x_tiled = rearrange(
                 x_work, "(s1 t0) (s0 t1) -> s0 s1 t0 t1", s0=s0, s1=s1, t0=t0, t1=t1
             )
-            abs_max = reduce(x_tiled.abs(), "s0 s1 t0 t1 -> s0 s1", "max").clamp(1e-4)
-            x_scale = abs_max / fp8_amax
-            x_scale = torch.pow(2.0, torch.ceil(torch.log2(x_scale.abs())))
+            abs_max = reduce(x_tiled.abs(), "s0 s1 t0 t1 -> s0 s1", "max")
+            x_scale = _tile_scale(abs_max)
 
             # Permute scale axes before repeating to match layout
             scales_permuted = rearrange(x_scale, "s0 s1 -> s1 s0")
@@ -362,11 +365,8 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
                 t1=t1,
                 t2=t2,
             )
-            abs_max = reduce(
-                x_tiled.abs(), "s0 s1 s2 t0 t1 t2 -> s0 s1 s2", "max"
-            ).clamp(1e-4)
-            x_scale = abs_max / fp8_amax
-            x_scale = torch.pow(2.0, torch.ceil(torch.log2(x_scale.abs())))
+            abs_max = reduce(x_tiled.abs(), "s0 s1 s2 t0 t1 t2 -> s0 s1 s2", "max")
+            x_scale = _tile_scale(abs_max)
 
             # Broadcast scales back to the original tensor shape
             scales_repeated = repeat(
@@ -384,11 +384,8 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
                 t1=t1,
                 t2=t2,
             )
-            abs_max = reduce(
-                x_tiled.abs(), "s0 s1 s2 t0 t1 t2 -> s0 s1 s2", "max"
-            ).clamp(1e-4)
-            x_scale = abs_max / fp8_amax
-            x_scale = torch.pow(2.0, torch.ceil(torch.log2(x_scale.abs())))
+            abs_max = reduce(x_tiled.abs(), "s0 s1 s2 t0 t1 t2 -> s0 s1 s2", "max")
+            x_scale = _tile_scale(abs_max)
 
             # Permute scale axes before repeating to match layout
             scales_permuted = rearrange(x_scale, "s0 s1 s2 -> s0 s2 s1")
