@@ -1146,6 +1146,61 @@ def test_plan_stash_weakref_cleanup():
 
 
 @pytest.mark.cpu_only
+def test_sampling_from_logits_separates_scored_calls(tmp_path, monkeypatch):
+    logits = torch.randn(2, 17)
+    indices = torch.tensor([1, 0], dtype=torch.int32)
+    sample = flashinfer.sampling_from_logits
+    plain = sample.fi_trace(logits=logits, indices=indices, save_dir=tmp_path)
+    scored = sample.fi_trace(
+        logits=logits, indices=indices, return_logprob=True, save_dir=tmp_path
+    )
+    assert plain["name"] == "sampling_from_logits_v17"
+    assert list(plain["inputs"]) == ["logits", "indices"]
+    assert list(plain["outputs"]) == ["samples"]
+    assert list(scored["outputs"]) == ["samples", "logprobs"]
+    assert len(list(tmp_path.glob("*.json"))) == 2
+
+    def legacy(logits, indices):
+        return indices
+
+    def replacement(*args, **kwargs):
+        pytest.fail("the scored trace cannot represent the sampling RNG")
+
+    calls = 0
+
+    def stock(logits, indices, deterministic, generator, seed, offset):
+        nonlocal calls
+        calls += 1
+        if indices.dtype == torch.int16:
+            raise RuntimeError("unsupported indices")
+        assert (generator, seed, offset) == (None, 42, 17)
+        return indices, logits[:, 0]
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        flashinfer.sampling,
+        "get_sampling_module",
+        lambda: SimpleNamespace(sampling_from_logits_with_logprob=stock),
+    )
+    ta.enable_apply({plain["name"]: legacy, scored["name"]: replacement})
+    assert flashinfer.sampling_from_logits(logits, indices) is indices
+    tokens, scores = flashinfer.sampling_from_logits(
+        logits, indices, seed=42, offset=17, return_logprob=True
+    )
+    assert tokens is indices
+    torch.testing.assert_close(scores, logits[:, 0])
+    with pytest.raises(RuntimeError, match="unsupported indices"):
+        flashinfer.sampling_from_logits(logits, indices.short(), return_logprob=True)
+    assert calls == 2  # One successful call and one failing call, no retry.
+    logits[0, 0] = torch.nan
+    with pytest.raises(ValueError, match="NaN"):
+        flashinfer.sampling_from_logits(
+            logits, indices, check_nan=True, return_logprob=True
+        )
+
+
+@pytest.mark.cpu_only
 def test_enable_apply_dispatches_to_callable():
     calls = []
 
