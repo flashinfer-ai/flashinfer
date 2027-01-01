@@ -378,6 +378,27 @@ class _ImportClosure:
         self._sources: dict = {}
         self._seen: set = set()
         self._unkeyed = {_PACKAGE_DIR / name for name in _UNKEYED_PACKAGE_FILES}
+        self._file_strs: frozenset[str] = frozenset()
+        self._sorted_files: tuple[tuple[bytes, str], ...] = ()
+        self._sorted_initializers: tuple[tuple[bytes, Path, frozenset[str]], ...] = ()
+
+    def _finalize_labels(self) -> None:
+        files = sorted(
+            ((_source_label(str(p)), str(p)) for p in self.files), key=lambda x: x[0]
+        )
+        self._file_strs = frozenset(p for _, p in files)
+        self._sorted_files = tuple((label.encode(), p) for label, p in files)
+        inits = sorted(
+            (
+                (_source_label(str(p)), p, frozenset(used))
+                for p, used in self.initializers.items()
+                if p not in self.files
+            ),
+            key=lambda x: x[0],
+        )
+        self._sorted_initializers = tuple(
+            (f"{label} (initializer)".encode(), p, used) for label, p, used in inits
+        )
 
     def _source(self, path: Path) -> _Source:
         if path not in self._sources:
@@ -594,7 +615,7 @@ _PURE_NODES = (
 )
 
 
-def _is_unused_literal(stmt: ast.AST, used: set) -> bool:
+def _is_unused_literal(stmt: ast.AST, used: set | frozenset) -> bool:
     """A docstring, or a pure ``__all__`` assignment no keyed code reads."""
     if isinstance(stmt, ast.Expr):
         return isinstance(stmt.value, ast.Constant)
@@ -612,15 +633,8 @@ def _is_unused_literal(stmt: ast.AST, used: set) -> bool:
     )
 
 
-def _initializer_digest(path: Path, used: set) -> str:
-    """An initializer's code without what no keyed code can observe.
-
-    Drops the import lines of names nothing uses, docstrings, and ``__all__``
-    unless something reads it, so adding an export (and its ``__all__`` entry)
-    to a package changes no key. A name read dynamically or through a star
-    import counts as used.
-    """
-
+@functools.lru_cache(maxsize=256)
+def _initializer_digest_cached(path_str: str, data: bytes, used: frozenset[str]) -> str:
     def keep(body: list) -> list:
         kept = []
         for stmt in body:
@@ -650,15 +664,27 @@ def _initializer_digest(path: Path, used: set) -> str:
             kept.append(stmt)
         return kept
 
-    tree = ast.parse(path.read_bytes(), filename=str(path))
+    tree = ast.parse(data, filename=path_str)
     tree.body = keep(tree.body)
     return ast.dump(tree)
+
+
+def _initializer_digest(path: Path, used) -> str:
+    """An initializer's code without what no keyed code can observe.
+
+    Drops the import lines of names nothing uses, docstrings, and ``__all__``
+    unless something reads it, so adding an export (and its ``__all__`` entry)
+    to a package changes no key. A name read dynamically or through a star
+    import counts as used.
+    """
+    return _initializer_digest_cached(str(path), path.read_bytes(), frozenset(used))
 
 
 @functools.cache
 def _import_closure(path: Path) -> _ImportClosure:
     closure = _ImportClosure()
     closure.add_file(path)
+    closure._finalize_labels()
     return closure
 
 
@@ -709,13 +735,31 @@ def _source_label(path: str) -> str:
 
 
 def _hash_source_files(paths: tuple) -> str:
-    files, initializers = _key_sources(paths)
     sha = hashlib.sha256()
-    for path in sorted(files, key=_source_label):
-        sha.update(_source_label(path).encode())
+    if cute_dsl_strict_cache_key() and len(paths) == 1:
+        p_str = str(paths[0])
+        resolved = Path(p_str).resolve()
+        if resolved.suffix == ".py" and resolved.is_relative_to(_PACKAGE_DIR):
+            closure = _import_closure(resolved)
+            if p_str in closure._file_strs:
+                for label_bytes, path in closure._sorted_files:
+                    sha.update(label_bytes)
+                    with open(path, "rb") as f:
+                        sha.update(f.read())
+                for label_bytes, init_path, used in closure._sorted_initializers:
+                    sha.update(label_bytes)
+                    sha.update(_initializer_digest(init_path, used).encode())
+                return sha.hexdigest()
+    files, initializers = _key_sources(paths)
+    for label, path in sorted(
+        ((_source_label(p), p) for p in files), key=lambda x: x[0]
+    ):
+        sha.update(label.encode())
         with open(path, "rb") as f:
             sha.update(f.read())
-    for path in sorted(initializers, key=_source_label):
-        sha.update(f"{_source_label(path)} (initializer)".encode())
+    for label, path in sorted(
+        ((_source_label(p), p) for p in initializers), key=lambda x: x[0]
+    ):
+        sha.update(f"{label} (initializer)".encode())
         sha.update(_initializer_digest(Path(path), initializers[path]).encode())
     return sha.hexdigest()
