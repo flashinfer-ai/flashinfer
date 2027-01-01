@@ -5320,6 +5320,83 @@ def test_moe_fp8_mxfp4_humming_tiny_amax_stays_finite(tiny_stage):
     assert torch.isfinite(output).all()
 
 
+@pytest.mark.skipif(
+    not is_sm90a_supported(torch.device("cuda")),
+    reason="Humming per-token FP8 activation requires SM90",
+)
+@pytest.mark.parametrize(
+    "inter,rows,dtype",
+    [
+        (384, 17, torch.bfloat16),  # fewer than 32 vectors
+        (640, 4353, torch.float16),  # partial second warp, multiple rows per block
+        (4096, 17, torch.bfloat16),  # one vector per thread
+        (4224, 17, torch.float16),  # some threads need two vectors
+    ],
+)
+@_CUTLASS_MOE_ARCH_SKIP
+def test_humming_fp8_activation_row_max(inter, rows, dtype):
+    """Put the largest activation in the last vector and probe both ends of the row."""
+    device = torch.device("cuda")
+    hidden, experts = 512, 2
+    # E2M1 codes 2 and 4 represent 1 and 2. Both halves of FC1 produce
+    # x in the first channel and 2*x in the last, with zeros in between.
+    w1 = torch.zeros(
+        (experts, 2 * inter, hidden // 2), device=device, dtype=torch.uint8
+    )
+    w1[:, [0, inter], 0] = 0x02
+    w1[:, [inter - 1, 2 * inter - 1], 0] = 0x04
+    sf1 = torch.full(
+        (experts, 2 * inter, hidden // 32), 127, device=device, dtype=torch.uint8
+    )
+    # FC2 reads the low nibble of the first byte and high nibble of the last.
+    w2 = torch.zeros((experts, hidden, inter // 2), device=device, dtype=torch.uint8)
+    w2[:, 0, 0] = 0x02
+    w2[:, 1, -1] = 0x20
+    sf2 = torch.full(
+        (experts, hidden, inter // 32), 127, device=device, dtype=torch.uint8
+    )
+    sf2[1] = 126  # expert 1 has half the FC2 residual scale
+    prepare = fused_moe.preprocess_moe_weights_for_sm90_mixed_gemm_humming
+    w1, sf1, res1 = prepare(w1, sf1)
+    w2, sf2, res2 = prepare(w2, sf2)
+
+    tokens = torch.arange(rows, device=device, dtype=torch.int32)
+    ids = (tokens % experts).view(-1, 1)
+    x = torch.zeros((rows, hidden), device=device, dtype=dtype)
+    x[:, 0] = torch.tensor([0, 1, 2, 4, 8], device=device, dtype=dtype)[tokens % 5]
+    limits = torch.tensor([4.0, 8.0], device=device)
+    out = torch.empty_like(x)
+    fused_moe.cutlass_fused_moe(
+        x,
+        ids,
+        torch.ones((rows, 1), device=device),
+        w1,
+        w2,
+        dtype,
+        quant_scales=[
+            sf1.view(torch.int32),
+            res1 * 64.0,
+            torch.ones((), device=device),
+            sf2.view(torch.int32),
+            res2 * 64.0,
+        ],
+        swiglu_alpha=torch.zeros(experts, device=device),
+        swiglu_limit=limits,
+        use_w4_group_scaling=True,
+        use_wfp4afp8_humming=True,
+        profile_ids=[-1, -1],
+        output=out,
+    )
+
+    # Alpha zero makes sigmoid exactly 1/2. The nonzero activations have
+    # ratios of 1 or 1/4, so both survive the shared FP8 scale exactly.
+    pair = x[:, :1].float() * torch.tensor([1.0, 2.0], device=device)
+    clamped = torch.minimum(pair, limits[ids])
+    expected = torch.zeros_like(x)
+    expected[:, :2] = 0.5 * clamped.square() * torch.where(ids == 0, 1.0, 0.5)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 # W4A8 Hopper interleaved path.
 #
 # Strict-tolerance envelope: h == intermediate_size == 512 with e == 2 only.
