@@ -1265,7 +1265,6 @@ class Sm100DenseGemmBf16Fp4Kernel:
 
                 tile_info_pipeline.producer_tail(tile_info_producer_state)
 
-        # The activation TMA warp is the only role that waits on the preceding grid.
         if warp_idx == self.activation_tma_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_generic_warps)
             tile_info_consumer_state = pipeline.make_pipeline_state(
@@ -1771,6 +1770,9 @@ class Sm100DenseGemmBf16Fp4Kernel:
             )
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
+            # Each epilogue thread must wait before reading alpha or writing C.
+            if cutlass.const_expr(self.enable_pdl):
+                griddepcontrol_wait()
             num_prev_subtiles = cutlass.Int32(0)
             while work_tile.is_valid_tile:
                 if cutlass.const_expr(self.gated):
@@ -1820,8 +1822,6 @@ class Sm100DenseGemmBf16Fp4Kernel:
                 ]
                 # Wait for accumulator buffer full
                 acc_pipeline.consumer_wait(acc_consumer_state)
-                # Only the activation TMA warp waits on the previous grid; the full
-                # accumulator orders this read after that wait.
                 alpha_val = alpha[work_tile.group_idx]
                 if cutlass.const_expr(not self.gated):
                     bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
