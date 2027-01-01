@@ -1048,6 +1048,7 @@ def bench_gpu_time_with_cupti(
     input_kwargs: Optional[dict] = None,
     cold_l2_cache: bool = True,
     aggregate_op: Callable = max,
+    num_iters_within_graph: int = 10,
 ):
     """
     Benchmark GPU time using CUPTI activity tracing for precise kernel timing.
@@ -1066,7 +1067,7 @@ def bench_gpu_time_with_cupti(
       reduced launch overhead during measurement.
     - If CUPTI is unavailable, falls back to:
       - ``bench_gpu_time_with_cudagraph`` if use_cuda_graph=True (uses rotating buffers
-        for cold L2)
+        for cold L2 and preserves ``num_iters_within_graph``)
       - ``bench_gpu_time_with_cuda_event`` otherwise (uses L2 flush for cold L2)
 
     Args:
@@ -1084,6 +1085,9 @@ def bench_gpu_time_with_cupti(
         cold_l2_cache (bool): If True, flush L2 cache before each iteration to
             ensure cold-cache performance measurements (default: True).
         aggregate_op (Callable): Aggregate operation to perform across ranks (default: max).
+        num_iters_within_graph (int): Calls per event-timed CUDA graph when CUPTI
+            is unavailable (default: 10). Native CUPTI profiling still measures
+            one call per iteration.
 
     Returns:
         List[float]: Per-iteration GPU kernel execution times in milliseconds.
@@ -1167,6 +1171,7 @@ def bench_gpu_time_with_cupti(
                 repeat_iters=repeat_iters,
                 dry_run_time_ms=dry_run_time_ms,
                 repeat_time_ms=repeat_time_ms,
+                num_iters_within_graph=num_iters_within_graph,
                 sleep_after_run=sleep_after_run,
                 input_args=input_args,
                 input_kwargs=input_kwargs,
@@ -1695,8 +1700,9 @@ def bench_gpu_time(
          - Rotating Buffers
          - Clone GPU tensors in input_args/input_kwargs and rotate through them
         use_cuda_graph (bool): If True, use CUDA graph timing (default: False).
-        num_iters_within_graph (int): Kernel calls per graph (CUDA graph mode only,
-            default: 10).
+        num_iters_within_graph (int): Kernel calls per event-timed CUDA graph,
+            including the CUPTI-unavailable fallback (default: 10). The native
+            CUPTI profiler measures one call per iteration instead.
         input_args (tuple): Positional arguments to pass to fn.
         input_kwargs (dict, optional): Keyword arguments to pass to fn.
         cold_l2_cache (bool): If True, ensure cold L2 cache for each iteration
@@ -1764,6 +1770,7 @@ def bench_gpu_time(
             repeat_time_ms=repeat_time_ms,
             sleep_after_run=sleep_after_run,
             use_cuda_graph=use_cuda_graph,
+            num_iters_within_graph=num_iters_within_graph,
             input_args=input_args,
             input_kwargs=input_kwargs,
             cold_l2_cache=_cold_l2_cache,
