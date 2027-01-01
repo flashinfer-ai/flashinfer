@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team
-"""Fused gated residual RMSNorm (CuTe DSL, SM100/SM103).
+"""Fused gated residual RMSNorm (CuTe DSL, SM100/SM103/SM107/SM120).
 
     x      = f32(branch)                        (MODE == 0)
     x      = f32(branch) * f32(norm_weight)     (MODE == 1, weight before the norm)
@@ -82,10 +82,16 @@ import torch
 from cutlass.utils import SmemAllocator
 
 from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+from ..utils import get_sm_version
 
 EP = cute.nvgpu.CacheEvictionPriority
 FIRST = EP.EVICT_FIRST
 LAST = EP.EVICT_LAST
+
+
+@functools.cache
+def _sm_version(device_index: int) -> int:
+    return get_sm_version(device_index)
 
 
 def _btree(vals):
@@ -416,7 +422,10 @@ def _get_compiled(
     mbpm,
     cx,
     enable_pdl,
+    sm_version=0,
 ):
+    # sm_version only keys the in-process cache per architecture; the on-disk
+    # cache is already scoped per architecture.
     sym_m = cute.sym_int()
     branch = cute.runtime.make_fake_compact_tensor(
         cutlass.BFloat16, (sym_m, H), stride_order=(1, 0), assumed_align=16
@@ -490,6 +499,21 @@ def run(
 ):
     if branch.shape[0] == 0:  # empty invocation: nothing to launch
         return
+    idx = branch.get_device()
+    if idx != torch._C._cuda_getDevice():
+        with torch.cuda.device(idx):
+            return run(
+                branch,
+                stream,
+                norm_weight,
+                alpha,
+                beta,
+                eps,
+                gain_center,
+                mode,
+                output,
+                enable_pdl,
+            )
     mode_i = int(mode)
     m = branch.shape[0]
     vec, s = _config(m, mode_i)
@@ -518,6 +542,7 @@ def run(
         mbpm,
         cx,
         bool(enable_pdl),
+        _sm_version(idx),
     )
     # Launch on the caller's current stream so the kernel is graph capturable.
     fn(branch, stream, norm_weight, alpha, beta, output)
