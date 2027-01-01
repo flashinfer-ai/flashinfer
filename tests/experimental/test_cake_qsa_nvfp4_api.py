@@ -230,12 +230,13 @@ def test_auto_backend_resolves_by_capability(monkeypatch):
         (10, 3),
         (10, 7),
         (12, 0),
+        (12, 1),
     ]
     for capability in sorted(cake_jit.ARCH_BY_CAPABILITY):
         table[device] = capability
         want = "default" if capability[0] in (8, 9) else "cake"
         assert public_api._qsa_auto_backend(device) == want, capability
-    for capability in ((7, 5), (12, 1)):
+    for capability in ((7, 5), (12, 2)):
         table[device] = capability
         assert public_api._qsa_auto_backend(device) == "default", capability
 
@@ -395,7 +396,7 @@ def test_program_rule_selects_the_records_of_a_call():
             "merge",
         )
         assert select(form="split", splits=1, arch="sm_90a", wide=wide) == ("decode",)
-        for arch in ("sm_80", "sm_90a", "sm_120a"):
+        for arch in ("sm_80", "sm_90a", "sm_120a", "sm_121a"):
             assert select(form="fused", splits=4, arch=arch, wide=wide) == (
                 "decode_coop",
             )
@@ -451,6 +452,7 @@ def test_program_rule_selects_the_records_of_a_call():
         "sm_103a",
         "sm_107a",
         "sm_120a",
+        "sm_121a",
     )
     for name in cake_jit.MODULES:
         assert cake_jit.MODULES[name]["stage"] in cake_jit.STAGES
@@ -471,7 +473,7 @@ def test_program_rule_selects_the_records_of_a_call():
     with pytest.raises(ValueError, match="form"):
         select(form="other", splits=1, arch="sm_80", wide=False)
     with pytest.raises(ValueError, match="arch"):
-        select(form="split", splits=1, arch="sm_121a", wide=False)
+        select(form="split", splits=1, arch="sm_122a", wide=False)
     with pytest.raises(ValueError, match="splits"):
         select(form="split", splits=0, arch="sm_80", wide=False)
     with pytest.raises(ValueError, match="merge"):
@@ -611,6 +613,7 @@ def test_wide_grid_is_multi_wave_with_long_streams():
     assert cake_backend.WIDE_BOUNDS == {
         "sm_80": "multi_wave_long",
         "sm_120a": "long_stream",
+        "sm_121a": "long_stream",
     }
     assert cake_backend.CTAS_PER_SM == {
         "sm_80": 2,
@@ -619,6 +622,7 @@ def test_wide_grid_is_multi_wave_with_long_streams():
         "sm_103a": 1,
         "sm_107a": 1,
         "sm_120a": 2,
+        "sm_121a": 2,
     }
     rows_to_splits = {
         rows: cake_backend.num_splits(rows, 2, 2051, sm_count, arch)
@@ -689,7 +693,7 @@ def test_wide_grid_is_multi_wave_with_long_streams():
         (1, 2, 1, 0, "split", sm_count, arch),
         (1, 2, 1, tiles, "split", 0, arch),
         (1, 2, 1, tiles, "other", sm_count, arch),
-        (1, 2, 1, tiles, "split", sm_count, "sm_121a"),
+        (1, 2, 1, tiles, "split", sm_count, "sm_122a"),
     ):
         with pytest.raises(ValueError):
             wide(*bad)
