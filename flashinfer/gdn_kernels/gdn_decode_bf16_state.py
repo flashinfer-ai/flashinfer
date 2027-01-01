@@ -966,6 +966,10 @@ def gdn_wide_vec_kernel(
         # Don't fuse recovery into Phase A (which would skip pool writes
         # for the accepted prefix and only scatter the rejected suffix).
         and not per_token_pool_scatter
+        # Fused recovery is defined without a cache (as recovery_steps > 0
+        # is); with a cache the accepted prefix runs the early-exit loop and
+        # the final writeback stores its last state.
+        and not cache_intermediate_states
     )
 
     # 4D pool layout: h0_source is [pool_size, HV, V, K] with the caller-supplied
@@ -1906,18 +1910,17 @@ def gdn_wide_vec_kernel(
                     cute.autovec_copy(r_hb2, it2)
                     cute.autovec_copy(r_hb3, it3)
 
-            # Final state write-back to the split-pool WRITE slot. Skipped when
-            # caching is enabled (inter[T-1] already holds the final state),
-            # when fused recovery+decode wrote h_K at the boundary already
-            # (recovery_steps > 0 or per_request_fused), or when FLA-style
-            # per-token scatter aliases the read slot under same_pool (the
-            # per-token scatter at i_t=T-1 already wrote h_T to its slot;
-            # write_cache_idx aliases h_0 and overwriting it would clobber
-            # the initial state). Under split-pool with FLA mode, the
+            # Final state write-back to the split-pool WRITE slot, also when
+            # caching (the cache does not replace the pool update the caller
+            # asked for). Skipped when fused recovery+decode wrote h_K at the
+            # boundary already (recovery_steps > 0 or per_request_fused), or
+            # when FLA-style per-token scatter aliases the read slot under
+            # same_pool (the per-token scatter at i_t=T-1 already wrote h_T to
+            # its slot; write_cache_idx aliases h_0 and overwriting it would
+            # clobber the initial state). Under split-pool with FLA mode, the
             # writeback DOES execute and lands in a separate slot.
             if cutlass.const_expr(
                 not disable_state_update
-                and not cache_intermediate_states
                 and recovery_steps == 0
                 and not per_request_fused
                 and not (per_token_pool_scatter and same_pool)
@@ -2997,8 +3000,8 @@ def gated_delta_rule_mtp_wide_vec(
     (tile_v=128). Call this symbol directly only when you know your
     work size hits the fast path.
 
-    When `intermediate_states_buffer is not None`, skips the final state
-    writeback; caller must read the final state from `buffer[:, T-1]`.
+    The final state is written back unless `disable_state_update=True`,
+    with or without `intermediate_states_buffer` (as in the ILP4 path).
 
     `output_state_indices` enables split-pool semantics: when non-None and
     different from `initial_state_indices`, the kernel reads from the read
@@ -3073,8 +3076,7 @@ def gated_delta_rule_mtp_wide_vec(
             v_dim=V_val,
             k_dim=K_val,
         )
-        # Skip the redundant final writeback when caching is on.
-        effective_disable_final = True
+        effective_disable_final = disable_state_update
     elif per_token_pool_scatter_flat:
         # Alias h0_source as a flat [pool*HV, V, K] BF16 view — same
         # memory, FLA-mode writes land in the original pool slots.

@@ -550,17 +550,6 @@ def test_decode_resolver_selects_exact_promoted_bf16_rows() -> None:
             ),
             "indexed_bf16_update_t2.wide64",
         ),
-        (
-            dict(
-                batch_size=8,
-                seq_len=4,
-                num_v_heads=64,
-                strided_inputs=True,
-                cache_intermediate_states=True,
-                cache_steps=5,
-            ),
-            "indexed_bf16_checkpoint_t4.wide64",
-        ),
     )
     for overrides, route_suffix in rows:
         route = _decode(
@@ -1415,20 +1404,6 @@ def test_decode_resolver_routes_the_bf16_wide_body_per_architecture(arch) -> Non
             ),
             "flashinfer.gdn_decode.indexed_bf16_update_t2.wide64",
         ),
-        (
-            dict(
-                batch_size=8,
-                seq_len=4,
-                num_k_heads=16,
-                num_q_heads=16,
-                num_v_heads=64,
-                cache_steps=5,
-                strided_inputs=True,
-                disable_state_update=False,
-                cache_intermediate_states=True,
-            ),
-            "flashinfer.gdn_decode.indexed_bf16_checkpoint_t4.wide64",
-        ),
     ]
     for overrides, route_id in rows:
         route = _decode(
@@ -1534,6 +1509,33 @@ def test_decode_resolver_fails_closed_for_unpromoted_bf16_shape() -> None:
             disable_state_update=True,
             cache_intermediate_states=True,
             cache_steps=4,
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", ("sm_100a", "sm_103a", "sm_107a"))
+def test_decode_resolver_fails_closed_for_bf16_cache_rows_that_update_the_state(
+    arch,
+) -> None:
+    # The pool is updated unless disable_state_update=True, also with the
+    # intermediate-state cache.  The export ships the BF16 cache rows only without
+    # the update, so such a call is not served here (backend="auto" runs the
+    # FlashInfer kernel instead, which writes the final state).
+    with pytest.raises(
+        cake_gdn.CakeGDNUnsupportedError,
+        match="exact promoted verify/update rows",
+    ):
+        _decode(
+            arch=arch,
+            state_dtype="bfloat16",
+            layout="pretranspose",
+            batch_size=8,
+            seq_len=4,
+            num_v_heads=64,
+            strided_inputs=True,
+            disable_state_update=False,
+            cache_intermediate_states=True,
+            cache_steps=5,
         )
 
 
