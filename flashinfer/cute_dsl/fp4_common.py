@@ -1596,6 +1596,31 @@ def load_8_half2(
 
 
 @cute.jit
+def load_8_half2_from_smem(
+    sX: cute.Tensor,
+    sW: cute.Tensor,
+    row_idx: Int32,
+    col_offset: Int32,
+    row_stride: int,
+):
+    """Load 16 elements (8 half2 pairs) of X and W from shared-memory tiles."""
+    x_h2 = cute.make_rmem_tensor((8,), Uint32)
+    w_h2 = cute.make_rmem_tensor((8,), Uint32)
+    base = row_idx * row_stride + col_offset
+
+    x_addr0 = get_smem_ptr_as_int32(sX, base)
+    x_addr1 = get_smem_ptr_as_int32(sX, base + Int32(8))
+    x_h2[0], x_h2[1], x_h2[2], x_h2[3] = ld_shared_v4_u32(x_addr0)
+    x_h2[4], x_h2[5], x_h2[6], x_h2[7] = ld_shared_v4_u32(x_addr1)
+
+    w_addr0 = get_smem_ptr_as_int32(sW, base)
+    w_addr1 = get_smem_ptr_as_int32(sW, base + Int32(8))
+    w_h2[0], w_h2[1], w_h2[2], w_h2[3] = ld_shared_v4_u32(w_addr0)
+    w_h2[4], w_h2[5], w_h2[6], w_h2[7] = ld_shared_v4_u32(w_addr1)
+    return x_h2, w_h2
+
+
+@cute.jit
 def half2_mul_8(x_h2: cute.Tensor, w_h2: cute.Tensor) -> cute.Tensor:
     """Multiply 8 half2 pairs element-wise."""
     xw_h2 = cute.make_rmem_tensor((8,), Uint32)
