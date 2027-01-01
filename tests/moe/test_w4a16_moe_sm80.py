@@ -13,7 +13,11 @@ import flashinfer
 from flashinfer import SfLayout
 from flashinfer import fused_moe as fm
 from flashinfer.fused_moe import api
-from flashinfer.fused_moe.w4a16_moe_sm80 import _sm80_moe
+from flashinfer.fused_moe.w4a16_moe_sm80 import (
+    _SM80_NO_EPILOGUE_EXT,
+    _sm80_moe,
+    _w4a16_moe_sm80_module,
+)
 from flashinfer.fused_moe.prepare import (
     _SM80_WIDE_SCALE_PAD,
     W4A16_SM80_TACTICS,
@@ -444,6 +448,24 @@ def test_deferred_finalize_and_shared_experts():
     y, w, idx = _trt_all(*args1, num_experts=E + 1, do_finalize=False)
     summed = (y[idx.long()].view(tokens, K + 1, H).float() * w[..., None]).sum(1)
     _close(explicit, summed, 1e-2)
+
+
+@pytest.mark.parametrize(
+    "blocks, error",
+    [(2, "meta or rowmap is too small"), (0, "gemm launch failed")],
+)
+def test_gemm_reports_bad_blocks(blocks, error):
+    """GEMM rejects a block map that is too small, and reports a failed launch (zero blocks)."""
+    n, tile = 128, 8
+    meta = torch.zeros(3, dtype=torch.int32, device="cuda")
+    rowmap = torch.zeros(tile, dtype=torch.int32, device="cuda")
+    weights = torch.zeros(1, n * n, dtype=torch.uint8, device="cuda")
+    act, out = torch.zeros(2, 2 * tile, n, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match=error):
+        _w4a16_moe_sm80_module().gemm(
+            weights, torch.ones(1, device="cuda"), act, meta, rowmap, out, tile, 0, 1,
+            n, n, n, blocks, 0, *(None,) * 7, 1, *_SM80_NO_EPILOGUE_EXT,
+        )  # fmt: skip
 
 
 def test_zero_tokens():
