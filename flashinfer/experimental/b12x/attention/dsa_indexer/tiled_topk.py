@@ -386,7 +386,7 @@ def _exact_overflow_fallback(
             if cutlass.const_expr(ex_round == 0):
                 _smem_red_add(h0, Int32((ex_key >> ex_shift) & Uint32(0xFF)), Int32(1))
             else:
-                ex_mask = Uint32(0xFFFFFFFF) << Uint32(32 - ex_round * 8)
+                ex_mask = Uint32((0xFFFFFFFF << (32 - ex_round * 8)) & 0xFFFFFFFF)
                 if (ex_key & ex_mask) == ex_prefix:
                     _smem_red_add(
                         h0, Int32((ex_key >> ex_shift) & Uint32(0xFF)), Int32(1)

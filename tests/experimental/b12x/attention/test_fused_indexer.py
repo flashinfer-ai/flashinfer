@@ -952,3 +952,168 @@ def test_fused_indexer_cooperative_pack_path_pads_absent_slots_across_launches()
             assert int((out_indices[row] == -1).sum()) == topk - live
             assert torch.isinf(out_values[row][out_indices[row] == -1]).all()
         assert int(merge_state.abs().sum()) == 0
+
+
+def _golden_varlen_scores(q_fp8, weights, k_fp8, k_scales, page_table, seqlens):
+    qf, kf = q_fp8.float(), k_fp8.float()
+    out = []
+    for r in range(int(q_fp8.shape[0])):
+        sl = int(seqlens[r].item())
+        if sl <= 0:
+            out.append(torch.empty((0,), dtype=torch.float32, device=q_fp8.device))
+            continue
+        npages = (sl + _PS - 1) // _PS
+        pages = page_table[r, :npages].long()
+        kr = kf[pages].reshape(-1, 128)[:sl]
+        sc = k_scales[pages].reshape(-1)[:sl]
+        logits = (
+            torch.relu(torch.einsum("hd,td->ht", qf[r], kr)) * weights[r].unsqueeze(1)
+        ).sum(0) * sc
+        out.append(logits)
+    return out
+
+
+def _assert_varlen_topk_matches_golden(out_i, out_v, golden_rows, topk, *, atol=1e-2):
+    for r, logits in enumerate(golden_rows):
+        expected_live = min(topk, int(logits.numel()))
+        row_i = out_i[r].cpu()
+        row_v = out_v[r].cpu()
+        live_mask = row_i >= 0
+        assert int(live_mask.sum().item()) == expected_live
+        assert int((row_i == -1).sum().item()) == topk - expected_live
+        assert torch.isneginf(row_v[~live_mask]).all()
+        live_i = row_i[live_mask].tolist()
+        assert len(set(live_i)) == expected_live
+        assert all(0 <= x < logits.numel() for x in live_i)
+        if expected_live > 0:
+            ref_top_v = torch.topk(logits, expected_live, largest=True).values.cpu()
+            got_v = row_v[live_mask].sort(descending=True).values
+            torch.testing.assert_close(got_v, ref_top_v, atol=atol, rtol=1e-3)
+            gathered_ref = logits.cpu()[torch.tensor(live_i, dtype=torch.long)]
+            torch.testing.assert_close(
+                row_v[live_mask], gathered_ref, atol=atol, rtol=1e-3
+            )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for fused indexer"
+)
+@pytest.mark.parametrize(
+    ("heads", "topk", "ctas_pg", "seqlens_list"),
+    [
+        # Staged deferred-reduce path (page_splits == 1, direct_k_score == False)
+        (16, 512, 1, [1, 63, 64, 65, 192, 512]),
+        (32, 2048, 1, [37, 64, 128, 512, 1024, 2048]),
+        # Multi-CTA config whose live_pages == 1 shrinks ctas_pg to 1 at runtime.
+        (32, 512, 8, [17, 64]),
+        # 64-head staged deferred-reduce (ctas_per_group > 16 disables direct_k_score).
+        (64, 512, 32, [45, 64]),
+    ],
+)
+def test_fused_indexer_deferred_reduce_drain_carry_le_topk(
+    heads: int, topk: int, ctas_pg: int, seqlens_list: list[int]
+) -> None:
+    """Deferred-reduce drain (prev_do != 0) synchronizes before carry_count <= topk reads."""
+    dev = torch.device("cuda")
+    rows = len(seqlens_list)
+    npages = (max(seqlens_list) + _PS - 1) // _PS
+
+    g = torch.Generator(device="cpu").manual_seed(777)
+    q_fp8 = (
+        (torch.randn((rows, heads, 128), generator=g) / 3.0)
+        .to(torch.float8_e4m3fn)
+        .to(dev)
+    )
+    weights = torch.randn((rows, heads), generator=g, dtype=torch.float32).to(dev)
+    k_fp8 = (
+        (torch.randn((npages, _PS, 128), generator=g) / 3.0)
+        .to(torch.float8_e4m3fn)
+        .to(dev)
+    )
+    k_scales = (torch.rand((npages, _PS), generator=g, dtype=torch.float32) + 0.1).to(
+        dev
+    )
+    page_table = (
+        torch.arange(npages, dtype=torch.int32, device=dev)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    seqlens = torch.tensor(seqlens_list, dtype=torch.int32, device=dev)
+    golden = _golden_varlen_scores(q_fp8, weights, k_fp8, k_scales, page_table, seqlens)
+
+    out_i = torch.empty((rows, topk), dtype=torch.int32, device=dev)
+    out_v = torch.empty((rows, topk), dtype=torch.float32, device=dev)
+    for _ in range(16):
+        out_i.fill_(_SLOT_SENTINEL)
+        out_v.fill_(float("nan"))
+        run_fused_paged_indexer(
+            q_bytes=q_fp8.view(torch.uint8),
+            weights=weights,
+            k_quant_bytes=k_fp8.view(torch.uint8),
+            k_scales=k_scales,
+            real_page_table=page_table,
+            seqlens=seqlens,
+            num_heads=heads,
+            topk=topk,
+            ctas_per_group=ctas_pg,
+            merge_threshold=1 << 30,
+            out_indices=out_i,
+            out_values=out_v,
+        )
+        torch.cuda.synchronize(dev)
+        _assert_varlen_topk_matches_golden(out_i, out_v, golden, topk)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for fused indexer"
+)
+@pytest.mark.parametrize("ctas_pg", [1, 8])
+def test_fused_radix_select_coarse_bin_overflow_exactness(ctas_pg: int) -> None:
+    """Coarse-bin overflow skips truncated refine and selects exact top-k via fallback."""
+    dev = torch.device("cuda")
+    rows, heads, topk = 2, 32, 512
+    # 64 pages = 4096 tokens > carry_cap (2048), all scores tightly clustered inside
+    # one 8-bit FP16 coarse bucket so bin_count > cands triggers the exact fallback.
+    npages = 64
+    seqlen = npages * _PS
+
+    q_fp8 = torch.full((rows, heads, 128), 1.0, dtype=torch.float8_e4m3fn, device=dev)
+    weights = torch.ones((rows, heads), dtype=torch.float32, device=dev)
+    k_fp8 = torch.full((npages, _PS, 128), 1.0, dtype=torch.float8_e4m3fn, device=dev)
+    g = torch.Generator(device="cpu").manual_seed(4242)
+    perm = torch.randperm(seqlen, generator=g)
+    ks_flat = torch.linspace(100.0, 100.05, seqlen, dtype=torch.float32)[perm]
+    k_scales = ks_flat.view(npages, _PS).contiguous().to(dev)
+    page_table = (
+        torch.arange(npages, dtype=torch.int32, device=dev)
+        .unsqueeze(0)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    seqlens = torch.tensor([seqlen, seqlen - 29], dtype=torch.int32, device=dev)
+
+    idx, val = run_fused_paged_indexer(
+        q_bytes=q_fp8.view(torch.uint8),
+        weights=weights,
+        k_quant_bytes=k_fp8.view(torch.uint8),
+        k_scales=k_scales,
+        real_page_table=page_table,
+        seqlens=seqlens,
+        num_heads=heads,
+        topk=topk,
+        ctas_per_group=ctas_pg,
+        merge_threshold=1 << 30,
+    )
+    torch.cuda.synchronize(dev)
+
+    golden = _golden_varlen_scores(q_fp8, weights, k_fp8, k_scales, page_table, seqlens)
+    _assert_varlen_topk_matches_golden(idx, val, golden, topk, atol=1e-2)
+    # All scores sit within ~205 of ~409.6k, so the relative tolerance above
+    # cannot tell winners from losers. Require every selected token to be in
+    # the golden top-k (adjacent golden scores are ~0.05 apart).
+    for r, logits in enumerate(golden):
+        row_i = idx[r].cpu()
+        live_i = row_i[row_i >= 0].long()
+        kth = torch.topk(logits.cpu(), topk, largest=True).values[-1]
+        assert (logits.cpu()[live_i] >= kth - 1e-2).all()
