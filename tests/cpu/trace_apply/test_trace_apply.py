@@ -1825,3 +1825,31 @@ def test_trtllm_moe_apply_keeps_original_for_num_active_tokens(monkeypatch):
     getattr(core, attr)(**call_kwargs, num_active_tokens=count)
     assert calls == ["solution", "original"]
     assert ta.stats().get(MOE_FP8_API, {}).get("fallback_num_active_tokens", 0) == 1
+
+
+@pytest.mark.cpu_only
+def test_fp4_moe_apply_keeps_original_for_activation_scale(monkeypatch):
+    """A single-output solution cannot supply the LoRA activation and scales."""
+    import functools
+
+    import flashinfer.fused_moe.core as core
+
+    name = "trtllm_fp4_block_scale_routed_moe"
+    outputs = [torch.empty(1) for _ in range(4)]
+
+    @functools.wraps(core.trtllm_fp4_block_scale_routed_moe)
+    def cpu_original(*args, **kwargs):
+        return outputs
+
+    monkeypatch.setattr(core, name, cpu_original)
+    assert ta.enable_apply({name: lambda **kwargs: torch.zeros(1)})
+    result = core.trtllm_fp4_block_scale_routed_moe(
+        gemm1_lora_delta=torch.empty(2, 2, 256), return_activation_scale=True
+    )
+    assert result is outputs
+    assert (
+        ta.stats()[f"flashinfer.fused_moe.core.{name}"][
+            "fallback_return_activation_scale"
+        ]
+        == 1
+    )

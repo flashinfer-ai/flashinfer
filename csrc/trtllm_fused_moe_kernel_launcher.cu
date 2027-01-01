@@ -588,6 +588,8 @@ struct MoeRunResultBuffers {
   // Optional activation output.
   // Sync with flashinfer/fused_moe/core.py:_unpack_trtllm_moe_output.
   Optional<Tensor> activation_output;
+  // Optional final FFI item, the block scales of the quantized FC1 activation.
+  Optional<Tensor> activation_output_scale;
   // Whether FFI[0] is finalized output rather than an unfinalized FC2 buffer.
   // Sync with flashinfer/fused_moe/core.py:_unpack_trtllm_moe_output.
   bool is_finalized{true};
@@ -609,6 +611,9 @@ struct MoeRunResultBuffers {
     }
     if (activation_output.has_value()) {
       tensors.push_back(activation_output.value());
+    }
+    if (activation_output_scale.has_value()) {
+      tensors.push_back(activation_output_scale.value());
     }
     return tensors;
   }
@@ -5470,7 +5475,7 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
       Optional<TensorView> const& output1_scales_gate_scalar,
       Optional<TensorView> const& output2_scales_scalar,
       Optional<TensorView> const& per_token_scales, TensorView const& topk_ids,
-      TensorView const& topk_weights)
+      TensorView const& topk_weights, bool return_activation_scale)
       : FusedMoeLauncher(routing_logits, routing_bias, hidden_states, gemm1_weights, gemm1_bias,
                          output1_scales_scalar, output1_scales_gate_scalar, gemm2_weights,
                          output2_scales_scalar, per_token_scales, routing_input_mode),
@@ -5482,7 +5487,8 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
         gemm2_weights_scale(gemm2_weights_scale),
         gemm2_bias(gemm2_bias),
         topk_ids(topk_ids),
-        topk_weights(topk_weights) {}
+        topk_weights(topk_weights),
+        return_activation_scale_(return_activation_scale) {}
 
   void init(std::unique_ptr<tensorrt_llm::kernels::trtllmgen_moe::MoE::MoERunnerArgs>&& args,
             int64_t tile_tokens_dim, int64_t routing_method_type, bool use_shuffled_weight,
@@ -5677,7 +5683,21 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
     if (mDtypeAct == btg::Dtype::E2m1 || mDtypeAct == btg::Dtype::MxE4m3) {
       int64_t sf_size = tensorrt_llm::computeSwizzledLayoutSFSize(
           max_num_padded_tokens_gemm1, args->intermediate_size / sf_vec_size);
-      gemm1_output_scale = _alloc_tensor({sf_size}, dl_uint8, hidden_states.device());
+      tvm::ffi::Shape shape{sf_size};
+      if (return_activation_scale_) {
+        // Describe the existing bytes using the selected tactic, including after tile fallback.
+        // Both swizzles use [row tile, column tile, row lane, row group, column lane].
+        auto const layout = moe_runner->getGemm2InputSfLayout(moe_tactic);
+        TVM_FFI_ICHECK(layout == btg::SfLayout::R8c4 || layout == btg::SfLayout::R128c4)
+            << "Unsupported FC1 block scale layout";
+        int64_t const rows = layout == btg::SfLayout::R8c4 ? 8 : 128;
+        int64_t const col_tiles = (args->intermediate_size / sf_vec_size + 3) / 4;
+        TVM_FFI_ICHECK_GT(col_tiles, 0);
+        TVM_FFI_ICHECK_EQ(sf_size % (rows * col_tiles * 4), 0);
+        shape = {sf_size / (rows * col_tiles * 4), col_tiles, rows == 8 ? 8 : 32, rows == 8 ? 1 : 4,
+                 4};
+      }
+      gemm1_output_scale = _alloc_tensor(shape, dl_uint8, hidden_states.device());
     }
     if (!per_token_scales.has_value()) {
       gemm1_output = _alloc_tensor({max_num_padded_tokens_gemm1, gemm1_output_hidden},
@@ -5870,6 +5890,7 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
   Optional<Tensor> gemm1_output_scale;
   TensorView topk_ids;      // [num_tokens, top_k] - pre-computed or output top-k expert indices
   TensorView topk_weights;  // [num_tokens, top_k] - pre-computed or output top-k routing weights
+  bool return_activation_scale_;
 
  public:
   MoeRunResultBuffers run(int64_t moe_tactic, bool enable_pdl = true,
@@ -5952,6 +5973,9 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
     }
     if (return_activation_output) {
       result.activation_output = gemm1_output;
+      if (return_activation_scale_) {
+        result.activation_output_scale = gemm1_output_scale.value();
+      }
     }
     return result;
   }
@@ -6721,7 +6745,7 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
     Optional<int64_t> valid_hidden_size, Optional<int64_t> valid_intermediate_size,
     Optional<TensorView> workspace_buffer, bool query_workspace_size, int64_t nvfp4_4over6_code,
     Array<Tensor> localized_weights, Array<int64_t> localized_streams, int64_t localized_sm_count,
-    Array<Tensor> fc2_input_out) {
+    Array<Tensor> fc2_input_out, bool return_activation_scale) {
   auto const gemm1_bias_type_enum = gemm1_lora_delta.has_value()
                                         ? batchedGemm::gemm::BiasType::Mn
                                         : batchedGemm::gemm::BiasType::None;
@@ -6814,6 +6838,14 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
     }
   }
 
+  if (return_activation_scale) {
+    TVM_FFI_ICHECK(gemm1_lora_delta.has_value() && !per_token_scales.has_value() &&
+                   ((mDtypeAct == btg::Dtype::MxE4m3 && mDtypeWeights == btg::Dtype::MxE2m1) ||
+                    (mDtypeAct == btg::Dtype::E2m1 && mDtypeWeights == btg::Dtype::E2m1)))
+        << "return_activation_scale requires gemm1_lora_delta and MXFP8 or static NVFP4 "
+           "activations";
+  }
+
   bool const localized = !localized_weights.empty();
   if (localized) {
     // uGPU localization covers the plain NVFP4 gated path; see MoE::Runner::runLocalized.
@@ -6880,7 +6912,7 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
         hidden_states, hidden_states_scale, gemm1_weights, gemm1_weights_scale,
         gemm1_bias_effective, gemm1_alpha, gemm1_beta, gemm1_clamp_limit, gemm2_weights,
         gemm2_weights_scale, gemm2_bias, output1_scales_scalar, output1_scales_gate_scalar,
-        output2_scales_scalar, per_token_scales, topk_ids, topk_weights);
+        output2_scales_scalar, per_token_scales, topk_ids, topk_weights, return_activation_scale);
     launcher->init(std::move(args), curr_tile_N, routing_method_type, /*use_shuffled_weight=*/true,
                    /*weight_layout=*/0, static_cast<ActivationType>(act_type), mDtypeAct,
                    mDtypeWeights, static_cast<int64_t>(gemm1_bias_type_enum), norm_topk_prob);
