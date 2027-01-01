@@ -1,7 +1,7 @@
 # Experimental MQA TopK
 
 `FP8MQATopKWrapper` accepts contiguous K and scales for selective prefill.
-It uses `backend="cutedsl"`, the only supported backend.
+This page describes the default `backend="cutedsl"`.
 
 Selective prefill accepts
 H4/H32/H64, D128, TopK 512/1024/2048, compression ratio 1, 2 or 4, and FP8,
@@ -55,7 +55,7 @@ Native modes accumulate QK in FP32, round the ReLU result and weights to
 the native dtype, and combine four native FMA chains as `(c0+c2)+(c1+c3)`.
 For FP8 inputs, `native_fp16` divides QK by 512 and multiplies weights by
 512 to avoid overflowing FP16. FP8 applies the FP32 K scale after the head
-sum. MXFP4 applies block scales inside the dot product.
+sum. MXFP4 and MXFP8 apply block scales inside the dot product.
 
 `acc_dtype` is the type the filter accumulates the QK dots in, FP32 by
 default. `acc_dtype=torch.float16` exists for `native_fp16` with FP8 inputs,
@@ -130,8 +130,11 @@ For candidate consumers, also pass
 ## DS-V4.1 candidate workflow
 
 DS-V4.1 ordinary layers use H32, D128, TopK 512 and compression ratio 2.
-Candidate publication and consumption use ratio 1 with
-`model_config="DS-V4.1-Flash"` and `qkv_dtype="mxfp4"`. All three paths
+Candidate publication and consumption use the same geometry with ratio 1
+and explicit `model_config="DS-V4.1-Flash"`. Publishers require
+`qkv_dtype="mxfp4"`. Consumers accept `qkv_dtype="mxfp4"` or
+`qkv_dtype="mxfp8"`. The table contains block IDs, so an MXFP8 consumer
+can use a table generated with MXFP4 or supplied by the caller. All three paths
 support FP32/FP16/BF16 logits combined with FP32 (`relu_strict`),
 native BF16 (`native_bf16`) or native FP16 (`native_fp16`) head reduction.
 Kimi-K3.1-Pro full-domain indexing supports the same nine combinations.
@@ -175,11 +178,39 @@ Published buffers are shared across calls; consume or copy them before the next
 publisher call. Candidate selection returns request-local token indices, not
 positions in the candidate table.
 
+For example, consume a sparse block table for the last eight queries in a
+32K request. The table keeps every other block and the latest block. The
+scale byte 127 represents one in UE8M0.
+
+```python
+import torch
+from flashinfer import FP8MQATopKWrapper
+
+rows, keys = 8, 32768
+consumer = FP8MQATopKWrapper(
+    device="cuda", model_config="DS-V4.1-Flash", num_heads=32, top_k=512,
+    compression_ratio=1, qkv_dtype="mxfp8", candidate_capacity=2048,
+    max_batch_size=1, max_chunk_size=rows, max_context_length=keys,
+    deterministic=True, sort=True,
+)
+q = torch.randn(rows, 32, 128, device="cuda").to(torch.float8_e4m3fn)
+k = torch.randn(keys, 128, device="cuda").to(torch.float8_e4m3fn)
+qs = torch.full((rows, 32, 4), 127, device="cuda", dtype=torch.uint8)
+ks = torch.full((keys, 4), 127, device="cuda", dtype=torch.uint8)
+weights = torch.ones(rows, 32, device="cuda")
+blocks = torch.arange(1, keys // 8, 2, device="cuda", dtype=torch.int32).repeat(rows, 1)
+ends = torch.arange(keys - rows + 1, keys + 1, device="cuda", dtype=torch.int32)
+consumer.plan_ranges(torch.zeros_like(ends), ends)
+consumer.prepare_pool((k, ks))
+ids = consumer.run_scaled((q, qs), (k, ks), weights, candidate_blocks=blocks)
+assert consumer.error.item() == consumer.repair_error.item() == 0
+```
+
 ## User contract
 
 Calling `FP8MQATopKWrapper` is explicit opt-in and emits `ExperimentalWarning`.
-It is not chosen by automatic routing; this API accepts `backend="cutedsl"`,
-not `backend="auto"`. It supports packed prefill on SM100/SM103, H4/H32/H64,
+Choose `backend="cutedsl"` for candidate layers. This backend supports
+packed prefill on SM100/SM103, H4/H32/H64,
 D128, TopK 512/1024/2048, and compression ratios 1, 2 or 4. The full-domain
 capacity limit is 1,048,576 keys per request after pooling; candidate consumption allows
 an additional `max_chunk_size` keys in the source pool. A table produced by this
@@ -240,9 +271,12 @@ this bound sets error bit 4.
 - The scoring workspace is sized for the plan's Q, KV and batch capacities.
   Candidate-block publishers store one block score per eight request-local
   keys. Candidate-block consumers gather from the published block list.
-  Both reserve a shared alignment buffer on first pool preparation. Its size
-  is 68 bytes times `num_keys + 7 * max_batch_size` rounded up to 256 rows
-  before multiplying. Include it even when consumers read an aligned pool directly.
+  With `max_batch_size > 1`, publishers and sparse consumers reserve a shared
+  alignment buffer on first pool preparation. Round
+  `num_keys + 7 * max_batch_size` up to
+  256 rows and multiply by 68 bytes for MXFP4 or 132 bytes for MXFP8,
+  including four scale bytes per row. Include this buffer even when
+  consumers read an aligned pool directly.
 - To budget device memory, load the input pools first. On an otherwise idle
   device, record `torch.cuda.memory_allocated()` before constructing the wrapper
   and again after preparing its pools. The difference measures retained PyTorch

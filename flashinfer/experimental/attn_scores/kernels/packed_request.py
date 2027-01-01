@@ -138,9 +138,15 @@ class ConsumerPoolLayout:
 class AlignBlockKeys:
     """Align request-local candidate blocks in the staged K and scale pool."""
 
-    def __init__(self, local_capacity, direct=False):
+    def __init__(self, local_capacity, *, row_bytes, direct=False):
         self.direct = direct
-        self.blocks = min(64 if direct else 512, (local_capacity + 63) // 64)
+        # One 16-byte copy per lane. MXFP4 packs 64 bytes per key, MXFP8 128.
+        self.words = row_bytes // 4
+        self.lanes = row_bytes // 16
+        self.rows = 256 // self.lanes
+        self.blocks = min(
+            64 if direct else 512, (local_capacity + self.rows - 1) // self.rows
+        )
 
     @cute.jit
     def __call__(self, args, stream: cuda.CUstream):
@@ -160,22 +166,26 @@ class AlignBlockKeys:
         if cutlass.const_expr(self.direct):
             if pointers[0] != 0:
                 count = cutlass.Int32(0)
-        while tile * 64 < count:
-            row = tile * 64 + tid // 4
+        while tile * self.rows < count:
+            row = tile * self.rows + tid // self.lanes
             if row < count:
-                col = (tid % 4) * 4
+                col = (tid % self.lanes) * 4
                 src = cute.make_tensor(
-                    (keys.iterator + cutlass.Int64(first + row) * 16 + col).align(16),
+                    (
+                        keys.iterator + cutlass.Int64(first + row) * self.words + col
+                    ).align(16),
                     cute.make_layout(4),
                 )
                 out = cute.make_tensor(
-                    (packed_keys.iterator + cutlass.Int64(dst + row) * 16 + col).align(
-                        16
-                    ),
+                    (
+                        packed_keys.iterator
+                        + cutlass.Int64(dst + row) * self.words
+                        + col
+                    ).align(16),
                     cute.make_layout(4),
                 )
                 out.store(src.load())
-            row = tile * 64 + tid
-            if tid < 64 and row < count:
+            row = tile * self.rows + tid
+            if tid < self.rows and row < count:
                 packed_scales[dst + row] = scales[first + row]
             tile += self.blocks

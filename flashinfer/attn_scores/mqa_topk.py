@@ -86,9 +86,12 @@ class FP8MQATopKWrapper:
     model_config : str, optional
         Model policy matching the head geometry, TopK and compression ratio.
     publish_candidate_blocks : bool
-        Publish up to 2048 block IDs per query.
+        Publish up to 2048 block IDs per query. Requires DS-V4.1-Flash
+        with compression ratio 1 and MXFP4 Q/K.
     candidate_capacity : int
         Set to 2048 to consume a candidate block table, or zero to disable it.
+        Consumption requires DS-V4.1-Flash with compression ratio 1 and
+        MXFP4 or MXFP8 Q/K. Use separate publisher and consumer wrappers.
     deterministic : bool
         Prefer smaller indices at the cutoff when scores tie.
     sort : bool

@@ -1302,6 +1302,7 @@ def _check_cutedsl_precision_case(
     deterministic,
     *,
     rows=64,
+    consume=False,
 ):
     """Exactly representable operands expose block scaling and lowp accumulation."""
     _blackwell()
@@ -1366,12 +1367,21 @@ def _check_cutedsl_precision_case(
         logits_dtype=logits_dtype,
         weights_dtype=weights_dtype,
         deterministic=deterministic,
+        model_config="DS-V4.1-Flash" if consume else None,
+        candidate_capacity=2048 if consume else 0,
     )
     op.plan(qo, kv)
-    eager = op.run(q, weights, k, k_scale=k_scale, q_scale=q_scale).clone()
+    ends = (keys * ratio - rows + torch.arange(1, rows + 1, device="cuda")) // ratio
+    kwargs = dict(k_scale=k_scale, q_scale=q_scale)
+    if consume:
+        cols = torch.arange(2048, device="cuda", dtype=torch.int32)
+        kwargs["candidate_blocks"] = torch.where(
+            cols * 8 < ends[:, None], cols, 2147483647
+        )
+    eager = op.run(q, weights, k, **kwargs).clone()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        replay = op.run(q, weights, k, k_scale=k_scale, q_scale=q_scale)
+        replay = op.run(q, weights, k, **kwargs)
 
     def check(indices):
         row_factor = weights.float().sum(1) * q_factor
@@ -1379,7 +1389,6 @@ def _check_cutedsl_precision_case(
             row_factor = row_factor * 4
         scores = row_factor[:, None] * (key_values * scales)[None, :]
         expected = scores.to(logits_dtype).float()
-        ends = (keys * ratio - rows + torch.arange(1, rows + 1, device="cuda")) // ratio
         expected.masked_fill_(
             torch.arange(keys, device="cuda")[None, :] >= ends[:, None], -torch.inf
         )
@@ -2514,6 +2523,109 @@ def test_ds41_shared_bf16_prefill_replay(keys_override=None, publish=False):
     check(output)
 
 
+def test_mxfp8_consumer_complete_prefix():
+    _blackwell()
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("complete candidate scoring requires SM100")
+    sms = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+    op = _check_cutedsl_precision_case(
+        "mxfp8",
+        "native_fp16",
+        torch.float32,
+        torch.float32,
+        32,
+        512,
+        1,
+        False,
+        rows=8 * ((sms + 1) // 2),
+        consume=True,
+    )
+    assert op._capacity_plan._complete_candidates
+
+
+@pytest.mark.parametrize("mode", ["relu_strict", "native_bf16"])
+def test_mxfp8_consumer_replay(mode):
+    """Replay sparse MXFP8 gathers over both staged and direct packed K pools."""
+    _blackwell()
+    torch.manual_seed(743)
+    rows, keys = 16, 32768
+
+    def payload(shape):
+        # Exact binary fractions make both the dot products and cutoff ties reproducible.
+        data = torch.randint(-3, 4, (*shape, 128), device="cuda").to(
+            torch.float8_e4m3fn
+        )
+        scale = torch.randint(124, 128, (*shape, 4), device="cuda", dtype=torch.uint8)
+        return data, scale, _block_scale(data.float(), scale)
+
+    q, qs, qr = payload((rows, 32))
+    k, ks, kr = payload((keys + 512,))
+    w = torch.randint(-3, 4, (rows, 32), device="cuda").to(torch.bfloat16)
+    op = FP8MQATopKWrapper(
+        model_config="DS-V4.1-Flash",
+        device="cuda",
+        num_heads=32,
+        top_k=512,
+        compression_ratio=1,
+        candidate_capacity=2048,
+        max_context_length=keys,
+        max_chunk_size=rows,
+        max_batch_size=2,
+        num_keys=len(k),
+        qkv_dtype="mxfp8",
+        math_mode=mode,
+        weights_dtype=w.dtype,
+        deterministic=True,
+        sort=True,
+    )
+    qo = torch.tensor([0, 8, rows], device="cuda", dtype=torch.int32)
+    kv = torch.tensor([0, 247, 247 + keys], device="cuda", dtype=torch.int32)
+    pool = (k, ks.view(torch.int32).flatten())
+    blocks = torch.empty((rows, 2048), device="cuda", dtype=torch.int32)
+    op.prepare_pool(pool)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        op.plan(qo, kv)
+        out = op.run_scaled((q, qs), pool, w, candidate_blocks=blocks)
+
+    cols = torch.arange(2048, device="cuda", dtype=torch.int32)
+    ends = keys + torch.arange(-7, 1, device="cuda")
+    # The first request starts with 31 blocks. Its second sample tile
+    # must still reach every producer/consumer barrier.
+    for parity, base in enumerate((247, 512)):
+        kv[1] = base
+        kv[2] = base + keys
+        short = base + torch.arange(-7, 1, device="cuda")
+        blocks[:8] = torch.where(cols * 8 < short[:, None], cols, 2147483647)
+        blocks[8:] = 2 * cols + parity
+        blocks[8:, -1] = (ends - 1) // 8
+        graph.replay()
+        assert op.error.item() == op.repair_error.item() == 0
+        tokens = cols[:512]
+        assert torch.equal(out[:8], torch.where(tokens < short[:, None], tokens, -1))
+        scores = _typed_model_scores(
+            qr[8:], kr[base : base + keys], w[8:], mode, torch.float32, False
+        )
+        positions = (
+            blocks[8:, :, None].long() * 8 + torch.arange(8, device="cuda")
+        ).flatten(1)
+        selected = scores.gather(1, positions).masked_fill(
+            positions >= ends[:, None], -torch.inf
+        )
+        winners = selected.argsort(dim=1, descending=True, stable=True)[:, :512]
+        expected = positions.gather(1, winners).sort(dim=1).values
+        assert torch.equal(out[8:], expected.int())
+    # Equal scores overflow the filter. Exact recovery must retain lower key IDs.
+    w.zero_()
+    graph.replay()
+    assert torch.equal(out[8:], positions[:, :512].int())
+    blocks[8, 1] = blocks[8, 0]
+    graph.replay()
+    assert op.repair_error.item() & 0x20 and (out[8] == -1).all()
+
+
 @pytest.mark.parametrize("logits_dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_sparse_candidate_binding_replay(logits_dtype):
     """Read live candidate tables in eager, graph and recovery paths."""
@@ -2775,7 +2887,7 @@ def test_throwaway_candidate_input_contract(pdl, math_mode, weights_dtype):
     ks = torch.full((keys, 4), 127, dtype=torch.uint8, device="cuda")
     starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
     ends = torch.tensor(
-        [0, 1, 7, 8, 511, 512, 513, 2051], dtype=torch.int32, device="cuda"
+        [0, 1, 7, 248, 511, 512, 513, 2051], dtype=torch.int32, device="cuda"
     )
     blocks = torch.arange(2048, dtype=torch.int32, device="cuda").repeat(rows, 1)
     blocks.masked_fill_(blocks * 8 >= ends[:, None], torch.iinfo(torch.int32).max)
@@ -2792,6 +2904,7 @@ def test_throwaway_candidate_input_contract(pdl, math_mode, weights_dtype):
     )
     for bad in (
         dict(candidate_valid_lens=None),
+        dict(k_scale=torch.empty((keys + 1, 4), device="cuda", dtype=ks.dtype)[1:]),
         dict(candidate_k_block_ids=blocks[:, :1024]),
         dict(compression_ratio=2),
         dict(top_k=2048),
@@ -2842,6 +2955,11 @@ def test_candidate_default_mode(publish, explicit_none):
     "invalid",
     [
         {"publish_candidate_blocks": True},
+        {
+            "publish_candidate_blocks": True,
+            "candidate_capacity": 0,
+            "qkv_dtype": "mxfp8",
+        },
         {"candidate_capacity": 128},
         {"compression_ratio": 2},
         {"qkv_dtype": "fp8"},
@@ -6845,9 +6963,11 @@ def _score_graph_cases(full):
             if model == "DS-V4.1-Flash":
                 roles += ("publisher", "consumer")
             for role in roles:
-                encodings = (
-                    ("fp8", "mxfp8", "mxfp4") if role == "ordinary" else ("mxfp4",)
-                )
+                encodings = {
+                    "ordinary": ("fp8", "mxfp8", "mxfp4"),
+                    "publisher": ("mxfp4",),
+                    "consumer": ("mxfp4", "mxfp8"),
+                }[role]
                 for encoding in encodings:
                     modes = ["relu_strict", "native_bf16", "native_fp16"]
                     if role == "ordinary" and encoding != "mxfp8":
@@ -6884,6 +7004,7 @@ def _score_graph_cases(full):
         ("DS-V4.1-Flash", "mxfp4", "relu_strict", torch.float16, "consumer"),
         ("DS-V4.1-Flash", "mxfp4", "native_bf16", torch.bfloat16, "packed_consumer"),
         ("DS-V4.1-Flash", "mxfp4", "relu_strict", torch.float32, "det_consumer"),
+        ("DS-V4.1-Flash", "mxfp8", "relu_strict", torch.float32, "det_consumer"),
     ):
         if full and role != "det_consumer":
             continue

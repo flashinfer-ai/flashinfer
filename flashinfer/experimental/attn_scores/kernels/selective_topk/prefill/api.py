@@ -261,14 +261,14 @@ class ThrowawayTopK:
         self.candidate_valid_lens = candidate_valid_lens
         if candidate_k_block_ids is not None:
             if (
-                self.qkv_dtype != "mxfp4"
+                self.qkv_dtype not in ("mxfp4", "mxfp8")
                 or heads != 32
                 or top_k != 512
                 or compression_ratio not in (None, 1)
                 or (_filter_config or {}).get("publish_blocks")
             ):
                 raise ValueError(
-                    "candidate blocks require MXFP4 H32/K512, ratio 1, without publication"
+                    "candidate blocks require MXFP4 or MXFP8 H32/K512, ratio 1, without publication"
                 )
             if (
                 candidate_k_block_ids.shape != (m, 2048)
@@ -280,8 +280,10 @@ class ThrowawayTopK:
                 raise ValueError(
                     "candidate blocks require INT32 [M,2048] IDs and [M] valid token counts"
                 )
-            if k.data_ptr() % 16:
-                raise ValueError("candidate scoring requires 16-byte aligned K storage")
+            if any(t.data_ptr() % 16 for t in (q, k, weights, q_scale, k_scale)):
+                raise ValueError(
+                    "candidate scoring requires 16-byte aligned K, Q, weights and scales"
+                )
             for tensor in (candidate_k_block_ids, candidate_valid_lens):
                 if (
                     tensor.device != q.device
@@ -301,15 +303,15 @@ class ThrowawayTopK:
                 or m % 8
             ):
                 raise ValueError(
-                    "candidate scoring requires aligned MXFP4 Q/K scales, M divisible by 8 and N by 256"
+                    "candidate scoring requires aligned MXFP4 or MXFP8 Q/K scales, M divisible by 8 and N by 256"
                 )
             from .sparse.prepare import prepare_stages
 
             prepare_stages(
                 self,
                 dict(
-                    q=q.view(torch.uint8) if q.dtype == torch.int8 else q,
-                    k=k.view(torch.uint8) if k.dtype == torch.int8 else k,
+                    q=q.view(torch.uint8),
+                    k=k.view(torch.uint8),
                     weights=weights,
                     starts=starts,
                     ends=ends,
