@@ -657,5 +657,50 @@ def test_moe_alltoall_prepare(
     )
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "strided_ids",
+        "strided_scales",
+        "wrong_ids_topk",
+        "wrong_scales_shape",
+        "strided_statistics",
+        "wrong_statistics_size",
+    ],
+)
+def test_moe_prepare_rejects_non_contiguous_and_mismatched_inputs(case):
+    t, k, e = 4, 4, 8
+    ids_table = ((torch.arange(t)[:, None] + torch.arange(2 * k)) % e).int().cuda()
+    scales_table = torch.arange(t * 2 * k, dtype=torch.float32, device="cuda").view(
+        t, 2 * k
+    )
+    stats_table = torch.arange(2 * e, dtype=torch.int32, device="cuda")
+
+    ids = ids_table[:, :k].contiguous()
+    scales = scales_table[:, :k].contiguous()
+    stats = stats_table[:e].contiguous()
+    if case == "strided_ids":
+        ids = ids_table[:, :k]
+    elif case == "strided_scales":
+        scales = scales_table[:, :k]
+    elif case == "wrong_ids_topk":
+        ids = ids_table[:, : k + 1].contiguous()
+    elif case == "wrong_scales_shape":
+        scales = scales_table[:, : k + 1].contiguous()
+    elif case == "strided_statistics":
+        stats = stats_table[::2]
+    else:
+        stats = stats_table[: e - 1].contiguous()
+
+    ws = torch.zeros(
+        1,
+        kernels.prepare_workspace_size_per_rank(1) // 8,
+        dtype=torch.uint64,
+        device="cuda",
+    )
+    with pytest.raises(RuntimeError):
+        kernels.prepare(ids, scales, stats, ws, t, 0, 1, e, e, k)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

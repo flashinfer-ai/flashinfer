@@ -104,7 +104,9 @@ void moePrepareOp(TensorView expertsIds, Optional<TensorView> scales,
                   Optional<TensorView> gatheredExpertStatics, int64_t maxTokenCountPerRank,
                   int64_t epRank, int64_t epSize, int64_t expertCount, int64_t slotCount,
                   int64_t topK) {
-  CHECK_INPUT_TYPE(expertsIds, dl_int32);
+  CHECK_INPUT_AND_TYPE(expertsIds, dl_int32);
+  CHECK_DIM(2, expertsIds);
+  TVM_FFI_ICHECK_EQ(expertsIds.size(1), topK) << "expertsIds.size(1) must equal topK";
   TVM_FFI_ICHECK_EQ(expertCount % 4, 0) << "expertCount must be divisible by 4";
   TVM_FFI_ICHECK_EQ(slotCount % 4, 0) << "slotCount must be divisible by 4";
 
@@ -161,7 +163,13 @@ void moePrepareOp(TensorView expertsIds, Optional<TensorView> scales,
   float* scalesPtr = nullptr;
   float* preparedLocalScalesPtr = nullptr;
   if (scales.has_value()) {
+    CHECK_DEVICE(scales.value(), expertsIds);
+    CHECK_CONTIGUOUS(scales.value());
     CHECK_INPUT_TYPE(scales.value(), dl_float32);
+    TVM_FFI_ICHECK_EQ(scales.value().ndim(), 2) << "scales must be a 2D tensor";
+    TVM_FFI_ICHECK_EQ(scales.value().size(0), tokenCount)
+        << "scales.size(0) must equal expertsIds.size(0)";
+    TVM_FFI_ICHECK_EQ(scales.value().size(1), topK) << "scales.size(1) must equal topK";
     scalesPtr = static_cast<float*>(scales.value().data_ptr());
     CHECK_DEVICE(preparedLocalScales.value(), expertsIds);
     CHECK_INPUT_TYPE(preparedLocalScales.value(), dl_float32);
@@ -174,6 +182,12 @@ void moePrepareOp(TensorView expertsIds, Optional<TensorView> scales,
   int* localExpertStaticsPtr = nullptr;
   int* gatheredExpertStaticsPtr = nullptr;
   if (expertsStatics.has_value()) {
+    CHECK_DEVICE(expertsStatics.value(), expertsIds);
+    CHECK_CONTIGUOUS(expertsStatics.value());
+    CHECK_INPUT_TYPE(expertsStatics.value(), dl_int32);
+    TVM_FFI_ICHECK_EQ(expertsStatics.value().ndim(), 1) << "expertsStatics must be a 1D tensor";
+    TVM_FFI_ICHECK_EQ(expertsStatics.value().size(0), expertCount)
+        << "expertsStatics.size(0) must equal expertCount";
     localExpertStaticsPtr = static_cast<int*>(expertsStatics.value().data_ptr());
     CHECK_DEVICE(gatheredExpertStatics.value(), expertsIds);
     CHECK_INPUT_TYPE(gatheredExpertStatics.value(), dl_int32);
