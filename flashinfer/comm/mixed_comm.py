@@ -1116,6 +1116,11 @@ class MixedCommHandler:
         num_local_bytes = x_in.numel() * x_in.element_size()
         if op in [MixedCommOp.REDUCESCATTER, MixedCommOp.REDUCESCATTER_ALLREDUCE]:
             num_local_bytes //= self.para_info.dp_size
+        # _common_check admits empty tensors (e.g. idle DP ranks), and 0 % dp_size
+        # is valid. math.log2(0) would raise here, so fall back to the smallest
+        # mode before taking the logarithm.
+        if num_local_bytes <= 0:
+            return self.autotune_map[op][0]
         coef = math.log2(num_local_bytes / self.autotune_base_bytes)
         if coef <= 0:
             mode = self.autotune_map[op][0]
