@@ -770,6 +770,7 @@ kernel_cake_tinygemm2_tcgen05_e7244c463ed684737af3(const __grid_constant__ CUten
             tmem_st_x32_f32(tmem_warp, zeros);
             asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
             asm volatile("tcgen05.fence::before_thread_sync;");
+            __syncwarp();
             if (elect_sync()) {
                 mbarrier_arrive(acc_zero_addr);
             }

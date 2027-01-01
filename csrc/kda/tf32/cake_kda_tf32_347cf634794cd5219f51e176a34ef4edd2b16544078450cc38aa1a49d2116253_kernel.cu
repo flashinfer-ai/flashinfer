@@ -2295,6 +2295,7 @@ kernel_cake_kda_tf32_347cf634794cd5219f51e176a34ef4edd2b16544078450cc38aa1a49d21
                         mbarrier_wait(mma_done_addr, mma_phase);
                         mma_phase = mma_phase ^ 1;
                         {
+                            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                             mbarrier_arrive(factor_free_addr + (factor_stage) * 8);
                         }
                         {

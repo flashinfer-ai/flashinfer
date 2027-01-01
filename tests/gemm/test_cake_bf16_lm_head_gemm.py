@@ -209,6 +209,52 @@ def test_explicit_cake_needs_the_documented_homing(monkeypatch, weights):
     assert seen == []
 
 
+@pytest.mark.parametrize("k_tiles", [1, 16, 17])
+def test_pipeline_tail(k_tiles):
+    """Exercise a short ring, a full ring and the first slot reuse directly."""
+    if not torch.cuda.is_available() or not gate.is_sm107(torch.device("cuda")):
+        pytest.skip("requires SM107")
+    if not gate._toolkit_supported():
+        pytest.skip("requires CUDA 13.5 or newer")
+    import tvm_ffi
+
+    index = torch.cuda.current_device()
+    table = gate.cake_locality.sm_table(index)
+    if table is None:
+        pytest.skip("requires an SM table")
+
+    # Use the generated binding so we can vary K independently of public routing.
+    m, n, k = 2048, 4, 64 * k_tiles
+    m0 = m // 2
+    g = torch.Generator(device="cuda").manual_seed(k_tiles)
+    a = torch.randint(-1, 2, (1, n, k), generator=g, device="cuda", dtype=BF16)
+    w = torch.randint(-1, 2, (1, m, k), generator=g, device="cuda", dtype=BF16)
+    out = torch.full((1, n, m), float("nan"), device="cuda", dtype=BF16)
+    counters = [
+        torch.zeros(host.COUNTER_WORDS, device="cuda", dtype=torch.int32)
+        for _ in range(2)
+    ]
+    entry = host._PROGRAMS.entry(host.PROGRAM, explicit=True, device_index=index)
+    with tvm_ffi.use_torch_stream():
+        entry(
+            a,
+            out,
+            m,
+            n,
+            k,
+            1,
+            m0,
+            w[:, :m0],
+            counters[0],
+            w[:, m0:],
+            counters[1],
+            table.entries,
+            *host.launch_grid(host.PROGRAM, m, n, 1, m0),
+        )
+    ref = (a.float() @ w.float().transpose(1, 2)).to(BF16)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
 @gpu
 @pytest.mark.parametrize("tokens", TOKENS)
 def test_routed_cells(monkeypatch, weights, tokens):

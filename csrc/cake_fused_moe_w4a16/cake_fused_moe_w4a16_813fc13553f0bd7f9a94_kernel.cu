@@ -1230,6 +1230,7 @@ kernel_cake_fused_moe_w4a16_813fc13553f0bd7f9a94(const __grid_constant__ CUtenso
                         :: "r"(a_base + 48), "r"(_fp4_dequant_block32_bf16_3[0]), "r"(_fp4_dequant_block32_bf16_3[1]), "r"(_fp4_dequant_block32_bf16_3[2]), "r"(_fp4_dequant_block32_bf16_3[3]), "r"(_fp4_dequant_block32_bf16_3[4]), "r"(_fp4_dequant_block32_bf16_3[5]), "r"(_fp4_dequant_block32_bf16_3[6]), "r"(_fp4_dequant_block32_bf16_3[7]), "r"(_fp4_dequant_block32_bf16_3[8]), "r"(_fp4_dequant_block32_bf16_3[9]), "r"(_fp4_dequant_block32_bf16_3[10]), "r"(_fp4_dequant_block32_bf16_3[11]), "r"(_fp4_dequant_block32_bf16_3[12]), "r"(_fp4_dequant_block32_bf16_3[13]), "r"(_fp4_dequant_block32_bf16_3[14]), "r"(_fp4_dequant_block32_bf16_3[15]));
                     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
                     asm volatile("tcgen05.fence::before_thread_sync;");
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     if (warp == 8) {
                         asm volatile("barrier.sync %0, 256;" :: "r"(3 + a_cur_1) : "memory");
                         asm volatile("tcgen05.fence::after_thread_sync;");

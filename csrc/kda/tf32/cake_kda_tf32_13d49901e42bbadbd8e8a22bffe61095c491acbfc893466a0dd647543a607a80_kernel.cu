@@ -2518,6 +2518,7 @@ kernel_cake_kda_tf32_13d49901e42bbadbd8e8a22bffe61095c491acbfc893466a0dd647543a6
                                 }
                             }
                         }
+                        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                         state_buffer = next_state_buffer;
                         asm volatile("barrier.sync 4, 128;" ::: "memory");
                         {

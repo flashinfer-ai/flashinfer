@@ -878,6 +878,7 @@ kernel_cake_minimax_h3_dense_attention_1ec8efce8d0b0be5f54a(const __grid_constan
                 : "+f"(qk_acc[28]), "+f"(qk_acc[(28) + 1]), "+f"(qk_acc[(28) + 2]), "+f"(qk_acc[(28) + 3])
                 : "r"(q_frags[28]), "r"(q_frags[(28) + 1]), "r"(q_frags[(28) + 2]), "r"(q_frags[(28) + 3]), "r"(k_frag[2]), "r"(k_frag[(2) + 1]));
             asm volatile("barrier.arrive %0, 256;" :: "r"(2 - warp / 4) : "memory");
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             mbarrier_arrive(k_empty_addr + (kv_stage) * 8);
             if (last_kv_tile == kv_tile_idx && tail_rows < 64) {
                 if (kv_tile_idx * 64 + 2 * (lane % 4) >= tokens) {
@@ -1571,6 +1572,7 @@ kernel_cake_minimax_h3_dense_attention_1ec8efce8d0b0be5f54a(const __grid_constan
                 : "+f"(out_acc[60]), "+f"(out_acc[(60) + 1]), "+f"(out_acc[(60) + 2]), "+f"(out_acc[(60) + 3])
                 : "r"(p_frag[12]), "r"(p_frag[(12) + 1]), "r"(p_frag[(12) + 2]), "r"(p_frag[(12) + 3]), "r"(v_frag[2]), "r"(v_frag[(2) + 1]));
             asm volatile("barrier.arrive %0, 256;" :: "r"(2 - warp / 4) : "memory");
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             mbarrier_arrive(v_empty_addr + (kv_stage) * 8);
             if (warp == 4) {
                 mbarrier_wait(k_empty_addr + (kv_stage) * 8, kv_phase);

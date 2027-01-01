@@ -867,6 +867,8 @@ kernel_cake_kda_bf16_fused_m128(__nv_bfloat16* __restrict__ q, CakeKDATensorMap 
                     tmem_st_x32_f32(state_addr, _tmem_load_1);
                 }
                 asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+                asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+                __syncwarp();
                 if (elect_sync()) {
                     mbarrier_arrive(state_inp_ready_addr + (compute_stage) * 8);
                 }
@@ -1160,6 +1162,7 @@ kernel_cake_kda_bf16_fused_m128(__nv_bfloat16* __restrict__ q, CakeKDATensorMap 
             for (int _chunk_idx = 0; _chunk_idx < num_chunks_2; _chunk_idx++) {
                 mbarrier_wait(qk_full_addr + (mma_stage) * 8, _phase_qk_full_1);
                 mbarrier_wait(state_inp_ready_addr + (mma_stage) * 8, _phase_state_inp_ready);
+                asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
                 mbarrier_wait(out_empty_addr, _phase_out_empty_0);
                 _phase_out_empty_0 ^= 1;
                 int _mma_b_lo_0 = make_warp_uniform((((smem_qd_addr) >> 4) & 0x3FFF) + (mma_stage) * 6720);

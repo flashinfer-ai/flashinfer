@@ -16,10 +16,9 @@
 
 Twenty-four TF32 modules compile one of nine shared kernel bodies. A body
 selects a module's text through ``#if`` blocks on ``CAKE_KDA_<KNOB>`` compile
-definitions whose values are the module's factory kwargs. The sidecar pins, per
-module, the sha256 of the kernel source the fold replaced: the module's own
-kernel file as it stood right before the fold, with the device helpers already
-shared through ``cake_kda_device.cuh``.
+definitions whose values are the module's factory kwargs. The sidecar pins each
+expanded kernel, starting from the pre-fold sources and including subsequent
+kernel fixes such as the state-buffer proxy fence.
 """
 
 import hashlib
@@ -171,9 +170,7 @@ def test_fold_defines_match_the_factory_rows_and_the_body_guards():
 
 
 @pytest.mark.cpu_only
-def test_folded_bodies_expand_to_the_former_kernel_sources():
-    # The sidecar pins, per module, the sha256 of the kernel source the fold
-    # replaced (the module's own kernel file right before the fold).
+def test_folded_bodies_expand_to_the_pinned_kernel_sources():
     sidecar = Path(__file__).with_name("cake_kda_tf32_fold_sha256.json")
     pinned = json.loads(sidecar.read_text(encoding="utf-8"))
     folded = _folded()
