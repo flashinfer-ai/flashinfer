@@ -866,6 +866,10 @@ def _cutlass_fused_moe_sm80(a):
         or (use_w4_group_scaling and fc1_expert_weights.dtype == torch.uint8)
     )
     if is_nvfp4 or mxfp4:
+        if a.get("tune_expert_routes") is not None:
+            raise ValueError(
+                "SM8x packed FP4 kernels do not support tune_expert_routes"
+            )
         # quant_scales: NVFP4 W4A4 [a1, w1, alpha1, a2, w2, alpha2] (16-bit input quantized as
         # routed, or NVFP4 with input_sf); 16-bit NVFP4 and MXFP4 (MXFP8 or 16-bit input)
         # [w1, alpha1, w2, alpha2], w the packed weights of prepare_sm80_{nvfp4,mxfp4}_weights

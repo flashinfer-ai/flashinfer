@@ -885,6 +885,26 @@ def convert_to_block_layout(input_tensor: torch.Tensor, blockK: int) -> torch.Te
     return input_tensor.view(M, K // blockK, blockK).permute(1, 0, 2).contiguous()
 
 
+# Matches GemmProfilerBackend::NUM_ROUTING_SAMPLES.
+CUTLASS_TUNE_ROUTE_SAMPLES = 16
+
+
+@functools.cache
+def _cutlass_moe_tuning_config(tune_max_num_tokens: int) -> TuningConfig:
+    # Keep the bucket list local to the requested limit. A later call may supply
+    # a shorter set of route samples after profiling a larger token range.
+    return TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                (0,),
+                (0,),
+                get_hybrid_num_tokens_buckets(tune_max_num_tokens),
+                make_hybrid_bucket_mapper(tune_max_num_tokens),
+            ),
+        )
+    )
+
+
 @functools.cache
 def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = False):
     if backend in ("120", "121"):
@@ -924,16 +944,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
             ],
             Any,
         ] = dict()
-        tuning_config = TuningConfig(
-            dynamic_tensor_specs=(
-                DynamicTensorSpec(
-                    (0,),
-                    (0,),
-                    get_hybrid_num_tokens_buckets(8192),
-                    make_hybrid_bucket_mapper(8192),
-                ),
-            )
-        )
+        tuning_config = _cutlass_moe_tuning_config(8192)
 
         def __init__(
             self,
@@ -1183,6 +1194,24 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
                 fc2_expert_weights,
                 fc2_expert_biases,
             ) = inputs
+            # Only preparation reads route samples. Timed calls use the profiler workspace.
+            routes = kwargs.get("tune_expert_routes") if do_preparation else None
+            if routes is not None:
+                rows = x.shape[0]
+                if routes.shape[1] < rows:
+                    raise ValueError(
+                        f"tune_expert_routes has {routes.shape[1]} rows but this tuning bucket requires {rows}"
+                    )
+                # The routing map expects distinct global expert IDs for every token.
+                # Validate only the prefix being profiled, outside the timing loop.
+                ids = routes[:, :rows].sort(dim=-1).values
+                num_experts = fc2_expert_weights.shape[0] * self.ep_size
+                invalid = (ids[..., 0] < 0) | (ids[..., -1] >= num_experts)
+                invalid |= (ids[..., 1:] == ids[..., :-1]).any(dim=-1)
+                if invalid.any().item():
+                    raise ValueError(
+                        f"tune_expert_routes must contain distinct expert IDs in [0, {num_experts}) per token"
+                    )
             self.fused_moe_runner.run_gemm_profile(
                 x,
                 fc1_expert_weights,
@@ -1203,20 +1232,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
                 do_preparation,
                 self.enable_pdl,
                 self.activation_type,
-            )
-
-        @classmethod
-        @functools.lru_cache(maxsize=None)
-        def refine_tuning_config(cls, tune_max_num_tokens: int):
-            cls.tuning_config = TuningConfig(
-                dynamic_tensor_specs=(
-                    DynamicTensorSpec(
-                        (0,),
-                        (0,),
-                        get_hybrid_num_tokens_buckets(tune_max_num_tokens),
-                        make_hybrid_bucket_mapper(tune_max_num_tokens),
-                    ),
-                )
+                routes,
             )
 
     @register_custom_op(
@@ -1264,6 +1280,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
         # 4over6 recipe (nvfp4_4over6_code()); the default reads the env.
         nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
         num_active_tokens: Optional[torch.Tensor] = None,
+        tune_expert_routes: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         if enable_pdl is None:
             enable_pdl = device_support_pdl(input.device)
@@ -1294,14 +1311,15 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
 
         if profile_ids is None:
             tuner = AutoTuner.get()
-            MoERunner.refine_tuning_config(tune_max_num_tokens)
+            tuning_config = _cutlass_moe_tuning_config(tune_max_num_tokens)
 
-            # Limit tactics to GEMM1 during tuning
+            # Keep samples out of runner state and cache keys so ordinary calls reuse the
+            # selected tactics. The forward pass still uses token_selected_experts.
             moe_runner.gemm_idx_for_tuning = 1
             _, gemm_tactic_1 = tuner.choose_one(
                 "trtllm::fused_moe::gemm1",
                 [moe_runner],
-                MoERunner.tuning_config,
+                tuning_config,
                 [
                     input,
                     fc1_expert_weights,
@@ -1310,6 +1328,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
                     fc2_expert_biases,
                 ],
                 gemm_idx=1,
+                tune_expert_routes=tune_expert_routes,
             )
 
             # Limit tactics to GEMM2 during tuning
@@ -1317,7 +1336,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
             _, gemm_tactic_2 = tuner.choose_one(
                 "trtllm::fused_moe::gemm2",
                 [moe_runner],
-                MoERunner.tuning_config,
+                tuning_config,
                 [
                     input,
                     fc1_expert_weights,
@@ -1326,6 +1345,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
                     fc2_expert_biases,
                 ],
                 gemm_idx=2,
+                tune_expert_routes=tune_expert_routes,
             )
         else:
             if len(profile_ids) != 2:
@@ -1449,6 +1469,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
         # 4over6 recipe (nvfp4_4over6_code()); the default reads the env.
         nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
         num_active_tokens: Optional[torch.Tensor] = None,
+        tune_expert_routes: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         seq_len = input.shape[0]
         hidden_size = fc2_expert_weights.shape[1]
@@ -1578,6 +1599,7 @@ def cutlass_fused_moe(
     profile_ids: Optional[List[int]] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
     *,
+    tune_expert_routes: Optional[torch.Tensor] = None,
     clamped_relu2_limit: Optional[torch.Tensor] = None,
     situ_beta: Optional[torch.Tensor] = None,
     situ_linear_beta: Optional[torch.Tensor] = None,
@@ -1758,6 +1780,20 @@ def cutlass_fused_moe(
     tune_max_num_tokens : int = 8192
         Maximum number of tokens for tuning. Defaults to 8192.
 
+    tune_expert_routes : Optional[torch.Tensor]
+        Routing samples for CUTLASS GEMM1 and GEMM2 autotuning. Pass a contiguous
+        int32 tensor of shape ``[CUTLASS_TUNE_ROUTE_SAMPLES, rows, top_k]`` on
+        the input device. Each token must select distinct global expert IDs.
+        The profiler reads the first ``n`` rows of every sample for a bucket of
+        ``n`` tokens, so provide enough rows for the largest bucket to be profiled.
+        By default the profiler generates uniform samples.
+
+        These samples affect profiling only. The forward pass always uses
+        ``token_selected_experts``. Samples do not change the tuning cache key
+        or force retuning. Use a fresh cache to compare routing distributions.
+        Incompatible with explicit ``profile_ids``, min latency mode, DeepSeek
+        FP8 block scaling, and the SM8x packed FP4 path.
+
     enable_pdl : Optional[bool]
         Whether to launch the kernel with Programmatic Dependent Launch (PDL).
         ``None`` (default) lets the runtime pick a safe value based on the device
@@ -1917,6 +1953,30 @@ def cutlass_fused_moe(
                 "it to read the environment."
             )
         nvfp4_4over6_code_value = nvfp4_4over6_code(resolved_nvfp4_4over6)
+    if tune_expert_routes is not None:
+        if backend != "cutlass" or min_latency_mode or use_deepseek_fp8_block_scale:
+            raise ValueError(
+                "tune_expert_routes requires CUTLASS profiling without min_latency_mode or use_deepseek_fp8_block_scale"
+            )
+        if profile_ids is not None:
+            raise ValueError(
+                "profile_ids bypasses autotuning and cannot be used with tune_expert_routes"
+            )
+        check_shape_dtype_device(
+            tune_expert_routes, None, torch.int32, input.device, "tune_expert_routes"
+        )
+        top_k = token_selected_experts.size(1)
+        if (
+            tune_expert_routes.ndim != 3
+            or tune_expert_routes.size(0) != CUTLASS_TUNE_ROUTE_SAMPLES
+            or tune_expert_routes.size(1) < 1
+            or tune_expert_routes.size(2) != top_k
+            or top_k < 1
+            or not tune_expert_routes.is_contiguous()
+        ):
+            raise ValueError(
+                f"tune_expert_routes must be contiguous with shape [{CUTLASS_TUNE_ROUTE_SAMPLES}, rows, {top_k}] and positive rows and top_k"
+            )
     if backend == "cake":
         from .cake_kimi_k3_situ import _cake_situ_fused_moe
 
@@ -2061,6 +2121,7 @@ def cutlass_fused_moe(
             use_mxfp8_act_scaling=use_mxfp8_act_scaling,
             min_latency_mode=min_latency_mode,
             tune_max_num_tokens=tune_max_num_tokens,
+            tune_expert_routes=tune_expert_routes,
             enable_pdl=enable_pdl,
             activation_type=activation_type,
             use_fused_finalize=use_fused_finalize,

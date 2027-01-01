@@ -1797,6 +1797,26 @@ def test_moe_apply_keeps_original_for_num_active_tokens(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_cutlass_moe_apply_keeps_tuning_routes(monkeypatch):
+    """A registered forward solution would bypass the requested GEMM profiling."""
+    import functools
+
+    import flashinfer.fused_moe.core as core
+
+    @functools.wraps(core.cutlass_fused_moe)
+    def original(*args, **kwargs):
+        return kwargs["tune_expert_routes"]
+
+    monkeypatch.setattr(core, "cutlass_fused_moe", original)
+    assert ta.enable_apply({"cutlass_fused_moe": lambda **kwargs: None})
+    routes = torch.zeros(core.CUTLASS_TUNE_ROUTE_SAMPLES, 4, 1, dtype=torch.int32)
+    assert core.cutlass_fused_moe(tune_expert_routes=routes) is routes
+    assert any(
+        stats.get("fallback_tune_expert_routes") == 1 for stats in ta.stats().values()
+    )
+
+
+@pytest.mark.cpu_only
 def test_trtllm_moe_apply_keeps_original_for_num_active_tokens(monkeypatch):
     """A registered TRT-LLM MoE solution works on every row, so a call bounded by a
     device token count keeps the original API."""
