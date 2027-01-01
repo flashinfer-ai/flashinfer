@@ -619,6 +619,27 @@ def test_cudnn_decode_unsupported_dtype_raises():
         )
 
 
+@pytest.mark.parametrize("graph_compatible", [False, True])
+def test_cudnn_decode_cubin_independent_kv_strides(monkeypatch, graph_compatible):
+    if get_compute_capability(torch.device("cuda:0")) != (10, 0):
+        pytest.skip("the fallback BF16 decode cubin targets sm_100a")
+    monkeypatch.setattr(cudnn_decode, "CUDNN_AVAILABLE", False)
+    torch.manual_seed(0)
+    q = torch.randn(2, 8, 128, device="cuda", dtype=torch.bfloat16)
+    k, v, tables = _build_paged_kv(2, 64, 16, 8, 128, q.dtype, q.device)
+    # Leave one cache interleaved and pack the other. The old device setup
+    # shared V's strides, while the host setup shared K's.
+    if graph_compatible:
+        v = v.contiguous()
+    else:
+        k = k.contiguous()
+    lengths = torch.full((2, 1, 1, 1), 64, dtype=torch.int32, device=q.device)
+    args = (q, k, v, tables, lengths, 128**-0.5)
+    ref, _ = _decode_ref(*args)
+    out = _run_cudnn_decode(*args, is_cuda_graph_compatible=graph_compatible)
+    torch.testing.assert_close(out.float(), ref, atol=0.01, rtol=0.01)
+
+
 def test_cudnn_decode_return_lse_requires_cudnn(monkeypatch):
     """The non-cuDNN cubin fallback has no lse output: raise NotImplementedError."""
     torch.manual_seed(4)

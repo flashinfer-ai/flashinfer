@@ -103,14 +103,21 @@ auto get_cudnn_cubin(KernelType kernel_type) -> std::string {
   return cubin_map[kernel_type];
 }
 
+// K and V can be independent views. TMA takes byte strides in innermost-first order.
+static std::array<uint64_t, DIMS_QKV - 1> decode_cache_strides(TensorView cache) {
+  auto strides = cache.strides();
+  constexpr uint64_t bytes = BYTES_PER_ELEMENT;
+  return {strides[2] * bytes, strides[1] * bytes, strides[0] * bytes};
+}
+
 __global__ static void __launch_bounds__(128)
     qkv_tma_setup_decode(const unsigned int b, const unsigned int h_qo, const unsigned int h_kv,
                          const unsigned int d, const unsigned int total_num_pages,
                          const unsigned int page_size, const unsigned int split_factor,
                          const unsigned int tile_m_1, const unsigned int tile_n_1,
-                         const unsigned int kv_strides_2, const unsigned int kv_strides_1,
-                         const unsigned int kv_strides_0, void* q_ptr, const void* k_ptr,
-                         const void* v_ptr, void* o_ptr, void* partial_o_ptr,
+                         std::array<uint64_t, DIMS_QKV - 1> tensor_stride_k,
+                         std::array<uint64_t, DIMS_QKV - 1> tensor_stride_v, void* q_ptr,
+                         const void* k_ptr, const void* v_ptr, void* o_ptr, void* partial_o_ptr,
                          tma::cudaTmaDesc* tma_desc_q_array, tma::cudaTmaDesc* tma_desc_k,
                          tma::cudaTmaDesc* tma_desc_v, tma::cudaTmaDesc* tma_desc_o_array,
                          tma::cudaTmaDesc* tma_desc_partial_o_array, int64_t* batch_strides_dev) {
@@ -129,9 +136,6 @@ __global__ static void __launch_bounds__(128)
 
   std::array<uint64_t, DIMS_QKV - 1> tensor_stride_qo = {h_qo * d * BYTES_PER_ELEMENT,
                                                          d * BYTES_PER_ELEMENT, 0};
-  std::array<uint64_t, DIMS_QKV - 1> tensor_stride_kv = {kv_strides_2 * (BYTES_PER_ELEMENT),
-                                                         kv_strides_1 * (BYTES_PER_ELEMENT),
-                                                         kv_strides_0 * (BYTES_PER_ELEMENT)};
 
   std::array<uint32_t, DIMS_QKV> tensor_size_partial_o = {d, split_factor, h_qo, b};
   std::array<uint64_t, DIMS_QKV - 1> tensor_stride_partial_o = {
@@ -139,12 +143,12 @@ __global__ static void __launch_bounds__(128)
 
   tma::cudaSetTmaTileDescriptor(
       reinterpret_cast<tma::cudaTmaDesc*>(tma_desc_k), k_ptr, DIMS_QKV, tensor_size_kv.data(),
-      tensor_stride_kv.data(), tensor_traversal_stride_qkv.data(), tensor_box_size_kv.data(),
+      tensor_stride_k.data(), tensor_traversal_stride_qkv.data(), tensor_box_size_kv.data(),
       tma::cudaTmaDescFormat::BF16_RN, tma::cudaTmaDescSwizzle::SWIZZLE_128B);
 
   tma::cudaSetTmaTileDescriptor(
       reinterpret_cast<tma::cudaTmaDesc*>(tma_desc_v), v_ptr, DIMS_QKV, tensor_size_kv.data(),
-      tensor_stride_kv.data(), tensor_traversal_stride_qkv.data(), tensor_box_size_kv.data(),
+      tensor_stride_v.data(), tensor_traversal_stride_qkv.data(), tensor_box_size_kv.data(),
       tma::cudaTmaDescFormat::BF16_RN, tma::cudaTmaDescSwizzle::SWIZZLE_128B);
 
   int64_t batch_offset_qo = 0;
@@ -874,13 +878,10 @@ void setup_tma_desc_decode(int64_t b, int64_t s_kv, int64_t h_qo, int64_t h_kv, 
   std::array<uint32_t, DIMS_QKV> tensor_size_qo = {d, 1 /* s_qo */, h_qo, b};
   std::array<uint32_t, DIMS_QKV> tensor_size_kv = {d, page_size, h_kv, total_num_pages};
 
-  auto kv_strides = k_cache.strides();
-
   std::array<uint64_t, DIMS_QKV - 1> tensor_stride_qo = {h_qo * d * BYTES_PER_ELEMENT,
                                                          d * BYTES_PER_ELEMENT, 0};
-  std::array<uint64_t, DIMS_QKV - 1> tensor_stride_kv = {kv_strides[2] * (BYTES_PER_ELEMENT),
-                                                         kv_strides[1] * (BYTES_PER_ELEMENT),
-                                                         kv_strides[0] * (BYTES_PER_ELEMENT)};
+  auto tensor_stride_k = decode_cache_strides(k_cache);
+  auto tensor_stride_v = decode_cache_strides(v_cache);
 
   std::array<uint32_t, DIMS_QKV> tensor_size_partial_o = {d, split_factor, h_qo, b};
   std::array<uint64_t, DIMS_QKV - 1> tensor_stride_partial_o = {
@@ -909,12 +910,12 @@ void setup_tma_desc_decode(int64_t b, int64_t s_kv, int64_t h_qo, int64_t h_kv, 
   }
 
   tma::cudaSetTmaTileDescriptor(tma_desc_k, k_cache.data_ptr(), DIMS_QKV, tensor_size_kv.data(),
-                                tensor_stride_kv.data(), tensor_traversal_stride_qkv.data(),
+                                tensor_stride_k.data(), tensor_traversal_stride_qkv.data(),
                                 tensor_box_size_kv.data(), tma::cudaTmaDescFormat::BF16_RN,
                                 tma::cudaTmaDescSwizzle::SWIZZLE_128B);
 
   tma::cudaSetTmaTileDescriptor(tma_desc_v, v_cache.data_ptr(), DIMS_QKV, tensor_size_kv.data(),
-                                tensor_stride_kv.data(), tensor_traversal_stride_qkv.data(),
+                                tensor_stride_v.data(), tensor_traversal_stride_qkv.data(),
                                 tensor_box_size_kv.data(), tma::cudaTmaDescFormat::BF16_RN,
                                 tma::cudaTmaDescSwizzle::SWIZZLE_128B);
 }
@@ -992,10 +993,6 @@ void decode(int64_t max_s_kv, TensorView q, TensorView k_cache, TensorView v_cac
 
   split_factor = 1;  // Fix split factor. Setting it to 1 for now
 
-  // Set up TMA descriptors for Q, K, V, O
-  auto qo_strides = q.strides();
-  auto kv_strides = v_cache.strides();
-
   // Launch config for main kernel
   CUlaunchConfig config;
   CUlaunchAttribute attrs[1];
@@ -1065,10 +1062,10 @@ void decode(int64_t max_s_kv, TensorView q, TensorView k_cache, TensorView v_cac
 
     qkv_tma_setup_decode<<<grid, block, 0, stream>>>(
         b, h_qo, h_kv, d, total_num_pages, page_size, split_factor, TILE_M_1, TILE_N_1,
-        kv_strides[2], kv_strides[1], kv_strides[0], q.data_ptr(), k_cache.data_ptr(),
-        v_cache.data_ptr(), out.data_ptr(), partial_o_dev, packed_tma_desc_q_dev, tma_desc_k_dev,
-        tma_desc_v_dev, packed_tma_desc_o_dev, packed_tma_desc_partial_o_dev,
-        reinterpret_cast<int64_t*>(batch_strides_dev));
+        decode_cache_strides(k_cache), decode_cache_strides(v_cache), q.data_ptr(),
+        k_cache.data_ptr(), v_cache.data_ptr(), out.data_ptr(), partial_o_dev,
+        packed_tma_desc_q_dev, tma_desc_k_dev, tma_desc_v_dev, packed_tma_desc_o_dev,
+        packed_tma_desc_partial_o_dev, reinterpret_cast<int64_t*>(batch_strides_dev));
   } else {
     std::unique_ptr<tma::cudaTmaDesc[]> tma_desc_host(new tma::cudaTmaDesc[5 * b]);
 
