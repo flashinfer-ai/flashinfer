@@ -935,6 +935,8 @@ def module_status_cmd(detailed, filter):
 
     # Apply filter
     filter_map = {
+        "aot": lambda s: getattr(s, "is_aot", False),
+        "jit": lambda s: not getattr(s, "is_aot", False),
         "compiled": lambda s: s.is_compiled,
         "not-compiled": lambda s: not s.is_compiled,
     }
@@ -947,7 +949,9 @@ def module_status_cmd(detailed, filter):
     if detailed:
         # Detailed view
         for status in statuses:
+            module_type = "AOT" if getattr(status, "is_aot", False) else "JIT"
             click.secho(f"Module: {status.name}", fg="cyan", bold=True)
+            click.secho(f"  Type: {module_type}", fg="white")
             click.secho(
                 f"  Status: {click.style(status.status, fg='green' if status.is_compiled else 'red')}"
             )
@@ -966,9 +970,11 @@ def module_status_cmd(detailed, filter):
         table_data = []
         for status in statuses:
             status_color = "green" if status.is_compiled else "red"
+            module_type = "AOT" if getattr(status, "is_aot", False) else "JIT"
             table_data.append(
                 [
                     status.name,
+                    module_type,
                     click.style(status.status, fg=status_color),
                     len(status.sources),
                     "Yes" if status.needs_device_linking else "No",

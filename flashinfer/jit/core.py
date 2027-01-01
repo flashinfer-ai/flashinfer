@@ -217,6 +217,7 @@ class JitSpecStatus:
     library_path: Optional[Path]
     sources: List[Path]
     needs_device_linking: bool
+    is_aot: bool = False
 
     @property
     def status(self) -> str:
@@ -265,6 +266,7 @@ class JitSpecRegistry:
             library_path=library_path,
             sources=sources,
             needs_device_linking=needs_device_linking,
+            is_aot=bool(getattr(spec, "is_aot", False)),
         )
 
     def get_all_statuses(self) -> List[JitSpecStatus]:
