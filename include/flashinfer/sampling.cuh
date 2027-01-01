@@ -22,6 +22,7 @@
 #include <curand_kernel.h>
 #include <curand_philox4x32_x.h>
 
+#include <cfloat>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -1180,6 +1181,10 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void MinPSamplingFro
                               SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>>(
       probs, row_idx, d, temp_storage);
   float pivot = max_val * p;
+  // Clamp once per row so a single `x >= lo` compare excludes zero-probability
+  // entries (and subnormals that flush to zero under `-use_fast_math`) when
+  // `pivot == 0`, while preserving NaN propagation when `pivot` is NaN.
+  const float lo = isnan(pivot) ? pivot : fmaxf(pivot, FLT_MIN);
 
   vec_t<float, VEC_SIZE> probs_vec;
   float aggregate_gt_pivot = 0;
@@ -1194,7 +1199,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void MinPSamplingFro
     float probs_gt_pivot[VEC_SIZE];
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      probs_gt_pivot[j] = (probs_vec[j] >= pivot) ? probs_vec[j] : 0;
+      probs_gt_pivot[j] = (probs_vec[j] >= lo) ? probs_vec[j] : 0;
       threadlocal_aggregate_gt_pivot += probs_gt_pivot[j];
     }
   }
@@ -1224,7 +1229,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void MinPSamplingFro
 
     DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
                            DETERMINISTIC>(
-        i, d, [&](float x) { return x >= pivot; }, u, probs_vec, aggregate, last_valid_index,
+        i, d, [&](float x) { return x >= lo; }, u, probs_vec, aggregate, last_valid_index,
         &temp_storage);
     if (aggregate > u) {
       break;
