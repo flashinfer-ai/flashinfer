@@ -60,9 +60,10 @@ void merge_state(TensorView v_a, TensorView s_a, TensorView v_b, TensorView s_b,
 void merge_state_in_place(TensorView v, TensorView s, TensorView v_other, TensorView s_other,
                           Optional<TensorView> mask) {
   CHECK_INPUT(v);
-  CHECK_INPUT(s);
+  CHECK_INPUT_AND_TYPE(s, dl_float32);
   CHECK_INPUT(v_other);
-  CHECK_INPUT(s_other);
+  CHECK_INPUT_AND_TYPE(s_other, dl_float32);
+  CHECK_SAME_DTYPE(v, v_other);
   CHECK_DEVICE(s, v);
   CHECK_DEVICE(v_other, v);
   CHECK_DEVICE(s_other, v);
@@ -76,6 +77,8 @@ void merge_state_in_place(TensorView v, TensorView s, TensorView v_other, Tensor
   TVM_FFI_ICHECK_EQ(v.size(1), s.size(1));
   uint8_t* mask_ptr = nullptr;
   if (mask.has_value()) {
+    CHECK_INPUT(mask.value());
+    CHECK_MAYBE_INPUT_TYPES(mask, dl_bool, dl_uint8);
     CHECK_DIM(1, mask.value());
     TVM_FFI_ICHECK_EQ(v.size(0), mask.value().size(0));
     CHECK_DEVICE(mask.value(), v);
