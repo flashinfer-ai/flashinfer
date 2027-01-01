@@ -21,7 +21,9 @@ Kept outside ``prims_ts/``: every source there keys those kernels.
 ``plan()`` specializes on the GPU (SM count, compute capability, occupancy),
 the head count, top-k and the row schedule, so the kernels are registered per
 SKU and model: each entry is planned here, GPU-less, under that SKU's device
-properties, then exported. A GPU that is not listed misses cleanly and JITs.
+properties, then exported. We cover B200/B300 and GB200/GB300. Unlike BF16
+tactic pruning, sparse MLA needs verified cluster occupancy as well as SM
+count, so 160-SM parts fall back to JIT for any unlisted specializations.
 """
 
 import contextlib
@@ -32,8 +34,8 @@ from ..jit.cute_dsl_aot import CuteDslAOTOperation
 
 #: arch -> (SM count, compute capability, max active 1-CTA clusters) per SKU.
 SKUS = {
-    "sm100a": ((148, (10, 0), 148),),  # B200
-    "sm103a": ((148, (10, 3), 148),),  # B300
+    "sm100a": ((148, (10, 0), 148), (152, (10, 0), 152)),  # B200, GB200
+    "sm103a": ((148, (10, 3), 148), (152, (10, 3), 152)),  # B300, GB300
 }
 
 #: (heads per rank, max rows) planned per model. moonshotai/Kimi-K3 and
@@ -55,6 +57,9 @@ def _plan_kwargs():
         qk_rope_head_dim=64,
         kv_cache_format="native",
         return_lse=True,
+        # All target SKUs support PDL. Inferring it would read or populate
+        # the build process's device caches while the simulated GPU is active.
+        enable_pdl=True,
     )
 
 
