@@ -260,6 +260,37 @@ def _store_f32(addr: Int64, val: Float32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _load_bf16_scale_cg(addr: Int64, *, loc=None, ip=None):
+    """Load 16-bit BF16 scale (``ld.global.cg.u16``) and widen to FP32 via <<16."""
+    value = llvm.inline_asm(
+        mlir_T.f32(),
+        [addr.ir_value(loc=loc, ip=ip)],
+        "{ .reg .u16 b; .reg .u32 u; ld.global.cg.u16 b, [$1]; cvt.u32.u16 u, b; shl.b32 u, u, 16; mov.b32 $0, u; }",
+        "=f,l",
+        has_side_effects=False,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return Float32(value)
+
+
+@dsl_user_op
+def _store_bf16_scale(addr: Int64, val: Float32, *, loc=None, ip=None):
+    """Round FP32 scale to BF16 and store 16-bit (``st.global.b16``)."""
+    llvm.inline_asm(
+        mlir_T.i32(),
+        [addr.ir_value(loc=loc, ip=ip), val.ir_value(loc=loc, ip=ip)],
+        "{ .reg .b16 b; cvt.rn.bf16.f32 b, $2; st.global.b16 [$1], b; mov.b32 $0, 0; }",
+        "=r,l,f",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _f32x4_to_e4m3x4(f0: Float32, f1: Float32, f2: Float32, f3: Float32, *, loc=None, ip=None):
     """Pack 4 FP32 values into 4 E4M3 bytes (byte 0=f0, 1=f1, 2=f2, 3=f3)."""
     value = llvm.inline_asm(
@@ -862,6 +893,7 @@ class XnumaTransport:
         REC_S = RG.record_stride  # inbox / txrec stride (record + map + aux if chunked)
         ROW, SLOT, MAXR = L.row_bytes, L.slot_bytes, L.max_routes
         FP8_COMBINE = bool(L.fp8_combine)
+        FP8_SC_B = int(L.fp8_scale_bytes)
         COMPACT_SHADOW_CO = bool(self._compact_shadow_co)
         COMBINE_K = int(self._combine_k)
         SAME_MASK = ((1 << L.world) - 1) ^ sum(1 << p for p in self.cross)
@@ -1024,6 +1056,26 @@ class XnumaTransport:
 
 
         @cute.jit
+        def _load_fp8_sc_cg(addr):
+            if cutlass.const_expr(FP8_SC_B == 2):
+                return _load_bf16_scale_cg(addr)
+            else:
+                return _load_f32_cg(addr)
+
+        @cute.jit
+        def _store_fp8_sc_and_inv(addr, mx, lane4):
+            sc = mx * Float32(1.0 / 448.0)
+            inv = Float32(0.0)
+            if mx > Float32(0.0):
+                inv = Float32(448.0) * _rcp_approx_f32(mx)
+            if lane4 == Int32(0):
+                if cutlass.const_expr(FP8_SC_B == 2):
+                    _store_bf16_scale(addr, sc)
+                else:
+                    _store_f32(addr, sc)
+            return inv
+
+        @cute.jit
         def quant_row_bf16_to_fp8(dst, src, tid):
             # 128 threads = 32 groups of 4 lanes; each 4-lane group quantizes
             # one 32-element block (8 BF16 elements per lane -> 8 E4M3 bytes,
@@ -1052,12 +1104,7 @@ class XnumaTransport:
                     mx = _f32_max2(_f32_max2(m01, m23), _f32_max2(m45, m67))
                     mx = _f32_max2(mx, _shfl_xor_f32(mx, Int32(1)))
                     mx = _f32_max2(mx, _shfl_xor_f32(mx, Int32(2)))
-                    sc = mx * Float32(1.0 / 448.0)
-                    inv = Float32(0.0)
-                    if mx > Float32(0.0):
-                        inv = Float32(448.0) * _rcp_approx_f32(mx)
-                    if lane4 == Int32(0):
-                        _store_f32(dst + Int64(H) + Int64(blk) * Int64(4), sc)
+                    inv = _store_fp8_sc_and_inv(dst + Int64(H) + Int64(blk) * Int64(FP8_SC_B), mx, lane4)
                     p0 = _f32x4_to_e4m3x4(f0 * inv, f1 * inv, f2 * inv, f3 * inv)
                     p1 = _f32x4_to_e4m3x4(f4 * inv, f5 * inv, f6 * inv, f7 * inv)
                     _store64(dst + Int64(elem), p0, p1)
@@ -1077,12 +1124,7 @@ class XnumaTransport:
                     mx = _f32_max2(_f32_max2(m01, m23), _f32_max2(m45, m67))
                     mx = _f32_max2(mx, _shfl_xor_f32(mx, Int32(1)))
                     mx = _f32_max2(mx, _shfl_xor_f32(mx, Int32(2)))
-                    sc = mx * Float32(1.0 / 448.0)
-                    inv = Float32(0.0)
-                    if mx > Float32(0.0):
-                        inv = Float32(448.0) * _rcp_approx_f32(mx)
-                    if lane4 == Int32(0):
-                        _store_f32(dst + Int64(H) + Int64(blk) * Int64(4), sc)
+                    inv = _store_fp8_sc_and_inv(dst + Int64(H) + Int64(blk) * Int64(FP8_SC_B), mx, lane4)
                     p0 = _f32x4_to_e4m3x4(f0 * inv, f1 * inv, f2 * inv, f3 * inv)
                     p1 = _f32x4_to_e4m3x4(f4 * inv, f5 * inv, f6 * inv, f7 * inv)
                     _store64(dst + Int64(elem), p0, p1)
@@ -1101,10 +1143,7 @@ class XnumaTransport:
             mx = _f32_max2(_f32_max2(m01, m23), _f32_max2(m45, m67))
             mx = _f32_max2(mx, _shfl_xor_f32(mx, Int32(1)))
             mx = _f32_max2(mx, _shfl_xor_f32(mx, Int32(2)))
-            sc = mx * Float32(1.0 / 448.0)
-            inv = Float32(448.0) * _rcp_approx_f32(_f32_max2(mx, Float32(1e-20)))
-            if lane4 == Int32(0):
-                _store_f32(d_addr + Int64(H) + Int64(blk) * Int64(4), sc)
+            inv = _store_fp8_sc_and_inv(d_addr + Int64(H) + Int64(blk) * Int64(FP8_SC_B), mx, lane4)
             p0 = _f32x4_to_e4m3x4(f0 * inv, f1 * inv, f2 * inv, f3 * inv)
             p1 = _f32x4_to_e4m3x4(f4 * inv, f5 * inv, f6 * inv, f7 * inv)
             _store64(d_addr + Int64(elem), p0, p1)
@@ -1140,7 +1179,7 @@ class XnumaTransport:
             base_h = tid * Int32(8)
             while base_h < Int32(H):
                 p0, p1 = _load64_cg(src + Int64(base_h))
-                sc = _load_f32_cg(src + Int64(H) + Int64(base_h >> Int32(5)) * Int64(4))
+                sc = _load_fp8_sc_cg(src + Int64(H) + Int64(base_h >> Int32(5)) * Int64(FP8_SC_B))
                 f0, f1, f2, f3 = _e4m3x4_to_f32x4(p0)
                 f4, f5, f6, f7 = _e4m3x4_to_f32x4(p1)
                 out_regs[0] = (f0 * sc).to(cutlass.BFloat16)
@@ -4522,7 +4561,7 @@ class XnumaTransport:
                             fp8_w1 = cute.make_rmem_tensor((TOPK,), Int32)
                             fp8_sc = cute.make_rmem_tensor((TOPK,), cutlass.Float32)
                             off_fp8 = Int64(base_h)
-                            off_sf = Int64(H) + Int64(base_h >> Int32(5)) * Int64(4)
+                            off_sf = Int64(H) + Int64(base_h >> Int32(5)) * Int64(FP8_SC_B)
                             if cutlass.const_expr(PDL_SCATTER_K3):
                                 for ci in cutlass.range_constexpr(TOPK):
                                     if Int32(ci) < nact and act_cross[ci] == Int32(0):
@@ -4543,7 +4582,7 @@ class XnumaTransport:
                                         v0, v1 = _load64_cg(raddr + off_fp8)
                                         fp8_w0[ci] = v0
                                         fp8_w1[ci] = v1
-                                        fp8_sc[ci] = _load_f32_cg(raddr + off_sf)
+                                        fp8_sc[ci] = _load_fp8_sc_cg(raddr + off_sf)
                             else:
                                 for ci in cutlass.range_constexpr(TOPK):
                                     if Int32(ci) < nact:
@@ -4552,7 +4591,7 @@ class XnumaTransport:
                                             v0, v1 = _load64_cg(raddr + off_fp8)
                                             fp8_w0[ci] = v0
                                             fp8_w1[ci] = v1
-                                            fp8_sc[ci] = _load_f32_cg(raddr + off_sf)
+                                            fp8_sc[ci] = _load_fp8_sc_cg(raddr + off_sf)
                                         else:
                                             raddr = (
                                                 Int64(CO)
@@ -5268,11 +5307,11 @@ class XnumaTransport:
                                     ci = ci + Int32(1)
                                 if cutlass.const_expr(FP8_COMBINE):
                                     off_fp8 = Int64(base_h)
-                                    off_sf = Int64(H) + Int64(base_h >> Int32(5)) * Int64(4)
+                                    off_sf = Int64(H) + Int64(base_h >> Int32(5)) * Int64(FP8_SC_B)
                                     while ci < nact:
                                         ra = s_raddr[ci]
                                         v0, v1, v2, v3 = _load128_cg(ra + off_fp8)
-                                        sc = _load_f32_cg(ra + off_sf)
+                                        sc = _load_fp8_sc_cg(ra + off_sf)
                                         sp = (sc, sc)
                                         f0, f1, f2, f3 = _e4m3x4_to_f32x4(v0)
                                         f4, f5, f6, f7 = _e4m3x4_to_f32x4(v1)
@@ -5341,11 +5380,11 @@ class XnumaTransport:
                                     ci = ci + Int32(1)
                                 if cutlass.const_expr(FP8_COMBINE):
                                     off_fp8 = Int64(base_h)
-                                    off_sf = Int64(H) + Int64(base_h >> Int32(5)) * Int64(4)
+                                    off_sf = Int64(H) + Int64(base_h >> Int32(5)) * Int64(FP8_SC_B)
                                     while ci < nact:
                                         ra = s_raddr[ci]
                                         v0, v1 = _load64_cg(ra + off_fp8)
-                                        sc = _load_f32_cg(ra + off_sf)
+                                        sc = _load_fp8_sc_cg(ra + off_sf)
                                         sp = (sc, sc)
                                         f0, f1, f2, f3 = _e4m3x4_to_f32x4(v0)
                                         f4, f5, f6, f7 = _e4m3x4_to_f32x4(v1)

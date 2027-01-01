@@ -56,7 +56,7 @@ def test_fp8_combine_layout_row_bytes_and_strides(layout_cls):
         fp8_combine=True,
     )
     assert bf16.ret_row_bytes == 10240
-    assert fp8.ret_row_bytes == 5120 + (5120 // 32) * 4 == 5760
+    assert fp8.ret_row_bytes == 5120 + (5120 // 32) * 2 == 5440
     assert fp8.ret_stride < bf16.ret_stride
     assert fp8.reserved_bytes < bf16.reserved_bytes
 
@@ -375,3 +375,27 @@ def test_p1_1_and_p1_3_kernel_workspace_contracts(monkeypatch):
         loc_off, _ = k_off.get_workspace_sizes()
         # P1-1 saves pool_capacity * alias_h * 2 bytes of local_workspace
         assert loc_off - loc_on >= k_on.pool_token_capacity * expected_alias_h * 2 - 4096
+
+
+@pytest.mark.parametrize("xl_mod", _layout_modules())
+def test_p1_c1_fp8_scale_bytes_bf16_default_and_fp32_opt_out(xl_mod, monkeypatch):
+    monkeypatch.delenv("MEGAMOE_XNUMA_FP8_SCALE_FMT", raising=False)
+    assert xl_mod.select_xnuma_fp8_scale_bytes() == 2
+    bf16_sc = xl_mod.XnumaLayout(
+        world=8, n_cross=7, experts_per_rank=48, tokens_per_rank=4096,
+        topk=6, hidden=5120, fsplit=1, rlc=True, fp8_combine=True,
+    )
+    assert bf16_sc.fp8_scale_bytes == 2
+    assert bf16_sc.ret_row_bytes == 5440
+    assert bf16_sc.slot_bytes == 5456
+
+    monkeypatch.setenv("MEGAMOE_XNUMA_FP8_SCALE_FMT", "fp32")
+    assert xl_mod.select_xnuma_fp8_scale_bytes() == 4
+    fp32_sc = xl_mod.XnumaLayout(
+        world=8, n_cross=7, experts_per_rank=48, tokens_per_rank=4096,
+        topk=6, hidden=5120, fsplit=1, rlc=True, fp8_combine=True,
+    )
+    assert fp32_sc.fp8_scale_bytes == 4
+    assert fp32_sc.ret_row_bytes == 5760
+    assert fp32_sc.slot_bytes == 5776
+    assert bf16_sc.reserved_bytes < fp32_sc.reserved_bytes

@@ -201,6 +201,20 @@ def select_xnuma_fp8_combine(
     return bool(req and rlc and not direct_ret and hidden > 0 and hidden % 32 == 0)
 
 
+def select_xnuma_fp8_scale_bytes() -> int:
+    """Bytes per 32-element block scale for FP8 cross-NUMA combine.
+
+    ``MEGAMOE_XNUMA_FP8_SCALE_FMT``: ``bf16`` (2 B, default; -5.5% wire & VRAM)
+    or ``fp32`` (4 B).
+    """
+    fmt = os.environ.get("MEGAMOE_XNUMA_FP8_SCALE_FMT", "bf16").strip().lower()
+    if fmt in ("bf16", "bfloat16", "2"):
+        return 2
+    if fmt in ("fp32", "f32", "4"):
+        return 4
+    raise ValueError(f"unsupported MEGAMOE_XNUMA_FP8_SCALE_FMT={fmt!r}")
+
+
 def _up(value: int, align: int) -> int:
     return (value + align - 1) // align * align
 
@@ -239,6 +253,7 @@ class XnumaLayout:
     direct_ret: bool = False
     # Opt-in FP8 quantized cross-NUMA RLC combine: E4M3 payload + FP32 scale per 32 elems.
     fp8_combine: bool = False
+    fp8_scale_bytes: int = -1
     # Minimum per-(peer, fsplit) return/stage stride in bytes for mixed-bucket workspaces.
     min_ret_stride: int = 0
     # P1-2: Per-(peer, fsplit) send-stage ring capacity in slots for RLC forwarders.
@@ -248,6 +263,10 @@ class XnumaLayout:
     min_stage_stride: int = 0
 
     def __post_init__(self):
+        if self.fp8_scale_bytes < 0:
+            object.__setattr__(self, "fp8_scale_bytes", select_xnuma_fp8_scale_bytes())
+        if self.fp8_scale_bytes not in (2, 4):
+            raise ValueError(f"fp8_scale_bytes must be 2 or 4, got {self.fp8_scale_bytes}")
         if self.fsplit not in (1, 2, 4):
             raise ValueError("fsplit must be 1, 2 or 4")
         if self.n_cross <= 0 or self.n_cross >= self.world:
@@ -342,8 +361,8 @@ class XnumaLayout:
     @property
     def ret_row_bytes(self) -> int:
         if self.fp8_combine:
-            # E4M3 data [hidden] + FP32 block-32 scales [hidden // 32], 16 B aligned.
-            return _up(self.hidden + (self.hidden // 32) * 4, 16)
+            # E4M3 data [hidden] + block-32 scales [hidden // 32] * fp8_scale_bytes, 16 B aligned.
+            return _up(self.hidden + (self.hidden // 32) * self.fp8_scale_bytes, 16)
         return self.row_bytes
 
     @property
@@ -477,6 +496,7 @@ __all__ = [
     "select_xnuma_tile_fwd",
     "select_xnuma_direct_ret",
     "select_xnuma_fp8_combine",
+    "select_xnuma_fp8_scale_bytes",
     "select_xnuma_compact_shadow_co",
     "select_xnuma_fuse_scatter_k3",
     "select_xnuma_combine_k",
