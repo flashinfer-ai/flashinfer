@@ -975,6 +975,103 @@ class TestSelectiveStateUpdateMTPInt16(TestSelectiveStateUpdateMTP):
         )
 
 
+def test_mtp_int16_state_scale_propagates_nan():
+    """NaN in an int16-state row must reach the block scale (MTP path, #11445)."""
+    inputs = create_test_inputs(
+        1,
+        1,
+        64,
+        128,
+        1,
+        torch.bfloat16,
+        weight_dtype=torch.float32,
+        matrixA_dtype=torch.float32,
+        state_dtype=torch.int16,
+        generate_z=False,
+        generate_intermediate_states_buffer=False,
+        cache_steps=4,
+        seed=0,
+    )
+    inputs["x"][0, 0, 0, 0] = float("nan")
+    slot = int(inputs["slot_idx"][0])
+    scale = inputs["state_scale"]
+    scale_before = scale.clone()
+
+    flashinfer.mamba.selective_state_update(
+        inputs["state_cache"],
+        inputs["x"],
+        inputs["dt"],
+        inputs["A"],
+        inputs["B"],
+        inputs["C"],
+        D=inputs["D"],
+        dt_bias=inputs["dt_bias"],
+        dt_softplus=True,
+        state_batch_indices=inputs["slot_idx"],
+        pad_slot_id=-1,
+        state_scale=scale,
+        algorithm="simple",
+    )
+
+    # dim 0 carried the NaN -> its decode scale is NaN; the other dims stay finite.
+    assert torch.isnan(scale[slot, 0, 0]).all()
+    assert torch.isfinite(scale[slot, 0, 1:]).all()
+    others = torch.ones_like(scale_before, dtype=torch.bool)
+    others[slot] = False
+    assert torch.equal(scale[others], scale_before[others])
+
+
+def test_mtp_int16_state_scale_propagates_nan_from_one_lane():
+    """One NaN dstate column (one lane) must still reach the block scale (MTP, #11445).
+
+    x is finite; a NaN in one B element puts NaN in a single dstate column of every
+    dim's row, so only one lane's local max is NaN -- the cross-lane reduction in
+    computeBlockScaleEncode must carry it.
+    """
+    inputs = create_test_inputs(
+        1,
+        1,
+        64,
+        128,
+        1,
+        torch.bfloat16,
+        weight_dtype=torch.float32,
+        matrixA_dtype=torch.float32,
+        state_dtype=torch.int16,
+        generate_z=False,
+        generate_intermediate_states_buffer=False,
+        cache_steps=4,
+        seed=0,
+    )
+    inputs["B"][0, 0, 0, 127] = float("nan")
+    slot = int(inputs["slot_idx"][0])
+    scale = inputs["state_scale"]
+    scale_before = scale.clone()
+
+    flashinfer.mamba.selective_state_update(
+        inputs["state_cache"],
+        inputs["x"],
+        inputs["dt"],
+        inputs["A"],
+        inputs["B"],
+        inputs["C"],
+        D=inputs["D"],
+        dt_bias=inputs["dt_bias"],
+        dt_softplus=True,
+        state_batch_indices=inputs["slot_idx"],
+        pad_slot_id=-1,
+        state_scale=scale,
+        algorithm="simple",
+    )
+
+    # B is shared across dims -> every dim's row has a NaN in the same column ->
+    # every dim's decode scale is NaN.
+    assert torch.isnan(scale[slot, 0, :]).all()
+    others = torch.ones_like(scale_before, dtype=torch.bool)
+    others[slot] = False
+    assert torch.equal(scale[others], scale_before[others])
+
+
 class TestSelectiveStateUpdateMTPInt16IntermediateStates(
     TestSelectiveStateUpdateMTPWithIntermediateStates
 ):

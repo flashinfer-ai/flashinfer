@@ -234,7 +234,7 @@ __global__ void selective_state_update_kernel_simple(SelectiveStateUpdateParams 
         auto const dB = B_value * dt_value;
         auto const new_state = state_value * dA + dB * x_value;
         if constexpr (scaleState) {
-          new_state_max = fmaxf(new_state_max, fabsf(new_state));
+          new_state_max = nan_max(new_state_max, fabsf(new_state));
           rNewState[iter * load_state_t::count + ii] = new_state;
         } else if constexpr (PHILOX_ROUNDS > 0) {
           rState.val[ii] = cvt_rs_f16_f32(new_state, rand_ints[ii % 4] & 0x1FFFu);
@@ -537,7 +537,7 @@ __device__ __forceinline__ void consumer_func_vertical(
             auto const new_state = state_value * dA + dB * x_value;
 
             if constexpr (scaleState) {
-              new_state_max = fmaxf(new_state_max, fabsf(new_state));
+              new_state_max = nan_max(new_state_max, fabsf(new_state));
               rNewState[iter * stateValuesPerBank + e] = new_state;
             } else if constexpr (PHILOX_ROUNDS > 0) {
               rState_ptr[e] = cvt_rs_f16_f32(new_state, rand_ints[e % 4] & 0x1FFFu);
@@ -580,7 +580,7 @@ __device__ __forceinline__ void consumer_func_vertical(
             auto const new_state = state_value * dA + dB * x_value;
 
             if constexpr (scaleState) {
-              new_state_max = fmaxf(new_state_max, fabsf(new_state));
+              new_state_max = nan_max(new_state_max, fabsf(new_state));
               rNewState[iter * stateValuesPerBank + e] = new_state;
             } else if constexpr (PHILOX_ROUNDS > 0) {
               rState_ptr[e] = cvt_rs_f16_f32(new_state, rand_ints[e % 4] & 0x1FFFu);

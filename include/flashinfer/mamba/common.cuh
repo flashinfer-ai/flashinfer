@@ -75,9 +75,11 @@ __device__ __forceinline__ float warpReduceSum(float val) {
   return val;
 }
 
+__device__ __forceinline__ float nan_max(float a, float b) { return (a > b || a != a) ? a : b; }
+
 __device__ __forceinline__ float warpReduceMax(float val) {
   for (int s = warpSize / 2; s > 0; s /= 2) {
-    val = max(val, __shfl_down_sync(UINT32_MAX, val, s));
+    val = nan_max(val, __shfl_down_sync(UINT32_MAX, val, s));
   }
   return val;
 }
