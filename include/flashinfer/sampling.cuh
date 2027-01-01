@@ -1731,7 +1731,8 @@ cudaError_t SplitRowRejectionSamplingFromProb(uint32_t cluster_size, T* probs, I
                                               uint32_t seed_stride, uint32_t offset_stride) {
   constexpr uint32_t BLOCK_THREADS = SPLIT_ROW_SAMPLING_THREADS;
   using TempStorage = SplitRowSamplingTempStorage<BLOCK_THREADS, SCAN_ALGO>;
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+  const uint32_t vec_size =
+      ReduceVecSizeForPointerAlignment(probs, std::gcd(16 / sizeof(T), d));
   const uint32_t chunk_size = round_up(ceil_div(d, cluster_size), 4u);
   const size_t smem_size = round_up(sizeof(TempStorage), 16) + (chunk_size + 4) * sizeof(float);
 
@@ -1956,7 +1957,8 @@ cudaError_t SamplingFromProb(T* probs, IdType* output, bool* valid, IdType* indi
                              uint64_t* seed_arr, uint64_t seed_val, uint64_t* offset_arr,
                              uint64_t offset_val, cudaStream_t stream = 0, uint32_t seed_stride = 0,
                              uint32_t offset_stride = 0) {
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+  const uint32_t vec_size =
+      ReduceVecSizeForPointerAlignment(probs, std::gcd(16 / sizeof(T), d));
 
   auto compute_capacity = GetCudaComputeCapability();
   DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
@@ -1993,7 +1995,8 @@ cudaError_t TopKSamplingFromProb(T* probs, IdType* output, bool* valid, IdType* 
             offset_arr, offset_val, stream, seed_stride, offset_stride);
     if (status != cudaErrorNotSupported) return status;
   }
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+  const uint32_t vec_size =
+      ReduceVecSizeForPointerAlignment(probs, std::gcd(16 / sizeof(T), d));
 
   auto compute_capacity = GetCudaComputeCapability();
   DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
@@ -2033,7 +2036,8 @@ cudaError_t TopPSamplingFromProb(T* probs, IdType* output, bool* valid, IdType* 
             offset_stride);
     if (status != cudaErrorNotSupported) return status;
   }
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+  const uint32_t vec_size =
+      ReduceVecSizeForPointerAlignment(probs, std::gcd(16 / sizeof(T), d));
 
   auto compute_capacity = GetCudaComputeCapability();
   DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
@@ -2062,7 +2066,8 @@ cudaError_t MinPSamplingFromProb(T* probs, T* min_p_arr, IdType* output, bool* v
                                  bool deterministic, uint64_t* seed_arr, uint64_t seed_val,
                                  uint64_t* offset_arr, uint64_t offset_val, cudaStream_t stream = 0,
                                  uint32_t seed_stride = 0, uint32_t offset_stride = 0) {
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+  const uint32_t vec_size =
+      ReduceVecSizeForPointerAlignment(probs, std::gcd(16 / sizeof(T), d));
 
   auto compute_capacity = GetCudaComputeCapability();
   DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
@@ -2104,7 +2109,8 @@ cudaError_t TopKTopPSamplingFromProb(T* probs, IdType* top_k_arr, T* top_p_arr, 
             offset_stride);
     if (status != cudaErrorNotSupported) return status;
   }
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+  const uint32_t vec_size =
+      ReduceVecSizeForPointerAlignment(probs, std::gcd(16 / sizeof(T), d));
 
   auto compute_capacity = GetCudaComputeCapability();
   DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
