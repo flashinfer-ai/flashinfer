@@ -57,13 +57,19 @@ constexpr int kSliceMinTiles = 16;  // gemm_fp4_sk_on: row tiles from which the 
 // partial sums a tile keeps in the grouped split (gemm_ow SK 2, 3): a CTA covers under 2 tiles'
 // share
 constexpr int kSkSlots = 3;
-constexpr int kWBytes = kTileN * kTileK / 2;   // 8192
+constexpr int kWBytes = kTileN * kTileK / 2;  // 8192
+#ifdef W4A16_SM80_COMPACT_SCALE
+constexpr bool kCompact = true;
+constexpr int kSBytes = kTileN * kTileK / 32;  // 512: one U5 scale byte per 32 weights
+#else
+constexpr bool kCompact = false;
 constexpr int kSBytes = kTileN * kTileK / 16;  // 1024
-constexpr int kRec = kWBytes + kSBytes;        // 9216
-constexpr int kHalfW = kWBytes / 2;            // 4096: k 0..63 of a tile, all warps
-constexpr int kTailRec = kHalfW + kSBytes;     // 5120: a K tail of at most 64
-constexpr int kActPitch = 272;                 // 256 B row + 16 B against ldmatrix conflicts
-constexpr int kF8WBytes = kTileN * kTileK;     // 16384: a k-step's FP8 weights (F8)
+#endif
+constexpr int kRec = kWBytes + kSBytes;     // 8704 or 9216
+constexpr int kHalfW = kWBytes / 2;         // 4096: k 0..63 of a tile, all warps
+constexpr int kTailRec = kHalfW + kSBytes;  // 4608 or 5120: a K tail of at most 64
+constexpr int kActPitch = 272;              // 256 B row + 16 B against ldmatrix conflicts
+constexpr int kF8WBytes = kTileN * kTileK;  // 16384: a k-step's FP8 weights (F8)
 // Smallest per-block shared memory limit of SM8x (sm_86, sm_89).
 constexpr int kSmemLimit = 99 * 1024;
 // The R < 64 prep zeroes kFinCnt counters (column chunks, H <= 2048) of the GEMM2's top-k sum.
@@ -212,6 +218,9 @@ constexpr DLDataType kOdl = kXdl;
 
 __device__ __forceinline__ void lds64v(uint32_t* d, uint32_t a) {
   asm volatile("ld.volatile.shared.v2.u32 {%0, %1}, [%2];" : "=r"(d[0]), "=r"(d[1]) : "r"(a));
+}
+__device__ __forceinline__ void lds64(uint32_t* d, uint32_t a) {
+  asm volatile("ld.shared.v2.u32 {%0, %1}, [%2];" : "=r"(d[0]), "=r"(d[1]) : "r"(a));
 }
 __device__ __forceinline__ void lds128(uint32_t* d, uint32_t a) {
   asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -881,6 +890,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
   constexpr int SC = 8 * NC / WC, WT = NW / WC, TW = R / WT, G = TW / 8;
   static_assert(!PT || (NC == 1 && SC < 4 && !G1E && !Q12F && !VS && (!FQ || !ACT)),
                 "PT: the kBase GEMM1 or GEMM2");
+  static_assert(!OW || !kCompact, "OW: not compact");
   static_assert(!OW || (ACT == 0 && NC == 1 && SC < 4 && !G1E && !Q12F && !VS && !FQ && !PT &&
                         (!kF16 || F8 == 3 || (F8 == 0 && !MX && !SH)) && !kExt),
                 "OW: the kBase GEMM2 on BF16 (FP16: F8 3, or NVFP4 unshuffled)");
@@ -1551,7 +1561,8 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
   };
 
   const uint32_t sw_c = sbase + (wc * SC / 8) * kRec + (wc * SC % 8) * 512 + lane * 16;
-  const uint32_t ss_c = sbase + (wc * SC / 8) * kRec + kWBytes + (wc * SC % 8) * 128 + g8 * 16;
+  const uint32_t ss_c = sbase + (wc * SC / 8) * kRec + kWBytes +
+                        (wc * SC % 8) * (kCompact ? 64 : 128) + g8 * (kCompact ? 8 : 16);
   const uint32_t sa_c = sbase + NC * kRec + (wt * TW + (lane & 7)) * kActPitch + (lane >> 3) * 16;
   // Swizzled: a lane's ldmatrix rows wt TW + gi 8 + (lane & 7) share r & 7 =
   // lane & 7, and step j2 reads logical chunk (lane >> 3) + 4 j2: j2 even sits
@@ -1872,16 +1883,27 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
       // with one 16 B load, not one 4 B load per k32.
       constexpr bool kVS = ACT == 0 && !KT && VS;
       uint32_t wn[SC][2], sn[SC];
-      uint32_t sc[SC][4];
+      uint32_t sc[SC][kCompact ? 2 : 4];
       if constexpr (kVS) {
 #pragma unroll
-        for (int s = 0; s < SC; ++s) lds128(sc[s], ss_c + sb + s * 128);
+        for (int s = 0; s < SC; ++s) {
+          if constexpr (kCompact)
+            lds64(sc[s], ss_c + sb + s * 64);
+          else
+            lds128(sc[s], ss_c + sb + s * 128);
+        }
       }
       auto load_ws = [&](int j2) {
 #pragma unroll
         for (int s = 0; s < SC; ++s) {
           lds64v(wn[s], sw_c + sb + s * 512 + (j2 >> 1) * kHalfW + (j2 & 1) * 8);
-          if constexpr (!kVS) lds32v(sn + s, ss_c + sb + s * 128 + j2 * 4);
+          if constexpr (!kVS) {
+            if constexpr (kCompact) {
+              if ((j2 & 1) == 0) lds32v(sn + s, ss_c + sb + s * 64 + (j2 >> 1) * 4);
+            } else {
+              lds32v(sn + s, ss_c + sb + s * 128 + j2 * 4);
+            }
+          }
         }
       };
       load_ws(0);
@@ -1907,21 +1929,26 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
         for (int h = 0; h < 2; ++h) {
 #pragma unroll
           for (int s = 0; s < SC; ++s) {
-            const uint32_t sw = kVS ? sc[s][j2] : sq[s];
+            const uint32_t sw = kVS ? sc[s][kCompact ? (j2 >> 1) : j2] : sq[s];
+            const uint32_t s2 =
+                kCompact ? ((j2 & 1) ? u5_odd(sw) : u5_even(sw)) : (h ? u5_odd(sw) : u5_even(sw));
             uint32_t a[4];
-            dq4(wq[s][h], h ? u5_odd(sw) : u5_even(sw), a);
+            dq4(wq[s][h], s2, a);
 #pragma unroll
             for (int gi = 0; gi < NG; ++gi) mma_x(acc[s][gi], a, bf[gi] + 2 * h);
           }
         }
       }
     } else {
-      uint32_t wq[SC][8], sq[SC][4];
+      uint32_t wq[SC][8], sq[SC][kCompact ? 2 : 4];
 #pragma unroll
       for (int s = 0; s < SC; ++s) {
         lds128(wq[s], sw_c + sb + s * 512);
         lds128(wq[s] + 4, sw_c + sb + s * 512 + kHalfW);
-        lds128(sq[s], ss_c + sb + s * 128);
+        if constexpr (kCompact)
+          lds64(sq[s], ss_c + sb + s * 64);
+        else
+          lds128(sq[s], ss_c + sb + s * 128);
       }
 #pragma unroll
       for (int j2 = 0; j2 < 4; ++j2) {
@@ -1951,9 +1978,11 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
           if constexpr (half_fragment) load_activation(h);
 #pragma unroll
           for (int s = 0; s < SC; ++s) {
+            const uint32_t s2 = kCompact
+                                    ? ((j2 & 1) ? u5_odd(sq[s][j2 >> 1]) : u5_even(sq[s][j2 >> 1]))
+                                    : (h ? u5_odd(sq[s][j2]) : u5_even(sq[s][j2]));
             uint32_t a[4];
-            dq4<R == 96 && STAGES == 2 && G1E>(wq[s][j2 * 2 + h],
-                                               h ? u5_odd(sq[s][j2]) : u5_even(sq[s][j2]), a);
+            dq4<R == 96 && STAGES == 2 && G1E>(wq[s][j2 * 2 + h], s2, a);
 #pragma unroll
             for (int gi = 0; gi < NG; ++gi)
               mma_x(acc[s][gi], a, bf[gi] + (half_fragment ? 0 : 2 * h));
@@ -2306,9 +2335,10 @@ __global__ void __launch_bounds__(NW * 32) gemm(GemmParamsT<FQ> p) {
   gemm_body<R, WC, NW, ACT, STAGES, KT, NC, G1E, Q12F, VS, FQ, PT>(p);
 }
 
-// OW: the modules without epilogue extensions (no ACT) hold the dense GEMMs, gemm_fp4 (mm_fp4; a
-// 16-bit a is quantized in its prep) and gemm_fp8 (mm_fp8, bmm_fp8; F8 3: mm_fp16_fp8), prep_fp8.
-#if !defined(W4A16_SM80_ACT)
+// OW: the modules without epilogue extensions (no ACT) or compact scales hold the dense GEMMs,
+// gemm_fp4 (mm_fp4; a 16-bit a is quantized in its prep) and gemm_fp8 (mm_fp8, bmm_fp8; F8 3:
+// mm_fp16_fp8), prep_fp8.
+#if !defined(W4A16_SM80_ACT) && !defined(W4A16_SM80_COMPACT_SCALE)
 #define W4A16_SM80_OW
 // SK: split over K, gridDim.y splits, p.ws / p.cnt its partial sums and arrival counts; SK 2, 3:
 // the grouped split, mode 1, 2 (gemm_body)
@@ -3423,6 +3453,8 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
   TVM_FFI_ICHECK(x_fmt == 0 || ((x_fmt == 5 || (x_fmt == 6 && sf_swizzled)) && dq &&
                                 !slot_experts.has_value() && !x_ts.has_value()))
       << "x_fmt: 0, or with x 5 (MXFP4 for gemm_fp4) or 6 (NVFP4, 8x4 swizzled x_sf)";
+#else
+  TVM_FFI_ICHECK(x_fmt == 0) << "x_fmt != 0 takes a W4A16_SM80_ACT or W4A16_SM80_OW module";
 #endif
   if (dq) {
     TensorView xv = x.value(), sv = x_sf.value(), ov = x_out.value();
@@ -3675,8 +3707,10 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
     big(prepx_place<RT>, sm_p);
     if (!dq)
       prepx_count<<<nC, 1024, sm_e, st>>>(ids, M, e, ch, pc, d, al);
+#if defined(W4A16_SM80_ACT) || defined(W4A16_SM80_OW)
     else if (x_fmt)
       mx(true);
+#endif
     else if (d.ts)
       prepx_count<3><<<nC + dq_ctas, 1024, sm_q, st>>>(ids, M, e, ch, pc, d, al);
     else if (d.ids)

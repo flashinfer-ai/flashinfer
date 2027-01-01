@@ -51,10 +51,38 @@ def _w4a16_moe_sm80_module(
     act=None,
     f16=False,
     wide=False,
+    *,
+    compact=False,
 ):
     return gen_w4a16_moe_sm80_module(
-        nvfp4_4over6_config, disable_fp4_quant_fast_math, act, f16, wide=wide
+        nvfp4_4over6_config,
+        disable_fp4_quant_fast_math,
+        act,
+        f16,
+        wide=wide,
+        compact=compact,
     ).build_and_load()
+
+
+def _w4a16_sm80_compact_flag(
+    packed: torch.Tensor, n: int, k: int, gated: bool, wide: bool = False
+) -> bool:
+    """Whether ``packed`` holds compact (one U5 byte per 32 weights) or legacy SM80 tiles."""
+    if packed.dim() != 2:
+        raise ValueError(
+            f"On SM8x packed weights must be 2D, got {tuple(packed.shape)}."
+        )
+    cols = packed.shape[1]
+    legacy = _w4a16_sm80_geometry(n, k, gated, wide, compact=False)[3]
+    if cols == legacy:
+        return False
+    compact = _w4a16_sm80_geometry(n, k, gated, wide, compact=True)[3]
+    if cols == compact:
+        return True
+    raise ValueError(
+        f"On SM8x packed weights width must be {legacy} (or {compact} compact), "
+        f"got {cols} for shape ({n}, {k}, gated={gated})."
+    )
 
 
 @dataclass(frozen=True)
@@ -229,8 +257,11 @@ def _w4a16_moe_sm80(
         topk_ids = slot_experts.index_select(0, topk_ids.view(-1)).view_as(topk_ids)
         slot_experts = None
     inter = intermediate_size
-    n1 = _w4a16_sm80_geometry(inter * (2 if gated else 1), hidden, gated)[0]
+    rows1 = inter * (2 if gated else 1)
+    n1 = _w4a16_sm80_geometry(rows1, hidden, gated)[0]
     n2 = _w4a16_sm80_geometry(hidden, inter, False)[0]
+    c1 = _w4a16_sm80_compact_flag(r1, rows1, hidden, gated, wide)
+    c2 = _w4a16_sm80_compact_flag(r2, hidden, inter, False, wide)
     max_blocks = (m + (row_tile - 1) * min(num_experts, m)) // row_tile
     rows = max_blocks * row_tile
     den = None if ext is None else ext.alpha_den
@@ -259,18 +290,48 @@ def _w4a16_moe_sm80(
             "packed weights hold more (prepare_sm80_mxfp4_weights): use BF16."
         )
     module = _w4a16_moe_sm80_module(
-        nvfp4_4over6_config, disable_fp4_quant_fast_math, None, f16, wide
+        nvfp4_4over6_config, disable_fp4_quant_fast_math, None, f16, wide, compact=c1
     )
     xa = None if ext is None else int(ext.act)  # the extension module's activation
-    m1 = m2 = module
+    m1 = module
+    m2 = (
+        module
+        if c2 == c1
+        else _w4a16_moe_sm80_module(
+            nvfp4_4over6_config,
+            disable_fp4_quant_fast_math,
+            None,
+            f16,
+            wide,
+            compact=c2,
+        )
+    )
     e1 = e2 = _SM80_NO_EPILOGUE_EXT
     g1, g2 = (None, None) if ext is None else ext.gemms(m, w16)
-    if (g1, g2) != (None, None):
-        mx = _w4a16_moe_sm80_module(
-            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, wide
+    if g1 is not None:
+        m1, e1 = (
+            _w4a16_moe_sm80_module(
+                nvfp4_4over6_config,
+                disable_fp4_quant_fast_math,
+                xa,
+                f16,
+                wide,
+                compact=c1,
+            ),
+            g1,
         )
-        m1, e1 = (mx, g1) if g1 is not None else (m1, e1)
-        m2, e2 = (mx, g2) if g2 is not None else (m2, e2)
+    if g2 is not None:
+        m2, e2 = (
+            _w4a16_moe_sm80_module(
+                nvfp4_4over6_config,
+                disable_fp4_quant_fast_math,
+                xa,
+                f16,
+                wide,
+                compact=c2,
+            ),
+            g2,
+        )
     if pt and (not codes or ext is not None and ext.fc2_out is not None):
         # The prep (per_token_scale) or row_quant (fc2_out) writes the caller's tensors before
         # the GEMMs check theirs: those checks first.
@@ -307,7 +368,7 @@ def _w4a16_moe_sm80(
     # MX inputs: the extension module's prep
     (
         _w4a16_moe_sm80_module(
-            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, wide
+            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, wide, compact=c1
         )
         if xf
         else module
@@ -329,7 +390,7 @@ def _w4a16_moe_sm80(
     if ext is not None and ext.fq:  # GEMM2's MX or FP8 input, in place
         f4 = ext.fq == 4  # FP8 per row: rs2 alpha2 over the row's quant scale
         _w4a16_moe_sm80_module(
-            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, wide
+            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, wide, compact=c1
         ).row_mx(
             blocked, meta, row_tile, max_blocks, ext.fq, alpha2 if f4 else ext.fq_inv,
             rs2 if f4 else None,
@@ -340,7 +401,12 @@ def _w4a16_moe_sm80(
             module
             if fo is None
             else _w4a16_moe_sm80_module(
-                nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, wide
+                nvfp4_4over6_config,
+                disable_fp4_quant_fast_math,
+                xa,
+                f16,
+                wide,
+                compact=c1,
             )
         )
         rq.row_quant(
@@ -481,6 +547,8 @@ class _W4A16Sm80Runner(TunableRunner):
             inputs[0].dtype,
             out,
             pe,
+            inputs[3].shape[1],
+            inputs[5].shape[1],
             self.wide,
         )
 
@@ -506,6 +574,7 @@ def _sm80_moe(
     sf_swizzled=False,
     nvfp4_4over6_config=None,
     ext=None,
+    allow_compact=True,
 ) -> torch.Tensor:
     """The flat APIs' NVFP4 MoE on SM8x on the packed weights of
     ``prepare_sm80_nvfp4_weights``, at ``tactic`` or the AutoTuner's. ``inputs``:
@@ -517,22 +586,35 @@ def _sm80_moe(
     experts = r1.shape[0]
     hidden = (ext or _Sm80EpilogueExt(0)).hidden(x)
     rows1 = intermediate_size * (2 if gated else 1)
-    wide = _sm80_wide_scales(r1, rows1, hidden, gated)
-    expected = (
+    wide = allow_compact and _sm80_wide_scales(r1, rows1, hidden, gated)
+    legacy = (
         (experts, _w4a16_sm80_geometry(rows1, hidden, gated, wide)[3]),
         (experts, _w4a16_sm80_geometry(hidden, intermediate_size, False, wide)[3]),
     )
+    compact = (
+        (experts, _w4a16_sm80_geometry(rows1, hidden, gated, wide, compact=True)[3]),
+        (
+            experts,
+            _w4a16_sm80_geometry(hidden, intermediate_size, False, wide, compact=True)[
+                3
+            ],
+        ),
+    )
+    allowed_r1 = (legacy[0], compact[0]) if allow_compact else (legacy[0],)
+    allowed_r2 = (legacy[1], compact[1]) if allow_compact else (legacy[1],)
     if (
-        (tuple(r1.shape), tuple(r2.shape)) != expected
+        tuple(r1.shape) not in allowed_r1
+        or tuple(r2.shape) not in allowed_r2
         or (r1.dtype, r2.dtype) != (torch.uint8, torch.uint8)
         or (alpha1.dtype, alpha2.dtype) != (torch.float32, torch.float32)
         or not (alpha1.numel() == experts or gated and alpha1.shape == (experts, 2))
         or alpha2.numel() != experts
     ):
+        layouts = f"{legacy} (or {compact} compact)" if allow_compact else f"{legacy}"
         raise ValueError(
-            f"On SM8x the FP4 block scales are the uint8 packed weights {expected} of "
-            "prepare_sm80_nvfp4_weights (or _mxfp4_) at the valid (unpadded) sizes and the "
-            "alphas FP32 [num_experts] (alpha1 gated also [num_experts, 2]), got "
+            f"On SM8x the FP4 block scales are the uint8 packed weights {layouts} "
+            "of prepare_sm80_nvfp4_weights (or _mxfp4_ for MXFP4) at the valid (unpadded) sizes "
+            "and the alphas FP32 [num_experts] (alpha1 gated also [num_experts, 2]), got "
             f"{r1.dtype} {tuple(r1.shape)}, {r2.dtype} {tuple(r2.shape)}, alphas {alpha1.dtype} "
             f"{tuple(alpha1.shape)} and {alpha2.dtype} {tuple(alpha2.shape)}."
         )
@@ -796,6 +878,7 @@ def _trtllm_fp4_sm80_moe(
         tactic,
         nvfp4_4over6_config=nvfp4_4over6_config,
         ext=ext,
+        allow_compact=not nv,
     )
     if (
         fo is not None
@@ -995,6 +1078,7 @@ def _cutlass_fused_moe_sm80(a):
             swizzled,
             nvfp4_4over6_config,
             ext,
+            allow_compact=mxfp4,
         )
         if keep:
             local = ((ids >= 0) & (ids < r1.shape[0])).any(1, keepdim=True)
@@ -1224,4 +1308,5 @@ def sm8x_cute_dsl_fused_moe_nvfp4(a):
         tactic,
         nvfp4_4over6_config=nvfp4_4over6_config,
         ext=ext,
+        allow_compact=not w4a4,
     )

@@ -3030,22 +3030,25 @@ _SM80_WIDE_SCALE_PAD = 128
 
 
 def _w4a16_sm80_geometry(
-    n: int, k: int, gated: bool, wide: bool = False
+    n: int, k: int, gated: bool, wide: bool = False, *, compact: bool = False
 ) -> Tuple[int, int, bool, int]:
-    """Packed columns, K steps of 128, whether the last is a 5120 B tile, an expert's bytes."""
+    """Packed columns, K steps of 128, whether the last is a tail tile, an expert's bytes.
+    ``compact`` keeps one U5 scale byte per 32 weights (512 B per tile, 8704 / 4608 B)."""
     cols = 2 * round_up(n // 2, 64) if gated else round_up(n, 128)
     steps = (k + 127) // 128
     half = k % 128 != 0 and k - 128 * (steps - 1) <= 64
-    size = cols // 128 * ((steps - 1) * 9216 + (5120 if half else 9216))
+    rec = 8704 if compact else 9216
+    tail = 4608 if compact else 5120
+    size = cols // 128 * ((steps - 1) * rec + (tail if half else rec))
     return cols, steps, half, size + _SM80_WIDE_SCALE_PAD * wide
 
 
 def _sm80_wide_scales(w1: torch.Tensor, rows: int, hidden: int, gated: bool) -> bool:
     """Whether FC1's packed weights ``w1`` [E, bytes] hold wide block scales: a tensor of any other
     rank is left to the callers' shape checks."""
-    return (
-        w1.ndim == 2
-        and w1.shape[-1] == _w4a16_sm80_geometry(rows, hidden, gated, True)[3]
+    return w1.ndim == 2 and w1.shape[-1] in (
+        _w4a16_sm80_geometry(rows, hidden, gated, True, compact=False)[3],
+        _w4a16_sm80_geometry(rows, hidden, gated, True, compact=True)[3],
     )
 
 
@@ -3055,14 +3058,19 @@ def _sm80_pack_weights(
     gated: bool,
     u5: bool = False,
     wide: bool = False,
+    *,
+    compact: bool = False,
 ) -> torch.Tensor:
     """Packed NVFP4 [E, N, K / 2] (low nibble = even K; gated: up rows, then gate rows) and its
-    linear E4M3 block scales [E, N, K / 16] (or with ``u5`` their U5 bytes, 0 a zero block) as
-    packed weights [E, columns / 128 x K steps x tile]: codes [half 2][warp 8][lane 32][4 words],
-    3 + 1 bits each; scales [warp 8][g 8][16 B] U5 bytes, byte 4 j2 + 2 hi + jl; padding zero.
+    linear E4M3 block scales [E, N, K / 16] (or with ``u5`` their U5 bytes, 0 a zero block; with
+    ``compact`` one U5 byte per 32 weights, [E, N, K / 32]) as packed weights
+    [E, columns / 128 x K steps x tile]: codes [half 2][warp 8][lane 32][4 words], 3 + 1 bits
+    each; scales [warp 8][g 8][16 B] (compact: 8 B) U5 bytes; padding zero.
     ``wide`` (with ``u5``): the scale bytes are BF16 exponents, see ``_mxfp4_scales_to_u5``."""
     if wide and not u5:
         raise ValueError("Wide block scales are U5 bytes: pass u5=True.")
+    if compact and not u5:
+        raise ValueError("SM80 compact scale packing requires U5 scales (u5=True).")
     w = w.view(torch.uint8)
     num_experts, n, half_k = w.shape
     k, dev = 2 * half_k, w.device
@@ -3071,8 +3079,9 @@ def _sm80_pack_weights(
         rows_from = (
             torch.arange(n, device=dev).view(2, -1, 64).transpose(0, 1).flatten()
         )
-    cols, steps, half, size = _w4a16_sm80_geometry(n, k, gated, wide)
+    cols, steps, half, size = _w4a16_sm80_geometry(n, k, gated, wide, compact=compact)
     chunks, kf = cols // 128, 128 * steps
+    sf_group = 32 if compact else 16
     # Up to two int32 copies of an expert's padded codes live at once: cp and x.
     chunk = max(1, (1 << 30) // (2 * 4 * cols * kf))
     r = torch.arange(n, device=dev)
@@ -3091,7 +3100,7 @@ def _sm80_pack_weights(
     out = torch.empty(num_experts, size, dtype=torch.uint8, device=dev)
     out[:, body:] = 0
     for e0 in range(0, num_experts, chunk):
-        q, sb = w[e0 : e0 + chunk, :, : k // 2], sf[e0 : e0 + chunk, :, : k // 16]
+        q, sb = w[e0 : e0 + chunk, :, : k // 2], sf[e0 : e0 + chunk, :, : k // sf_group]
         if rows_from is not None:
             q, sb = q[:, rows_from], sb[:, rows_from]
         sb = sb.to(torch.int32)
@@ -3101,11 +3110,13 @@ def _sm80_pack_weights(
         # The scale's sign moves into the codes; a zero scale zeroes the magnitudes, keeping signs.
         if not u5:
             codes = codes ^ ((sb >> 7) << 3).repeat_interleave(16, dim=-1)
-        codes = torch.where((mag == 0).repeat_interleave(16, dim=-1), codes & 8, codes)
+        codes = torch.where(
+            (mag == 0).repeat_interleave(sf_group, dim=-1), codes & 8, codes
+        )
         cp = torch.zeros(m, cols, kf, dtype=torch.int32, device=dev)
         cp[:, col, :k] = codes
-        mp = torch.zeros(m, cols, kf // 16, dtype=torch.int32, device=dev)
-        mp[:, col, : k // 16] = mag
+        mp = torch.zeros(m, cols, kf // sf_group, dtype=torch.int32, device=dev)
+        mp[:, col, : k // sf_group] = mag
         del codes, sb, mag
         # (m, C, S, Jhi, W, g, t, Jlo, kh, hi, kl); i = 4 kh + 2 hi + kl -> reg i >> 1, half i & 1
         x = cp.view(m, chunks, 8, 2, 8, steps, 2, 4, 2, 4, 2)
@@ -3117,8 +3128,12 @@ def _sm80_pack_weights(
             for bit, pos in enumerate(_W4A16_CODE_BITS[i >> 1]):
                 word |= ((v >> bit) & 1) << (pos + sh)
         del x, cp
-        # (m, C, W, hi, g, S, Jhi, Jlo) -> (m, C, S, W, g, Jhi, hi, Jlo)
-        ub = (mp if u5 else u5_table[mp]).view(m, chunks, 8, 2, 8, steps, 4, 2)
+        if compact:
+            # (m, C, W, hi, g, S, Jpair, Jbit) -> (m, C, S, W, g, Jpair, hi, Jbit)
+            ub = mp.view(m, chunks, 8, 2, 8, steps, 2, 2)
+        else:
+            # (m, C, W, hi, g, S, Jhi, Jlo) -> (m, C, S, W, g, Jhi, hi, Jlo)
+            ub = (mp if u5 else u5_table[mp]).view(m, chunks, 8, 2, 8, steps, 4, 2)
         sbytes = ub.permute(0, 1, 5, 2, 4, 6, 3, 7).contiguous().to(torch.uint8)
         rec = torch.cat([word.view(torch.uint8), sbytes.flatten(3)], dim=-1)
         if half:
@@ -3250,13 +3265,18 @@ def _mxfp4_scales_fit(
 
 
 def _mxfp4_scales_to_u5(
-    w: torch.Tensor, scale: torch.Tensor, halves: int, wide: bool = False
+    w: torch.Tensor,
+    scale: torch.Tensor,
+    halves: int,
+    wide: bool = False,
+    *,
+    compact: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """U5 bytes [E, N, K / 16] of MXFP4 ``w`` [E, N, K / 2] under E8M0 ``scale`` [E, N, K / 32],
-    and the FP32 alphas [E, halves] that restore them: in each expert's row half (``halves``
-    of N) the largest nonzero block, E8M0 byte top, gets the U5 code ``top_code`` and a block of
-    byte b the code b - top + top_code, 2^(top - 135) going to the alpha (``_MXFP4_U5_CODES``).
-    Scales beyond the encoding's binades raise."""
+    """U5 bytes [E, N, K / 16] (or [E, N, K / 32] if ``compact``) of MXFP4 ``w`` [E, N, K / 2]
+    under E8M0 ``scale`` [E, N, K / 32], and the FP32 alphas [E, halves] that restore them: in
+    each expert's row half (``halves`` of N) the largest nonzero block, E8M0 byte top, gets the U5
+    code ``top_code`` and a block of byte b the code b - top + top_code, 2^(top - 135) going to the
+    alpha (``_MXFP4_U5_CODES``). Scales beyond the encoding's binades raise."""
     top_code, low_code, shift = _MXFP4_U5_CODES[wide]
     grouped, nz, top, low = _mxfp4_scale_groups(w, scale, halves)
     fits = _mxfp4_groups_fit(top, low, wide)
@@ -3270,17 +3290,24 @@ def _mxfp4_scales_to_u5(
     base = torch.where(top >= 0, top - top_code, 135 - top_code)  # code = b - base
     e, n, kb = scale.shape
     code = grouped - base.unsqueeze(-1)
-    u5 = torch.where(nz, code << shift, 0).view(e, n, kb).repeat_interleave(2, dim=-1)
+    u5 = torch.where(nz, code << shift, 0).view(e, n, kb)
+    if not compact:
+        u5 = u5.repeat_interleave(2, dim=-1)
     return u5.to(torch.uint8), torch.exp2((base + top_code - 135).float())
 
 
 def _mxfp4_expert_scales(
-    w: torch.Tensor, scale: torch.Tensor, gated: bool, wide: bool
+    w: torch.Tensor,
+    scale: torch.Tensor,
+    gated: bool,
+    wide: bool,
+    *,
+    compact: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """``_mxfp4_scales_to_u5`` with one alpha per expert, else (``gated``, the halves apart) per
     row half."""
     halves = 2 if gated and not _mxfp4_scales_fit(w, scale, 1, wide) else 1
-    u5, alpha = _mxfp4_scales_to_u5(w, scale, halves, wide)
+    u5, alpha = _mxfp4_scales_to_u5(w, scale, halves, wide, compact=compact)
     if halves == 1:
         return u5, alpha
     # An all-zero half's packed weights are zeros under any alpha: it takes the other's
@@ -3363,12 +3390,12 @@ def prepare_sm80_mxfp4_weights(
         _mxfp4_scales_fit(w1, s1, 1 + gated, False)
         and _mxfp4_scales_fit(w2, s2, 1, False)
     )
-    u1, a1 = _mxfp4_expert_scales(w1, s1, gated, wide)
-    u2, a2 = _mxfp4_expert_scales(w2, s2, False, wide)
+    u1, a1 = _mxfp4_expert_scales(w1, s1, gated, wide, compact=True)
+    u2, a2 = _mxfp4_expert_scales(w2, s2, False, wide, compact=True)
     return {
-        "w1": _sm80_pack_weights(w1, u1, gated, u5=True, wide=wide),
+        "w1": _sm80_pack_weights(w1, u1, gated, u5=True, wide=wide, compact=True),
         "w1_global_scale": a1.view(experts, -1).squeeze(-1).contiguous(),
-        "w2": _sm80_pack_weights(w2, u2, False, u5=True, wide=wide),
+        "w2": _sm80_pack_weights(w2, u2, False, u5=True, wide=wide, compact=True),
         "w2_global_scale": a2.view(experts).contiguous(),
     }
 
