@@ -63,6 +63,8 @@ specialization: warm it before CUDA graph capture.
     cudnn_batch_decode_with_kv_cache
     cudnn_batch_prefill_with_kv_cache
     precompile_cudnn_paged_prefill
+    precompile_cudnn_ragged_prefill
+    precompile_cudnn_batch_invariant
 
 Paged prefill: class graphs and warmup
 --------------------------------------
@@ -83,6 +85,10 @@ cached by capacity class, while device indptrs carry the live lengths. Hq/Hkv,
 head dimensions, dtypes, tensor strides, attention scale, mask and requested
 Stats layout remain part of the graph signature; they are not padded into a
 larger head-count class.
+
+``precompile_cudnn_ragged_prefill`` plans and runs one ragged prefill per ``(batch, tokens)``
+step in ``steps`` before the first request. Only steps routed to cuDNN compile cuDNN kernels
+(with ``backend="auto"`` some route elsewhere), so pass steps representative of the served shapes.
 
 On SM100/SM107, qualified BF16 expanded MLA (D192/V128, equal Q/KV heads)
 and FP16/BF16 D128/V128 ragged prefill with cuDNN Frontend 1.31 or newer and its matching

@@ -716,6 +716,10 @@ def test_precompile_covers_later_requests():
         ([64, 9, 50], [9000, 30000, 4100]),
         ([100, 120], [20000, 9000]),
         ([700], [700]),
+        ([64, 64], [4096, 8192]),
+        ([512, 128, 32], [512, 4096, 16384]),
+        ([1024] * 4, [1024] * 4),
+        ([1, 1, 1, 128], [2048, 2048, 2048, 128]),
     ):
         pages = [(n + page - 1) // page for n in ks]
         w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "HND", backend="auto")
@@ -737,6 +741,127 @@ def test_precompile_covers_later_requests():
     assert compiled_cache.stats()["misses"] == misses
 
 
+def test_ragged_precompile_covers_later_requests():
+    """After ragged warmup, ragged requests of other lengths and batches compile no cuDNN-FE kernel."""
+    _skip_unless_blackwell_runtime()
+    from cudnn.frost import compiled_cache
+
+    from flashinfer.cudnn import precompile_cudnn_ragged_prefill
+
+    dtype, hq, hk, dim = torch.bfloat16, 32, 8, 128
+    used = precompile_cudnn_ragged_prefill(hq, hk, dim, dtype=dtype)
+    if "cudnn" not in used.values():
+        pytest.skip("auto routes ragged prefill away from cuDNN here")
+    misses = compiled_cache.stats()["misses"]
+    ws = torch.empty(256 << 20, dtype=torch.uint8, device="cuda")
+    for lengths in ([100, 300], [37], [1500, 900, 64]):
+        indptr = torch.tensor(
+            [0] + torch.tensor(lengths).cumsum(0).tolist(),
+            dtype=torch.int32,
+            device="cuda",
+        )
+        w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(ws, "NHD", backend="auto")
+        w.plan(indptr, indptr, hq, hk, dim, causal=True, q_data_type=dtype)
+        n = sum(lengths)
+        q = torch.randn(n, hq, dim, device="cuda", dtype=dtype)
+        k = torch.randn(n, hk, dim, device="cuda", dtype=dtype)
+        w.run(q, k, torch.randn_like(k))
+    assert compiled_cache.stats()["misses"] == misses
+
+
+def test_batch_invariant_precompile_covers_later_requests():
+    """After the batch-invariant warmup, batch_invariant=True decode and prefill requests inside its bounds, dense and
+    mixed-length, compile no cuDNN-FE kernel."""
+    _skip_unless_blackwell_runtime()
+    from cudnn.frost import compiled_cache
+
+    from flashinfer.attention.batch_invariant import cudnn as bi_cudnn
+    from flashinfer.cudnn import precompile_cudnn_batch_invariant
+
+    if not bi_cudnn.available(torch.device("cuda")):
+        pytest.skip("cuDNN's batch-invariant class is not available here")
+    dtype, hq, hk, dim, page = torch.bfloat16, 32, 8, 128, 16
+    bounds = dict(
+        max_batch=8, max_kv_len=4096, max_prefill_len=512, max_prefill_tokens=2048
+    )
+    precompile_cudnn_batch_invariant(hq, hk, dim, page, dtype=dtype, **bounds)
+    misses = compiled_cache.stats()["misses"]
+    ws = torch.empty(256 << 20, dtype=torch.uint8, device="cuda")
+    kv = torch.randn(256, 2, page, hk, dim, device="cuda", dtype=dtype)
+    for batch, ctx in ((3, 3000), (8, 100), (1, 4096)):
+        n = -(-ctx // page)
+        w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            ws, "NHD", batch_invariant=True
+        )
+        w.plan(
+            torch.arange(batch + 1, dtype=torch.int32) * n,
+            torch.arange(n, dtype=torch.int32, device="cuda").repeat(batch),
+            torch.full((batch,), ctx - (n - 1) * page, dtype=torch.int32),
+            hq,
+            hk,
+            dim,
+            page,
+            q_data_type=dtype,
+            kv_data_type=dtype,
+        )
+        w.run(torch.randn(batch, hq, dim, device="cuda", dtype=dtype), kv)
+    for lengths in ([100, 300], [37], [500, 9, 64], [200, 200]):
+        indptr = torch.tensor([0, *lengths], dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        )
+        tokens = int(indptr[-1])
+        w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+            ws, "NHD", batch_invariant=True
+        )
+        w.plan(
+            indptr.cuda(), indptr.cuda(), hq, hk, dim, causal=True, q_data_type=dtype
+        )
+        k = torch.randn(tokens, hk, dim, device="cuda", dtype=dtype)
+        w.run(torch.randn(tokens, hq, dim, device="cuda", dtype=dtype), k, k)
+        n = -(-2000 // page)
+        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            ws, "NHD", batch_invariant=True
+        )
+        w.plan(
+            indptr,
+            torch.arange(len(lengths) + 1, dtype=torch.int32) * n,
+            torch.arange(n, dtype=torch.int32, device="cuda").repeat(len(lengths)),
+            torch.full((len(lengths),), 2000 - (n - 1) * page, dtype=torch.int32),
+            hq,
+            hk,
+            dim,
+            page,
+            causal=True,
+            q_data_type=dtype,
+            kv_data_type=dtype,
+        )
+        w.run(torch.randn(tokens, hq, dim, device="cuda", dtype=dtype), kv)
+    assert compiled_cache.stats()["misses"] == misses
+
+
+def test_every_cudnn_handle_seeds_the_shipped_bundle(monkeypatch):
+    """Decode and linear attention reach cuDNN-FE's compiled cache too, so their handles seed it like prefill's."""
+    _skip_unless_blackwell_runtime()
+    import threading
+
+    from flashinfer.cudnn import decode as cudnn_decode
+    from flashinfer.cudnn import linear_attention as cudnn_la
+    from flashinfer.cudnn import utils as cudnn_utils
+
+    seeded = []
+    monkeypatch.setattr(cudnn_utils, "seed_cudnn_frontend_bundles", seeded.append)
+    monkeypatch.setattr(cudnn_la, "seed_cudnn_frontend_bundles", seeded.append)
+    monkeypatch.setattr(cudnn_la, "_cudnn_handles", {})
+    stream = torch.cuda.current_stream()
+
+    # Attention handles are per thread: a new thread creates (and seeds) its own.
+    worker = threading.Thread(target=lambda: cudnn_decode._create_cudnn_handle(stream))
+    worker.start()
+    worker.join()
+    cudnn_la._create_cudnn_handle(stream)
+    assert seeded == [stream.device_index] * 2
+
+
 def test_shipped_bundle_seeds_an_empty_compiled_cache(tmp_path):
     """A cuDNN-FE bundle in a jit-cache directory serves a fresh compiled cache: the first request compiles nothing."""
     _skip_unless_blackwell_runtime()
@@ -751,7 +876,13 @@ def test_shipped_bundle_seeds_an_empty_compiled_cache(tmp_path):
 
     config = (32, 8, 128, 16)
     assert (
-        aot_bundle.build_cudnn_frontend_bundle(tmp_path / "aot", configs=(config,)) > 0
+        aot_bundle.build_cudnn_frontend_bundle(
+            tmp_path / "aot",
+            configs=(config,),
+            dtypes=(torch.bfloat16,),
+            ragged_configs=(),
+        )
+        > 0
     )
     # A fresh process: a graph this process already built would be served from
     # its in-process caches without reaching the compiled cache.
@@ -784,7 +915,7 @@ after = compiled_cache.stats()
 print(json.dumps(dict(
     backend=w._backend,
     seeded=seeded,
-    hits=after["hits"] - before["hits"],
+    hits=sum(after.get(k, 0) - before.get(k, 0) for k in ("hits", "lookup_hits")),
     misses=after["misses"] - before["misses"],
 )))
 """

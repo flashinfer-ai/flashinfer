@@ -28,6 +28,7 @@ import torch
 from ..api_logging import flashinfer_api
 from ..gdp_checkpoint import check_disjoint, prepare_checkpoints
 from ..utils import _get_cache_buf, _configure_cudnn_compiled_cache, get_device_index
+from .aot_bundle import seed_cudnn_frontend_bundles
 
 try:
     import cudnn
@@ -180,6 +181,7 @@ def _create_cudnn_handle(stream: torch.cuda.Stream):
     if handle is None:
         with torch.cuda.device(stream.device_index):
             _configure_cudnn_compiled_cache()
+            seed_cudnn_frontend_bundles(stream.device_index)
             handle = cudnn.create_handle()
         _cudnn_handles[stream.device_index] = handle
     cudnn.set_stream(handle, stream.cuda_stream)
