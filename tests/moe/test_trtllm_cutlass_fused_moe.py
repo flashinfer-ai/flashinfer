@@ -3568,10 +3568,15 @@ def _nvfp4_two_step_num_tokens(top_k: int) -> int:
 @pytest.mark.parametrize(
     "swizzled_input_sf", [True, False], ids=["swizzled_sf", "linear_sf"]
 )
-@pytest.mark.parametrize("num_tokens", [1, 3, 8192, "two_steps_per_block"])
-def test_moe_nvfp4_prequantized_skewed_routing(num_tokens, swizzled_input_sf):
+@pytest.mark.parametrize(
+    "num_tokens,intermediate_size",
+    [(1, 256), (3, 256), (1025, 640), (8192, 256), ("two_steps_per_block", 256)],
+)
+def test_moe_nvfp4_prequantized_skewed_routing(
+    num_tokens, intermediate_size, swizzled_input_sf
+):
     """Test pre-quantized NVFP4 row expansion with skewed routing, empty experts, and multi-step CTAs."""
-    num_experts, top_k, hidden_size, intermediate_size = 64, 4, 256, 256
+    num_experts, top_k, hidden_size = 64, 4, 256
     single_row_tokens = ((7, 3), (15, 5))
     if num_tokens == "two_steps_per_block":
         num_tokens = _nvfp4_two_step_num_tokens(top_k)
@@ -3699,6 +3704,107 @@ def test_moe_nvfp4_prequantized_skewed_routing(num_tokens, swizzled_input_sf):
     torch.testing.assert_close(
         output[idx].float(), ref_sub.float(), rtol=1e-1, atol=1e-1
     )
+
+
+@pytest.mark.skipif(
+    not is_sm100a_supported(torch.device("cuda"))
+    and not is_sm12x_supported(torch.device("cuda")),
+    reason="NVFP4 is only supported on SM100+",
+)
+@_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.parametrize(
+    "otype,quantized_input,per_expert_fc2_act_scale",
+    [
+        (torch.bfloat16, False, False),
+        (torch.bfloat16, True, True),
+        (torch.float16, False, False),
+    ],
+    ids=["bf16_in", "prequant_per_expert_fc2", "fp16_in"],
+)
+def test_moe_nvfp4_fused_swiglu_variants(
+    otype, quantized_input, per_expert_fc2_act_scale
+):
+    """Cover BF16/FP16 inputs and per-expert FC2 activation scales at N=640 with partial tiles."""
+    num_tokens, hidden_size, intermediate_size, num_experts, top_k = (
+        257,
+        256,
+        640,
+        16,
+        4,
+    )
+    case = _build_prequantized_nvfp4_moe_case(
+        num_tokens, hidden_size, intermediate_size, num_experts, otype=otype, seed=1
+    )
+    router_logits = torch.randn((num_tokens, num_experts), device="cuda", dtype=otype)
+    routing_weights, selected_experts = compute_routing(router_logits, top_k)
+
+    quant_scales = list(case["quant_scales"])
+    if per_expert_fc2_act_scale:
+        fc2_scales = torch.linspace(0.75, 1.25, num_experts, device="cuda")
+        quant_scales[3] = fc2_scales
+        quant_scales[5] = 1.0 / (fc2_scales * case["w2_gs"])
+
+    x_in = case["x_q"] if quantized_input else case["x"]
+    input_sf = case["x_sf_swiz"] if quantized_input else None
+    output = torch.empty((num_tokens, hidden_size), device="cuda", dtype=otype)
+    fused_moe.cutlass_fused_moe(
+        x_in,
+        selected_experts.to(torch.int),
+        routing_weights,
+        case["w1_q"],
+        case["w2_q"],
+        otype,
+        quant_scales=quant_scales,
+        input_sf=input_sf,
+        output=output,
+        activation_type=ActivationType.Swiglu,
+    )
+    assert torch.isfinite(output).all()
+
+    a_dequant = dequantize_nvfp4_to_dtype(
+        case["x_q"],
+        case["x_sf_swiz"],
+        case["a1_gs"],
+        dtype=otype,
+        device="cuda",
+        block_size=16,
+    )
+    w1_d = torch.stack(
+        [
+            dequantize_nvfp4_to_dtype(
+                case["w1_q_u8"][e],
+                case["w1_bs"][e],
+                case["w1_gs"][e],
+                dtype=otype,
+                device="cuda",
+                block_size=16,
+            )
+            for e in range(num_experts)
+        ]
+    )
+    w2_d = torch.stack(
+        [
+            dequantize_nvfp4_to_dtype(
+                case["w2_q_u8"][e],
+                case["w2_bs"][e],
+                case["w2_gs"][e],
+                dtype=otype,
+                device="cuda",
+                block_size=16,
+            )
+            for e in range(num_experts)
+        ]
+    )
+    ref = torch_moe_nvfp4(
+        a_dequant,
+        w1_d,
+        w2_d,
+        top_k,
+        routing_weights,
+        selected_experts,
+        ActivationType.Swiglu,
+    )
+    torch.testing.assert_close(output, ref, rtol=0.15, atol=0.5)
 
 
 @pytest.mark.skipif(
