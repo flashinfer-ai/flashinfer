@@ -4,6 +4,7 @@
 
 import torch
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64
@@ -38,10 +39,11 @@ def _rcp_approx_kernel(x: cute.Tensor, y: cute.Tensor, n: Int32):
 
 
 @cute.jit
-def _rcp_approx_host(x: cute.Tensor, y: cute.Tensor):
+def _rcp_approx_host(x: cute.Tensor, y: cute.Tensor, stream: cuda.CUstream):
     n = cute.size(x)
     _rcp_approx_kernel(x, y, Int32(n)).launch(
         grid=((n + _BLOCK - 1) // _BLOCK, 1, 1), block=(_BLOCK, 1, 1),
+        stream=stream,
     )
 
 
@@ -75,10 +77,11 @@ def _pack_fp4_kernel(x: cute.Tensor, out: cute.Tensor, n_pairs: Int64):
 
 
 @cute.jit
-def _pack_fp4_host(x: cute.Tensor, out: cute.Tensor):
+def _pack_fp4_host(x: cute.Tensor, out: cute.Tensor, stream: cuda.CUstream):
     n_pairs = cute.size(out)
     _pack_fp4_kernel(x, out, Int64(n_pairs)).launch(
         grid=((n_pairs + _BLOCK - 1) // _BLOCK, 1, 1), block=(_BLOCK, 1, 1),
+        stream=stream,
     )
 
 
@@ -93,6 +96,13 @@ def _flat_dyn(t: torch.Tensor):
     return from_dlpack(t.view(-1)).mark_layout_dynamic()
 
 
+def _current_stream(device=None):
+    # The helpers must run on the caller's stream: a launch on another stream
+    # is not ordered after the torch ops that write its inputs.  The stream is
+    # a launch-time argument, so a cached compiled helper follows the caller.
+    return cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+
+
 def rcp_approx_ftz_f32(x: torch.Tensor) -> torch.Tensor:
     """Bit-match ``rcp.approx.ftz.f32`` (== cute.arch.rcp_approx) via cuTeDSL."""
     x_c = x.contiguous()
@@ -101,8 +111,10 @@ def rcp_approx_ftz_f32(x: torch.Tensor) -> torch.Tensor:
         return y.view_as(x)
     key = "rcp"
     if key not in _compiled:
-        _compiled[key] = cute.compile(_rcp_approx_host, _flat_dyn(x_c), _flat_dyn(y))
-    _compiled[key](_flat_dyn(x_c), _flat_dyn(y))
+        _compiled[key] = cute.compile(
+            _rcp_approx_host, _flat_dyn(x_c), _flat_dyn(y), _current_stream(x.device)
+        )
+    _compiled[key](_flat_dyn(x_c), _flat_dyn(y), _current_stream(x.device))
     torch.cuda.synchronize()
     return y.view_as(x)
 
@@ -115,7 +127,9 @@ def pack_f32_to_fp4_u8(flat_f32: torch.Tensor) -> torch.Tensor:
         return out
     key = "pack_fp4"
     if key not in _compiled:
-        _compiled[key] = cute.compile(_pack_fp4_host, _flat_dyn(flat_f32), _flat_dyn(out))
-    _compiled[key](_flat_dyn(flat_f32), _flat_dyn(out))
+        _compiled[key] = cute.compile(
+            _pack_fp4_host, _flat_dyn(flat_f32), _flat_dyn(out), _current_stream(flat_f32.device)
+        )
+    _compiled[key](_flat_dyn(flat_f32), _flat_dyn(out), _current_stream(flat_f32.device))
     torch.cuda.synchronize()
     return out
