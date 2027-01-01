@@ -654,6 +654,107 @@ class TestSelectiveStateUpdateInt16(TestSelectiveStateUpdate):
             state_scale_test=inputs["state_scale"],
         )
 
+    def test_triton_reference_pad_slot_preserves_state_scale_sentinel(self):
+        """Triton int16 reference must not write state_scale for pad slots."""
+        batch = 4
+        nheads = 8
+        dim = 64
+        dstate = 64
+        num_slots = 8
+        pad_slot_id = -1
+
+        inputs = self.make_inputs(
+            batch, nheads, dim, dstate, torch.int16, torch.float32
+        )
+
+        state_sentinel_value = 12345
+        # Decode scales are always strictly positive, so a negative sentinel
+        # cannot match any written scale value.
+        scale_sentinel_value = -123.5
+
+        state_pool = torch.empty(
+            (num_slots + 1, nheads, dim, dstate),
+            dtype=torch.int16,
+            device="cuda",
+        )
+        state_pool[0].fill_(state_sentinel_value)
+        state_pool[1:].copy_(inputs["state_cache"][:num_slots])
+        state_view = state_pool[1:]
+
+        scale_pool = torch.empty(
+            (num_slots + 1, nheads, dim, 1),
+            dtype=torch.float32,
+            device="cuda",
+        )
+        scale_pool[0].fill_(scale_sentinel_value)
+        scale_pool[1:].copy_(inputs["state_scale"][:num_slots])
+        scale_view = scale_pool[1:]
+
+        expected_state_sentinel = state_pool[0].clone()
+        expected_scale_sentinel = scale_pool[0].clone()
+        initial_state = state_view.clone()
+        initial_scale = scale_view.clone()
+
+        valid_slots = [2, 5]
+        unused_slots = [s for s in range(num_slots) if s not in valid_slots]
+        slot_idx = torch.tensor(
+            [pad_slot_id, valid_slots[0], valid_slots[1], pad_slot_id],
+            dtype=torch.int64,
+            device="cuda",
+        )
+
+        y = selective_state_update_triton(
+            state_view,
+            inputs["x"],
+            inputs["dt"],
+            inputs["A"],
+            inputs["B"],
+            inputs["C"],
+            D=inputs["D"],
+            dt_bias=inputs["dt_bias"],
+            dt_softplus=True,
+            state_batch_indices=slot_idx,
+            pad_slot_id=pad_slot_id,
+            disable_state_update=False,
+            state_scale=scale_view,
+        )
+
+        assert torch.isfinite(y).all()
+        assert torch.equal(scale_pool[0], expected_scale_sentinel), (
+            "Pad slot writeback corrupted sentinel row before state_scale view"
+        )
+        assert torch.equal(state_pool[0], expected_state_sentinel), (
+            "Pad slot writeback corrupted sentinel row before state view"
+        )
+        assert torch.equal(state_view[unused_slots], initial_state[unused_slots])
+        assert torch.equal(scale_view[unused_slots], initial_scale[unused_slots])
+
+        # Verify valid slots actually updated and match an unpadded reference run.
+        expected_state = initial_state.clone()
+        expected_scale = initial_scale.clone()
+        y_valid = selective_state_update_triton(
+            expected_state,
+            inputs["x"][1:3],
+            inputs["dt"][1:3],
+            inputs["A"],
+            inputs["B"][1:3],
+            inputs["C"][1:3],
+            D=inputs["D"],
+            dt_bias=inputs["dt_bias"],
+            dt_softplus=True,
+            state_batch_indices=slot_idx[1:3],
+            pad_slot_id=pad_slot_id,
+            disable_state_update=False,
+            state_scale=expected_scale,
+        )
+
+        assert torch.equal(y[1:3], y_valid)
+        assert torch.equal(state_view[valid_slots], expected_state[valid_slots])
+        assert torch.equal(scale_view[valid_slots], expected_scale[valid_slots])
+        for slot in valid_slots:
+            assert not torch.equal(state_view[slot], initial_state[slot])
+            assert not torch.equal(scale_view[slot], initial_scale[slot])
+
 
 def _get_algorithms_no_horizontal():
     """Return algorithms that support stochastic rounding (no horizontal)."""

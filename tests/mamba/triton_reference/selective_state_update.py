@@ -399,8 +399,7 @@ def _selective_scan_update_kernel(
             encode_scale = tl.where(amax == 0.0, 1.0, int16_max / amax)
             new_decode_scale = 1.0 / encode_scale
             # Store updated decode scales
-            dst_scales_mask = offs_m[:, None] < dim
-            tl.store(state_scale_ptrs, new_decode_scale, mask=dst_scales_mask)
+            tl.store(state_scale_ptrs, new_decode_scale, mask=scales_mask)
             # Quantize
             state = state * encode_scale
             state = tl.extra.cuda.libdevice.round(state)
