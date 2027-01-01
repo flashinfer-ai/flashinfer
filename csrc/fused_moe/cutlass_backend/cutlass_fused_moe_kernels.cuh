@@ -2419,10 +2419,17 @@ enum class ScaleMode : int {
 
 constexpr static int FINALIZE_THREADS_PER_BLOCK = 256;
 
-// Final kernel to unpermute and scale
-// This kernel unpermutes the original data, does the k-way reduction and performs the final skip
-// connection.
-template <typename OutputType, class GemmOutputType, class ScaleBiasType, ScaleMode SCALE_MODE>
+constexpr static int FINALIZE_ROWS_IN_FLIGHT = 4;
+
+struct FinalizeRoute {
+  int row;
+  int expert;
+  float scale;
+};
+
+// Unpermute the expert outputs and reduce them in routing order.
+template <typename OutputType, class GemmOutputType, class ScaleBiasType, ScaleMode SCALE_MODE,
+          bool STAGE_ROUTES = false>
 __global__ void finalizeMoeRoutingKernel(
     GemmOutputType const* expanded_permuted_rows, OutputType* reduced_unpermuted_output,
     ScaleBiasType const* bias, float const* scales, int const* unpermuted_row_to_permuted_row,
@@ -2466,38 +2473,66 @@ __global__ void finalizeMoeRoutingKernel(
     auto* reduced_row_ptr_v =
         reinterpret_cast<OutputElem*>(reduced_unpermuted_output + original_row * unpadded_cols);
 
+    auto resolve_route = [&](int64_t slot) -> FinalizeRoute {
+      int64_t const offset = original_row * experts_per_token + slot;
+      int64_t const expert = static_cast<int64_t>(token_selected_experts[offset]) - start_expert_id;
+      if (expert < 0 || expert >= num_experts_per_node) {
+        return {-1, 0, 0.f};
+      }
+      // Remote slots may have no inverse map entry.
+      int const row = unpermuted_row_to_permuted_row[original_row + slot * num_rows];
+      if (row < 0 || row >= num_rows * experts_per_token) {
+        return {-1, 0, 0.f};
+      }
+      return {row, static_cast<int>(expert),
+              SCALE_MODE == ScaleMode::NO_SCALE ? 1.f : scales[offset]};
+    };
+
+    __shared__ FinalizeRoute routes[WARP_SIZE];
+    if constexpr (STAGE_ROUTES) {
+      // A persistent block must finish reading the previous token before reusing its routes.
+      if (original_row != blockIdx.x) {
+        __syncthreads();
+      }
+      if (threadIdx.x < experts_per_token) {
+        routes[threadIdx.x] = resolve_route(threadIdx.x);
+      }
+      __syncthreads();
+    }
+
+    constexpr int group_size = STAGE_ROUTES ? FINALIZE_ROWS_IN_FLIGHT : 1;
 #pragma unroll
     for (int elem_index = start_offset; elem_index < num_elems_in_orig_col; elem_index += stride) {
       ComputeElem thread_output;
       thread_output.fill(0);
-      for (int k_idx = 0; k_idx < experts_per_token; ++k_idx) {
-        int64_t const k_offset = original_row * experts_per_token + k_idx;
-        int64_t const expert_id = token_selected_experts[k_offset] - start_expert_id;
-        if (expert_id < 0 || expert_id >= num_experts_per_node) {
-          continue;
+      for (int64_t base = 0; base < experts_per_token; base += group_size) {
+        // Issue independent row loads together, then accumulate in the original slot order.
+        InputElem rows[group_size];
+        FinalizeRoute group[group_size];
+#pragma unroll
+        for (int i = 0; i < group_size; ++i) {
+          int64_t const slot = base + i;
+          group[i] = slot >= experts_per_token
+                         ? FinalizeRoute{-1, 0, 0.f}
+                         : (STAGE_ROUTES ? routes[slot] : resolve_route(slot));
+          if (group[i].row >= 0) {
+            rows[i] = expanded_permuted_rows_v[group[i].row * num_elems_in_padded_col + elem_index];
+          }
         }
-
-        int64_t const expanded_original_row = original_row + k_idx * num_rows;
-        int64_t const expanded_permuted_row = unpermuted_row_to_permuted_row[expanded_original_row];
-
-        int64_t const expanded_rows = num_rows * experts_per_token;
-        if (expanded_permuted_row < 0 || expanded_permuted_row >= expanded_rows) {
-          continue;
+#pragma unroll
+        for (int i = 0; i < group_size; ++i) {
+          auto const route = group[i];
+          if (route.row < 0) {
+            continue;
+          }
+          ComputeElem expert_result = arrayConvert<InputElem, ComputeElem>(rows[i]);
+          if (bias) {
+            auto const* bias_ptr = bias_v + route.expert * num_elems_in_padded_col;
+            expert_result =
+                expert_result + arrayConvert<BiasElem, ComputeElem>(bias_ptr[elem_index]);
+          }
+          thread_output = thread_output + route.scale * expert_result;
         }
-
-        float const row_scale = (SCALE_MODE == ScaleMode::NO_SCALE) ? 1.f : scales[k_offset];
-
-        auto const* expanded_permuted_rows_row_ptr =
-            expanded_permuted_rows_v + expanded_permuted_row * num_elems_in_padded_col;
-
-        ComputeElem expert_result =
-            arrayConvert<InputElem, ComputeElem>(expanded_permuted_rows_row_ptr[elem_index]);
-        if (bias) {
-          auto const* bias_ptr = bias_v + expert_id * num_elems_in_padded_col;
-          expert_result = expert_result + arrayConvert<BiasElem, ComputeElem>(bias_ptr[elem_index]);
-        }
-
-        thread_output = thread_output + row_scale * expert_result;
       }
 
       OutputElem output_elem = arrayConvert<ComputeElem, OutputElem>(thread_output);
@@ -2669,6 +2704,15 @@ void finalizeMoeRoutingKernelLauncher(
                                                          ScaleMode::DEFAULT>
                              : &finalizeMoeRoutingKernel<OutputType, GemmOutputType, ScaleBiasType,
                                                          ScaleMode::NO_SCALE>;
+    // Stage at most one warp of routes and keep the scalar loop for small top-k or wide inputs.
+    if constexpr (sizeof(GemmOutputType) == 2) {
+      if (experts_per_token >= FINALIZE_ROWS_IN_FLIGHT && experts_per_token <= WARP_SIZE) {
+        func = final_scales ? &finalizeMoeRoutingKernel<OutputType, GemmOutputType, ScaleBiasType,
+                                                        ScaleMode::DEFAULT, true>
+                            : &finalizeMoeRoutingKernel<OutputType, GemmOutputType, ScaleBiasType,
+                                                        ScaleMode::NO_SCALE, true>;
+      }
+    }
     cudaLaunchKernelEx(&config, func, expanded_permuted_rows, reduced_unpermuted_output, bias_ptr,
                        final_scales, unpermuted_row_to_permuted_row, token_selected_experts,
                        num_rows, num_active_tokens_ptr, padded_cols, unpadded_cols,

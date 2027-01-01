@@ -5932,6 +5932,80 @@ def test_prequant_scale_kernel_row_bounds(rows, cols, in_dtype, out_dtype):
         assert torch.equal(out_dyn[valid_n:], tail_ref)
 
 
+@pytest.mark.parametrize(
+    "top_k,rows,hidden,dtype,with_bias",
+    [
+        (2, 16, 256, torch.float16, False),
+        (4, 16, 256, torch.bfloat16, True),
+        (6, 2049, 256, torch.float16, True),
+        (8, 16, 2176, torch.bfloat16, False),
+        (32, 16, 256, torch.bfloat16, True),
+    ],
+)
+@_CUTLASS_MOE_ARCH_SKIP
+def test_cutlass_finalize_route_order(top_k, rows, hidden, dtype, with_bias):
+    """Check individual routes and their ordered sum, including grid and column strides."""
+    local, inter = 32, 256
+    live = rows - 8 if rows > 16 else rows
+    tokens = torch.arange(rows, device="cuda", dtype=torch.int32)[:, None]
+    slots = torch.arange(top_k, device="cuda", dtype=torch.int32)
+    experts = (tokens + slots) % local
+    # Rank one owns all slots of token zero, alternating slots of other tokens,
+    # and no slots of the last live token.
+    owned = (tokens == 0) | ((tokens + slots) % 2 == 0)
+    owned[live - 1] = False
+    ids = experts + owned.int() * local
+    weights = ((slots + 1).float() / 32).repeat(rows, 1)
+
+    # Each local expert writes a distinct column and contributes to the last column.
+    x = torch.ones(rows, hidden, device="cuda", dtype=dtype)
+    w1 = x.new_zeros(local, inter, hidden)
+    w1[:, 0, 0] = 1
+    w2 = x.new_zeros(local, hidden, inter)
+    w2[:, :, 0] = torch.eye(local, hidden, device="cuda", dtype=dtype)
+    w2[:, -1, 0] = 1
+    if top_k > 4:
+        # In FP32, tiny terms added before cancellation disappear. Reducing
+        # four slots independently of the next four can change the result.
+        w2[4, -1, 0] = -1
+        weights[0] = 2.0**-25
+        weights[0, 0] = weights[0, 4] = 1
+    bias = x.new_zeros(local, hidden) if with_bias else None
+    if bias is not None:
+        bias[:, local] = torch.arange(local, device="cuda", dtype=dtype)
+
+    out = torch.full_like(x, 7, dtype=torch.float32 if with_bias else dtype)
+    fused_moe.cutlass_fused_moe(
+        x,
+        ids,
+        weights,
+        w1,
+        w2,
+        out.dtype,
+        quant_scales=None,
+        ep_size=2,
+        ep_rank=1,
+        activation_type=ActivationType.Relu2,
+        fc1_expert_biases=x.new_zeros(local, inter) if with_bias else None,
+        fc2_expert_biases=bias,
+        use_fused_finalize=False,
+        profile_ids=[-1, -1],
+        num_active_tokens=torch.tensor([live], device="cuda", dtype=torch.int32)
+        if live < rows
+        else None,
+        output=out,
+    )
+    values = w2[:, :, 0].float()
+    if bias is not None:
+        values += bias.float()
+    expected = torch.zeros_like(x, dtype=torch.float32)
+    for slot in range(top_k):
+        scale = weights[:, slot] * owned[:, slot]
+        expected += scale[:, None] * values[experts[:, slot]]
+    expected[live:] = 7
+    torch.testing.assert_close(out, expected.to(out.dtype), rtol=0, atol=0)
+
+
 # ---------------------------------------------------------------------------
 # Device-side token count (num_active_tokens) and fp32 output
 # ---------------------------------------------------------------------------
