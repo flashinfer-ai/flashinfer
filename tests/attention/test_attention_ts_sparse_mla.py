@@ -2569,7 +2569,8 @@ def test_d512_nvfp4_sources_graph(
         torch.testing.assert_close(lse.double(), ref_lse, atol=2e-4, rtol=1e-4)
 
 
-@pytest.mark.parametrize("heads", [64, 128])
+# H16 uses a single KV stream with two score stages and shared maximum scratch.
+@pytest.mark.parametrize("heads", [16, 64, 128])
 def test_d576_nvfp4_sources_graph(heads):
     """Check mixed-RoPE NVFP4 in both source pools under CUDA graph replay."""
     test_d512_nvfp4_sources_graph(heads, 160, 513, 129, rope_dim=64)
