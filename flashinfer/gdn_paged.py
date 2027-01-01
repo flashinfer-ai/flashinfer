@@ -129,9 +129,12 @@ class GDNPagedDecodeSlots(NamedTuple):
     :func:`gdn_paged_decode_slots`."""
 
     initial_state_indices: torch.Tensor
-    """Page read as the state before the decoded token."""
+    """Page read as the state before the decoded token. ``-1`` when a sequence
+    has no pages or opens its first page; decode treats ``-1`` as padding
+    rather than a zero initial state."""
     output_state_indices: torch.Tensor
-    """Last page, written with the state after the decoded token."""
+    """Last page, written with the state after the decoded token (``-1`` when
+    a sequence has no pages, which decode treats as padding)."""
 
 
 @flashinfer_api
@@ -209,6 +212,10 @@ def gdn_paged_decode_slots(
     GDNPagedDecodeSlots
         ``[B]`` int32 read rows (the previous page when the decoded token
         opens a new page, else the last page) and write rows (the last page).
+        Sequences without pages yield ``-1`` in both rows and decode as
+        padding (see :func:`gated_delta_rule_decode_paged`); a single-page
+        sequence with ``last_page_len == 1`` yields ``-1`` for the read row
+        and is still unsupported on decode.
     """
     num_seqs = page_indptr.size(0) - 1
     device = page_indptr.device
@@ -751,7 +758,16 @@ def gated_delta_rule_decode_paged(
     Notes
     -----
     Every sequence must hold at least one token before the decoded one, so a
-    sequence whose decoded token opens a new page owns at least two pages.
+    sequence whose decoded token opens a new page owns at least two pages; a
+    token opening a sequence's first page (a single-page sequence with
+    ``last_page_len == 1``) is unsupported.
+
+    A sequence without pages (``page_indptr[b] == page_indptr[b + 1]``) yields
+    ``-1`` in both slot rows and decodes as padding. As documented in
+    :func:`~flashinfer.gdn_decode.gated_delta_rule_decode_pretranspose`, the
+    bfloat16 path redirects ``-1`` indices to pool page ``0`` (reading and
+    writing it), so keep page ``0`` out of live sequences when using padding;
+    the float32 path skips ``-1`` entries and writes zero output.
     """
     B, T = q.shape[:2]
     if T != 1:

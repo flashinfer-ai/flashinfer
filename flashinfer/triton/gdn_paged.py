@@ -77,14 +77,15 @@ def gdn_paged_decode_slots_kernel(
 ):
     seq = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = seq < num_seqs
-    last_entry = tl.load(page_indptr + seq + 1, mask=valid, other=1) - 1
-    write = tl.load(page_indices + last_entry, mask=valid, other=0)
-    # A token that opens a new page reads the previous page.
+    start = tl.load(page_indptr + seq, mask=valid, other=0)
+    end = tl.load(page_indptr + seq + 1, mask=valid, other=0)
+    has_pages = valid & (end > start)
+    last_entry = end - 1
+    write = tl.load(page_indices + last_entry, mask=has_pages, other=-1)
+    # A token that opens a new page reads the previous page when one exists.
     new_page = tl.load(last_page_len + seq, mask=valid, other=2) == 1
-    previous = tl.load(
-        page_indices + tl.maximum(last_entry - 1, 0), mask=valid & new_page, other=0
-    )
+    has_previous = has_pages & new_page & (last_entry > start)
+    previous = tl.load(page_indices + last_entry - 1, mask=has_previous, other=-1)
+    read = tl.where(new_page, previous, write)
     tl.store(write_rows + seq, write.to(tl.int32), mask=valid)
-    tl.store(
-        read_rows + seq, tl.where(new_page, previous, write).to(tl.int32), mask=valid
-    )
+    tl.store(read_rows + seq, read.to(tl.int32), mask=valid)
