@@ -195,8 +195,9 @@ __device__ inline void wait_stage(uint64_t* barrier, unsigned phase) {
 __device__ inline void release_warp(uint64_t* bar) {
   ptx::tcgen05_fence_before_thread_sync();
   __syncwarp();
-  if (threadIdx.x % 32 == 0)
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(addr(bar)) : "memory");
+  unsigned leader = 0;
+  asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; @p mov.u32 %0, 1; }" : "+r"(leader));
+  if (leader) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(addr(bar)) : "memory");
 }
 
 // Match dense DeCo I-ExpCast. In units of 2^-149, the low 16 bits
@@ -319,39 +320,45 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
                                         float& anchor, float& mass, int step) {
   const unsigned start = source;
   source += 128 * wg;
-  unsigned scores[8][16];
-  float peaks[8];
+  unsigned scores[4][32];
 #if __CUDA_ARCH__ == 1030
-  // SM103 returns a per-lane maximum alongside each TMEM load.
+  // Use one reduction per 32 scores and drain each TMEM tile in four loads.
+  float peaks[4];
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    auto& v = scores[i];
+  for (int block = 0; block < 4; block++) {
+    auto& v = scores[block];
     asm volatile(
-        "tcgen05.ld.red.sync.aligned.32x32b.x16.max.f32 "
-        "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, %16, [%17];"
+        "tcgen05.ld.red.sync.aligned.32x32b.x32.max.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+        "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, [%33];"
         : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]), "=r"(v[4]), "=r"(v[5]), "=r"(v[6]),
           "=r"(v[7]), "=r"(v[8]), "=r"(v[9]), "=r"(v[10]), "=r"(v[11]), "=r"(v[12]), "=r"(v[13]),
-          "=r"(v[14]), "=r"(v[15]), "=f"(peaks[i])
-        : "r"(source + 16 * i)
+          "=r"(v[14]), "=r"(v[15]), "=r"(v[16]), "=r"(v[17]), "=r"(v[18]), "=r"(v[19]), "=r"(v[20]),
+          "=r"(v[21]), "=r"(v[22]), "=r"(v[23]), "=r"(v[24]), "=r"(v[25]), "=r"(v[26]), "=r"(v[27]),
+          "=r"(v[28]), "=r"(v[29]), "=r"(v[30]), "=r"(v[31]), "=f"(peaks[block])
+        : "r"(source + block * 32)
         : "memory");
   }
   ptx::tcgen05_wait_ld();
   release_warp(sm.drained + wg);
-#else
-#pragma unroll
-  for (int i = 0; i < 8; ++i) peaks[i] = -CUDART_INF_F;
-#pragma unroll
-  for (int i = 0; i < 8; ++i) ptx::tcgen05_ld_32x32b(scores[i], source + i * 16);
-  ptx::tcgen05_wait_ld();
-  release_warp(sm.drained + wg);
-
-#pragma unroll
-  for (int i = 0; i < 128; ++i)
-    peaks[i % 8] = fmaxf(peaks[i % 8], __uint_as_float(scores[i / 16][i % 16]));
-#endif
   float peak = peaks[0];
 #pragma unroll
-  for (int i = 1; i < 8; ++i) peak = fmaxf(peak, peaks[i]);
+  for (int i = 1; i < 4; i++) peak = fmaxf(peak, peaks[i]);
+#else
+#pragma unroll
+  for (int i = 0; i < 4; i++) ptx::tcgen05_ld_32x32b(scores[i], source + i * 32);
+  ptx::tcgen05_wait_ld();
+  release_warp(sm.drained + wg);
+  float peaks[8];
+#pragma unroll
+  for (int i = 0; i < 8; i++) peaks[i] = -CUDART_INF_F;
+#pragma unroll
+  for (int i = 0; i < 128; i++)
+    peaks[i % 8] = fmaxf(peaks[i % 8], __uint_as_float(scores[i / 32][i % 32]));
+  float peak = peaks[0];
+#pragma unroll
+  for (int i = 1; i < 8; i++) peak = fmaxf(peak, peaks[i]);
+#endif
   if (step > 0) {
     wait_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1);
     anchor = sm.anchor[1 - wg][r];
@@ -374,7 +381,7 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
     float sum = 0;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      const unsigned* x = &scores[fragment * 2 + j / 4][(j % 4) * 4];
+      const unsigned* x = &scores[fragment][j * 4];
       unsigned lo = exp_pair(x[0], x[1], scale_sub, bias);
       unsigned hi = exp_pair(x[2], x[3], scale_sub, bias);
       __nv_fp8x4_e4m3 fp8;
@@ -461,7 +468,7 @@ template <bool SkipMass, bool SkipMean>
 __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_constant__ Params p) {
   extern __shared__ __align__(1024) uint8_t storage[];
   Shared& sm = *reinterpret_cast<Shared*>(storage);
-  const int t = threadIdx.x, r = t & 127, wg = t >> 7;
+  const int t = threadIdx.x, r = t & 127, wg = __shfl_sync(0xffffffff, t >> 5, 0) >> 2;
   const int qb = blockIdx.x;
 
   size_t bh = blockIdx.y, tile = bh * p.blocks;
@@ -512,13 +519,13 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
   bool valid = !__syncthreads_or(bad);
   const unsigned base = sm.base;
   unsigned row = base + ((r / 32) << 21);
-  // Elect one issuer per warp for TMA, QK and PV. QK can now run
-  // ahead of PV while each stream still follows the caller's list order.
+  // Keep the producer loops and barrier waits uniform across each warp.
+  // Only its elected lane issues TMA, MMA and the corresponding commits.
   unsigned elected = 0;
   asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; @p mov.u32 %0, 1; }" : "+r"(elected));
   const int warp = __shfl_sync(0xffffffff, t >> 5, 0);
-  if (warp == 8 && elected) {
-#pragma unroll(SkipMass ? 1 : 8)
+  if (warp == 8) {
+#pragma unroll(SkipMass ? 1 : 4)
     for (int i = 0; i < p.keep; ++i) {
       int id = i < kCachedIds ? sm.idx[i] : ids[i];
       if (id < 0 || id >= p.blocks) id = 0;
@@ -528,44 +535,56 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
       auto* bar = sm.ready + slot;
       constexpr unsigned bytes =
           sizeof(s.k.data) + sizeof(s.k.sf) + sizeof(s.v) + (SkipMean ? 0 : 128 * sizeof(bf16));
-      asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(addr(bar)),
-                   "r"(bytes)
-                   : "memory");
-      tma_tile(s.k.data, &p.k_map, head, first + id * 128, bar);
-      tma_linear(s.k.sf, p.ks + (tile + id) * 1536, 1536, bar);
-      tma_tile(s.v, &p.v_map, head, first + id * 128, bar);
-      if constexpr (!SkipMean) {
-        tma_linear(sm.vmean[(i >> 3) & 1][i & 7], p.mean + (tile + id) * 128, 256, bar);
+      __syncwarp();
+      if (elected) {
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(addr(bar)),
+                     "r"(bytes)
+                     : "memory");
+        tma_tile(s.k.data, &p.k_map, head, first + id * 128, bar);
+        tma_linear(s.k.sf, p.ks + (tile + id) * 1536, 1536, bar);
+        tma_tile(s.v, &p.v_map, head, first + id * 128, bar);
+        if constexpr (!SkipMean) {
+          tma_linear(sm.vmean[(i >> 3) & 1][i & 7], p.mean + (tile + id) * 128, 256, bar);
+        }
       }
     }
-  } else if (warp == 9 && elected) {
+  } else if (warp == 9) {
 #pragma unroll 4
     for (int i = 0; i < p.keep; ++i) {
       // The producer owns this score slot again once all four softmax
       // warps have loaded the previous contents into registers.
       wait_stage(sm.ready + i % kStages, (i / kStages) & 1);
       if (i >= 2) wait_stage(sm.drained + (i & 1), ((i >> 1) - 1) & 1);
-      issue_qk(base, sm.q, sm.stages[i % kStages].k, i);
-      ptx::tcgen05_commit(ptx::cta_group_1, sm.qk_ready + (i & 1));
+      __syncwarp();
+      if (elected) {
+        issue_qk(base, sm.q, sm.stages[i % kStages].k, i);
+        ptx::tcgen05_commit(ptx::cta_group_1, sm.qk_ready + (i & 1));
+      }
     }
-  } else if (warp == 10 && elected) {
+  } else if (warp == 10) {
 #pragma unroll 4
     for (int i = 0; i < p.keep; ++i) {
       wait_stage(sm.p_ready + (i & 1), (i >> 1) & 1);
       // Consume the completed vote once and clear it before releasing
       // the slot. Do not reuse a cached mask across ring iterations.
-      unsigned mask = 15u;
-      if constexpr (SkipMass) mask = atomicExch(sm.mask + i % kStages, 0u);
-      issue_pv<SkipMass>(base, sm.stages[i % kStages], sm.ones, i & 1, i, mask);
-      if (!SkipMean && i > 0 && !(i & 7)) apply_mean(base, sm);
-      ptx::tcgen05_commit(ptx::cta_group_1, sm.free_slot + i % kStages);
+      __syncwarp();
+      if (elected) {
+        unsigned mask = 15u;
+        if constexpr (SkipMass) mask = atomicExch(sm.mask + i % kStages, 0u);
+        issue_pv<SkipMass>(base, sm.stages[i % kStages], sm.ones, i & 1, i, mask);
+        if (!SkipMean && i > 0 && !(i & 7)) apply_mean(base, sm);
+        ptx::tcgen05_commit(ptx::cta_group_1, sm.free_slot + i % kStages);
+      }
     }
     if constexpr (!SkipMean) {
       wait_stage(sm.p_ready, ((p.keep + 1) >> 1) & 1);
-      apply_mean(base, sm);
-      ptx::tcgen05_commit(ptx::cta_group_1, sm.pv_ready);
+      __syncwarp();
+      if (elected) {
+        apply_mean(base, sm);
+        ptx::tcgen05_commit(ptx::cta_group_1, sm.pv_ready);
+      }
     }
-  } else if (t < 256) {
+  } else if (warp < 8) {
     float anchor = -CUDART_INF_F, mass = 0;
     for (int i = wg; i < p.keep; i += 2) {
       wait_stage(sm.qk_ready + wg, (i >> 1) & 1);
