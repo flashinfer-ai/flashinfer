@@ -1078,7 +1078,7 @@ __device__ inline void smemQKPartGemm(Warp const& warp, WarpAcc& acc,
 
   // @fixme: check if compiler mixes LDS+HMMA and does prefetch properly. We are not doing prefetch
   // explicitly. But we do fully unroll and expect compiler to do that for us.
-  constexpr uint32_t nbUnroll = cacheElemSize == 2 ? gemmKSplit : 2;
+  constexpr uint32_t nbUnroll = (cacheElemSize == 2 || ENABLE_4BIT_KV_CACHE) ? gemmKSplit : 2;
 #pragma unroll(nbUnroll)
   for (uint32_t s = 0; s < gemmKSplit; s++) {
     // load q
