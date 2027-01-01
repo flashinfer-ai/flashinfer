@@ -678,7 +678,7 @@ def _key_sources(paths: tuple) -> tuple:
     """
     initializers: dict = {}
     if not cute_dsl_strict_cache_key():
-        # As given, duplicates included: default keys must not change.
+        # Keep the caller-supplied files, including duplicates.
         return [str(p) for p in paths], initializers
     files = {str(p) for p in paths}
     for p in paths:
@@ -700,12 +700,18 @@ def _expand_key_files(paths: tuple) -> tuple:
 
 
 def _source_label(path: str) -> str:
-    """Name a key file by its path inside the package, so a jit-cache provider
-    built from one installation matches every other installation."""
-    resolved = Path(path).resolve()
-    if resolved.is_relative_to(_PACKAGE_DIR):
-        return resolved.relative_to(_PACKAGE_DIR.parent).as_posix()
-    return str(path)
+    """Use a stable package identity while keeping external paths distinct."""
+    try:
+        relative = Path(path).resolve().relative_to(_PACKAGE_DIR)
+    except RuntimeError as e:
+        # Python < 3.13 reports symlink loops as RuntimeError. Preserve the
+        # unreadable-source contract used by the kernel builder's cache bypass.
+        raise OSError(f"Cannot resolve source path: {path}") from e
+    except ValueError:
+        return path
+    # NUL cannot occur in a filesystem path, so an external relative path
+    # cannot alias this package-relative identity.
+    return f"\0flashinfer/{relative.as_posix()}"
 
 
 def _hash_source_files(paths: tuple) -> str:
