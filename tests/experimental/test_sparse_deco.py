@@ -267,7 +267,7 @@ class TestSparseDeco:
     def test_mean_batch_boundaries(self, keep, skip_mass):
         from flashinfer.experimental.deco_bsa import attention, prepare
 
-        # Exercise both sides of each eight-tile flush and reuse of a
+        # Exercise short and long lists, partial groups, and reuse of a
         # mean buffer. A single elevated score makes the probability
         # sum inexact in BF16. The large key moves the anchor mid-batch.
         n = 25
@@ -331,7 +331,7 @@ class TestSparseDeco:
         # sweep. An invalid tail must not poison adjacent query blocks.
         from flashinfer.experimental.deco_bsa import prepare, attention
 
-        # Check both sides of the shared-memory index cache boundary.
+        # Validate the last index even for lists longer than 1024 entries.
         n = keep + 6
         v = torch.ones(1, n * 128, 1, 128, device="cuda", dtype=torch.bfloat16)
         buf = prepare(v, v, v, None, False)

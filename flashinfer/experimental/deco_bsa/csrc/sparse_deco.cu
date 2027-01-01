@@ -28,7 +28,7 @@ template <bool SkipMass, bool SkipMean>
 void launch(Params p, int bh, cudaStream_t stream) {
   check_cuda(cudaFuncSetAttribute(sparse_kernel<SkipMass, SkipMean>,
                                   cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Shared)));
-  sparse_kernel<SkipMass, SkipMean><<<dim3(p.blocks, bh), kThreads, sizeof(Shared), stream>>>(p);
+  sparse_kernel<SkipMass, SkipMean><<<dim3(p.blocks, bh), 384, sizeof(Shared), stream>>>(p);
   check_cuda(cudaGetLastError());
 }
 
