@@ -245,6 +245,7 @@ from .jit.q_token_kv_block_sparse_metadata import (
 )
 from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
 from .jit.rope import gen_rope_module
+from .jit.mrope import gen_mrope_module
 from .jit.cake_blackwell_softmax import gen_blackwell_softmax_module
 from .jit.sampling import gen_sampling_module
 from .jit.top_p_renorm_specialized import gen_top_p_renorm_specialized_module
@@ -1394,6 +1395,7 @@ def gen_all_modules(
             gen_page_module(),
             gen_quantization_module(),
             gen_rope_module(),
+            gen_mrope_module(),
             gen_sampling_module(),
             gen_topk_module(),
         ]
