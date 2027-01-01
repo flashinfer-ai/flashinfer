@@ -333,10 +333,10 @@ class PacketPipeline {
       }
     }
     __syncthreads();
+    packetId = 0;
 
     if (acquireNewStep) {
       step = *(shared_new_step);
-      packetId = 0;
       return (uint8_t*)bufferBase +
              step * PipelineConfig::PACKET_SIZE * PipelineConfig::PACKET_PER_STEP;
     }
