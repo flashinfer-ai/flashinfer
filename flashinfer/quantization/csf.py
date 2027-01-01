@@ -14,13 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-from typing import NamedTuple, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
-from ..api_logging import flashinfer_api
+from ..api_logging import flashinfer_api, flashinfer_experimental_api
 from ..tllm_enums import SfLayout
 from .packbits import get_quantization_module
+
+if TYPE_CHECKING:
+    from ..experimental.b12x.moe.fused_moe.weights import CsfScalePlanes
 
 
 class CsfScales(NamedTuple):
@@ -174,3 +177,37 @@ def expand_csf_scales(
             local_expert_offset,
         )
     return out
+
+
+@flashinfer_experimental_api
+def encode_mxfp4_csf_scales(scales: torch.Tensor) -> "CsfScalePlanes":
+    """Losslessly encode MXFP4 E8M0 block scales for b12x MoE weights.
+
+    Calling this experimental API opts in. Encoding synchronizes CUDA inputs
+    with the host and cannot run during CUDA graph capture.
+
+    Parameters
+    ----------
+    scales : torch.Tensor
+        CPU or CUDA tensor of shape ``[experts, rows, cols]`` in a one-byte
+        dtype. Rows must be a positive multiple of 16, with ``1 <= cols <= 255``
+        and ``rows * cols <= 2**24``.
+
+    Returns
+    -------
+    CsfScalePlanes
+        Per-expert CPU tensors of fixed bytes and exception words for
+        ``b12x.moe.fused_moe.Mxfp4CsfWeights``.
+
+    Examples
+    --------
+    >>> import torch
+    >>> from flashinfer.quantization import encode_mxfp4_csf_scales
+    >>> scales = torch.full((2, 16, 8), 120, dtype=torch.uint8)
+    >>> planes = encode_mxfp4_csf_scales(scales)
+    """
+    from ..experimental.b12x.moe.fused_moe.weights import (
+        encode_mxfp4_csf_scales as encode,
+    )
+
+    return encode(scales)
