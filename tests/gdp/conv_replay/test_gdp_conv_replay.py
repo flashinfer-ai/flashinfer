@@ -25,6 +25,7 @@ from fixtures import (
     flat_hist,
     head_to_op_channels,
     make_step,
+    scale_kwargs,
     tier,
 )
 from reference import commit, reference_step
@@ -118,7 +119,9 @@ def compare(
 
 def _bits(t):
     """t's raw bits on its own device (fixtures.bits without the host copy)."""
-    return t.contiguous().view(torch.int16 if t.element_size() == 2 else torch.int32)
+    return t.contiguous().view(
+        {1: torch.uint8, 2: torch.int16}.get(t.element_size(), torch.int32)
+    )
 
 
 def _equal_where(a, b, mask):
@@ -129,14 +132,19 @@ def _equal_where(a, b, mask):
 
 
 def run(step, bufs, **kw):
+    """One op call on bufs (Step.mutable() or fixtures.fp8_bufs: their scales are passed too), synchronized. The
+    rounding: RNE (the 16-bit reference's), or for an FP8 state the default flavour (stochastic rounding)."""
     kw.setdefault(
         "enable_pdl", True
     )  # the serving form (the op's default is enable_pdl=False)
+    kw.setdefault(
+        "stochastic_rounding", "shared_value" if "state_scale" in bufs else "none"
+    )
     out = gdp_kernels.gdp_conv_replay(
         *step.args(bufs),
         scale=SCALE,
         hist_layout="canonical",
-        stochastic_rounding="none",
+        **scale_kwargs(bufs),
         **kw,
     )
     torch.cuda.synchronize()
@@ -351,7 +359,7 @@ def test_b300_fused_cells(tokens, batch, monkeypatch):
 )
 def test_b200_fused_cells(tokens, batch, heads, monkeypatch):
     """B200 fused knob sets (fused=True, the set the tables give the cell) at H80 and other head counts against the
-    reference; test_contract.test_dispatch_matches_registry checks which set that is. The large batches are slow."""
+    reference. The large batches are slow."""
     monkeypatch.setattr(dispatch, "device_arch", lambda device: "sm_100")
     step = make_step(tokens, batch, heads, seed=7300 + 10 * tokens + batch)
     bufs = step.mutable()

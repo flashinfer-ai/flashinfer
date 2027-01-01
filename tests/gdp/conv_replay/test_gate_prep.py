@@ -5,8 +5,11 @@ in_proj logits and A_log / dt_bias, and the GDP reads them. The tests call gdp_c
 directly (the op keeps the two tensors internal) and check:
 
 - identity: log_alpha / beta are bit-identical to a Triton scalar-prep kernel of the Mamba-2 / GDN gate form
-  (log_alpha = -exp(A_log) softplus(a + dt_bias), softplus threshold 20; beta = sigmoid(b), b in (u, h) order) on
-  EVERY (row, token, head): padding rows and tokens >= valid_len included, because the prep writes them all;
+  (log_alpha = -exp(A_log) softplus(a + dt_bias), softplus threshold 20, log(1 + e) as the kernels' compensated log1p:
+  log(s) with the rounding residual of s = 1 + e (while e < 1) added to the log's u term; beta = sigmoid(b), b in
+  (u, h) order) on EVERY (row, token, head): padding rows and tokens >= valid_len included, because the prep writes
+  them all;
+- softplus accuracy: log_alpha within 2e-6 relative of a float64 softplus over the BF16 logits in [-22, 20];
 - no stray writes: NaN guard words before and after both allocations are unchanged, and the call leaves its inputs
   (the in_proj buffer incl. the logits, conv_weight, A_log, dt_bias) bit-identical;
 - input contract of both gate-prep forms: log_alpha / beta / A_log / dt_bias 4 B off a 16-B boundary, the logit
@@ -38,6 +41,30 @@ PROFILES = ("default", "wide", "binade", "special")
 
 
 @triton.jit
+def _log1p_ref(e):
+    """log1p(e), e >= 0 finite: __nv_logf's log(s), s = 1 + e = 2^k (1 + u), log(s) = k ln2 + u + u^2 P(u), with the
+    rounding residual c = e - (s - 1) of s (kept while e < 1) added to its u term (the kernels' _ptx._LOG1P_PRE /
+    _LOG_POLY). s is in [1, 2^29], so no denormal / inf branches."""
+    s = 1.0 + e
+    c = tl.where(e < 1.0, e - (s - 1.0), 0.0)
+    si = s.to(tl.int32, bitcast=True)
+    i = (si - 1059760811) & -8388608
+    u = (si - i).to(tl.float32, bitcast=True) - 1.0
+    k = i.to(tl.float32) * 0.00000011920928955078125  # 2^-23
+    p = tl.fma(u, -0.13018856942653656, 0.1408461034297943)
+    p = tl.fma(p, u, -0.12148627638816833)
+    p = tl.fma(p, u, 0.1398061066865921)
+    p = tl.fma(p, u, -0.16684235632419586)
+    p = tl.fma(p, u, 0.20012299716472626)
+    p = tl.fma(p, u, -0.24999669194221497)
+    p = tl.fma(p, u, 0.333331823348999)
+    p = tl.fma(p, u, -0.5)
+    p = u * p
+    p = tl.fma(p, u, u + c)
+    return tl.fma(k, 0.6931471824645996, p)
+
+
+@triton.jit
 def _scalar_prep_kernel(
     proj_ptr,
     stride_row,
@@ -60,7 +87,8 @@ def _scalar_prep_kernel(
     a_log = tl.load(a_log_ptr + h, mask=m, other=0.0)
     dtb = tl.load(dt_bias_ptr + h, mask=m, other=0.0)
     x = a + dtb
-    sp = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(tl.minimum(x, 20.0))))
+    e = tl.exp(tl.minimum(x, 20.0))
+    sp = tl.where(x > 20.0, x, _log1p_ref(e))
     tl.store(la_ptr + row * H + h, -tl.exp(a_log) * sp, mask=m)
     for u in tl.static_range(3):
         bl = tl.load(base + off_b + u * H + h, mask=m, other=0.0).to(tl.float32)
@@ -437,3 +465,48 @@ def test_gate_prep_misaligned(misalign, cfg, hist_layout):
             f"{misalign}: rejected for another reason: {e}"
         )
         print(f"{misalign} misaligned: rejected ({e})")
+
+
+@GPU
+@pytest.mark.parametrize("tokens,batch,heads", [(2, 128, 80), (1, 600, 8)])
+def test_gate_prep_softplus_log1p(tokens, batch, heads):
+    """softplus is log1p-accurate (_ptx._LOG1P_PRE / _LOG_POLY): with A_log = 0 and dt_bias = 0, log_alpha =
+    -softplus(x) (ex2.approx(0) = 1), so on a stratified set of finite BF16 logits x in [-22, 20] (plus 8 values > 20,
+    where softplus = x) log_alpha is within 2e-6 relative of float64 softplus (the error left is the fast exp's
+    argument rounding, <= 9.8e-7 here). A plain log(1 + e) would fail it: 4e-6 near x = -4, and 100 % below x ~ -17.3, where
+    1 + e rounds to 1 and the log returns 0."""
+    step = _step(tokens, batch, heads, seed=4400 + tokens)
+    logit_col = 768 * heads
+    finite = torch.cat([torch.arange(0x0000, 0x7F80), torch.arange(0x8000, 0xFF80)]).to(
+        torch.int32
+    )
+    x_all = (finite << 16).view(torch.float32)
+    x_all = torch.sort(x_all[(x_all >= -22.0) & (x_all <= 20.0)]).values
+    big = torch.tensor([20.125, 21.0, 24.0, 64.0, 1000.0, 3.0e4, 1.0e30, 3.0e38])
+    n = batch * tokens * heads
+    x = torch.cat([x_all[torch.linspace(0, len(x_all) - 1, n - len(big)).long()], big])
+    step.proj[:, logit_col + 3 * heads : logit_col + 4 * heads] = (
+        x.view(batch * tokens, heads).to(torch.bfloat16).cuda()
+    )
+    step.gate_params.zero_()
+    log_alpha = run_prep(step, logit_col)[0]
+    la = log_alpha.reshape(-1).double().cpu()
+    xd = (
+        step.proj[:, logit_col + 3 * heads : logit_col + 4 * heads]
+        .reshape(-1)
+        .double()
+        .cpu()
+    )
+    sp = torch.where(xd > 20.0, xd, torch.log1p(torch.exp(torch.clamp(xd, max=20.0))))
+    rel = (-la - sp).abs() / sp
+    worst = int(rel.argmax())
+    print(
+        f"softplus log1p T{tokens} B{batch} H{heads}: {n} logits, max rel {float(rel.max()):.3e} at x = "
+        f"{float(xd[worst]):.6g}"
+    )
+    assert float(rel.max()) <= 2e-6, (
+        float(rel.max()),
+        float(xd[worst]),
+        float(la[worst]),
+        float(sp[worst]),
+    )

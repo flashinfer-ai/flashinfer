@@ -7,8 +7,8 @@
   BF16 rounding (the kernel's FP32 approximate ex2 / rcp / sqrt and summation order); every evolved tensor
   byte-identical to the norm-off step; rows the op does not compute untouched / +0.
 - Placements: every epilogue implementation and the standalone kernel write the same bytes (fused and separate, small
-  batch and CLC multi-wave); a norm-on call is the norm-off plan with the placement, family override and deltas of
-  dispatch.GATED_NORM_TABLE.
+  batch and CLC multi-wave); a norm-on call's plan is its dispatch.GATED_NORM_TABLE bucket's (family, placement,
+  fused knobs, separate options), independent of the norm-off tables.
 - Host path: the cached launcher (a second call of the same form) gives the full path's bytes; a bad z / weight raises
   ValueError there as on the full path; CUDA-graph capture and replay.
 - launch_dependents: a PDL dependent that copies out right after its griddepcontrol.wait sees the final out.
@@ -182,82 +182,128 @@ def test_placements_bit_identical(tokens, batch, fused):
 
 
 def test_placement_dispatch():
-    """GATED_NORM_TABLE: per arch, T and H the rows cover every item count in order. A norm-on call is the norm-off
-    plan (family, fused knobs, separate rows) plus the row: its family override (unless the call forces the family),
-    the running family's placement, the fused knob delta or the separate delta; a forced placement keeps the rest; norm
-    off is unchanged."""
-    for arch in ("sm_100", "sm_103"):
-        for tokens in range(1, 9):
-            assert set(dispatch.GATED_NORM_TABLE[arch][tokens]) == set(
-                dispatch.GATED_NORM_HEADS
+    """GATED_NORM_TABLE: per arch, T and head bucket three tables (family, knobs, separate), each covering every item
+    count in order (GATED_NORM_LAYOUT's replacements likewise). A norm-on call's plan is its bucket's rows: the family
+    (unless the call forces one), that family's placement (unless forced), the fused knob set (with the layout's
+    LAYOUT_FUSED_KNOBS) or the separate options; norm off has no placement."""
+    knob_names = gdp_kernels.fused.FusedConvGdpKernel.KNOBS
+    tops = {
+        "sm_100": (3, 5, 7, 10, 15, 21, 30, 56),
+        "sm_103": (3, 5, 7, 10, 15, 21, 30, 56),
+    }
+    for arch, buckets in dispatch.GATED_NORM_HEADS.items():
+        assert len(buckets) == len(tops[arch]) + 1
+        for heads in range(1, 2049):
+            assert dispatch.gated_norm_heads(heads, arch) == next(
+                (
+                    b
+                    for b, top in zip(buckets, tops[arch], strict=False)
+                    if heads <= top
+                ),
+                80,
             )
-            for _th, rows in dispatch.GATED_NORM_TABLE[arch][tokens].items():
-                assert rows[0][0] == 1 and rows[-1][1] == dispatch._UNBOUNDED
-                for a, b in zip(rows, rows[1:], strict=False):
-                    assert b[0] == a[1] + 1
-                for r in rows:
-                    assert len(r) == 7
-                    r = dispatch.GatedNormRow(*r)
-                    assert r.fused_placement in gdp_kernels.gated_norm.PLACEMENTS
-                    assert r.separate_placement in gdp_kernels.gated_norm.PLACEMENTS
-                    assert r.family in (None, True, False) and (
-                        r.knob_delta is None or isinstance(r.knob_delta, dict)
+
+    def check(tables, names):
+        assert set(tables) == set(names)
+        for name in names:
+            rows = tables[name]
+            assert rows[0][0] == 1 and rows[-1][1] == dispatch._UNBOUNDED
+            for a, b in zip(rows, rows[1:], strict=False):
+                assert b[0] == a[1] + 1 and a[0] <= a[1]
+            for r in rows:
+                if name == "family":
+                    assert len(r) == 5 and r[2] in (True, False)
+                    assert (
+                        r[3] in gdp_kernels.gated_norm.PLACEMENTS
+                        and r[4] in gdp_kernels.gated_norm.PLACEMENTS
                     )
-                    assert r.separate_delta is None or set(r.separate_delta) <= {
-                        "conv",
-                        "gdp",
-                    }
+                elif name == "knobs":
+                    assert (
+                        len(r) == 3
+                        and isinstance(r[2], dict)
+                        and set(r[2]) <= knob_names
+                    ), r
+                else:
+                    assert (
+                        len(r) == 4
+                        and isinstance(r[2], dict)
+                        and isinstance(r[3], dict)
+                    )
                     # codegen_options: a tuple of known option names (a bare string would be read letter by letter)
-                    options = ((r.separate_delta or {}).get("conv") or {}).get(
-                        "codegen_options", ()
-                    )
+                    options = r[2].get("codegen_options", ())
                     assert (
                         isinstance(options, tuple)
                         and set(options) <= gdp_kernels.conv.CODEGEN_OPTIONS
                     ), options
-            for heads in (6, 10, 24, 80):
+
+    def row(rows, items):
+        return next(r for r in rows if r[0] <= items <= r[1])
+
+    for layout in dispatch.GATED_NORM_LAYOUT.values():
+        for arch, by_t in layout.items():
+            for by_h in by_t.values():
+                assert set(by_h) <= set(dispatch.GATED_NORM_HEADS[arch])
+                for tables in by_h.values():
+                    check(tables, [n for n in ("family", "knobs") if n in tables])
+    for arch in ("sm_100", "sm_103"):
+        for tokens in range(1, 9):
+            assert set(dispatch.GATED_NORM_TABLE[arch][tokens]) == set(
+                dispatch.GATED_NORM_HEADS[arch]
+            )
+            for tables in dispatch.GATED_NORM_TABLE[arch][tokens].values():
+                check(tables, ("family", "knobs", "separate"))
+            for heads in (3, 5, 6, 10, 12, 15, 24, 30, 80):
                 for batch in (1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512):
                     items = batch * heads
-                    row = dispatch.gated_norm_row(arch, tokens, heads, items)
-                    off = dispatch._select(arch, tokens, batch, heads, None, "banked")
-                    on = dispatch._select(
-                        arch, tokens, batch, heads, None, "banked", True
-                    )
-                    assert off.gated_norm is None
-                    fused = off.fused if row.family is None else row.family
-                    placement = {
-                        True: row.fused_placement,
-                        False: row.separate_placement,
-                    }
-                    assert on.fused == fused and on.gated_norm == placement[fused]
-                    if fused:
-                        base = dict(
-                            dispatch._select(
-                                arch, tokens, batch, heads, True, "banked"
-                            ).knobs
+                    for layout in ("banked", "canonical"):
+                        tables = dispatch.gated_norm_tables(arch, tokens, heads, layout)
+                        _, _, fused, fused_placement, separate_placement = row(
+                            tables["family"], items
                         )
-                        assert dict(on.knobs) == {**base, **(row.knob_delta or {})}
-                    else:
-                        sep = dispatch._select(
-                            arch, tokens, batch, heads, False, "banked"
+                        placement = {True: fused_placement, False: separate_placement}
+                        off = dispatch._select(arch, tokens, batch, heads, None, layout)
+                        assert off.gated_norm is None
+                        on = dispatch._select(
+                            arch, tokens, batch, heads, None, layout, True
                         )
-                        delta = row.separate_delta or {}
-                        assert dict(on.conv) == {
-                            **dict(sep.conv),
-                            **delta.get("conv", {}),
-                        }
-                        assert dict(on.gdp) == {**dict(sep.gdp), **delta.get("gdp", {})}
-                    for fam in (True, False):
+                        assert on.fused == fused and on.gated_norm == placement[fused]
+                        knobs = row(tables["knobs"], items)[
+                            2
+                        ] | dispatch.LAYOUT_FUSED_KNOBS.get(layout, {})
+                        knobs = tuple(sorted(knobs.items()))
+                        _, _, conv, gdp = row(tables["separate"], items)
+                        for fam in (True, False):
+                            forced = dispatch._select(
+                                arch, tokens, batch, heads, fam, layout, True
+                            )
+                            assert (
+                                forced.fused == fam
+                                and forced.gated_norm == placement[fam]
+                            )
+                            if fam:
+                                assert (
+                                    forced.knobs == knobs
+                                    and not forced.conv
+                                    and not forced.gdp
+                                )
+                            else:
+                                assert (
+                                    dict(forced.conv) == conv
+                                    and dict(forced.gdp) == gdp
+                                    and forced.knobs == ()
+                                )
+                            assert (on == forced) == (fam == fused)
                         forced = dispatch._select(
-                            arch, tokens, batch, heads, fam, "banked", True
+                            arch, tokens, batch, heads, None, layout, "standalone"
                         )
                         assert (
-                            forced.fused == fam and forced.gated_norm == placement[fam]
+                            forced.gated_norm == "standalone" and forced.fused == fused
                         )
-                    forced = dispatch._select(
-                        arch, tokens, batch, heads, None, "banked", "standalone"
-                    )
-                    assert forced.gated_norm == "standalone" and forced.fused == fused
+                        assert (forced.knobs, dict(forced.conv), dict(forced.gdp)) == (
+                            on.knobs,
+                            dict(on.conv),
+                            dict(on.gdp),
+                        )
 
 
 @GPU

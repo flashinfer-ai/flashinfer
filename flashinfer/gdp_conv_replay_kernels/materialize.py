@@ -17,6 +17,7 @@ Selection, skip rules and arguments: `gdp_conv_replay_materialize`; the kernel: 
 """
 from __future__ import annotations
 
+import struct
 from typing import NamedTuple
 
 import cutlass
@@ -28,16 +29,20 @@ from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
 from cutlass.utils import blackwell_helpers as sm100_utils
 from cutlass.cute.runtime import make_ptr
 
-from ._ptx import ex2_approx, pack_bf16x2_rs
+from ._ptx import (div_rn, ex2_approx, f16x2_half_f32, mul_f16x2_vv, pack_bf16x2_rs, pack_e4m3x2_rn, pack_e4m3x4_rs,
+                   sqrt_rn, unpack_e4m3x2_f16x2)
 from ._umma import U
 from .conv_math import C_HEAD, DK, DV, LOG2E, NU
 from .dispatch import CONV_STATE_ROWS
-from .gdp_stages import RING_LAYOUTS, STATE_DTYPES, GdpStages, _private_copy, min_ring_slots
+from .fp8_state import FP8_SCALE_FITS
+from .gdp_stages import (E4M3_AMAX_FLOOR, E4M3_MAX, KQ_GRID_SCALE, RING_LAYOUTS, STATE_DTYPES, GdpStages, _private_copy,
+                         min_ring_slots)
 from .host import (SLOTS_PER_SM, check_rand_seed, compile_arch, compile_kernel, is_slot_dense, merge_banks,
                    stochastic_rounding_enabled, stream_of)
 from .ops import gload, gmem_scalar, gstore, sstore
 
-__all__ = ["gdp_conv_replay_materialize", "gdp_conv_replay_materialize_tables", "MaterializeTables", "MAX_PREFIX"]
+__all__ = ["gdp_conv_replay_materialize", "gdp_conv_replay_materialize_tables", "MaterializeTables",
+           "gdp_conv_replay_materialize_scale_tables", "MaterializeScaleTables", "MAX_PREFIX"]
 
 # Longest history a materialization replays: hist_len <= min(16, R - T) (gdp_conv_replay's contract); the fold's K
 # extent is 3 x 16 = 48.
@@ -53,7 +58,14 @@ _TMEM_COLS = 128                          # the 64 x 128 FP32 accumulator (M = 6
 # 168 registers); several items per SM hide the item's chain of dependent memory round trips, while the grid (and so
 # the launch cost of an empty call) stays at one CTA per SM.
 GROUPS = 3
-_ELEM_BYTES = {"float16": 2, "bfloat16": 2, "float32": 4}
+_ELEM_BYTES = {"float16": 2, "bfloat16": 2, "float32": 4, "float8_e4m3fn": 1}
+# FP8 state: the 8-B chunks of E4M3 U codes per thread (48 rows x 64 codes / 8 / 128 threads) and the code words of the
+# thread's 64 checkpoint keys
+_U8_CHUNKS_PER_THREAD = _K_ROWS * DV // 8 // THREADS
+_K8_CHUNKS_PER_THREAD = _K_ROWS * DK // 16 // THREADS     # 3 16-B chunks of E4M3 K codes per thread
+_CODE_WORDS = _DRAIN_KEYS // 4
+# fl32(2^8 x fl32(1/448)): the flush's history-weight factor fl32(s_k 2^8) for the fixed K grid's row scale s_k
+_K_WEIGHT_P8 = struct.unpack("f", struct.pack("f", KQ_GRID_SCALE))[0] * 2.0 ** 8
 _COMPILED = {}
 
 
@@ -95,20 +107,31 @@ class MaterializeKernel(GdpStages):
     position stores. Ring slots come from the `GdpStages` helpers of the replay kernels (`_ring_origin`, `_ring_wrap`;
     `_ring_cursor` here reduces any ring_start mod R).
 
+    float8_e4m3fn state (`_item_fp8`): the same item with the FP8 flush's arithmetic (GdpStages._fold_requant_fp8 in its
+    separate-GDP form): the loads are the thread's 64 checkpoint codes and its row's scale, 3 16-B chunks of K codes and
+    3 8-B chunks of U codes with each U row's u_scale; B = the K codes widened to FP16 (exact, the fixed K grid's scale
+    1/448 left out), A = D = fl16(fl16(c) code_u) with c = fl32(fl32(w fl32(2^8 / 448)) u_scale) (the flush's
+    two-rounding D, gdp_stages.FP8_D_SINGLE_ROUNDING), so the fold is 2^8 F; the drain forms x' = fma(fl32(decay s_old)
+    2^8, code, 2^8 F) = 2^8 x, takes the dv row's amax over the row's two threads (lanes t, t ^ 16), and quantizes per
+    dv row: r = 448 / den (correctly rounded), y = x r, code = E4M3(y) (cvt.rs.e4m3x4 with the 32-bit seed word, or
+    cvt.rn), scale = (den / 448) x the fit (fp8_scale_fit "lsq": sum y q / sum q^2, "norm": sqrt(sum y^2 / sum q^2); 1
+    when every code is 0), FP32 sums. m = 0 copies the codes and the scale.
+
     Compile-time: heads H, ring slots R, ring layout, state dtype, conv-state rows R_c, null_block_id
     (GdpStages.live_min: slots <= null_block_id are padding, as in the replay kernels), stochastic_rounding (bool: the
     decode flush's shared_value SR), has_num_active (a num_active device scalar bounds the walk), the grid and the
-    groups per CTA."""
+    groups per CTA; float8_e4m3fn: fp8_scale_fit."""
 
     def __init__(self, *, heads: int, ring_slots: int, ring_layout: str, state_dtype: str, conv_rows: int,
                  null_block_id: int, stochastic_rounding: bool, has_num_active: bool, grid_ctas: int,
-                 ctas_per_sm: int = 1, groups: int = 1):
+                 ctas_per_sm: int = 1, groups: int = 1, fp8_scale_fit: str = "lsq"):
         self.ctas_per_sm, self.groups = ctas_per_sm, groups
         self.heads, self.ring_slots, self.ring_layout = heads, ring_slots, ring_layout
         self.state_dtype = state_dtype
         self.conv_rows, self.null_block_id, self.grid_ctas = conv_rows, null_block_id, grid_ctas
         self.stochastic_rounding = bool(stochastic_rounding) and state_dtype != "float32"
         self.has_num_active = bool(has_num_active)
+        self.fp8_scale_fit = fp8_scale_fit
 
     @property
     def max_prefix(self):
@@ -138,11 +161,13 @@ class MaterializeKernel(GdpStages):
     def __call__(self, state_ptrs: cute.Pointer, state_strides: cute.Pointer, k_ptrs: cute.Pointer,
                  k_strides: cute.Pointer, u_ptrs: cute.Pointer, u_strides: cute.Pointer, g_ptrs: cute.Pointer,
                  g_strides: cute.Pointer, conv_ptrs: cute.Pointer, conv_strides: cute.Pointer,
+                 sscale_ptrs: cute.Pointer, sscale_strides: cute.Pointer, uscale_ptrs: cute.Pointer,
+                 uscale_strides: cute.Pointer,
                  src_slots: cute.Pointer, dst_slots: cute.Pointer, ring_start: cute.Pointer, prefix_len: cute.Pointer,
                  active: cute.Pointer, num_active: cute.Pointer, bank: cute.Pointer, seed: cute.Pointer,
                  layers: Int32, batch: Int32, stream):
         tables = (state_ptrs, state_strides, k_ptrs, k_strides, u_ptrs, u_strides, g_ptrs, g_strides, conv_ptrs,
-                  conv_strides)
+                  conv_strides, sscale_ptrs, sscale_strides, uscale_ptrs, uscale_strides)
         tiled_mma = self._fold_mma()
         # one operand stage per group
         a_layout = sm100_utils.make_smem_layout_a(tiled_mma, (DV, DK, _K_ROWS), Float16, self.groups)
@@ -179,7 +204,9 @@ class MaterializeKernel(GdpStages):
     def kernel(self, state_ptrs: cute.Pointer, state_strides: cute.Pointer, k_ptrs: cute.Pointer,
                k_strides: cute.Pointer, u_ptrs: cute.Pointer, u_strides: cute.Pointer, g_ptrs: cute.Pointer,
                g_strides: cute.Pointer, conv_ptrs: cute.Pointer, conv_strides: cute.Pointer,
-               src_slots: cute.Pointer, dst_slots: cute.Pointer, ring_start: cute.Pointer, prefix_len: cute.Pointer,
+               sscale_ptrs: cute.Pointer, sscale_strides: cute.Pointer, uscale_ptrs: cute.Pointer,
+               uscale_strides: cute.Pointer, src_slots: cute.Pointer, dst_slots: cute.Pointer,
+               ring_start: cute.Pointer, prefix_len: cute.Pointer,
                active: cute.Pointer, num_active: cute.Pointer, bank: cute.Pointer, seed: cute.Pointer,
                layers: Int32, batch: Int32, tiled_mma: cute.TiledMma, a_layout: cute.ComposedLayout,
                b_layout: cute.ComposedLayout):
@@ -243,9 +270,10 @@ class MaterializeKernel(GdpStages):
                         ring_pos = (Int32(gmem_scalar(Int32, ring_start.toint() + Int64(request) * 4, 4)[0]),
                                 Int32(gmem_scalar(Int32, bank.toint() + Int64(request) * 4, 4)[0]))
                         tables = (state_ptrs, state_strides, k_ptrs, k_strides, u_ptrs, u_strides, g_ptrs, g_strides,
-                                  conv_ptrs, conv_strides)
-                        phase = self._item(tables, layer, head, src, dst, m, ring_pos, seed, tidx, warp_idx,
-                                           (sA, sA_lo, sB), group, mbar.iterator + group, tiled_mma, acc, phase)
+                                  conv_ptrs, conv_strides, sscale_ptrs, sscale_strides, uscale_ptrs, uscale_strides)
+                        item = self._item_fp8 if self.state_fp8 else self._item
+                        phase = item(tables, layer, head, src, dst, m, ring_pos, seed, tidx, warp_idx,
+                                     (sA, sA_lo, sB), group, mbar.iterator + group, tiled_mma, acc, phase)
                 # Mamba-2's walk ends at the first -1 (a full -1 suffix follows); with num_active, GDN's skips it
                 stop = request < 0
                 if cutlass.const_expr(self.has_num_active):
@@ -273,7 +301,7 @@ class MaterializeKernel(GdpStages):
         `group`; mbar: the group's mbarrier): the published state and the head's conv window copy. Returns the
         mbarrier phase for the next item."""
         state_ptrs, state_strides, k_ptrs, k_strides, u_ptrs, u_strides, g_ptrs, g_strides, conv_ptrs, conv_strides \
-            = tables
+            = tables[:10]
         R, elem = self.ring_slots, _ELEM_BYTES[self.state_dtype]
         sA, sA_lo, sB = operands
         ring_start, bank_word = ring_pos
@@ -403,6 +431,169 @@ class MaterializeKernel(GdpStages):
         return phase
 
     @cute.jit
+    def _item_fp8(self, tables, layer, head, src, dst, m, ring_pos, seed, tidx, warp_idx, operands, group, mbar,
+                  tiled_mma, acc, phase):
+        """`_item` for a float8_e4m3fn state (the class docstring's FP8 form): the published E4M3 codes and row scale
+        of the thread's row v (keys k0 .. k0 + 63; the row's other 64 keys are in lane ^ 16) and the head's conv window
+        copy. Returns the mbarrier phase for the next item."""
+        (state_ptrs, state_strides, k_ptrs, k_strides, u_ptrs, u_strides, g_ptrs, g_strides, conv_ptrs, conv_strides,
+         sscale_ptrs, sscale_strides, uscale_ptrs, uscale_strides) = tables
+        R = self.ring_slots
+        sA, _, sB = operands
+        ring_start, bank_word = ring_pos
+        origin = self._ring_origin(bank_word) if self.banked else self._ring_cursor(ring_start)
+        state_ptr, state_stride = self._table(state_ptrs, state_strides, layer)
+        sscale_ptr, sscale_stride = self._table(sscale_ptrs, sscale_strides, layer)
+        k_ptr, k_stride = self._table(k_ptrs, k_strides, layer)
+        u_ptr, u_stride = self._table(u_ptrs, u_strides, layer)
+        uscale_ptr, uscale_stride = self._table(uscale_ptrs, uscale_strides, layer)
+        g_ptr, g_stride = self._table(g_ptrs, g_strides, layer)
+        head_rows = Int64(head) * Int64(R)                              # ring row of (head, slot 0)
+        g_row = g_ptr + (Int64(src) * g_stride + head_rows) * 4
+        # ---- 1. every load of the item, issued together (one memory round trip after the metadata)
+        # the thread's checkpoint codes (row v, keys k0 .. k0 + 63: 4 x 16 B) and the row's scale
+        v, k0 = self._drain_coords(tiled_mma, tidx)
+        dv_row = Int64(head) * DV + Int64(v)
+        state_src = state_ptr + Int64(src) * state_stride + dv_row * DK + Int64(k0)
+        state_dst = state_ptr + Int64(dst) * state_stride + dv_row * DK + Int64(k0)
+        old = [gload(state_src + Int64(16 * q), 4) for q in range(_CODE_WORDS // 4)]
+        scale_src = sscale_ptr + (Int64(src) * sscale_stride + dv_row) * 4
+        scale_dst = sscale_ptr + (Int64(dst) * sscale_stride + dv_row) * 4
+        s_old = Float32(gmem_scalar(Float32, scale_src, 4)[0])
+        # K codes: 16-B chunk c = tid + 128 i (3 per thread) of the 16 entries x 3 rows x 128 keys; U codes: 8-B chunk
+        # c = tid + 128 i (3 per thread) of the 16 entries x 3 rows x 64 values, with its row's u_scale and its entry's
+        # g. Chunks past the m entries load entry 0 (in bounds) and are staged as zeros (K) / with c = 0 (U).
+        k_words, u_words, u_g, u_s = [], [], [], []
+        for i in cutlass.range_constexpr(_K8_CHUNKS_PER_THREAD):
+            chunk = tidx + i * THREADS
+            row = chunk // (DK // 16)
+            k_slot = self._ring_wrap(origin + cutlass.select_(row < m * NU, row // NU, Int32(0)))
+            k_words.append(gload(k_ptr + Int64(src) * k_stride + (head_rows + Int64(k_slot)) * (NU * DK)
+                                 + Int64((row % NU) * DK + (chunk % (DK // 16)) * 16), 4))
+        for i in cutlass.range_constexpr(_U8_CHUNKS_PER_THREAD):
+            chunk = tidx + i * THREADS
+            row = chunk // (DV // 8)
+            u_slot = self._ring_wrap(origin + cutlass.select_(row < m * NU, row // NU, Int32(0)))
+            u_words.append(gload(u_ptr + Int64(src) * u_stride + (head_rows + Int64(u_slot)) * (NU * DV)
+                                 + Int64((row % NU) * DV + (chunk % (DV // 8)) * 8), 2))
+            u_g.append(Float32(gmem_scalar(Float32, g_row + Int64(u_slot) * 4, 4)[0]))
+            u_s.append(Float32(gmem_scalar(Float32, uscale_ptr + (Int64(src) * uscale_stride + (head_rows
+                                                                                           + Int64(u_slot)) * NU
+                                                                + Int64(row % NU)) * 4, 4)[0]))
+        g_last = Float32(gmem_scalar(Float32, g_row + Int64(self._ring_wrap(
+            origin + cutlass.select_(m > 0, m - 1, Int32(0)))) * 4, 4)[0])
+        conv_ptr, conv_stride = self._table(conv_ptrs, conv_strides, layer)
+        conv = self._load_conv_window(conv_ptr, conv_stride, src, dst, ring_start + m, head, tidx)
+        if m > 0:
+            # ---- 2. the fold's operands -> SMEM: B = the K codes widened to FP16 (exact; the fold is 2^8 F),
+            # A = D = fl16(fl16(c) code_u) (one HMUL2 per code pair), c = fl32(fl32(w fl32(2^8 / 448)) u_scale): the
+            # decode flush's two-rounding D (gdp_stages.FP8_D_SINGLE_ROUNDING); zeros past row j = 3 m
+            zero = Uint32(0)
+            for i in cutlass.range_constexpr(_K8_CHUNKS_PER_THREAD):
+                chunk = tidx + i * THREADS
+                row = chunk // (DK // 16)
+                words = [cutlass.select_(row < m * NU, w, zero) for w in k_words[i]]
+                for part in cutlass.range_constexpr(2):
+                    sstore(self._operand_address(sB, (chunk % (DK // 16)) * 16 + 8 * part, row, group),
+                           [unpack_e4m3x2_f16x2(words[2 * part + j // 2], j % 2) for j in range(4)])
+            for i in cutlass.range_constexpr(_U8_CHUNKS_PER_THREAD):
+                chunk = tidx + i * THREADS
+                row = chunk // (DV // 8)
+                weight = cutlass.select_(row < m * NU, ex2_approx((g_last - u_g[i]) * Float32(LOG2E)), Float32(0.0))
+                c = (weight * Float32(_K_WEIGHT_P8)) * u_s[i]
+                raw = [unpack_e4m3x2_f16x2(u_words[i][j // 2], j % 2) for j in range(4)]
+                c16 = U.pack_f16x2(c, c)
+                sstore(self._operand_address(sA, (chunk % (DV // 8)) * 8, row, group),
+                       [mul_f16x2_vv(raw[j], c16) for j in range(4)])
+            cute.arch.fence_view_async_shared()          # the operands -> the tensor core's async proxy
+            self._group_sync(group)
+            if warp_idx == 0:
+                mma = _private_copy(tiled_mma)
+                tCrA, tCrB = mma.make_fragment_A(sA), mma.make_fragment_B(sB)
+                for k_block in cutlass.range_constexpr(_K_ROWS // 16):
+                    if k_block * 16 < m * NU:                         # K16 steps past row 3 m add only zeros
+                        mma.set(tcgen05.Field.ACCUMULATE, k_block > 0)
+                        cute.gemm(mma, acc, tCrA[None, None, k_block, group], tCrB[None, None, k_block, group], acc)
+                with cute.arch.elect_one():
+                    tcgen05.commit(mbar)
+            cute.arch.mbarrier_wait(mbar, phase)
+            U.fence_after_sync()           # the MMA's TMEM writes before the drain's tcgen05.ld (as the decode)
+            phase = phase ^ 1
+            # ---- 3. drain (row v, 64 keys per thread, 2^8 F) and the flush's requant in 2^8-scaled coordinates:
+            # x' = fma(fl32(decay s_old) 2^8, code, 2^8 F) = 2^8 x, den' = 2^8 den, r' = 2^-8 r (power-of-two
+            # scalings: y = x' r' = x r and the codes and the scale are those of the unscaled form)
+            folded = self._drain(tiled_mma, acc, tidx)
+            decay_scale = (ex2_approx(g_last * Float32(LOG2E)) * s_old) * Float32(2.0 ** 8)
+            new = [Float32(0.0)] * _DRAIN_KEYS
+            for w in cutlass.range_constexpr(_CODE_WORDS):
+                for pair in cutlass.range_constexpr(2):
+                    k = 4 * w + 2 * pair
+                    h = unpack_e4m3x2_f16x2(old[w // 4][w % 4], pair)
+                    new[k], new[k + 1] = cute.arch.fma_packed_f32x2(
+                        (decay_scale, decay_scale), (f16x2_half_f32(h, 0), f16x2_half_f32(h, 1)),
+                        (folded[k], folded[k + 1]))
+            amax = self._max_abs_tree(new)
+            amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, 16))      # the row's other 64 keys
+            den = cute.arch.fmax(amax, Float32(E4M3_AMAX_FLOOR * 2.0 ** 8))
+            # r = 448 / den as (448 / 4) / (den / 4): the same correctly rounded quotient, its divisor below 2^126
+            r = div_rn(Float32(E4M3_MAX * 0.25), den * Float32(0.25))
+            noise = Uint32(0)
+            if cutlass.const_expr(self.stochastic_rounding):
+                noise = Uint32(gmem_scalar(cutlass.Int64, seed.toint(), 8)[0])      # all 32 bits (16 per value)
+            lsq = self.fp8_scale_fit == "lsq"
+            sum_num = (Float32(0.0), Float32(0.0))       # sum y q (lsq) or sum y^2 (norm), even / odd keys
+            sum_q2 = (Float32(0.0), Float32(0.0))
+            codes = []
+            for w in cutlass.range_constexpr(_CODE_WORDS):
+                y0, y1 = cute.arch.mul_packed_f32x2((new[4 * w], new[4 * w + 1]), (r, r))
+                y2, y3 = cute.arch.mul_packed_f32x2((new[4 * w + 2], new[4 * w + 3]), (r, r))
+                if cutlass.const_expr(self.stochastic_rounding):
+                    word = pack_e4m3x4_rs(y0, y1, y2, y3, noise)
+                else:
+                    word = pack_e4m3x2_rn(y0, y1) | (pack_e4m3x2_rn(y2, y3) << Uint32(16))
+                codes.append(word)
+                for pair in cutlass.range_constexpr(2):
+                    h = unpack_e4m3x2_f16x2(word, pair)
+                    q = (f16x2_half_f32(h, 0), f16x2_half_f32(h, 1))
+                    ys = (y0, y1) if pair == 0 else (y2, y3)
+                    sum_num = cute.arch.fma_packed_f32x2(ys, q if lsq else ys, sum_num)
+                    sum_q2 = cute.arch.fma_packed_f32x2(q, q, sum_q2)
+            num = sum_num[0] + sum_num[1]
+            q2 = sum_q2[0] + sum_q2[1]
+            num = num + cute.arch.shuffle_sync_bfly(num, 16)
+            q2 = q2 + cute.arch.shuffle_sync_bfly(q2, 16)
+            # 1/r = den / 448 (x 2^-8: den is 2^8-scaled), times the fit; 1/r when every code of the row is 0
+            inv_r = div_rn(den, Float32(E4M3_MAX)) * Float32(2.0 ** -8)
+            if cutlass.const_expr(lsq):
+                corrected = inv_r * div_rn(num, q2)
+            else:
+                corrected = inv_r * sqrt_rn(div_rn(num, q2))
+            scale = cutlass.select_(q2 > Float32(0.0), corrected, inv_r)
+            for q in cutlass.range_constexpr(_CODE_WORDS // 4):
+                gstore(state_dst + Int64(16 * q), codes[4 * q:4 * q + 4])
+            if k0 == 0:
+                scale_out = gmem_scalar(Float32, scale_dst, 4)
+                scale_out[0] = Float32(scale)
+            cute.arch.fence_view_async_tmem_op("load")   # the drain's tcgen05.ld complete before the next MMA
+        else:
+            # m = 0: an exact copy of the source codes and scale
+            for q in cutlass.range_constexpr(_CODE_WORDS // 4):
+                gstore(state_dst + Int64(16 * q), old[q])
+            if k0 == 0:
+                scale_out = gmem_scalar(Float32, scale_dst, 4)
+                scale_out[0] = s_old
+        # ---- 4. the conv window copy (as _item): this barrier, on every path, orders every thread's loads (conv
+        # rows, and the row scale both lanes of a row read) before any thread's stores, so dst == src is safe
+        self._group_sync(group)
+        for live, target, words in conv:
+            if live:
+                gstore(target, words)
+        U.fence_before_sync()
+        self._group_sync(group)
+        U.fence_after_sync()
+        return phase
+
+    @cute.jit
     def _operand_tensor(self, operand, mn, k, stage):
         """The 8 MN-consecutive FP16 elements (mn .. mn + 7, k) of an operand's stage as a 16-B aligned SMEM tensor."""
         return cute.make_tensor(cute.make_ptr(Float16, self._operand_address(operand, mn, k, stage),
@@ -508,13 +699,15 @@ def _i64_table(values, device):
 
 def gdp_conv_replay_materialize_tables(states, k_hists, u_hists, g_hists, conv_states) -> MaterializeTables:
     """The pointer / stride tables of `gdp_conv_replay_materialize` from per-layer pool tensors (lists of L tensors,
-    the ones gdp_conv_replay takes: state [pool, H, 64, 128] FP16 / BF16 / FP32, k_hist / u_hist / g_hist
-    [pool, H, R, 3, 128] / [pool, H, R, 3, 64] FP16 / [pool, H, R] FP32 (canonical) or [pool, H, 2, S, 3, 128] /
-    [pool, H, 2, S, 3, 64] / [pool, H, 2, S] (banked, adjacent banks; the layout follows from the rank), conv_state
-    [lines, R_c, 704 H] BF16). Every layer must have the same H, history layout and slot count, R_c and state dtype,
-    and slot-dense pools (host.is_slot_dense); the slot count and R_c at most gdp_conv_replay's maxima (S 16 / R 24,
-    R_c 12). Build once at load time: the tables hold the tensors' addresses, so the
-    tensors must stay allocated (and not move) while the tables are used. ValueError on a mismatch."""
+    the ones gdp_conv_replay takes: state [pool, H, 64, 128] FP16 / BF16 / FP32 / float8_e4m3fn, k_hist / u_hist /
+    g_hist [pool, H, R, 3, 128] / [pool, H, R, 3, 64] / [pool, H, R] FP32 (canonical) or [pool, H, 2, S, 3, 128] /
+    [pool, H, 2, S, 3, 64] / [pool, H, 2, S] (banked, adjacent banks; the layout follows from the rank), K and U FP16
+    (float8_e4m3fn codes with a float8_e4m3fn state), conv_state [lines, R_c, 704 H] BF16). Every layer must have the
+    same H, history layout and slot count, R_c and state dtype, and slot-dense pools (host.is_slot_dense); the slot
+    count and R_c at most gdp_conv_replay's maxima (S 16 / R 24, R_c 12). A float8_e4m3fn state also needs the scale
+    tables of `gdp_conv_replay_materialize_scale_tables`. Build once at load time: the tables hold the tensors'
+    addresses, so the tensors must stay allocated (and not move) while the tables are used. ValueError on a
+    mismatch."""
     groups = [list(states), list(k_hists), list(u_hists), list(g_hists), list(conv_states)]
     layers = len(groups[0])
     if layers == 0 or any(len(g) != layers for g in groups):
@@ -534,8 +727,9 @@ def gdp_conv_replay_materialize_tables(states, k_hists, u_hists, g_hists, conv_s
     heads, R = s0.shape[1], groups[1][0].shape[2] if groups[1][0].dim() == 5 else 0
     if str(s0.dtype).removeprefix("torch.") not in STATE_DTYPES:
         raise ValueError(f"state dtype: one of {STATE_DTYPES}")
-    expect = [((heads, DV, DK), s0.dtype), ((heads, R, NU, DK), torch.float16),
-              ((heads, R, NU, DV), torch.float16), ((heads, R), torch.float32),
+    hist_dtype = torch.float8_e4m3fn if s0.dtype == torch.float8_e4m3fn else torch.float16
+    expect = [((heads, DV, DK), s0.dtype), ((heads, R, NU, DK), hist_dtype),
+              ((heads, R, NU, DV), hist_dtype), ((heads, R), torch.float32),
               ((c0.shape[1] if c0.dim() == 3 else 0, C_HEAD * heads), torch.bfloat16)]
     for name, group, (shape, dtype) in zip(("state", "k_hist", "u_hist", "g_hist", "conv_state"), groups, expect):
         for t in group:
@@ -554,6 +748,85 @@ def gdp_conv_replay_materialize_tables(states, k_hists, u_hists, g_hists, conv_s
         tables += [_i64_table([t.data_ptr() for t in group], s0.device),
                    _i64_table([t.stride(0) for t in group], s0.device)]
     return MaterializeTables(*tables)
+
+
+class MaterializeScaleTables(NamedTuple):
+    """Per-layer base addresses and slot strides (elements) of a float8_e4m3fn state's scale tensors, int64 [L] each:
+    `state_scale` (FP32 [pool, H, 64]) and `u_scale` (FP32 [pool, H, R, 3] / [pool, H, 2, S, 3]), named as
+    `gdp_conv_replay_materialize`'s keyword arguments (pass them as `**scale_tables._asdict()`)."""
+    state_scale_ptrs: torch.Tensor
+    state_scale_slot_strides: torch.Tensor
+    u_scale_ptrs: torch.Tensor
+    u_scale_slot_strides: torch.Tensor
+
+
+def gdp_conv_replay_materialize_scale_tables(state_scales, u_scales, *, states=None,
+                                             u_hists=None) -> MaterializeScaleTables:
+    """The scale tables of `gdp_conv_replay_materialize` for a float8_e4m3fn state from per-layer scale tensors (lists
+    of L tensors, the `state_scale` / `u_scale` gdp_conv_replay takes, in the layer order of
+    `gdp_conv_replay_materialize_tables`): state_scale FP32 [pool, H, 64], u_scale FP32 [pool, H, R, 3] (canonical) or
+    [pool, H, 2, S, 3] (banked, adjacent banks), slot-dense with 16-B aligned bases, every layer the same H and slot
+    count, on one CUDA device. Their pool sizes, H and slot counts must be those of the layers' state and history
+    buffers: given the layers' `states` and `u_hists` (the lists passed to `gdp_conv_replay_materialize_tables`;
+    optional, both or neither), each layer's state_scale must be [pool, H, 64] for its float8_e4m3fn state
+    [pool, H, 64, 128] and its u_scale u_hist's shape without the last dimension, on the state's device; without them
+    these are not checked. Build once at load time, as the other tables. ValueError on a mismatch."""
+    if (states is None) != (u_hists is None):
+        raise ValueError("states and u_hists: both or neither")
+    pools = None if states is None else (list(states), list(u_hists))
+    states, us = list(state_scales), list(u_scales)
+    layers = len(states)
+    if layers == 0 or len(us) != layers:
+        raise ValueError("one tensor per layer in every list")
+    if pools is not None:
+        _check_scales_match(states, us, *pools)
+    banked = us[0].dim() == 5
+    if banked:
+        merged = [merge_banks(t) if t.dim() == 5 else None for t in us]
+        if any(t is None for t in merged):
+            raise ValueError("banked u_scale: every layer must be [pool, H, 2, S, 3] with adjacent banks (dim 2 of "
+                             "size 2, its stride = S x the slot stride)")
+        us = merged
+    s0, u0 = states[0], us[0]
+    if s0.dim() != 3 or u0.dim() != 4:
+        raise ValueError(f"state_scale [pool, H, {DV}] and u_scale [pool, H, R, 3] / [pool, H, 2, S, 3] per layer, "
+                         f"got {tuple(s0.shape)} and {tuple(u0.shape)}")
+    heads, R = s0.shape[1], u0.shape[2]
+    for name, group, shape in (("state_scale", states, (heads, DV)), ("u_scale", us, (heads, R, NU))):
+        for t in group:
+            if tuple(t.shape[1:]) != shape or t.dtype != torch.float32 or not t.is_cuda or not is_slot_dense(t) \
+                    or t.device != s0.device:
+                raise ValueError(f"{name}: every layer must be a slot-dense CUDA FP32 [*, {', '.join(map(str, shape))}]"
+                                 f" on one device, got {t.dtype} {tuple(t.shape)} stride {tuple(t.stride())}")
+    if R > min_ring_slots(8, "banked" if banked else "canonical"):
+        raise ValueError(f"u_scale: history slots banked S <= 16, canonical R <= 24 (hist_slots(8)), got "
+                         f"{'S = ' + str(R // 2) if banked else 'R = ' + str(R)}")
+    tables = []
+    for group in (states, us):
+        tables += [_i64_table([t.data_ptr() for t in group], s0.device),
+                   _i64_table([t.stride(0) for t in group], s0.device)]
+    return MaterializeScaleTables(*tables)
+
+
+def _check_scales_match(state_scales, u_scales, states, u_hists):
+    """Each layer's scale tensors against its float8_e4m3fn state and u_hist (gdp_conv_replay's check_state_scale /
+    u_scale shapes): state_scale [pool, H, 64] of state [pool, H, 64, 128], u_scale u_hist's shape without the last
+    dimension, both on the state's device. ValueError on a mismatch."""
+    if len(states) != len(state_scales) or len(u_hists) != len(state_scales):
+        raise ValueError("one tensor per layer in every list")
+    for layer, (scale, u_scale, state, u_hist) in enumerate(zip(state_scales, u_scales, states, u_hists, strict=True)):
+        for name, t in (("state", state), ("u_hist", u_hist)):
+            if not isinstance(t, torch.Tensor) or t.dtype != torch.float8_e4m3fn:
+                raise ValueError(f"{name} (layer {layer}): the scale tables are for a float8_e4m3fn state and u_hist,"
+                                 f" got {t.dtype if isinstance(t, torch.Tensor) else type(t).__name__}")
+        if state.dim() != 4:
+            raise ValueError(f"state (layer {layer}): [pool, H, {DV}, {DK}], got {tuple(state.shape)}")
+        for name, t, shape in (("state_scale", scale, tuple(state.shape[:3])), ("u_scale", u_scale,
+                                                                              tuple(u_hist.shape[:-1]))):
+            if not isinstance(t, torch.Tensor) or tuple(t.shape) != shape or t.device != state.device:
+                got = f"{tuple(t.shape)} on {t.device}" if isinstance(t, torch.Tensor) else type(t).__name__
+                raise ValueError(f"{name} (layer {layer}): {shape} on {state.device} for the layer's state "
+                                 f"{tuple(state.shape)} and u_hist {tuple(u_hist.shape)}, got {got}")
 
 
 def _int32_vector(t, name, length=None):
@@ -591,6 +864,11 @@ def gdp_conv_replay_materialize(
     rand_seed: torch.Tensor | None = None,
     stochastic_rounding: str | None = None,
     max_ctas: int | None = None,
+    state_scale_ptrs: torch.Tensor | None = None,
+    state_scale_slot_strides: torch.Tensor | None = None,
+    u_scale_ptrs: torch.Tensor | None = None,
+    u_scale_slot_strides: torch.Tensor | None = None,
+    fp8_scale_fit: str = "lsq",
 ) -> None:
     """Materialize GDP replay states for prefix caching (the gdp_conv_replay counterpart of FlashInfer's Mamba-2
     `flashinfer.mamba.replayssm_materialize` and GDN `gdn_prefix_materialize`). For every request b selected by
@@ -607,11 +885,16 @@ def gdp_conv_replay_materialize(
     continues exactly there. Sources (checkpoint, history buffers, conv rows) are only read; trackers are not touched.
 
     Tables (int64 [L]; `gdp_conv_replay_materialize_tables` builds them from per-layer tensors): base address and slot
-    (dim-0) stride in elements of each layer's state [pool, H, 64, 128] (FP16 / BF16 / FP32), K history buffer
-    [pool, H, R, 3, 128] FP16, U history [pool, H, R, 3, 64] FP16, g history [pool, H, R] FP32 (banked:
-    [pool, H, 2, S, ...] with adjacent banks, the same memory as R = 2 S slots) and conv state [lines, R_c, 704 H]
-    BF16. All layers share H, the slot count, R_c and the state dtype. 16-B aligned bases and strides; the tables
-    themselves contiguous.
+    (dim-0) stride in elements of each layer's state [pool, H, 64, 128] (FP16 / BF16 / FP32 / float8_e4m3fn), K history
+    buffer [pool, H, R, 3, 128], U history [pool, H, R, 3, 64] (both FP16; float8_e4m3fn codes with a float8_e4m3fn
+    state), g history [pool, H, R] FP32 (banked: [pool, H, 2, S, ...] with adjacent banks, the same memory as R = 2 S
+    slots) and conv state [lines, R_c, 704 H] BF16. All layers share H, the slot count, R_c and the state dtype. 16-B
+    aligned bases and strides; the tables themselves contiguous. A float8_e4m3fn state (gdp_conv_replay's FP8 path)
+    also takes the scale tables (keyword arguments; `gdp_conv_replay_materialize_scale_tables` builds them):
+    state_scale_ptrs / state_scale_slot_strides of the state's row scales (FP32 [pool, H, 64]) and u_scale_ptrs /
+    u_scale_slot_strides of the U history's row scales (FP32 [pool, H, R, 3]; banked [pool, H, 2, S, 3]), the
+    `state_scale` / `u_scale` tensors gdp_conv_replay takes; the destination's codes and row scales are both
+    written. A 16-bit or FP32 state takes none of them.
 
     Metadata (CUDA int32, contiguous):
       src_slots, dst_slots   [L, B], as Mamba-2's (GDN's [B] is the L = 1 case): source and destination pool slot per
@@ -660,25 +943,38 @@ def gdp_conv_replay_materialize(
     0..2, which may be live conv-state rows, are overwritten.
 
     Rounding: gdp_conv_replay's checkpoint-fold options, with the same names and modes. rand_seed (CUDA int64 [1], a
-    fresh value per call, e.g. the step's gdp_conv_replay rand_seed; recommended with an FP16 / BF16 state) selects
-    stochastic rounding: the published FP16 / BF16 state is rounded with one 32-bit random value shared by every
-    element, the 32 low bits of rand_seed; the even key of a pair takes the low half-word, the odd key the high one
-    (FP16: bits 0-12 and 16-28; BF16: all 32). None (default): round to nearest. stochastic_rounding is the mode
-    selector, a str or None: None (default) follows rand_seed; "shared_value" requires rand_seed with an FP16 / BF16
-    state (ValueError otherwise); "none" rounds to nearest, rand_seed ignored. Philox is not supported; any other value
-    raises (TypeError if not a str or None, ValueError for an unknown string). An FP32 state is never rounded
-    (rand_seed ignored; the mode is still validated); m = 0 copies exactly.
+    fresh value per call, e.g. the step's gdp_conv_replay rand_seed; recommended with an FP16 / BF16 / float8_e4m3fn
+    state) selects stochastic rounding: the published state is rounded with one 32-bit random value shared by every
+    element, the 32 low bits of rand_seed; FP16 / BF16: the even key of a pair takes the low half-word, the odd key
+    the high one (FP16: bits 0-12 and 16-28; BF16: all 32); float8_e4m3fn: cvt.rs.e4m3x4 with all 32 bits, keys 4j ..
+    4j + 3 taking rbits[15:0], bitrev16(rbits[15:0]), rbits[31:16], bitrev16(rbits[31:16]) (the decode flush's
+    scheme). None (default): round to nearest. stochastic_rounding is the mode selector, a str or None: None (default)
+    follows rand_seed; "shared_value" requires rand_seed with an FP16 / BF16 / float8_e4m3fn state (ValueError
+    otherwise); "none" rounds to nearest, rand_seed ignored. Philox is not supported; any other value raises
+    (TypeError if not a str or None, ValueError for an unknown string). An FP32 state is never rounded (rand_seed
+    ignored; the mode is still validated); m = 0 copies exactly (float8_e4m3fn: the codes and the row scales).
 
     Fold: tcgen05 MMAs of FP16 operands, K as stored and w_s U rounded once to FP16 (an FP32 state adds the FP16 lo
     part, a second pass), the decode flush's operands, with FP32 accumulation, then exp(g[m-1]) S_0 + that in FP32 and
     one rounding. The published state is not bit-identical to the checkpoint a decode flush at the same position stores
     (the decode fold splits the keys into halves with A in TMEM, another accumulation order); both are within the
     package's checkpoint-fold tolerance of the FP64 replay.
+    float8_e4m3fn: the decode flush's FP8 fold and row quantizer (README "FP8 state"). The source's codes are decoded
+    exactly: the checkpoint as state_scale x code, K on the fixed grid 1/448, U as u_scale x code; the fold's operands
+    are the K codes and D = fl16(fl16(c) code_u) with c = fl32(fl32(w fl32(2^8 / 448)) u_scale) (the decode flush's
+    two-rounding D), FP32 accumulation, x = decay x the decoded checkpoint + the fold in FP32. The result is
+    re-quantized per dv row (128 keys) as the flush does: r = 448 / max(amax, 448 x 2^-117), code = E4M3(x r)
+    (stochastic or to nearest, as above), scale = (1/r) x the fp8_scale_fit fit ("lsq", the default as in
+    gdp_conv_replay: sum y q / sum q^2; "norm": sqrt(sum y^2 / sum q^2); 1 when every code of the row is 0), sums in
+    FP32. The published codes are the ones the separate pair's decode flush of the same entries stores with the same
+    rand_seed, and the scales within a few FP32 ulps of its (another summation order); fused kernels with the
+    single-rounding D (some T / item counts) differ in a few codes. Both are within the FP8 standard's checkpoint gates
+    of the FP64 replay (tests/fp8_reference/standard.py). Use the fp8_scale_fit the decode calls on these pools use.
 
     Options (compile-time; one build per combination): num_heads (H), hist_slots (the history buffers' slot count:
     R = k_hist.shape[2] canonical, S = k_hist.shape[3] per bank banked; at most gdp_conv_replay's maximum
     hist_slots(8, hist_layout), S 16 / R 24), conv_rows (R_c, at most 12),
-    state_dtype,
+    state_dtype (float8_e4m3fn: also fp8_scale_fit, "lsq" or "norm", validated for every dtype),
     hist_layout ("banked" / "canonical"), null_block_id (>= -1; e.g. 0 for a framework that pads with block id 0),
     stochastic_rounding,
     whether num_active is given, max_ctas (the grid; default one CTA per SM: 148 on a B200; any grid computes every
@@ -701,6 +997,9 @@ def gdp_conv_replay_materialize(
     dtype_name = str(state_dtype).removeprefix("torch.")
     if dtype_name not in STATE_DTYPES:
         raise ValueError(f"state_dtype: one of {STATE_DTYPES}")
+    if fp8_scale_fit not in FP8_SCALE_FITS:
+        raise ValueError(f"fp8_scale_fit: one of {FP8_SCALE_FITS}")
+    fp8 = dtype_name == "float8_e4m3fn"
     banked = hist_layout == "banked"
     heads, slots, conv_rows = int(num_heads), int(hist_slots), int(conv_rows)
     max_slots, max_rows = min_ring_slots(8, hist_layout) // (2 if banked else 1), CONV_STATE_ROWS[8]
@@ -718,6 +1017,18 @@ def gdp_conv_replay_materialize(
                 or not t.is_contiguous() or not t.is_cuda or layers == 0:
             # (the kernel reads layer l's entry at table + 8 l)
             raise ValueError("pointer / stride tables (conv state included): contiguous CUDA int64 [L] each, L >= 1")
+    scale_tables = [state_scale_ptrs, state_scale_slot_strides, u_scale_ptrs, u_scale_slot_strides]
+    if not fp8 and any(t is not None for t in scale_tables):
+        raise ValueError("state_scale_ptrs / state_scale_slot_strides / u_scale_ptrs / u_scale_slot_strides are for a "
+                         "float8_e4m3fn state only")
+    if fp8:
+        for t in scale_tables:
+            if not isinstance(t, torch.Tensor) or t.dtype != torch.int64 or tuple(t.shape) != (layers,) \
+                    or not t.is_contiguous() or not t.is_cuda:
+                raise ValueError("a float8_e4m3fn state needs the scale tables (state_scale_ptrs, "
+                                 "state_scale_slot_strides, u_scale_ptrs, u_scale_slot_strides; "
+                                 "gdp_conv_replay_materialize_scale_tables): contiguous CUDA int64 [L] each")
+        tables = tables + scale_tables
     device = state_ptrs.device
     if not isinstance(ring_start, torch.Tensor):
         raise ValueError("ring_start must be a contiguous non-empty CUDA int32 vector")
@@ -758,15 +1069,17 @@ def gdp_conv_replay_materialize(
     ctas_per_sm = SLOTS_PER_SM if grid > sms else 1
     groups = GROUPS if grid <= sms else 1        # several items per CTA on a grid of at most one CTA per SM
     key = (capability, heads, R, hist_layout, dtype_name, conv_rows, null_block_id, stochastic,
-           num_active is not None, grid, ctas_per_sm, groups)
-    args = _args(tables, src_slots, dst_slots, ring_start, replay_prefix_len, active_request_indices,
+           num_active is not None, grid, ctas_per_sm, groups) + ((fp8_scale_fit,) if fp8 else ())
+    # a 16-bit / FP32 state's scale table arguments take the state table's address and are never read
+    args = _args(tables if fp8 else tables + [state_ptrs] * 4, src_slots, dst_slots, ring_start, replay_prefix_len,
+                 active_request_indices,
                  num_active if num_active is not None else ring_start, hist_bank if banked else ring_start,
                  seed if stochastic else ring_start)
     if key not in _COMPILED:
         kernel = MaterializeKernel(heads=heads, ring_slots=R, ring_layout=hist_layout, state_dtype=dtype_name,
                                    conv_rows=conv_rows, null_block_id=null_block_id, stochastic_rounding=stochastic,
                                    has_num_active=num_active is not None, grid_ctas=grid, ctas_per_sm=ctas_per_sm,
-                                   groups=groups)
+                                   groups=groups, fp8_scale_fit=fp8_scale_fit)
         _COMPILED[key] = compile_kernel(kernel, compile_arch(capability), *args, Int32(layers), Int32(batch),
                                         stream_of(device), tvm_ffi=False, cache_key=("materialize", key))
     _COMPILED[key](*args, Int32(layers), Int32(batch), stream_of(device))

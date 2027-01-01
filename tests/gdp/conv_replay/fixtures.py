@@ -57,10 +57,107 @@ def b200_fused(tokens, batch, heads=80, fused=None, hist_layout="banked"):
 
 
 def bits(t):
-    """t's raw bits on the host (int16 for 2-byte dtypes, else int32): exact comparisons, NaN payloads included."""
+    """t's raw bits on the host (uint8 for 1-byte dtypes such as float8_e4m3fn, int16 for 2-byte dtypes, else int32):
+    exact comparisons, NaN payloads included."""
     return (
-        t.contiguous().view(torch.int16 if t.element_size() == 2 else torch.int32).cpu()
+        t.contiguous()
+        .view({1: torch.uint8, 2: torch.int16}.get(t.element_size(), torch.int32))
+        .cpu()
     )
+
+
+# State dtypes: the tests that check the op against itself (bytes of two runs, layouts, graphs, padding) run each
+# dtype through the same body. float8_e4m3fn buffers come from fp8_bufs (codes + per-row scales); fp16 from
+# Step.mutable(). The id is part of the test id ("...-fp8"), so conftest's SMOKE table selects the dtypes per test.
+FP8 = torch.float8_e4m3fn
+STATE_DTYPES = [pytest.param(torch.float16, id="fp16"), pytest.param(FP8, id="fp8")]
+FP8_SCALES = (
+    "state_scale",
+    "k_scale",
+    "u_scale",
+)  # fp8_bufs' scale tensors (k_scale: the K ring's implied rows)
+
+
+def fp8_bufs(step, state=None):
+    """step.mutable() on the FP8 path: the checkpoint as E4M3 codes + row scales (host.quantize_state_e4m3, RN, norm
+    on), the K ring and the U ring as E4M3 codes + row scales (the K ring on the conv's grid: the fixed grid 1/448 with
+    conv.KQ_FIXED_SCALE, else quantize_rows_e4m3; the fixture's NaN slots stay non-finite)."""
+    from flashinfer.gdp_conv_replay_kernels import conv
+    from flashinfer.gdp_conv_replay_kernels.host import (
+        quantize_k_rows_kqfix,
+        quantize_rows_e4m3,
+        quantize_state_e4m3,
+    )
+
+    bufs = step.mutable()
+    codes, scale = quantize_state_e4m3(bufs["state"] if state is None else state)
+    kqfix = getattr(
+        conv, "KQ_FIXED_SCALE", True
+    )  # the fixed K / Q grid (the only K / Q form)
+    k_codes, k_scale = (quantize_k_rows_kqfix if kqfix else quantize_rows_e4m3)(
+        bufs["k_hist"]
+    )
+    u_codes, u_scale = quantize_rows_e4m3(bufs["u_hist"])
+    bufs.update(
+        state=codes,
+        state_scale=scale.contiguous(),
+        k_hist=k_codes.contiguous(),
+        k_scale=k_scale.contiguous(),
+        u_hist=u_codes.contiguous(),
+        u_scale=u_scale.contiguous(),
+    )
+    return bufs
+
+
+def state_bufs(step, state_dtype=torch.float16):
+    """The buffers a step updates for a state dtype: Step.mutable() (fp16) or fp8_bufs (float8_e4m3fn)."""
+    return fp8_bufs(step) if state_dtype == FP8 else step.mutable()
+
+
+def scale_kwargs(bufs):
+    """gdp_conv_replay's state_scale / u_scale keyword arguments of an fp8_bufs dict ({} for 16-bit buffers)."""
+    return {k: bufs[k] for k in ("state_scale", "u_scale") if k in bufs}
+
+
+def fp8_workspace(step):
+    """A zeroed FP8 workspace for the step (op.workspace_bytes(state_dtype=torch.float8_e4m3fn))."""
+    from flashinfer.gdp_conv_replay_kernels import op
+
+    return torch.zeros(
+        op.workspace_bytes(step.tokens, step.state_indices.shape[0], step.heads, FP8),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+
+
+def run8(step, bufs, ws=None, **kw):
+    """One FP8 op call on fp8_bufs buffers (synchronized). Defaults: the separate pair (fused=False: the bit / step /
+    chain tests read the separate pair's workspace and intermediates), canonical history, stochastic_rounding
+    "shared_value", scale SCALE. The private FP8 options (work_table, pdl_trigger, norm_grid) go through
+    op._fp8_private_options."""
+    import flashinfer.gdp_conv_replay_kernels as gdp_kernels
+    from flashinfer.gdp_conv_replay_kernels import op
+
+    kw.setdefault("fused", False)
+    kw.setdefault("hist_layout", "canonical")
+    kw.setdefault("stochastic_rounding", "shared_value")
+    args = step.args({k: v for k, v in bufs.items() if k not in FP8_SCALES})
+    op.LAST_FP8_FOLD.clear()  # a stale fold declaration never reaches a judge (the launch below records its own)
+    private = {
+        k: kw.pop(k) for k in ("work_table", "pdl_trigger", "norm_grid") if k in kw
+    }
+    scale = kw.pop("scale", SCALE)
+    with op._fp8_private_options(**private):
+        out = gdp_kernels.gdp_conv_replay(
+            *args,
+            scale=scale,
+            state_scale=bufs["state_scale"],
+            u_scale=bufs["u_scale"],
+            workspace=ws,
+            **kw,
+        )
+    torch.cuda.synchronize()
+    return out
 
 
 _PERMS = {}

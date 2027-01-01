@@ -131,7 +131,8 @@ kernel) per step at T8 B64-512. It costs history memory (per pool slot and head;
      - +21 %
 
 **Canonical is supported and correct, but its dispatch tables are tuned only at B200 T8.** At T < 8 on B200 and on all
-of B300 it runs the plans tuned for banked.
+of B300 it runs the plans tuned for banked, with one knob changed: every canonical fused plan turns off
+``fused_k_ring_addr_per_store``.
 
 The layout does not depend on T, and M depends only on the allocations. One set of history buffers and conv-state lines
 therefore serves steps of different T if it is sized for the largest T used: S or R >= ``hist_slots(T_max)`` and R_c >=
@@ -242,6 +243,8 @@ same):
   relative, 8x FP16's 2^-11, so a BF16 checkpoint is less precise than an FP16 one whenever the values fit FP16. It is
   also slower: the conversion sits between the checkpoint load and R, and the flush stores come from registers instead
   of a TMA store.
+- **FP8 (float8_e4m3fn)**: E4M3 checkpoint codes with FP32 row scales, E4M3 K and U history. About half the replay
+  state's memory of FP16. Both paths; see "FP8 state" below.
 - **FP32**: correctness first, separate pair only (``fused=True`` raises NotImplementedError). The checkpoint stays in
   global memory as FP32 and is narrowed to FP16 only as R's MMA operand. The flush fold accumulates in FP32 and stores
   FP32: no state rounding, rand_seed ignored. Its history products enter the tensor-core fold as an FP16 hi / lo pair,
@@ -252,6 +255,72 @@ same):
 Stochastic rounding (``"shared_value"``) uses one 32-bit random value per step (``rand_seed``) shared by every element: the
 even key of a pair takes its low half-word, the odd key the high one (FP16 state: bits 0-12 and 16-28; BF16: all 32).
 Philox is not supported.
+
+FP8 state
+~~~~~~~~~
+
+A float8_e4m3fn ``state`` selects the FP8 path. The buffers change as follows (H heads, R history slots per head; banked:
+the R slots as [2, S]):
+
+.. list-table::
+   :header-rows: 1
+
+   * - Buffer
+     - 16-bit state
+     - float8_e4m3fn state
+   * - ``state``
+     - FP16 / BF16 [pool, H, 64, 128]
+     - E4M3 codes [pool, H, 64, 128]
+   * - ``state_scale``
+     - not passed
+     - FP32 [pool, H, 64], one scale per dv row: value = state_scale[row] x code
+   * - ``k_hist``
+     - FP16
+     - E4M3 codes on the fixed grid 1/448 (code = RNE(448 x the L2-normalized row)); no scale tensor
+   * - ``u_hist``
+     - FP16
+     - E4M3 codes
+   * - ``u_scale``
+     - not passed
+     - FP32, u_hist's shape without the last dimension ([pool, H, R, 3] / [pool, H, 2, S, 3]), one scale per 64-value U row, 16-B aligned
+   * - ``g_hist``
+     - FP32
+     - FP32 (unchanged)
+   * - ``workspace``
+     - ``workspace_bytes(T, B, H)``
+     - ``workspace_bytes(T, B, H, torch.float8_e4m3fn)``: E4M3 Q codes plus an FP32 row-scale area the fixed K / Q grid leaves unused
+
+Per request and head (banked, R = 2 (8 + T)): checkpoint 8,192 B + state_scale 256 B, K 384 R, U 192 R + u_scale
+12 R, g 4 R. That is 0.513-0.514 of the FP16 state's checkpoint + history bytes at T1-T8 (T1: 19,104 vs 37,192 B;
+T8: 27,392 vs 53,376 B); the conv state is unchanged. The separate pair's workspace is 532 B per (request, head,
+token) instead of 656.
+
+On a flush step the fold is quantized per dv row (128 keys): r = 448 / max(amax, 448 x 2^-117), code =
+E4M3(value x r), round to nearest or stochastic (``stochastic_rounding="shared_value"``: the step's 32-bit
+``rand_seed`` value, shared by every element, as for FP16 / BF16). ``fp8_scale_fit`` picks the row scale; both fits store the same codes:
+
+- ``"lsq"`` (default): scale = (1/r) sum y q / sum q^2, the least-squares scale (smallest ||x - scale q||; decoded
+  rows are slightly shorter than the norm fit's). It costs a few more instructions per flushed row and is compiled in.
+- ``"norm"``: scale = (1/r) sqrt(sum y^2 / sum q^2). The decoded row keeps the row's L2 norm.
+
+The FP8 Q codes do not carry the attention scale: the GDP applies it as a compile-time constant, so each distinct
+``scale`` compiles its own kernels, and \|scale\| <= 1 is required. A float8_e4m3fn state takes B <= 2^20. The FP8 kernels meet the FP8 numerics gates (the
+tests' FP8 standard, ``tests/fp8_reference/standard.py``) against an FP64 oracle with the same storage points. The
+fused kernel and the separate pair are not byte-identical on FP8; each meets the gates.
+
+Prefill handoff (``fp8_state.py``):
+
+- ``gdp_conv_replay_quantize_state(state, state_out=None, state_scale_out=None, *, fp8_scale_fit="lsq", rand_seed=None,
+  stochastic_rounding=None)`` turns a 16- or 32-bit state ([..., 64, 128], e.g. a prefill kernel's final state) into
+  E4M3 codes and FP32 ``state_scale`` with the flush's row quantizer: the same r, codes and fit, with stochastic rounding
+  from a ``rand_seed`` or round to nearest. Write the result into the new request's pool slot; nothing 16-bit has to stay
+  resident.
+- ``gdp_conv_replay_dequantize_state(state, state_scale, dtype=torch.float32, out=None)`` decodes codes and row scales to
+  FP32 / FP16 / BF16 (one rounding of scale x code), for a prefill kernel that reads only 16- or 32-bit states (e.g.
+  the next chunk of a request whose state was published by prefix caching): expand into a temporary buffer for that
+  prefill, then quantize its output back.
+
+Both run on the GPU without a host synchronization and are CUDA-graph capturable.
 
 Numerics
 ~~~~~~~~
@@ -269,6 +338,10 @@ Numerics
   which gives 1-ulp differences in some K / Q values; the fused kernel's register conv (``fused_conv_engine="registers"``)
   runs 4 channels per lane and matches the 4-channel bytes. Every other dispatch option is a speed choice with
   byte-identical outputs.
+- **Gates**: beta = sigmoid(b) and log_alpha = -exp(A_log) softplus(a + dt_bias) in FP32 from the BF16 logits, with
+  ``ex2.approx`` exponentials; softplus(x) = x above 20, else log1p(e) of the FP32 e = e^x by a compensated log, within 2
+  ulp of the correctly rounded log1p(e) (small e are not lost when 1 + e rounds). Both kernel paths compute the same
+  bits.
 - **lower_bound** (optional): the lower bound L of the log decay, log_alpha = max(log_alpha, L) in FP32 right after
   every gate computation, as ``g.clamp_min(L)`` (``cake_gated_delta_product_mtp``'s ``lower_bound``; a model's decay clamp
   c is L = -c). Pass the bound here rather than clamping the ``a`` logit before the op: an equivalent bound on ``a`` must
@@ -285,21 +358,23 @@ Launch, PDL and host cost
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - One conv kernel and one GDP kernel (one compiled host function launches both, ``flashinfer/gdp_conv_replay_kernels/pair.py``), or
-  the fused kernel, on the current torch stream of ``x``'s device. Kernels compile on first use and stay cached. B is a
-  run-time value of the compiled code (grid, item loops, the extents of the batch tensors), so a compile happens per
-  distinct build plan, not per B: a call compiles a new variant when T, H, the dispatch row that B * H falls in (fused
-  or separate, tuning knobs, gated-norm placement), the choices derived from B * H on the host (CLC or one item per
-  CTA, pre-wait loads, EVICT_FIRST, z L2 prefetch, unified staging, 64-bit row offsets, the separate conv's
-  configuration, the standalone norm's lanes; ``KERNELS.md``, "Batch plan"), or another compiled-in parameter (history
-  layout, dtypes, strides and inner sizes, options) differs from every earlier call. Different B, H and T can
-  therefore compile different variants: during warmup run one step at every batch size and shape you will call or
-  capture, before CUDA graph capture; one batch size does not warm up the others in general. The calls are
-  graph-capturable.
-  Inside FlashInfer the compiled kernels also go to FlashInfer's CuTe DSL disk cache (module ``gdp_conv_replay`` in
-  ``FLASHINFER_JIT_DIR``; ``FLASHINFER_CUTE_DSL_DISABLE_CACHE=1`` turns it off), so a later process loads them instead of
-  compiling; an entry is keyed by everything its compile depends on (``host.py``,
-  ``compile_kernel``). Standalone use, or an older FlashInfer without a compatible disk-cache API, compiles the
-  kernels separately in each process.
+  the fused kernel, on the current torch stream of ``x``'s device. Kernels compile on first use and stay cached in the
+  process. A call compiles a new variant when T, H, the dispatch row that B * H falls in (fused or separate, tuning
+  knobs, gated-norm placement), the choices derived from B * H on the host (CLC or one item per CTA, pre-wait loads,
+  EVICT_FIRST, z L2 prefetch, unified staging, 64-bit row offsets, the separate conv's configuration, the standalone
+  norm's lanes, with a float8_e4m3fn state the FP8 path order's form and table capacity; ``KERNELS.md``, "Batch
+  plan"), or another compiled-in parameter (history layout, dtypes, strides and inner sizes, options; with a
+  float8_e4m3fn state also ``scale``) differs from every earlier call. B is a run-time value of the compiled code with
+  every state dtype (grid, item loops, the extents of the batch tensors), so a compile happens per distinct build
+  plan, not per B. Different B, H and T can therefore compile different variants: during warmup run one step at every
+  batch size and shape you will call or capture, before CUDA graph capture; one batch size does not warm up the
+  others in general. The calls are graph-capturable.
+  Inside FlashInfer the compiled kernels of every state dtype also go to FlashInfer's CuTe DSL disk cache (module
+  ``gdp_conv_replay`` in ``FLASHINFER_JIT_DIR``; ``FLASHINFER_CUTE_DSL_DISABLE_CACHE=1`` turns it off), so a later process
+  loads them instead of compiling; an entry is keyed by everything its compile depends on
+  (``host.py``, ``compile_kernel``). With ``FLASHINFER_DISABLE_JIT=1`` a call whose kernels are not in that cache raises FlashInfer's ``MissingJITCacheError``,
+  unless ``FLASHINFER_CUTE_DSL_DISABLE_CACHE=1`` is also set, which compiles them in process. Standalone use, or an older
+  FlashInfer without a compatible disk-cache API, compiles every kernel separately in each process.
 - ``enable_pdl=`` **is opt-in (default False).** ``enable_pdl=True`` launches the op's first kernel as a PDL dependent of
   the caller's kernel launched just before it, under the PDL contract below. With ``enable_pdl=False`` the first kernel
   starts after its
@@ -329,11 +404,14 @@ Launch, PDL and host cost
   dependent's wait still covers the op's full completion. On a B200 with an NVFP4 out_proj launched with PDL this saves
   0.9-1.6 us per layer, most of the layer's gain at low batch.
 - **Host cost of eager calls.** The first call of a form (options, shapes, strides, dtypes, device) runs every host
-  check, the dispatch and the compile-cache lookup: about 120 / 210 us on a B200 (fused / separate), plus compilation
-  on first use. Later calls of the same form reuse its launch through compiled TVM-FFI wrappers that check every
-  tensor's dtype, shape, strides, alignment and device before launching; a call that fails those checks falls back to
-  the full path, which raises its ValueError or validates the new form. They cost about 11 us (fused) / 15 us
-  (separate pair), or 9 / 12 us when the caller passes a long-lived ``out`` and, for the separate pair, ``workspace=``.
+  check, the dispatch and the compile-cache lookup: about 120 / 210 us on a B200 (fused / separate; with an FP8 state
+  about 190 / 330 us), plus compilation on first use. Later calls of the same form reuse its launch through compiled
+  TVM-FFI wrappers that check every tensor's dtype, shape, strides, alignment and device before launching; a call that
+  fails those checks falls back to the full path, which raises its ValueError or validates the new form. They cost
+  about 11 us (fused) / 15 us (separate pair), or 9 / 12 us when the caller passes a long-lived ``out`` and, for the
+  separate pair, ``workspace=``. With an FP8 state the form includes ``scale`` (compiled in) and whether ``state_scale`` /
+  ``u_scale`` are given; the scale tensors themselves are passed on every call, so new scale tensors or values reuse
+  the launch: about 14 / 17 us with ``out`` and ``workspace=`` given.
   Buffers allocated per call save nothing: the op allocates from the same torch caching allocator. Replayed CUDA
   graphs have no per-call host cost. ``GDP_CONV_REPLAY_VALIDATE=1`` (read at import) sends every call through the full
   path (a debugging aid; without it no host check that guards memory or results is skipped) and adds the checks of
@@ -385,6 +463,16 @@ request's ``state_indices`` and ``conv_state_indices`` must be equal (vLLM and T
 id). With independently indexed pools it would publish one request's state with another's conv window; this is not
 checked.
 
+A float8_e4m3fn state is published as E4M3 codes and ``state_scale``, the format the op reads, so the published slot
+costs what a live one does. Pass the scale tables from ``gdp_conv_replay_materialize_scale_tables(state_scales,
+u_scales, states=states, u_hists=u_hists)`` (given the layers' state and u_hist pools, it checks each scale tensor's
+shape and device against them) as the keywords ``state_scale_ptrs``, ``state_scale_slot_strides``, ``u_scale_ptrs``,
+``u_scale_slot_strides``, and the op's ``fp8_scale_fit``. The fold decodes the checkpoint, K (fixed 1/448 grid), U (with ``u_scale``) and g with the
+separate pair's flush arithmetic and quantizes each dv row as the flush does (stochastic rounding from ``rand_seed``, or
+round to nearest). Against the separate pair's flush of the same entries the codes are identical and the scales within
+a few FP32 ulps; against the fused kernel's flush, which rounds the fold operand once instead of twice, codes can
+differ by one step on a small share of elements. At m = 0 it copies codes and scales.
+
 Dispatch
 --------
 
@@ -393,12 +481,14 @@ set, or the separate pair with conv and GDP options.
 
 - One set of tables per architecture: compute capability 10.3 (B300) runs the B300 tables, every other device the
   B200 tables.
-- Per H: the tables were tuned at H = 80, 40, 20 and 10 heads per GPU. Each kind of table (fused or separate, fused
-  knob sets, separate rows) has a part shared by every H and per-(T, H) entries where an H's measured choice differs;
-  a per-H entry takes precedence at its items. Other head counts use the nearest tuned H on a log scale (H <= 14 ->
-  10, 15-28 -> 20, 29-56 -> 40, 57+ -> 80), untimed; items stay B * H of the real H.
+- Without ``gated_norm``, the head buckets are the timed head counts 3, 5, 6, 10, 12, 20, 24, 40 and 80
+  (``dispatch.NORM_OFF_HEADS``); a call uses the nearest on a log scale (``dispatch.norm_off_heads``: H <= 3 -> 3, 4-5 ->
+  5, 6-7 -> 6, 8-10 -> 10, 11-15 -> 12, 16-21 -> 20, 22-30 -> 24, 31-56 -> 40, 57+ -> 80); items stay B * H of the
+  real H. For the tuned H 10, 20, 40 and 80, each kind of table (fused or separate, fused knob sets, separate rows) has
+  a part shared by these H and per-(T, H) entries where an H's measured choice differs; a per-H entry takes precedence
+  at its items. Buckets 3, 5, 6, 12 and 24 have complete tables of their own (``dispatch.NORM_OFF_TABLE``).
 - Everything is keyed by B * H items, the unit of work, per T. The fused kernel runs at most item counts on both
-  architectures; the separate pair wins some T / H / item ranges (on B200 mostly T3-5 above about 1200 items, on B300
+  architectures; the separate pair wins some T / H / item ranges (on B200 mostly T3-5 above about 1000 items, on B300
   parts of T3).
 - Knob sets and conv / GDP options are speed choices: outputs are byte-identical to the defaults, except where the
   conv's channels per thread change (the fused knob ``fused_conv_engine="registers"``, a register conv at 4 channels per
@@ -406,10 +496,13 @@ set, or the separate pair with conv and GDP options.
   ulp. ``fused=False`` forces the separate pair (its rows cover every item count) and ``fused=True`` the fused kernel at any
   T and batch (the shared knob ranges cover every item count). Rows and knob ranges at items where the default dispatch
   does not run them serve these forced calls, untimed there. An FP32 state always runs the separate pair.
-- With ``gated_norm``, ``dispatch.GATED_NORM_TABLE`` places the norm per T, H and item count, and may also override the
-  family and the fused knobs / separate options there. Its rows use their own nearest-H lookup on a log scale over
-  6, 10, 20, 24, 40 and 80 heads; the item count stays B * H of the real H.
-- ``select_kernels`` memoizes its plans per (T, B, H, arch, fused, history layout); the returned plans are read-only.
+- With ``gated_norm``, ``dispatch.GATED_NORM_TABLE`` holds complete norm-on plans per T, head bucket and item count:
+  the family, the norm's placement, the fused knobs and the separate options (it does not read the norm-off tables).
+  Its head buckets are the timed head counts 3, 5, 6, 10, 12, 20, 24, 40 and 80 on both architectures; a call uses
+  the nearest on a log scale (``dispatch.gated_norm_heads``: H <= 3, 4-5, 6-7, 8-10, 11-15, 16-21, 22-30, 31-56, 57+);
+  the item count stays B * H of the real H.
+- ``select_kernels`` memoizes its plans per (T, B, H, arch, fused, history layout, gated_norm); the returned plans are
+  read-only.
 - A range that reaches the largest tuned cell is open-ended: larger batches take its choice.
 
 The knob sets and option names are defined in ``flashinfer/gdp_conv_replay_kernels/dispatch.py`` and in ``KERNELS.md`` (Terms).
@@ -417,21 +510,34 @@ The knob sets and option names are defined in ``flashinfer/gdp_conv_replay_kerne
 Tuning setup and design notes
 -----------------------------
 
-**Setup.** The tables were tuned on one 148-SM B200 and one 148-SM B300 at H = 80, 40, 20 and 10, per CUDA-graph
-batch size, for the in_proj -> conv -> GDP -> gated-norm span in one CUDA graph with nothing else running on the GPU.
-in_proj was the NVFP4 GEMM of FlashInfer 0.7.0's ``mm_fp4`` (CuTe DSL backend, autotuned per shape), with the op
-launched after it with PDL. hist_len followed the draft-acceptance chain of the benchmark, so the flush share matches
-serving. Two candidates were timed in the same process on the same inputs, in balanced order, over several processes
-and input seeds; a choice was adopted when it was faster at two standard errors on "layer" (GEMM start to op end) or
-"post" (GEMM end to op end) without being slower on the other. Ties take a neighbouring range's choice, so the tables
-have as few ranges as the measurements allow.
+**Setup.** The tables were tuned on one 148-SM B200 and one 148-SM B300 at H = 3, 5, 6, 10, 12, 20, 24, 40 and 80, per
+CUDA-graph batch size, with and without the gated norm (separate tables), for the in_proj -> conv -> GDP (-> gated norm)
+span in one CUDA graph with nothing else running on the GPU. in_proj was the NVFP4 GEMM of FlashInfer 0.7.0's ``mm_fp4``
+(CuTe DSL backend, autotuned per shape), with the op launched after it with PDL. hist_len followed the draft-acceptance
+chain of the benchmark, so the flush share matches serving. Two candidates were timed in the same process on the same
+inputs, in balanced order, over several processes and input seeds; a choice was adopted when it was faster at two
+standard errors on "layer" (GEMM start to op end) or "post" (GEMM end to op end) without being slower on the other.
+Where CuTe DSL 4.8 and 4.9 preferred different choices, the tables take the one with the smallest worst-case slowdown
+over both versions. Ties take a neighbouring range's choice, so the tables have as few ranges as the measurements allow.
+
+**FP8 plans.** The FP8 plans are complete norm-on plans per T, head bucket and item count
+(``dispatch.FP8_GATED_NORM_TABLE``, one table per architecture); a call without the gated norm runs its norm-on plan
+without the norm (KERNELS.md, "Dispatch" under the FP8 state). The plans are the 16-bit plans with FP8-specific
+changes, each measured on B200 against the plan without it, mostly with the gated norm; they are less completely
+tuned than the 16-bit tables. On B300 the 80-head bucket runs its own table's plans; the other buckets take the B200
+plan where it runs the fused kernel and their own table's separate plan elsewhere
+(``dispatch.FP8_GATED_NORM_OWN_HEADS``). The measurement notes next to these rows in ``flashinfer/gdp_conv_replay_kernels/dispatch.py`` and the kernel files name two kinds
+of runs: a *screen* times both candidates over 12 input sets; a *placed* run also builds each candidate with its code
+shifted by 1 to 3 no-op instructions (the bench-only ``layout_pad``) and averages over the shifts, so that a change of
+instruction placement is not counted as a gain. Changes below about 1 % were confirmed placed. "Faster on post and
+layer" means faster at two standard errors on both metrics.
 
 **Tuning assumption.** With nothing else on the GPU the op has every SM, and many choices depend on wave
 quantization (items per wave of resident CTAs, below). Work that overlaps the op, such as kernels on another stream,
 changes the best choices. The in_proj precision and backend can change the op's latency through the SM clock and PDL
 overlap. The dispatch tables do not specialize on the in_proj precision or backend.
 
-**Why the tables look irregular.** Each range holds the choice that won at its measured cells, and choices that
+**Why the tables look irregular.** Each range holds the choice selected at its measured cells, and choices that
 tie are merged. So fused and separate can alternate across T and item counts, and neighbouring ranges can differ in
 one knob.
 
@@ -439,14 +545,17 @@ one knob.
 memory). Up to 592 items, each item has its own CTA. Above that the kernels claim items with CLC, so a CTA that
 finishes early takes the next item. Flush items cost about 1.5x a non-flush item, so without claiming, a batch with
 a few flush items in its last wave would wait on those stragglers. Some options are wave-dependent for the same
-reason: EVICT_FIRST acts only at 2-18 waves, and history loads before the PDL wait only up to 2 waves.
+reason: EVICT_FIRST acts only at 2-18 waves (the FP8 separate GDP also above 18), and history loads before the PDL wait
+only up to 2 waves.
 
-**Throughput and latency.** Below one wave (B * H <= 592) a step is latency-bound: each item's conv -> recurrence
-chain is the critical path, so fusing the two kernels and issuing the first item's loads early win, and the fused
-kernel runs there at every T and tuned H except T3 H10 at 570-590 items. At many waves the kernels are
-throughput-bound (DRAM bytes and SM instruction issue at 4 CTAs per SM). There, fewer instructions, L2 policies and
-the separate pair's leaner per-kernel code can beat the fused kernel, which is why B200 alternates between the two by T
-and batch.
+**Throughput and latency.** Below one wave (B * H <= 592) a step is latency-bound: each item's conv -> recurrence chain
+is the critical path, so fusing the two kernels and issuing the first item's loads early win, and the fused kernel runs
+there at almost every T, head bucket and item count. The exceptions run the separate pair: B300's FP8 plans for the
+80-head bucket at every item count at T5 and from 561 items at T1 and T4, and a few 16-bit T3 ranges that start at 581
+items and straddle one wave (the 20-head bucket norm on, and on B300 norm off and the 24-head bucket norm on). At many
+waves the kernels are throughput-bound (DRAM bytes and SM instruction issue at 4 CTAs per SM). There, fewer
+instructions, L2 policies and the separate pair's leaner per-kernel code can beat the fused kernel, which is why B200
+alternates between the two by T and batch.
 
 **B200 and B300 clocks.** The fused kernel is issue-bound and its time scales with the SM clock. During layer timing
 the B200 runs well below its 1.83 GHz maximum (1.2-1.4 GHz under the in_proj GEMM's power draw), while the B300 holds
@@ -480,7 +589,8 @@ p^(T - 1) at k = T, p = 0.778 by default (``--draft-length D --mean-acceptance A
 instead). ``--fused on / off`` forces a path, ``--json`` writes every record. By default, both layer and op timings include
 the gated RMSNorm (in whichever placement the dispatch picks; ``--gated-norm-placement`` forces one); ``--no-gated-norm``
 times the op without it, and ``--gated-norm-compare`` adds the op followed by a separately launched norm (``layer_sep`` /
-``op_sep``).
+``op_sep``). ``--state-dtype fp8`` times the float8_e4m3fn state (the same inputs quantized to E4M3 with ``host``'s
+quantizers, the op's default ``fp8_scale_fit`` and stochastic rounding); the default is the FP16 state.
 
 ``--baseline cake`` also times, right after the op and the same way, a baseline of two FlashInfer ops:
 ``flashinfer.mamba.causal_conv1d_update`` (a speculative multi-token update with its own BF16 conv state; at T > 1 one
@@ -498,6 +608,7 @@ compare it with the op as dispatched, with the norm.
 .. code-block:: bash
 
    python benchmarks/bench_gdp_conv_replay.py --T 8 4 2 1 --batches 1 16 64 256 --heads 80
+   python benchmarks/bench_gdp_conv_replay.py --T 8 4 2 1 --batches 1 16 64 256 --heads 80 --state-dtype fp8
 
 The dispatch tables were tuned with a paired in-process harness that prepares every replay the same way, samples the
 SM clock and compares candidates in the same process in balanced order. This benchmark reports absolute times of one
@@ -519,3 +630,6 @@ API
     workspace_bytes
     gdp_conv_replay_materialize
     gdp_conv_replay_materialize_tables
+    gdp_conv_replay_materialize_scale_tables
+    gdp_conv_replay_quantize_state
+    gdp_conv_replay_dequantize_state

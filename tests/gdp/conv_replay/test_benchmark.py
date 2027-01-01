@@ -80,6 +80,21 @@ def test_benchmark_runs():
     )
     assert separate[0]["path"] == "separate" and not separate[0]["plan"]["fused"]
     assert not separate[0]["plan"]["gated_norm"] and separate[0]["inproj"] == "bf16"
+    fp8 = bench.main(
+        [
+            "--T",
+            "2",
+            "--batches",
+            "16",
+            "--iters",
+            "10",
+            "--timer",
+            "cupti",
+            "--state-dtype",
+            "fp8",
+        ]
+    )
+    assert fp8[0]["state_dtype"] == "fp8" and fp8[0]["layer_us"] > fp8[0]["op_us"] > 0
 
 
 @pytest.mark.skipif(

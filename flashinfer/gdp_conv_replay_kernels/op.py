@@ -4,6 +4,7 @@
 in_proj, under the replay contract (see the function docstring)."""
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import weakref
@@ -21,10 +22,12 @@ from .fused import prepare_fused
 from .gdp import prepare_gdp
 from .gdp_stages import DEFAULT_FLUSH_MIN, STATE_DTYPES, min_ring_slots
 from .gated_norm import PLACEMENTS, GatedRmsNormKernel, lanes_for_rows, standalone_kernel
-from .host import (check_conv_inputs, check_flush_min, check_gated_norm, check_gdp_tensors, check_lower_bound,
-                   check_rand_seed, compile_arch, compile_ffi, env_stream, finite_float, is_aligned_strided,
-                   merge_banks, norm_call_args, one_slot_dense, stochastic_rounding_enabled, wide_rows)
+from .host import (QCodeMulChecked, check_conv_inputs, check_flush_min, check_gated_norm, check_gdp_tensors,
+                   check_lower_bound, check_rand_seed, check_state_scale, compile_arch, compile_ffi, env_stream,
+                   finite_float, is_aligned_strided, is_slot_dense, merge_banks, norm_call_args, one_slot_dense,
+                   stochastic_rounding_enabled, wide_rows)
 from .pair import prepare_pair, workspace_layout
+from .work_table import work_table_form
 
 __all__ = ["gdp_conv_replay", "gdp_gated_rmsnorm", "conv_state_rows", "hist_slots", "ring_start_modulus",
            "workspace_bytes", "HIST_LAYOUTS", "DEFAULT_HIST_LAYOUT"]
@@ -39,6 +42,39 @@ VALIDATE = os.environ.get("GDP_CONV_REPLAY_VALIDATE", "0") == "1"
 _LAUNCHERS = {}         # route key (_route_key) -> _Launcher of the last validated call of that form
 # id(k_hist) -> _banked_hists' result for one set of banked history buffers (_banked_hists)
 _MERGED = {}
+# (see gdp_stages.FP8_D_SINGLE_ROUNDING): the last FP8 launch's path and fold
+# form, {"fused": bool, "d_c16": bool} (d_c16: the kernel built the two-rounding D, D = fl16(fl16(c) code)). Read by
+# tests/test_fp8.py's FP8 standard judge to declare the two-rounding D gates only on the two-rounding D launches.
+LAST_FP8_FOLD = {}
+# FP8 options outside the public API (_fp8_private_options): {"work_table": tensor, "pdl_trigger": str,
+# "norm_grid": str}; read only by float8_e4m3fn calls.
+_FP8_PRIVATE = {}
+# Every K history row is on the fixed grid 1/448 and no FP8 kernel stores or loads a K row scale (conv.KQ_FIXED_SCALE,
+# conv.kq_scales_stored(), GdpStages.fp8_kq_free_x / _hist / _store): the op takes no k_scale and hands the kernels
+# u_scale's tensor as their (unread) K row-scale argument.
+assert _conv.KQ_FIXED_SCALE and not _conv.kq_scales_stored()
+
+
+@contextlib.contextmanager
+def _fp8_private_options(work_table=None, pdl_trigger=None, norm_grid=None):
+    """Benchmarking and testing only, not part of the API: float8_e4m3fn calls inside the block take
+    - work_table: a caller-built work table of the step (work_table.build_work_table; int32 [B] "perm" or [8, B]
+      "rec"), shared by the step's layers and matching each call's metadata (not checked). The separate pair takes it
+      at every T and B, the fused kernel where dispatch.FP8_FUSED_WORK_TABLE has a row (elsewhere it runs as without
+      one);
+    - pdl_trigger: the GDP's PDL trigger toward the standalone norm ("none", "wave", "last_store", "last_end");
+    - norm_grid: the standalone norm's grid ("flat", "flat+pre").
+    None: the default (no table; the dispatch's trigger and grid). Not thread-safe; not for CUDA graph capture of
+    calls that do not all use the same options."""
+    saved = dict(_FP8_PRIVATE)
+    _FP8_PRIVATE.clear()
+    _FP8_PRIVATE.update({k: v for k, v in dict(work_table=work_table, pdl_trigger=pdl_trigger,
+                                                norm_grid=norm_grid).items() if v is not None})
+    try:
+        yield
+    finally:
+        _FP8_PRIVATE.clear()
+        _FP8_PRIVATE.update(saved)
 _PLAIN = (bool, int, float, str, type(None), type)     # option types a launcher may be cached for
 
 
@@ -215,18 +251,27 @@ def gdp_gated_rmsnorm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, ep
     return out
 
 
-def workspace_bytes(tokens: int, batch_size: int, heads: int) -> int:
-    """Bytes of the optional `workspace` of a step of T tokens, B requests and H heads: the separate pair's
-    intermediates (q, v, gate values; pair.workspace_layout). A larger workspace also works; the fused kernel uses
-    none. A caller's workspace must be 128-B aligned; workspace_bytes is a multiple of 256, so workspaces carved back to
-    back from an aligned buffer stay aligned."""
+# The state dtypes workspace_bytes accepts (the op's state dtypes).
+WORKSPACE_STATE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float8_e4m3fn)
+
+
+def workspace_bytes(tokens: int, batch_size: int, heads: int, state_dtype: torch.dtype = torch.float16) -> int:
+    """Bytes of the optional `workspace` of a step of T tokens, B requests and H heads with a `state_dtype` checkpoint:
+    the separate pair's intermediates (q, v, gate values; pair.workspace_layout). FP16 / BF16 / FP32 states take the
+    same size; torch.float8_e4m3fn the FP8 path's (E4M3 Q codes and their scales). A larger workspace also works; the
+    fused kernel uses none. A caller's workspace must be 128-B aligned; workspace_bytes is a multiple of 256, so
+    workspaces carved back to back from an aligned buffer stay aligned. Raises ValueError for T outside 1..8 or
+    another state_dtype."""
     if not 1 <= int(tokens) <= 8:
         raise ValueError("tokens 1..8")
-    return workspace_layout(int(batch_size), int(tokens), int(heads))[1]
+    if state_dtype not in WORKSPACE_STATE_DTYPES:
+        raise ValueError(f"state_dtype: one of {WORKSPACE_STATE_DTYPES}, got {state_dtype!r}")
+    return workspace_layout(int(batch_size), int(tokens), int(heads), state_dtype == torch.float8_e4m3fn)[1]
 
 
 def _check_call(x, ab, conv_weight, conv_state, conv_state_indices, state, state_indices, out, diagnostic_u, k_hist,
-                u_hist, g_hist, hist_len, ring_start, valid_len, seed, hist_bank, *, flush_min, tokens, heads):
+                u_hist, g_hist, hist_len, ring_start, valid_len, seed, hist_bank, *, flush_min, tokens, heads,
+                state_scale=None):
     """The host checks every path shares, run before anything is claimed or launched: the conv inputs, the replay
     state, history buffers and metadata (any state dtype; the dtype picks the path), 16-B aligned metadata and logits
     (every kernel loads them through 16-B aligned pointers), and x on the current CUDA device (the kernels launch on the
@@ -235,7 +280,10 @@ def _check_call(x, ab, conv_weight, conv_state, conv_state_indices, state, state
     check_conv_inputs(x, conv_weight, conv_state, tokens, heads)
     check_gdp_tensors(batch_size, heads, state, state_indices, out, diagnostic_u, k_hist, u_hist, g_hist, hist_len,
                       ring_start, valid_len, seed, flush_min=flush_min, tokens=tokens, write_diagnostic_fp32_u=False,
-                      state_dtypes=STATE_DTYPES)
+                      state_dtypes=STATE_DTYPES,
+                      k_dtype=torch.float8_e4m3fn if state.dtype == torch.float8_e4m3fn else torch.float16,
+                      u_dtype=torch.float8_e4m3fn if state.dtype == torch.float8_e4m3fn else torch.float16)
+    check_state_scale(state_scale, state)
     if conv_state_indices.dtype != torch.int32 or tuple(conv_state_indices.shape) != (batch_size,) \
             or not conv_state_indices.is_contiguous() or conv_state_indices.device != x.device:
         raise ValueError("conv_state_indices must be a contiguous int32 [B] tensor on x's device")
@@ -306,6 +354,58 @@ def _validate_values(inputs, out, workspace, *, tokens, null_block_id, hist_layo
                                  f"{mine[1]:#x}) and [{span[0]:#x}, {span[1]:#x}))")
 
 
+def _scale_tail(norm, state_scale, k_scale=None, u_scale=None, work_table=None):
+    """The separate pair's arguments after flush_min: the gated norm's (z, weight) and, on the FP8 path, the state's,
+    the K history's and the U history's row scales ((None, None) for the norm when off; gdp.fp8_tail), then the work
+    table (None when off: every launch passes every parameter, host.norm_call_args)."""
+    if state_scale is None:
+        return tuple(norm)
+    return (tuple(norm) or (None, None)) + (state_scale, k_scale, u_scale, work_table)
+
+
+def check_k_hist_dtype(k_hist, state):
+    """The FP8 path (float8_e4m3fn state) takes E4M3 K: k_hist float8_e4m3fn codes on the fixed grid 1/448 (no row
+    scales); a 16-bit state takes FP16 K. Raises ValueError."""
+    if state.dtype != torch.float8_e4m3fn:
+        if k_hist.dtype != torch.float16:
+            raise ValueError("an E4M3 k_hist is for a float8_e4m3fn state (the FP8 path) only")
+        return
+    if k_hist.dtype != torch.float8_e4m3fn:
+        raise ValueError(f"a float8_e4m3fn state takes a float8_e4m3fn k_hist (E4M3 codes on the fixed grid 1/448), "
+                         f"got {k_hist.dtype}")
+
+
+def check_u_scale(u_scale, u_hist, state):
+    """The FP8 path (float8_e4m3fn state) takes E4M3 U: u_hist float8_e4m3fn codes and u_scale a slot-dense,
+    16-B aligned FP32 [pool, H, R, 3] pool tensor of row scales (one per 64-value U row) on the state's device; a
+    16-bit state rejects both. Raises ValueError."""
+    if state.dtype != torch.float8_e4m3fn:
+        if u_scale is not None or u_hist.dtype != torch.float16:
+            raise ValueError("u_scale and an E4M3 u_hist are for a float8_e4m3fn state (the FP8 path) only")
+        return
+    if u_hist.dtype != torch.float8_e4m3fn:
+        raise ValueError(f"a float8_e4m3fn state takes a float8_e4m3fn u_hist (E4M3 codes + u_scale), got "
+                         f"{u_hist.dtype}")
+    shape = tuple(u_hist.shape[:4])
+    if not isinstance(u_scale, torch.Tensor) or u_scale.dtype != torch.float32 or tuple(u_scale.shape) != shape \
+            or not is_slot_dense(u_scale) or u_scale.device != state.device or u_scale.data_ptr() % 16:
+        raise ValueError(f"a float8_e4m3fn state needs u_scale: a 16-B aligned slot-dense FP32 {shape} tensor (one "
+                         "scale per U history row) on the state's device")
+
+
+def _banked_scale(u_scale):
+    """banked FP8: the [pool, H, 2, S, 3] U row-scale pool tensor as the kernels' [pool, H, 2 S, 3] view (no copy);
+    ValueError for a bank dimension other than 2 or banks that are not adjacent, as _banked_hists for the history
+    buffers. Any other rank passes through (the full path's check_u_scale rejects it)."""
+    if not isinstance(u_scale, torch.Tensor) or u_scale.dim() != 5:
+        return u_scale
+    if u_scale.shape[2] != 2 or u_scale.stride(2) != u_scale.shape[3] * u_scale.stride(3):
+        raise ValueError(f"banked u_scale: [pool, H, 2, S, 3] with adjacent banks (dim 2 of size 2, its stride = S x "
+                         f"the slot stride), got {tuple(u_scale.shape)} stride {tuple(u_scale.stride())}")
+    return u_scale.as_strided((u_scale.shape[0], u_scale.shape[1], 2 * u_scale.shape[3], u_scale.shape[4]),
+                              (u_scale.stride(0), u_scale.stride(1), u_scale.stride(3), u_scale.stride(4)))
+
+
 def _unused_seed(device):
     # The kernels' seed word when the call rounds to nearest without a rand_seed (never read): int64 [1].
     return torch.empty(1, dtype=torch.int64, device=device)
@@ -318,19 +418,24 @@ def _unused_diagnostic_u(batch_size, tokens, heads, device):
                                                                          (0,) * 5)
 
 
-def _workspace_views(workspace, batch_size, tokens, heads):
+def _workspace_views(workspace, batch_size, tokens, heads, fp8=False):
     """The separate pair's intermediates in `workspace` (pair.workspace_layout), as the conv writes them: q_buf
-    [B, H, T, 128] and v_buf [B, H, T, 192] FP16, log_alpha [B, T, H] and beta [B, T, H, 3] FP32."""
-    (q_at, v_at, la_at, beta_at), _ = workspace_layout(batch_size, tokens, heads)
+    [B, H, T, 128] and v_buf [B, H, T, 192] FP16, log_alpha [B, T, H] and beta [B, T, H, 3] FP32; fp8: q_buf as
+    float8_e4m3fn codes and q_scale [B, H, T] FP32 last."""
+    offsets, _ = workspace_layout(batch_size, tokens, heads, fp8)
+    q_at, v_at, la_at, beta_at = offsets[:4]
 
     def region(at, dtype, shape):
         count = math.prod(shape)
         return workspace[at:at + count * dtype.itemsize].view(dtype).view(shape)
 
-    return (region(q_at, torch.float16, (batch_size, heads, tokens, DK)),
-            region(v_at, torch.float16, (batch_size, heads, tokens, NU * DV)),
-            region(la_at, torch.float32, (batch_size, tokens, heads)),
-            region(beta_at, torch.float32, (batch_size, tokens, heads, NU)))
+    views = (region(q_at, torch.float8_e4m3fn if fp8 else torch.float16, (batch_size, heads, tokens, DK)),
+             region(v_at, torch.float16, (batch_size, heads, tokens, NU * DV)),
+             region(la_at, torch.float32, (batch_size, tokens, heads)),
+             region(beta_at, torch.float32, (batch_size, tokens, heads, NU)))
+    if fp8:
+        views += (region(offsets[4], torch.float32, (batch_size, heads, tokens)),)
+    return views
 
 
 def _workspace_ok(workspace, need, device):
@@ -348,17 +453,21 @@ _ROUTE_OPTIONS_START = 9
 
 def _route_key(x, gate_params, state, k_hist, conv_state, state_indices, rand_seed, flush_min, stochastic_rounding,
                out, zero_inactive_out, fused, silu, enable_pdl, hist_layout, hist_bank, null_block_id, workspace,
-               gated_norm, gated_norm_placement, launch_dependents, lower_bound):
+               gated_norm, gated_norm_placement, launch_dependents, lower_bound, fp8_scale_fit="lsq", scale=None,
+               state_scale=None, u_scale=None):
     """The cheap part of a call's form that picks its launcher: T, B, H, device, state dtype, the history and conv-state
     shapes without the slot count (a run-time extent of the compiled code: a pool may be reallocated with another slot
-    count), whether rand_seed is given (with stochastic_rounding it sets the rounding mode) and every option. Tensor
+    count), whether rand_seed is given (with stochastic_rounding it sets the rounding mode), every option, whether
+    state_scale / u_scale are given and, for a float8_e4m3fn state, `scale` (compiled into the FP8 kernels). Tensor
     strides, dtypes and the other shapes are checked by the launcher (_Launcher)."""
+    fp8 = state.dtype == torch.float8_e4m3fn
     return (x.shape, x.stride(), x.device, state_indices.shape, gate_params.shape, state.dtype, k_hist.shape[1:],
             conv_state.shape[1:], rand_seed is None, flush_min, type(flush_min), stochastic_rounding, out is None,
             zero_inactive_out, fused, silu, enable_pdl, hist_layout, hist_bank is None, workspace is None,
             null_block_id, type(null_block_id), gated_norm is None, None if gated_norm is None else len(gated_norm),
             None if gated_norm is None else gated_norm[2], None if gated_norm is None else type(gated_norm[2]),
-            gated_norm_placement, launch_dependents, type(launch_dependents), lower_bound, type(lower_bound))
+            gated_norm_placement, launch_dependents, type(launch_dependents), lower_bound, type(lower_bound),
+            fp8_scale_fit, state_scale is None, u_scale is None, scale if fp8 else None, type(scale) if fp8 else None)
 
 
 class _Launcher:
@@ -375,28 +484,55 @@ class _Launcher:
       B * T = 1, where the full path still requires x's).
     - Checked here: x on the current CUDA device, ab a view of x's allocation at a valid offset, ending within x's row
       pitch (separate: the validated offset, which the conv reads through x; the pair's compiled checks cover ab's own
-      layout), the call's history layout (the route key's; checked again here), the gate-parameter alignment that
-      picked the conv's gate-prep form, the workspace dtype and 128-B alignment, and that the compile cache
-      (fused._COMPILED / pair._COMPILED) and the op's select_kernels were not replaced (tests). Scalars are in the route
-      key.
+      layout), the history pools' slot counts (each the state's, at least one: the compiled checks give every pool a
+      run-time slot count of its own), conv_state's line count (at least one), the call's history layout (the route key's; checked again here), the gate-parameter
+      alignment that picked the conv's gate-prep form, the workspace dtype and 128-B alignment, and that the compile
+      cache (fused._COMPILED / pair._COMPILED) and the op's select_kernels were not replaced (tests). Scalars are in
+      the route key.
+    - float8_e4m3fn state: the route key also holds `scale` (compiled into the FP8 kernels) and whether state_scale /
+      u_scale are given. The scale tensors are passed per call, after the norm arguments, as on the full path, so the
+      compiled checks cover their dtype, shape, strides, alignment and device; checked here: k_hist / u_hist are
+      float8_e4m3fn (the kernels take all three code buffers as bytes) and state_scale / u_scale have the state's slot
+      count. Calls with the private FP8 options (_fp8_private_options) always take the full path.
     One launcher per route key: calls that alternate two valid layouts of one route (e.g. two state pools with different
     slot strides) take the full path each time (correct, not fast)."""
 
     __slots__ = ("fused", "select", "caches", "diagnostic_u", "seed", "reads_seed", "last", "out_shape", "ab_min",
                  "ab_diff", "ab_bytes", "fn", "ints", "workspace_bytes", "gate_vec", "vec_shape", "int_dtypes",
-                 "hist_layout")
+                 "hist_layout", "fp8", "q_mul", "fold")
 
     def launch(self, x, ab, conv_weight, conv_state, conv_state_indices, gate_params, state, k_hist, u_hist, g_hist,
                state_indices, ring_start, hist_len, valid_len, seed, scale, flush_min, out, hist_layout, hist_bank,
-               workspace, gated_norm):
+               workspace, gated_norm, state_scale=None, u_scale=None):
         """Launch with this call's tensors; returns out, or None when the call must take the full path instead.
         gated_norm: its z and weight are checked by the compiled function (dtype, shape, strides, alignment, device)
         like every other tensor; eps and the tuple's form are in the route key. seed: rand_seed, or None (the route key
         holds which, and with the rounding mode and state dtype whether the kernels read it; when they do not, the
-        launcher's unread seed word replaces it, unchecked, as on the full path)."""
+        launcher's unread seed word replaces it, unchecked, as on the full path). state_scale / u_scale: the
+        float8_e4m3fn state's scale tensors (u_scale as the kernels' view, _banked_scale)."""
         norm = norm_call_args(gated_norm)
         if seed is None or not self.reads_seed:
             seed = self.seed
+        # The pools' slot counts are run-time extents the compiled checks do not relate (each pool has its own): the
+        # history pools must have the state's, as on the full path (check_gdp_tensors). A pool or conv_state with no
+        # slots / lines takes the full path, which raises ValueError for it.
+        pool = state.shape[0]
+        if pool == 0 or conv_state.shape[0] == 0 \
+                or k_hist.shape[0] != pool or u_hist.shape[0] != pool or g_hist.shape[0] != pool:
+            return None
+        if self.fp8:
+            # The E4M3 code buffers go to the kernels as bytes: their dtypes and the scale tensors' slot counts
+            # (run-time extents the compiled checks do not relate) are checked here, as on the full path.
+            if k_hist.dtype != torch.float8_e4m3fn or u_hist.dtype != torch.float8_e4m3fn \
+                    or not isinstance(state_scale, torch.Tensor) or not isinstance(u_scale, torch.Tensor) \
+                    or state_scale.dim() != 3 or state_scale.shape[0] != pool \
+                    or u_scale.dim() != 4 or u_scale.shape[0] != pool:
+                return None
+            state, k_hist, u_hist = state.view(torch.uint8), k_hist.view(torch.uint8), u_hist.view(torch.uint8)
+            # the trailing scale arguments and no work table (fused.fused_tail / _scale_tail; K takes u_scale's
+            # tensor, never read)
+            norm = (tuple(norm) or (None, None)) + (state_scale, u_scale, u_scale, None)
+            scale = self.q_mul
         # int32 / int64 metadata exactly (the compiled checks also accept uint32 / uint64)
         if select_kernels is not self.select or self.hist_layout != hist_layout \
                 or x.device.index != torch.cuda.current_device() \
@@ -420,6 +556,8 @@ class _Launcher:
             except (ValueError, TypeError):     # the compiled argument checks (nothing launched)
                 return None
             _fused.LAST_LAUNCH.update(self.last[0])
+            if self.fp8:
+                LAST_FP8_FOLD.update(self.fold)
             return out
         if _pair._COMPILED is not self.caches or ab_diff != self.ab_diff \
                 or ab_diff + self.ab_bytes > 2 * x.stride(0) \
@@ -444,6 +582,8 @@ class _Launcher:
             return None
         _conv.LAST_LAUNCH.update(self.last[0])
         _gdp.LAST_LAUNCH.update(self.last[1])
+        if self.fp8:
+            LAST_FP8_FOLD.update(self.fold)
         return out
 
 
@@ -480,6 +620,9 @@ def gdp_conv_replay(
     gated_norm_placement: str | None = None,
     launch_dependents: bool = False,
     lower_bound: float | None = None,
+    state_scale: torch.Tensor | None = None,
+    u_scale: torch.Tensor | None = None,
+    fp8_scale_fit: str = "lsq",
 ) -> torch.Tensor:
     """One speculative-decode step of a gated delta product (GDP) layer after in_proj: the causal conv of the step's
     draft tokens, then the GDP replay recurrence on each request's checkpoint and history buffers.
@@ -534,10 +677,11 @@ def gdp_conv_replay(
     gate_params : torch.Tensor
         FP32 [2, H], contiguous: row 0 A_log, row 1 dt_bias.
     state : torch.Tensor
-        FP16, BF16 or FP32 [pool, H, 64, 128] (V x K) checkpoint, a pool tensor, folded in place on flush steps. FP32
-        runs the conv -> GDP pair only.
+        FP16, BF16, FP32 or float8_e4m3fn [pool, H, 64, 128] (V x K) checkpoint, a pool tensor, folded in place on
+        flush steps. FP32 runs the conv -> GDP pair only; float8_e4m3fn runs both paths (see state_scale).
     k_hist, u_hist, g_hist : torch.Tensor
-        The history buffers, pool tensors appended in place: FP16 normalized K, FP16 U and FP32 cumulative log decay.
+        The history buffers, pool tensors appended in place: FP16 normalized K, FP16 U and FP32 cumulative log decay
+        (float8_e4m3fn state: E4M3 K and U codes, U with u_scale).
         They need no initialization. canonical: [pool, H, R, 3, 128], [pool, H, R, 3, 64] and [pool, H, R], R slots
         per (pool slot, head). banked: [pool, H, 2, S, 3, 128], [pool, H, 2, S, 3, 64] and [pool, H, 2, S], two banks
         of S slots, adjacent (bank stride = S x the slot stride, as in a [.., 2, S, ..] allocation or any view of
@@ -554,10 +698,10 @@ def gdp_conv_replay(
         hist_len P (canonical 0 <= P <= min(16, R - T), banked 0 <= P <= min(16, S)) and the step's live tokens n
         (1 <= n <= T on active rows). All zero (with hist_bank 0) for a new request.
     rand_seed : torch.Tensor, optional
-        Stochastic rounding of an FP16 / BF16 checkpoint fold: an int64 [1] device tensor holding a fresh random value
-        every step; only the low 32 bits are read. Under CUDA graphs, allocate it once before capture and refill it in
-        place before each replay (rand_seed.copy_(torch.randint(0, 2**32, (1,), ...))): a graph reads the address it
-        captured. None (default): the fold rounds to nearest. Recommended with an FP16 / BF16 state:
+        Stochastic rounding of an FP16 / BF16 / float8_e4m3fn checkpoint fold: an int64 [1] device tensor holding a
+        fresh random value every step; only the low 32 bits are read. Under CUDA graphs, allocate it once before capture
+        and refill it in place before each replay (rand_seed.copy_(torch.randint(0, 2**32, (1,), ...))): a graph reads
+        the address it captured. None (default): the fold rounds to nearest. Recommended with an FP16 / BF16 state:
         stochastic rounding keeps a long decode's many checkpoint folds unbiased in expectation, where round to nearest
         can accumulate a systematic error. Ignored with an FP32 state
         and with stochastic_rounding="none".
@@ -566,11 +710,12 @@ def gdp_conv_replay(
     flush_min : int, default 9
         History length at which a step flushes: an int (not a bool), 1 <= flush_min <= 9 and flush_min + T - 1 <= 16.
     stochastic_rounding : {None, "shared_value", "none"}, default None
-        The rounding mode of the checkpoint fold from FP32 to FP16 / BF16. None: follow rand_seed ("shared_value" with
-        a rand_seed, round to nearest without one). "shared_value": stochastic, with the step's 32-bit rand_seed value
-        shared by every element (the even key of a pair takes its low half-word, the odd key the high one); requires
-        rand_seed with an FP16 / BF16 state (ValueError otherwise). "none": round to nearest, rand_seed ignored. An
-        FP32 state is never rounded. Compiled in (the effective mode).
+        The rounding mode of the checkpoint fold from FP32 to FP16 / BF16 / E4M3. None: follow rand_seed ("shared_value"
+        with a rand_seed, round to nearest without one). "shared_value": stochastic, with the step's 32-bit rand_seed
+        value shared by every element (FP16 / BF16: the even key of a pair takes its low half-word, the odd key the high
+        one; E4M3: see state_scale); requires rand_seed with an FP16 / BF16 / float8_e4m3fn state (ValueError
+        otherwise). "none": round to nearest, rand_seed ignored. An FP32 state is never rounded. Compiled in (the
+        effective mode).
     out : torch.Tensor, optional
         Contiguous, 16-B aligned BF16 [B, T, H, 64] output on x's device; allocated per call if None.
     zero_inactive_out : bool, default False
@@ -601,7 +746,7 @@ def gdp_conv_replay(
         Rows whose state_indices value is <= null_block_id are padding (-1: the negative values; 0: also slot 0).
         Compiled in.
     workspace : torch.Tensor, optional
-        Contiguous, 128-B aligned uint8 [>= `workspace_bytes(T, B, H)`] scratch for the conv -> GDP pair's
+        Contiguous, 128-B aligned uint8 [>= `workspace_bytes(T, B, H, state.dtype)`] scratch for the conv -> GDP pair's
         intermediates; allocated per call if None. workspace_bytes is a multiple of 256, so workspaces carved back to
         back from an aligned buffer stay aligned. Contents are scratch (on multi-wave launches the GDP drops the Q / V
         lines from L2 without write-back). In use until the step's kernels finish on the stream: calls that may run
@@ -622,6 +767,30 @@ def gdp_conv_replay(
         in FP32 after every gate computation (as g.clamp_min(L); a model's decay clamp c is L = -c). A negative float
         with -L in FP32's normal range (>= 2^-126). None (default) or -inf: no bound. Compiled in (unlike
         cake_gated_delta_product_mtp, where it is a kernel argument).
+    state_scale : torch.Tensor, optional
+        float8_e4m3fn state only (required there, rejected otherwise): FP32 [pool, H, 64] row scales, a slot-dense pool
+        tensor: state value = state_scale[row] x code. On flush the fold is quantized per dv row (128 keys):
+        r = 448 / max(amax, 448 * 2^-117), code = E4M3(value r) (stochastic with stochastic_rounding "shared_value":
+        the step's 32-bit rand_seed value shared by every element; RN otherwise), scale = (1 / r) sum y q / sum q^2
+        (the least-squares fit; fp8_scale_fit selects the fit). The FP8 path also stores K, Q and U as E4M3:
+        k_hist and u_hist are float8_e4m3fn codes, U with u_scale. K / Q rows sit on one constant grid (code =
+        RNE_e4m3(448 x the L2-normalized row), row scale 1/448, so K takes no scale tensor); Q's codes do not carry
+        the attention scale, which the GDP applies as the compile-time constant fl32(fl32(scale) fl32(1/448)), so
+        each distinct scale compiles its own kernels; |scale| <= 1.
+        fused=True runs the FP8 fused kernel, False the conv -> GDP pair, None the family of the FP8 dispatch table
+        (dispatch.FP8_GATED_NORM_TABLE, per T, head bucket and B * H items; with gated_norm=None the norm-on row
+        without the norm); both paths keep one history / state contract, so calls with different `fused` may share
+        a pool.
+    u_scale : torch.Tensor, optional
+        float8_e4m3fn state only (required there, rejected otherwise): FP32 row scales of the U history rows (one per
+        64-value U row), a 16-B aligned slot-dense pool tensor shaped as u_hist without the last dimension
+        ([pool, H, R, 3] canonical, [pool, H, 2, S, 3] banked).
+    fp8_scale_fit : {"lsq", "norm"}, default "lsq"
+        float8_e4m3fn state only (ignored otherwise; compiled in): the fit of the flushed rows' state_scale. "lsq":
+        scale = (1/r) sum y q / sum q^2, the least-squares fit of the decode scale (minimizes ||x - scale q||, q the
+        row's codes). "norm": scale = (1/r) sqrt(sum y^2 / sum q^2), the decoded row keeps the row's L2 norm
+        (||scale q|| = ||x||; its decoded rows are slightly larger than the lsq fit's). Either way the scale is 1/r when
+        every code of the row is 0, and the codes are the same.
 
     Returns
     -------
@@ -666,16 +835,24 @@ def gdp_conv_replay(
       gated_norm. A predecessor that writes any of the former is outside this contract unless enable_pdl=False (the
       default) or those writes are synchronized before the op; the op does not detect a violation and may read stale
       values.
-    - Kernels compile on first use per build plan, not per B. B is a run-time value of the compiled code (the grid,
-      the item loops, the extents of the [B, ...] / [B*T, ...] tensors). A call compiles a new variant when anything
-      compiled in differs from every earlier call's: T; H; the dispatch row that B * H falls in at this T, H and GPU
-      (fused or separate pair, tuning knobs, gated-norm placement); the choices the host derives from B * H (CLC or
-      one item per CTA, the pre-wait loads, EVICT_FIRST, the z L2 prefetch, the unified staging, 64-bit row offsets,
-      the separate conv's configuration, the standalone norm's lanes; KERNELS.md, "Batch plan"); and the other
-      parameters (history layout, dtypes, strides and inner sizes, options). Different B, H and T therefore can
-      compile different variants: warm up at every batch size and shape you will call or capture, before CUDA graph
-      capture; a warm-up at one B does not cover other batch sizes in general. The calls are graph-capturable and do
-      not synchronize.
+    - Kernels compile on first use. A call compiles a new variant when anything compiled in differs from every earlier
+      call's: T; H; the dispatch row that B * H falls in at this T, H and GPU (fused or separate pair, tuning knobs,
+      gated-norm placement); the choices the host derives from B * H (CLC or one item per CTA, the pre-wait loads,
+      EVICT_FIRST, the z L2 prefetch, the unified staging, 64-bit row offsets, the separate conv's configuration, the
+      standalone norm's lanes, with a float8_e4m3fn state the path order's form and table capacity; KERNELS.md, "Batch
+      plan"); and the other parameters (history layout, dtypes, strides and inner sizes, options; with a float8_e4m3fn
+      state also `scale`). B is a run-time value of the compiled code with every state dtype (the grid, the item loops,
+      the extents of the [B, ...] / [B*T, ...] tensors), so the kernels compile per build plan, not per B. Different B,
+      H and T therefore can compile different variants: warm up at every batch size and shape you will call or capture,
+      before CUDA graph capture; a warm-up at one B does not cover other batch sizes in general. The calls are
+      graph-capturable and do not synchronize.
+    - Inside FlashInfer the kernels go to FlashInfer's CuTe DSL disk cache, so a later process loads them, and with
+      FLASHINFER_DISABLE_JIT=1 a call whose kernels are not cached raises MissingJITCacheError (unless
+      FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 is also set, which compiles them in process); every state dtype alike.
+    - Host cost of an eager call (B200): about 120 / 210 us (fused / separate pair; float8_e4m3fn state about
+      190 / 330 us) for the first call of a form (options, shapes, strides, dtypes, device; with a float8_e4m3fn
+      state also `scale`), plus compilation on first use; later calls of the same form about 10-17 us through a
+      cached launcher (the scale tensors are passed on every call). Replayed CUDA graphs have no per-call host cost.
     """
     # banked: the [pool, H, 2, S, ...] history buffers as the kernels' [pool, H, 2 S, ...] views (no copy); a failed
     # shape check is raised by the full path, in its order of checks
@@ -683,22 +860,27 @@ def gdp_conv_replay(
     if hist_layout == "banked":
         try:
             k_hist, u_hist, g_hist = _banked_hists(k_hist, u_hist, g_hist)
+            u_scale = _banked_scale(u_scale)
         except ValueError as error:
             bank_error = error
     try:
         route = _route_key(x, gate_params, state, k_hist, conv_state, state_indices, rand_seed, flush_min,
                            stochastic_rounding, out, zero_inactive_out, fused, silu, enable_pdl, hist_layout, hist_bank,
-                           null_block_id, workspace, gated_norm, gated_norm_placement, launch_dependents, lower_bound)
+                           null_block_id, workspace, gated_norm, gated_norm_placement, launch_dependents, lower_bound,
+                           fp8_scale_fit, scale, state_scale, u_scale)
         hash(route)
     except Exception:       # noqa: BLE001 (not tensors / malformed or unhashable options: the full path raises)
         route = None
     # a failed bank check skips the cache: rank-5 histories can match a banked route (same shape and strides as the
-    # bank-merged view), and the full path raises for them
-    launcher = None if VALIDATE or bank_error is not None else _LAUNCHERS.get(route)
+    # bank-merged view), and the full path raises for them. A launcher is stored only for a call that passed the full
+    # path, so state_scale / u_scale given with a 16-bit state, or missing with a float8_e4m3fn one, never find one
+    # (both are in the route key). FP8 calls with private options (_FP8_PRIVATE) take the full path.
+    private_fp8 = bool(_FP8_PRIVATE) and route is not None and route[5] == torch.float8_e4m3fn   # (state dtype)
+    launcher = None if VALIDATE or bank_error is not None or route is None or private_fp8 else _LAUNCHERS.get(route)
     if launcher is not None:
         result = launcher.launch(x, ab, conv_weight, conv_state, conv_state_indices, gate_params, state, k_hist, u_hist,
                                  g_hist, state_indices, ring_start, hist_len, valid_len, rand_seed, scale, flush_min,
-                                 out, hist_layout, hist_bank, workspace, gated_norm)
+                                 out, hist_layout, hist_bank, workspace, gated_norm, state_scale, u_scale)
         if result is not None:
             return result
     # The full path: every host check, the dispatch, the compile-cache lookup (and the compile of a new form).
@@ -709,6 +891,7 @@ def gdp_conv_replay(
     flush_min = check_flush_min(flush_min)
     # A single-slot pool is compiled with the dense slot stride (host.one_slot_dense).
     conv_state, state, k_hist, u_hist, g_hist = (one_slot_dense(t) for t in (conv_state, state, k_hist, u_hist, g_hist))
+    state_scale, u_scale = (t if t is None else one_slot_dense(t) for t in (state_scale, u_scale))
     batch_size = state_indices.shape[0]
     heads = gate_params.shape[-1]
     if batch_size == 0:
@@ -776,6 +959,10 @@ def gdp_conv_replay(
     stochastic = check_rand_seed(stochastic, rand_seed, str(state.dtype).removeprefix("torch."))
     # rand_seed only when the kernels read it (stochastic): otherwise it is ignored, unchecked (docstring)
     seed = rand_seed if stochastic else _unused_seed(x.device)
+    fp8 = state.dtype == torch.float8_e4m3fn
+    if fp8:
+        # The FP8 contract: every K / Q row on the constant grid 1/448, |scale| <= 1 (ValueError before any launch).
+        _conv.check_kq_fixed_scale(scale)
     if state.dtype == torch.float32:
         if fused:
             raise NotImplementedError(f"fused={fused!r}: a float32 state runs the separate conv -> GDP pair only "
@@ -784,13 +971,23 @@ def gdp_conv_replay(
     if out is None:
         out = torch.empty((batch_size, tokens, heads, DV), dtype=torch.bfloat16, device=x.device)
     diagnostic_u = _unused_diagnostic_u(batch_size, tokens, heads, x.device)
-    need = workspace_layout(batch_size, tokens, heads)[1]
+    need = workspace_layout(batch_size, tokens, heads, fp8)[1]
     if workspace is not None and not _workspace_ok(workspace, need, x.device):
-        raise ValueError(f"workspace must be a contiguous 128-B aligned uint8 tensor of >= workspace_bytes(T, B, H) = "
-                         f"{need} bytes on x's device")
+        raise ValueError(f"workspace must be a contiguous 128-B aligned uint8 tensor of >= workspace_bytes(T, B, H, "
+                         f"state.dtype) = {need} bytes on x's device")
+    check_k_hist_dtype(k_hist, state)
+    check_u_scale(u_scale, u_hist, state)
+    if fp8_scale_fit not in ("norm", "lsq"):
+        raise ValueError("fp8_scale_fit: 'norm' or 'lsq'")
+    # The private FP8 options (_fp8_private_options; float8_e4m3fn calls only)
+    private = _FP8_PRIVATE if fp8 else {}
+    work_table, pdl_trigger, norm_grid = (private.get(k) for k in ("work_table", "pdl_trigger", "norm_grid"))
+    work_table_form(work_table, batch_size, x.device, fp8)       # ValueError when malformed
+    # The kernels' K row-scale argument (never read or written): u_scale's tensor (module note at _FP8_PRIVATE).
+    k_scale = u_scale if fp8 else None
     _check_call(x, ab, conv_weight, conv_state, conv_state_indices, state, state_indices, out, diagnostic_u, k_hist,
                 u_hist, g_hist, hist_len, ring_start, valid_len, seed, hist_bank, flush_min=flush_min, tokens=tokens,
-                heads=heads)
+                heads=heads, state_scale=state_scale)
     norm = ()
     if gated_norm is not None:
         norm, eps = check_gated_norm(gated_norm, batch_size * tokens, heads, x.device)
@@ -799,6 +996,10 @@ def gdp_conv_replay(
         raise ValueError(f"gated_norm_placement: None or one of {PLACEMENTS}, with gated_norm")
     if not isinstance(launch_dependents, bool):
         raise ValueError("launch_dependents: a bool")
+    if pdl_trigger is not None and pdl_trigger not in ("none", "wave", "last_store", "last_end"):
+        raise ValueError("pdl_trigger: None or one of none | wave | last_store | last_end")
+    from .gated_norm import parse_norm_grid
+    parse_norm_grid(norm_grid)      # ValueError when malformed (None = the dispatch's grid)
     if VALIDATE:        # GDP_CONV_REPLAY_VALIDATE=1: the device-resident metadata and the overlaps (one host sync)
         _validate_values(
             dict(x=x, ab=ab, conv_weight=conv_weight, conv_state=conv_state, conv_state_indices=conv_state_indices,
@@ -812,8 +1013,19 @@ def gdp_conv_replay(
     # Every host check has passed: nothing below raises ValueError.
     # silu is the caller's: the plan depends on T, B, H and the layout only, and every kernel runs the given form.
     launch_plan = select_kernels(tokens, batch_size, heads, x.device, fused=fused, hist_layout=hist_layout,
-                                 gated_norm=None if gated_norm is None else gated_norm_placement or True)
+                                 gated_norm=None if gated_norm is None else gated_norm_placement or True, fp8=fp8)
     placement = launch_plan.gated_norm
+    # FP8: the GDP's trigger toward the standalone norm at the plan's (or the forced) position; as the op's last kernel
+    # only when launch_dependents asks, at "wave" unless forced. The 16-bit path keeps its own rule (below).
+    gdp_ld = (launch_dependents and enable_pdl) or placement == "standalone"
+    trigger_args = {}
+    if fp8:
+        gdp_trigger = (pdl_trigger or launch_plan.pdl_trigger) if placement == "standalone" else (pdl_trigger or "wave")
+        gdp_ld = gdp_trigger != "none" and (placement == "standalone" or (launch_dependents and enable_pdl))
+        trigger_args = dict(pdl_trigger=gdp_trigger) if gdp_ld and gdp_trigger != "wave" else {}
+    # The standalone norm's form (FP8 only; a plan's None = "flat", the loads after the PDL wait; "flat+pre" builds
+    # the 16-bit kernel).
+    norm_grid = (norm_grid or launch_plan.norm_grid or "flat") if fp8 and placement == "standalone" else None
     norm_args = {}
     if placement is not None:
         norm_args = dict(gated_norm=gated_norm) if placement == "standalone" else dict(
@@ -825,7 +1037,9 @@ def gdp_conv_replay(
     null_args = dict(null_block_id=null_block_id) if null_block_id != -1 else {}
     # Launchers are kept only for calls whose options are plain Python values (a NumPy scalar or 0-d tensor option goes
     # through the full path every call): their route key then equals exactly the calls the full path treats alike.
-    cacheable = route is not None and all(type(v) in _PLAIN for v in route[_ROUTE_OPTIONS_START:])
+    # FP8 calls with private options are not cached (their options are not in the route key).
+    cacheable = route is not None and not (fp8 and private) \
+        and all(type(v) in _PLAIN for v in route[_ROUTE_OPTIONS_START:])
     metadata_words = (conv_state_indices, state_indices, ring_start, hist_len, valid_len, seed) + (
         () if hist_bank is None else (hist_bank,))
     launcher = _Launcher()
@@ -838,7 +1052,19 @@ def gdp_conv_replay(
     launcher.out_shape = tuple(out.shape)
     launcher.int_dtypes = tuple(t.dtype for t in metadata_words)
     launcher.ab_bytes = 2 * (NU + 1) * heads     # ab's BF16 width: it must end within x's row pitch
+    launcher.fp8 = fp8
     if launch_plan.fused:
+        fp8_args = {}
+        if fp8:
+            # The fused kernel's trigger toward the standalone norm (gdp_trigger above; "none": no trigger) and the
+            # norm's grid; outside FP8_FUSED_WORK_TABLE the fused kernel runs without a caller's table.
+            wt_fused = work_table if launch_plan.work_table else None
+            fp8_args = dict(state_scale=state_scale, k_scale=k_scale, u_scale=u_scale, scale=scale,
+                            **(dict(fp8_scale_fit=fp8_scale_fit) if fp8_scale_fit != "norm" else {}),
+                            **(trigger_args if gdp_ld else dict(pdl_trigger="none")
+                               if placement == "standalone" or launch_dependents else {}),
+                            **(dict(norm_grid=norm_grid) if norm_grid else {}),
+                            **(dict(work_table=wt_fused) if wt_fused is not None else {}))
         fn, tensors = prepare_fused(
             x, conv_weight, conv_state, conv_state_indices, state, state_indices, out, diagnostic_u, k_hist, u_hist,
             g_hist, hist_len, ring_start, valid_len, seed, gates=(ab, gate_params), flush_min=flush_min,
@@ -846,8 +1072,16 @@ def gdp_conv_replay(
             zero_inactive_out=zero_inactive_out,
             knobs=dict(launch_plan.knobs), ring_start_modulus=modulus, silu=silu, **banked_args, **null_args,
             **norm_args, **(dict(gated_norm_placement="standalone") if placement == "standalone" else {}),
-            launch_dependents=launch_dependents, g_clamp=clamp)
-        fn(*tensors, float(scale), int(flush_min), *norm_call_args(gated_norm))
+            launch_dependents=launch_dependents, g_clamp=clamp, **fp8_args)
+        if fp8:
+            launcher.q_mul = _fused.fused_q_code_mul(scale, True)
+            fn(*tensors, launcher.q_mul, int(flush_min),
+               *_fused.fused_tail(gated_norm, state_scale, k_scale, u_scale, fp8_args.get("work_table")))
+            fn = fn.fn if isinstance(fn, QCodeMulChecked) else fn
+            launcher.fold = dict(fused=True, d_c16=bool(_fused.LAST_LAUNCH.get("fp8_d_c16")))
+            LAST_FP8_FOLD.update(launcher.fold)
+        else:
+            fn(*tensors, float(scale), int(flush_min), *norm_call_args(gated_norm))
         launcher.fn, launcher.caches, launcher.ab_min = fn, _fused._COMPILED, 2 * C_HEAD * heads
         launcher.workspace_bytes = need
         launcher.last = (dict(_fused.LAST_LAUNCH),)
@@ -860,34 +1094,55 @@ def gdp_conv_replay(
     # triggers at entry, the GDP and the standalone norm launch as PDL dependents and wait before reading the
     # previous kernel's output) is always on.
     ws = (torch.empty(need, dtype=torch.uint8, device=x.device) if workspace is None else workspace[:need])
-    q_buf, v_buf, log_alpha, beta = _workspace_views(ws, batch_size, tokens, heads)
+    views = _workspace_views(ws, batch_size, tokens, heads, fp8)
+    q_buf, v_buf, log_alpha, beta = views[:4]
+    q_scale = views[4] if fp8 else None
     bank = hist_bank if banked else ring_start  # the kernels' bank words (canonical: ring_start, unread)
+    wt_args = dict(work_table=work_table) if work_table is not None else {}
     conv_key, conv_kernel, conv_args = prepare_conv(
         x, conv_weight, conv_state, q_buf, k_hist, v_buf, state_indices, conv_state_indices, ring_start, hist_len,
         valid_len, scale=scale, tokens=tokens, pdl_wait=enable_pdl, trigger="entry", a_log=gate_params[0],
         dt_bias=gate_params[1], log_alpha=log_alpha, beta=beta, ab_offset=ab_offset, silu=silu, **launch_plan.conv,
-        **(dict(banked_args, flush_min=flush_min) if banked else {}), **null_args, g_clamp=clamp, kernel_only=True)
+        **(dict(banked_args, flush_min=flush_min) if banked else {}), **null_args, g_clamp=clamp, kernel_only=True,
+        **(dict(q_scale=q_scale, k_scale=k_scale, **wt_args) if fp8 else {}))
     gdp_key, gdp_kernel, _ = prepare_gdp(
         q_buf.permute(0, 2, 1, 3), v_buf.view(batch_size, heads, tokens, NU, DV).permute(0, 2, 1, 3, 4), log_alpha,
         beta, state, state_indices, out, diagnostic_u, k_hist, u_hist, g_hist, hist_len, bank, valid_len, seed,
         flush_min=flush_min, stochastic_rounding=stochastic, write_diagnostic_fp32_u=False, pdl=True,
         ring_start_modulus=modulus, **launch_plan.gdp, **null_args, **(dict(ring_layout=hist_layout) if banked else {}),
         **(norm_args if placement not in (None, "standalone") else {}),
-        launch_dependents=(launch_dependents and enable_pdl) or placement == "standalone", release_qv=True,
-        kernel_only=True)
+        launch_dependents=gdp_ld, kernel_only=True, **trigger_args,
+        **(dict(state_scale=state_scale, k_scale=k_scale, q_scale=q_scale.permute(0, 2, 1), u_scale=u_scale,
+                scale=scale, **wt_args, **(dict(fp8_scale_fit=fp8_scale_fit) if fp8_scale_fit != "norm" else {}))
+           if fp8 else dict(release_qv=True)))
     vec_shape = heads % 2 == 0 and ab_offset % 2 == 0
     gate_vec = _conv.use_gate_prep_vec(heads, ab_offset, gate_params[0].data_ptr(), gate_params[1].data_ptr())
-    tensors = (x, ab, conv_weight, conv_state, k_hist, state_indices, conv_state_indices, ring_start, hist_len,
-               valid_len, bank, gate_params, ws, state, out, diagnostic_u, u_hist, g_hist, seed)
+    # (The FP8 path: the kernels take the checkpoint and the K / U history codes as bytes.)
+    tensors = (x, ab, conv_weight, conv_state, k_hist.view(torch.uint8) if fp8 else k_hist, state_indices,
+               conv_state_indices, ring_start, hist_len, valid_len, bank, gate_params, ws,
+               state.view(torch.uint8) if fp8 else state, out, diagnostic_u,
+               u_hist.view(torch.uint8) if fp8 else u_hist, g_hist, seed)
     norm_key = norm_kernel = None
     if placement == "standalone":
         norm_key, norm_kernel = standalone_kernel(tokens, heads, gated_norm[2], null_block_id, True,
                                                   launch_dependents and enable_pdl, batch_size * tokens * heads,
-                                                  wide_rows(out=out, z=gated_norm[0]))
+                                                  wide_rows(out=out, z=gated_norm[0]),
+                                                  **(dict(norm_grid=norm_grid or "flat") if fp8 else {}))
     fn = prepare_pair(conv_key, conv_kernel, gdp_key, gdp_kernel, tensors, tokens, heads, gate_vec,
-                      compile_arch(torch.cuda.get_device_capability(x.device)), norm, norm_key, norm_kernel)
+                      compile_arch(torch.cuda.get_device_capability(x.device)), norm, norm_key, norm_kernel,
+                      **(dict(state_scale=state_scale, k_scale=k_scale, u_scale=u_scale, **wt_args) if fp8 else {}))
     ints = (*conv_args[_conv.CONV_INTS_ARGS], conv_args[_conv.CONV_GATE_PREP_CTAS_ARG])
-    fn(*tensors, float(scale), *ints, int(flush_min), *norm_call_args(gated_norm))
+    if fp8:
+        # The conv's run-time scale argument: on the FP8 q_full path exactly 1.0 (conv.conv_q_code_mul; the attention
+        # scale is compiled into the GDP), checked by host.QCodeMulChecked.
+        launcher.q_mul = _conv.conv_q_code_mul(scale, True)
+        fn(*tensors, launcher.q_mul, *ints, int(flush_min),
+           *_scale_tail(norm_call_args(gated_norm), state_scale, k_scale, u_scale, work_table))
+        fn = fn.fn if isinstance(fn, QCodeMulChecked) else fn
+        launcher.fold = dict(fused=False, d_c16=bool(_gdp.LAST_LAUNCH.get("fp8_d_c16")))
+        LAST_FP8_FOLD.update(launcher.fold)
+    else:
+        fn(*tensors, float(scale), *ints, int(flush_min), *norm_call_args(gated_norm))
     launcher.fn, launcher.caches, launcher.ints = fn, _pair._COMPILED, ints
     launcher.ab_diff = ab_offset * x.element_size()
     launcher.vec_shape, launcher.gate_vec, launcher.workspace_bytes = vec_shape, gate_vec, need

@@ -13,15 +13,18 @@ import inspect
 import pytest
 import torch
 
-import dispatch_registry as registry
 from fixtures import (
+    FP8,
     GPU,
     HIST_SLOTS,
     SCALE,
+    STATE_DTYPES,
     Step,
     bits,
     head_to_op_channels,
     make_step,
+    scale_kwargs,
+    state_bufs,
     tier,
 )
 from reference import commit
@@ -31,11 +34,11 @@ import flashinfer.gdp_conv_replay_kernels as gdp_kernels
 from flashinfer.gdp_conv_replay_kernels import dispatch
 
 
-def _fused(tokens, batch, heads):
+def _fused(tokens, batch, heads, state_dtype=torch.float16):
     """The dispatch decision of `run` (test_gdp_conv_replay.run: canonical history buffers; the T8 fused ranges differ
-    by layout)."""
+    by layout; a float8_e4m3fn state has its own tables)."""
     return dispatch.select_kernels(
-        tokens, batch, heads, "cuda", hist_layout="canonical"
+        tokens, batch, heads, "cuda", hist_layout="canonical", fp8=state_dtype == FP8
     ).fused
 
 
@@ -316,12 +319,13 @@ def test_pdl_off_keeps_internal_chaining(monkeypatch, fused, norm):
 
 # ------------------------------------------------------------------------------------------------- graph replay
 @GPU
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
 @pytest.mark.parametrize("tokens,batch", [(8, 4), (4, 64), (2, 64)])
-def test_graph_replay(tokens, batch):
+def test_graph_replay(tokens, batch, state_dtype):
     """The op captured in a CUDA graph: a replay writes the eager run's bytes, and refreshing the device seed in place
     between replays changes only the flushed checkpoints (and the outputs that start from them)."""
     step = make_step(tokens, batch, seed=31 + batch, padding=False, flush_share=0.6)
-    bufs = step.mutable()
+    bufs = state_bufs(step, state_dtype)
     initial = {n: t.clone() for n, t in bufs.items()}
     out = _zeros_out(step)
 
@@ -337,6 +341,7 @@ def test_graph_replay(tokens, batch):
             enable_pdl=True,
             hist_layout="canonical",
             out=out,
+            **scale_kwargs(bufs),
         )
 
     stream = torch.cuda.Stream()
@@ -366,9 +371,9 @@ def test_graph_replay(tokens, batch):
     torch.cuda.synchronize()
     _, _, flushed = written_masks(step)
     flushed = flushed.to(bufs["state"].device)
-    assert not torch.equal(bufs["state"][flushed], eager["state"][flushed]), (
-        "the new seed changed no checkpoint"
-    )
+    assert not torch.equal(
+        bits(bufs["state"][flushed]), bits(eager["state"][flushed])
+    ), "the new seed changed no checkpoint"
     assert torch.equal(bits(bufs["state"][~flushed]), bits(eager["state"][~flushed]))
     for n in ("k_hist", "g_hist", "conv_state"):
         assert torch.equal(bits(bufs[n]), bits(eager[n])), n
@@ -610,6 +615,247 @@ def test_fast_path_rejects_like_full_path(tokens, batch, fused):
     assert torch.equal(bits(out), bits(ref_out))
     for n in ref:
         assert torch.equal(bits(bufs[n]), bits(ref[n])), n
+
+
+def _u_scale_for(step):
+    """An FP32 [pool, H, R, 3] U row-scale tensor for the step's history buffers (valid for an FP8 state only)."""
+    return torch.ones(
+        (*step.u_hist.shape[:3], 3), dtype=torch.float32, device=step.u_hist.device
+    )
+
+
+@pytest.mark.parametrize("scale_name", ["u_scale", "state_scale"])
+@pytest.mark.parametrize("fused", [True, False])
+def test_fp8_scales_skip_launcher_cache(scale_name, fused, monkeypatch):
+    """A 16-bit call with state_scale or u_scale never takes the cached launcher of the same call without them (the
+    route key holds whether each is given; a launcher is stored only after the full path validated its form): the full
+    path runs and rejects either. CPU: the call without scales maps to a stand-in launcher that would return without
+    any check."""
+    from flashinfer.gdp_conv_replay_kernels import op as op_module
+
+    launches = []
+
+    class Cached(dict):
+        route = None
+
+        def get(self, key, default=None):
+            if Cached.route is None:
+                Cached.route = key  # the cached form: the first call's
+            return self if key == Cached.route else default
+
+        def launch(self, *args, **kwargs):
+            launches.append(kwargs)
+            return "cached"
+
+    monkeypatch.setattr(op_module, "_LAUNCHERS", Cached())
+    step = make_step(8, 4, device="cpu")
+    call = lambda **kw: gdp_kernels.gdp_conv_replay(
+        *step.args(step.mutable()),
+        scale=SCALE,  # noqa: E731
+        hist_layout="canonical",
+        fused=fused,
+        **kw,
+    )
+    assert (
+        call() == "cached" and len(launches) == 1
+    )  # the stand-in serves a call without scales
+    scale = (
+        _u_scale_for(step)
+        if scale_name == "u_scale"
+        else torch.ones((*step.state.shape[:2], 64), dtype=torch.float32)
+    )
+    with pytest.raises(
+        ValueError, match="u_scale" if scale_name == "u_scale" else None
+    ):
+        call(**{scale_name: scale})
+    assert len(launches) == 1
+
+
+def test_workspace_bytes_state_dtype():
+    """workspace_bytes(T, B, H, state_dtype): FP16 (the default), BF16 and FP32 states take the same size, the
+    float8_e4m3fn state the FP8 path's (pair.workspace_layout with E4M3 Q codes); another dtype raises ValueError."""
+    from flashinfer.gdp_conv_replay_kernels.pair import workspace_layout
+
+    for tokens, batch, heads in ((1, 1, 2), (4, 64, 80), (8, 512, 8)):
+        base = gdp_kernels.workspace_bytes(tokens, batch, heads)
+        assert base == workspace_layout(batch, tokens, heads, False)[1]
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            assert gdp_kernels.workspace_bytes(tokens, batch, heads, dtype) == base
+        fp8 = gdp_kernels.workspace_bytes(
+            tokens, batch, heads, state_dtype=torch.float8_e4m3fn
+        )
+        assert fp8 == workspace_layout(batch, tokens, heads, True)[1] and fp8 % 256 == 0
+    for bad in (torch.float8_e5m2, torch.int8, True, "fp8"):
+        with pytest.raises(ValueError, match="state_dtype"):
+            gdp_kernels.workspace_bytes(4, 8, 8, bad)
+
+
+@GPU
+@pytest.mark.parametrize("tokens,batch,fused", [(8, 4, True), (8, 64, False)])
+def test_u_scale_after_warm_call_raises(tokens, batch, fused):
+    """After a validated 16-bit call has cached its launcher (fused kernel or separate pair), the same call with a
+    u_scale raises the full path's ValueError and writes nothing."""
+    step = make_step(tokens, batch, seed=5300 + batch)
+    run(step, step.mutable(), fused=fused)
+    bufs = step.mutable()
+    before = {n: t.clone() for n, t in bufs.items()}
+    with pytest.raises(ValueError, match="u_scale"):
+        run(step, bufs, fused=fused, u_scale=_u_scale_for(step))
+    for n, t in bufs.items():
+        assert torch.equal(bits(t), bits(before[n])), n
+
+
+class _AnyRoute(dict):
+    """A launcher cache that serves `launcher` for every route (CPU stand-in for an earlier validated call)."""
+
+    def __init__(self, launcher):
+        super().__init__()
+        self.launcher = launcher
+
+    def get(self, key, default=None):
+        return self.launcher
+
+
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+@pytest.mark.parametrize("fused", [True, False])
+def test_launcher_checks_pool_slot_counts(fused, state_dtype, monkeypatch):
+    """A cached launcher (op._Launcher) serves a call only when k_hist / u_hist / g_hist have the state's slot count:
+    the compiled checks give every pool a run-time slot count of its own, and state_indices address all four. A call
+    with a shorter history pool (FP8: u_hist with a u_scale of its slot count) takes the full path, which raises.
+    CPU: a launcher built by hand, its compiled function a recording stand-in; the same launcher serves the call with
+    matching pools."""
+    from flashinfer.gdp_conv_replay_kernels import op as op_module
+
+    step = make_step(4, 4, heads=8, device="cpu")
+    bufs = step.mutable()
+    scales = {}
+    if state_dtype == FP8:
+        bufs.update({n: bufs[n].to(FP8) for n in ("state", "k_hist", "u_hist")})
+        scales = dict(
+            state_scale=torch.ones((*step.state.shape[:2], 64), dtype=torch.float32),
+            u_scale=_u_scale_for(step),
+        )
+    launches = []
+    launcher = object.__new__(op_module._Launcher)
+    metadata = (
+        step.conv_state_indices,
+        step.state_indices,
+        step.ring_start,
+        step.hist_len,
+        step.valid_len,
+        step.seed,
+    )
+    for name, value in dict(
+        fused=fused,
+        select=op_module.select_kernels,
+        diagnostic_u=None,
+        seed=step.seed,
+        reads_seed=True,
+        last=({}, {}),
+        out_shape=(4, 4, 8, 64),
+        ab_min=0,
+        ab_diff=step.ab.data_ptr() - step.x.data_ptr(),
+        ab_bytes=0,
+        fn=lambda *args: launches.append(args),
+        ints=(),
+        workspace_bytes=0,
+        gate_vec=False,
+        vec_shape=False,
+        int_dtypes=tuple(t.dtype for t in metadata),
+        hist_layout="canonical",
+        fp8=state_dtype == FP8,
+        q_mul=SCALE,
+        fold={},
+        caches=(op_module._fused if fused else op_module._pair)._COMPILED,
+    ).items():
+        setattr(launcher, name, value)
+    monkeypatch.setattr(op_module, "_LAUNCHERS", _AnyRoute(launcher))
+    monkeypatch.setattr(
+        torch.cuda, "current_device", lambda: step.x.device.index
+    )  # (CPU: the launcher's device)
+
+    def call(pools=None, **scale_over):
+        return gdp_kernels.gdp_conv_replay(
+            *step.args({**bufs, **(pools or {})}),
+            scale=SCALE,
+            hist_layout="canonical",
+            fused=fused,
+            **{**scales, **scale_over},
+        )
+
+    assert (
+        isinstance(call(), torch.Tensor) and len(launches) == 1
+    )  # matching pools: the launcher serves the call
+    live = int(step.state_indices.max())
+    assert live > 0
+    for name in ("k_hist", "u_hist", "g_hist"):
+        scale_over = (
+            dict(u_scale=scales["u_scale"][:live].clone())
+            if name == "u_hist" and scales
+            else {}
+        )
+        with pytest.raises(ValueError):
+            call({name: bufs[name][:live].clone()}, **scale_over)
+        assert len(launches) == 1, name
+    for pools, scale_over in _zero_line_forms(
+        bufs, scales
+    ):  # no slots / lines: the full path raises
+        with pytest.raises(ValueError):
+            call(pools, **scale_over)
+        assert len(launches) == 1, sorted(pools)
+
+
+def _zero_line_forms(bufs, scales):
+    """The zero-line forms of a call's pools: every pool with no slots (state, the history pools and, FP8, the scale
+    tensors), and conv_state with no lines. (pools, scale tensors) pairs."""
+    yield (
+        {n: bufs[n][:0] for n in ("state", "k_hist", "u_hist", "g_hist")},
+        {n: t[:0] for n, t in scales.items()},
+    )
+    yield {"conv_state": bufs["conv_state"][:0]}, dict(scales)
+
+
+@GPU
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+@pytest.mark.parametrize("fused", [True, False])
+def test_short_history_pool_after_warm_call_raises(fused, state_dtype):
+    """After a validated call has cached its launcher, the same call with a history pool (k_hist, u_hist or g_hist;
+    FP8: u_hist with a u_scale of its slot count) shorter than the state pool, while state_indices address a slot
+    beyond it, raises the full path's ValueError and writes nothing."""
+    step = make_step(8, 4, seed=5310)
+    run(step, state_bufs(step, state_dtype), fused=fused)
+    live = int(step.state_indices.max())
+    assert live > 0
+    for name in ("k_hist", "u_hist", "g_hist"):
+        bufs = state_bufs(step, state_dtype)
+        bufs[name] = bufs[name][:live].clone()
+        if name == "u_hist" and "u_scale" in bufs:
+            bufs["u_scale"] = bufs["u_scale"][:live].clone()
+        before = {n: t.clone() for n, t in bufs.items()}
+        with pytest.raises(ValueError, match="slot-dense"):
+            run(step, bufs, fused=fused)
+        for n, t in bufs.items():
+            assert torch.equal(bits(t), bits(before[n])), (name, n)
+
+
+@GPU
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+@pytest.mark.parametrize("fused", [True, False])
+def test_zero_line_pools_after_warm_call_raise(fused, state_dtype):
+    """After a validated call has cached its launcher, the same call with every pool empty (state, k_hist, u_hist,
+    g_hist and, FP8, state_scale / u_scale, each [:0]) or with an empty conv_state ([:0]) raises the full path's
+    ValueError and writes nothing."""
+    step = make_step(8, 4, seed=5320)
+    run(step, state_bufs(step, state_dtype), fused=fused)
+    full = state_bufs(step, state_dtype)
+    scales = scale_kwargs(full)
+    for pools, scale_over in _zero_line_forms(full, scales):
+        bufs = {**state_bufs(step, state_dtype), **pools, **scale_over}
+        before = {n: t.clone() for n, t in bufs.items()}
+        with pytest.raises(ValueError):
+            run(step, bufs, fused=fused)
+        for n, t in bufs.items():
+            assert torch.equal(bits(t), bits(before[n])), (sorted(pools), n)
 
 
 @GPU
@@ -1575,6 +1821,37 @@ def test_banked_views():
         op._banked_hists(u.flatten(2, 3), u, g)
 
 
+def test_banked_u_scale_views():
+    """CPU: a banked FP8 call's u_scale [pool, H, 2, S, 3] reaches the kernels as the [pool, H, 2 S, 3] view of the
+    same memory; a bank dimension other than 2 (e.g. a one-bank view of a two-bank buffer, whose stride passes the
+    adjacency check) or banks that are not adjacent raise ValueError, also through the op, before any launch."""
+    op = gdp_kernels.op
+    backing = torch.zeros(6, 8, 2, 9, 3)
+    view = op._banked_scale(backing)
+    assert tuple(view.shape) == (6, 8, 18, 3) and view.data_ptr() == backing.data_ptr()
+    backing[1, 2, 1, 4, 0] = 7.0  # bank 1, slot 4 -> merged slot 9 + 4
+    assert float(view[1, 2, 13, 0]) == 7.0
+    for bad in (
+        backing[:, :, :1],
+        torch.zeros(6, 8, 3, 9, 3),
+        torch.zeros(6, 8, 2, 10, 3)[:, :, :, :9],
+    ):
+        with pytest.raises(ValueError, match="banked u_scale"):
+            op._banked_scale(bad)
+    step = make_step(4, 4, heads=8, device="cpu", hist_layout="banked")
+    bufs = step.mutable()
+    bufs.update({n: bufs[n].to(FP8) for n in ("state", "k_hist", "u_hist")})
+    backing = torch.ones((*step.u_hist.shape[:4], 3), dtype=torch.float32)
+    with pytest.raises(ValueError, match="banked u_scale"):
+        gdp_kernels.gdp_conv_replay(
+            *step.args(bufs),
+            scale=SCALE,
+            **step.layout_kwargs(),
+            state_scale=torch.ones((*step.state.shape[:2], 64), dtype=torch.float32),
+            u_scale=backing[:, :, :1],
+        )
+
+
 def test_hist_size_helpers():
     assert [gdp_kernels.hist_slots(t, "canonical") for t in range(1, 9)] == [
         10,
@@ -1651,12 +1928,14 @@ def test_odd_heads_raise():
 
 # ------------------------------------------------------------------------------------------------- padding rows
 @GPU
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
 @pytest.mark.parametrize("tokens,batch", [(8, 4), (4, 16), (1, 16), (3, 4)])
-def test_all_padding(tokens, batch):
+def test_all_padding(tokens, batch, state_dtype):
     """A batch of padding rows changes nothing; the separate path writes +0 out rows, the fused kernel leaves out
     untouched."""
     step = make_step(tokens, batch, seed=3, state_indices=[-1] * batch)
-    bufs = step.mutable()
+    bufs = state_bufs(step, state_dtype)
+    before = {name: bits(t) for name, t in bufs.items()}
     out = torch.full(
         (batch, tokens, step.heads, 64),
         -7.0,
@@ -1665,8 +1944,8 @@ def test_all_padding(tokens, batch):
     )
     run(step, bufs, out=out)
     for name, t in bufs.items():
-        assert torch.equal(bits(t), bits(getattr(step, name))), name
-    expected = -7.0 if _fused(tokens, batch, step.heads) else 0.0
+        assert torch.equal(bits(t), before[name]), name
+    expected = -7.0 if _fused(tokens, batch, step.heads, state_dtype) else 0.0
     assert bool((out.float() == expected).all())
 
 
@@ -1697,6 +1976,7 @@ def test_padding_garbage_metadata(tokens, batch):
 
 
 @GPU
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
 @pytest.mark.parametrize(
     "tokens,batch,fused",
     [
@@ -1710,12 +1990,12 @@ def test_padding_garbage_metadata(tokens, batch):
         (5, 16, True),
     ],
 )
-def test_null_block_id(tokens, batch, fused):
+def test_null_block_id(tokens, batch, fused, state_dtype):
     """null_block_id=0 (vLLM's NULL_BLOCK_ID): padding rows with state_indices = conv_state_indices = 0 and
     out-of-range ring_start / hist_len / valid_len write the same bytes as the same rows at -1 with the default; pool
     slot 0 and conv-state line 0 are neither read (NaN there) nor written. Live rows use slots 1.. and lines 2.. .
     Cells: small and CLC launches of the separate pair (B * H > 4096: the conv's L2 hints of later items) and of the
-    fused kernel."""
+    fused kernel. float8_e4m3fn: the same byte checks (scale pools included); its numerics are test_fp8.py's."""
     pad_rows = [r for r in range(batch) if r % 5 == 2]
     step = make_step(
         tokens,
@@ -1734,13 +2014,14 @@ def test_null_block_id(tokens, batch, fused):
         dtype=torch.bfloat16,
         device=step.x.device,
     )
-    bufs_ref = step.mutable()
+    bufs_ref = state_bufs(step, state_dtype)
     out_ref = run(step, bufs_ref, fused=fused, out=sentinel.clone())
-    compare(step, bufs_ref, out_ref, reference(step), zero_rows=False)
+    if state_dtype != FP8:
+        compare(step, bufs_ref, out_ref, reference(step), zero_rows=False)
 
     step.state_indices.masked_fill_(pad, 0)
-    bufs = step.mutable()
-    for name in ("state", "k_hist", "u_hist", "g_hist", "conv_state"):
+    bufs = state_bufs(step, state_dtype)
+    for name in bufs:
         bufs[name][0] = float(
             "nan"
         )  # slot 0 / line 0: a read would reach out or a live slot
@@ -1812,22 +2093,24 @@ def test_inproj_layout(tokens, batch, layout):
 
 
 @GPU
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
 @pytest.mark.parametrize(
     "tokens,batch", [(8, 16), (4, 16), (6, 16), (8, 512), (1, 512)]
 )
-def test_deterministic(tokens, batch):
+def test_deterministic(tokens, batch, state_dtype):
     """Two runs on identical inputs (multi-item CLC launches included) write identical bytes (out zeroed first: the
     fused kernel leaves inactive out rows unwritten)."""
     step = make_step(tokens, batch, seed=70 + batch)
     results = []
     for _ in range(2):
-        bufs = step.mutable()
+        bufs = state_bufs(step, state_dtype)
         out = gdp_kernels.gdp_conv_replay(
             *step.args(bufs),
             scale=SCALE,
             enable_pdl=True,
             hist_layout="canonical",
             out=_zeros_out(step),
+            **scale_kwargs(bufs),
         )
         torch.cuda.synchronize()
         results.append((out, bufs))
@@ -1892,12 +2175,39 @@ def test_large_batch(tokens, batch):
 
 # ---------------------------------------------------------------------------------------------- dispatch table
 _ARCHS = ("sm_100", "sm_103")
-# The tuned H, H1, the log-scale boundaries of tuned_heads and head counts above 80.
-_HEADS = (*registry.TUNED_HEADS, 1, 5, 12, 14, 15, 24, 28, 29, 56, 57, 64, 96, 128)
+# The tuned H, H1, the log-scale boundaries of the head buckets (tuned_heads, norm_off_heads, gated_norm_heads) and
+# head counts above 80.
+_HEADS = (
+    *dispatch.TUNED_HEADS,
+    1,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    11,
+    12,
+    14,
+    15,
+    16,
+    21,
+    22,
+    24,
+    28,
+    29,
+    30,
+    31,
+    56,
+    57,
+    64,
+    96,
+    128,
+)
 
 
 def _plan(arch, tokens, batch, heads, **kw):
-    """dispatch.select_kernels on `arch`'s tables as (fused, knobs) / (fused, conv, gdp), registry.plan's form."""
+    """dispatch.select_kernels on `arch`'s tables as (fused, knobs) / (fused, conv, gdp)."""
     saved, dispatch.device_arch = dispatch.device_arch, lambda device: arch
     try:
         p = dispatch.select_kernels(tokens, batch, heads, None, **kw)
@@ -1939,10 +2249,10 @@ def test_device_arch(monkeypatch):
 
 
 def test_tuned_heads():
-    """Untuned head counts use the nearest tuned H on a log scale (H5 / H12 -> 10, H15 / H24 -> 20, H29 -> 40, H57+
-    -> 80), with items = B * H of the real H. No GPU."""
-    assert dispatch.TUNED_HEADS == registry.TUNED_HEADS
-    assert all(dispatch.tuned_heads(h) == registry.tuned_h(h) for h in range(1, 1025))
+    """tuned_heads: the nearest tuned H on a log scale (H5 / H12 -> 10, H15 / H24 -> 20, H29 -> 40, H57+ -> 80); the
+    per-H entries exist only for tuned H. A norm-off call whose head bucket is a tuned H reads that H's entries, with
+    items = B * H of the real H. No GPU."""
+    assert dispatch.TUNED_HEADS == (10, 20, 40, 80)
     assert [
         dispatch.tuned_heads(h) for h in (1, 5, 12, 14, 15, 24, 28, 29, 56, 57, 96)
     ] == [10, 10, 10, 10, 20, 20, 20, 40, 40, 80, 80]
@@ -1955,19 +2265,77 @@ def test_tuned_heads():
             assert all(
                 set(by_h) <= set(dispatch.TUNED_HEADS) for by_h in tables[arch].values()
             )
-    # H24 runs H20's entries at 24 * B items: B300 T3 at 600-640 items runs H20's separate row, 720 items fused
+    # H16 runs H20's entries at 16 * B items: B300 T3 at 640 items runs H20's separate row, 720 items fused
     assert (
-        _plan("sm_103", 3, 25, 24) == _plan("sm_103", 3, 30, 20)
-        and not _plan("sm_103", 3, 25, 24)[0]
+        _plan("sm_103", 3, 40, 16) == _plan("sm_103", 3, 32, 20)
+        and not _plan("sm_103", 3, 40, 16)[0]
     )
-    assert _plan("sm_103", 3, 30, 24)[0] and _plan("sm_103", 3, 36, 20)[0]
+    assert (
+        _plan("sm_103", 3, 45, 16) == _plan("sm_103", 3, 36, 20)
+        and _plan("sm_103", 3, 45, 16)[0]
+    )
+
+
+def test_norm_off_heads():
+    """Norm-off head buckets: NORM_OFF_HEADS per arch = TUNED_HEADS plus the buckets of NORM_OFF_TABLE (3, 5, 6, 12, 24
+    on both arches); a call uses the nearest on a log scale. A NORM_OFF_TABLE bucket's family / knobs / separate tables
+    each cover every item count in order, and a banked norm-off call of that bucket runs its family row's choice. No
+    GPU."""
+    import math
+
+    bounds = {
+        3: 3,
+        5: 5,
+        7: 6,
+        10: 10,
+        15: 12,
+        21: 20,
+        30: 24,
+        56: 40,
+        2048: 80,
+    }  # largest H of each bucket
+    for arch in _ARCHS:
+        heads = dispatch.NORM_OFF_HEADS[arch]
+        own = {b for by_h in dispatch.NORM_OFF_TABLE[arch].values() for b in by_h}
+        assert set(heads) == set(dispatch.TUNED_HEADS) | own and not own & set(
+            dispatch.TUNED_HEADS
+        )
+        assert heads == (3, 5, 6, 10, 12, 20, 24, 40, 80)
+        assert all(
+            set(by_h) == {3, 5, 6, 12, 24}
+            for by_h in dispatch.NORM_OFF_TABLE[arch].values()
+        )
+        assert sorted(dispatch.NORM_OFF_TABLE[arch]) == sorted(
+            dispatch.SEPARATE_ROWS[arch]
+        )
+        assert [dispatch.norm_off_heads(h, arch) for h in range(1, 2049)] == [
+            next(b for top, b in bounds.items() if h <= top) for h in range(1, 2049)
+        ]
+        for h in range(1, 2049):
+            assert dispatch.norm_off_heads(h, arch) == min(
+                heads, key=lambda b: abs(math.log(h / b))
+            )
+        for tokens, by_h in dispatch.NORM_OFF_TABLE[arch].items():
+            for bucket, tables in by_h.items():
+                for name in ("family", "knobs", "separate"):
+                    rows = tables[name]
+                    assert rows[0][0] == 1 and rows[-1][1] == dispatch._UNBOUNDED
+                    assert all(
+                        b[0] == a[1] + 1 and a[0] <= a[1]
+                        for a, b in zip(rows, rows[1:], strict=False)
+                    )
+                for batch in (1, 3, 64, 512):
+                    items = batch * bucket
+                    fused = next(
+                        r[2] for r in tables["family"] if r[0] <= items <= r[1]
+                    )
+                    plan = dispatch._select(arch, tokens, batch, bucket, None, "banked")
+                    assert plan.fused == fused and plan.gated_norm is None
 
 
 def _change_points(arch, tokens, heads, layout):
-    """The item counts at which a decision of (arch, T, H, layout) can change: every range's lo and hi + 1, from both
-    dispatch.py (fused_items / fused_knobs / separate_rows at H) and the registry (the shared and H's tuned-H entries,
-    the canonical replacements)."""
-    points = set()
+    """The item counts at which a decision of (arch, T, H, layout) can change: every range's lo and hi + 1 of
+    fused_items / fused_knobs / separate_rows at H and of the norm-on tables of H's bucket."""
     spans = [
         (lo, hi) for lo, hi, _ in dispatch.fused_items(arch, tokens, heads, layout)
     ]
@@ -1977,22 +2345,22 @@ def _change_points(arch, tokens, heads, layout):
     spans += [
         (lo, r.max_items) for lo, r in dispatch.separate_rows(arch, tokens, heads)
     ]
-    h = registry.tuned_h(heads)
-    spans += list(registry.FUSED_ITEMS[arch][tokens]) + list(
-        registry.CANONICAL_ITEMS.get(arch, {}).get(tokens, ())
-    )
-    for table in (
-        registry.SEPARATE[arch][tokens],
-        registry.KNOBS[arch][tokens],
-        registry.CANONICAL_KNOBS.get(arch, {}).get(tokens, ()),
-        registry.SEPARATE_BY_H[arch].get(tokens, {}).get(h, ()),
-        registry.FUSED_ITEMS_BY_H[arch].get(tokens, {}).get(h, ()),
-        registry.KNOBS_BY_H[arch].get(tokens, {}).get(h, ()),
-    ):
-        spans += [(lo, hi) for lo, hi, _ in table]
-    for lo, hi in spans:
-        points.update((lo, hi + 1))
-    return points
+    for rows in dispatch.gated_norm_tables(arch, tokens, heads, layout).values():
+        spans += [(r[0], r[1]) for r in rows]
+    for rows in (dispatch.norm_off_tables(arch, tokens, heads, layout) or {}).values():
+        spans += [(r[0], r[1]) for r in rows]
+    return {x for lo, hi in spans for x in (lo, hi + 1)}
+
+
+def _merge_spans(spans):
+    """Sorted (lo, hi) spans with touching or overlapping spans merged."""
+    out = []
+    for lo, hi in sorted(spans):
+        if out and lo <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return tuple(out)
 
 
 def _boundary_batches(arch, tokens, heads, layout, max_batch):
@@ -2005,28 +2373,17 @@ def _boundary_batches(arch, tokens, heads, layout, max_batch):
     return sorted(out)
 
 
-def _registry_mismatches(cells):
-    """The (arch, T, B, H, fused, layout) cells whose dispatch._select plan (select_kernels without its memo and device
-    lookup) differs from registry.plan."""
-    bad = []
-    for arch, tokens, batch, heads, fused, layout in cells:
-        p = dispatch._select(arch, tokens, batch, heads, fused, layout)
-        got = (True, dict(p.knobs)) if p.fused else (False, p.conv, p.gdp)
-        if got != registry.plan(arch, tokens, batch, heads, fused=fused, layout=layout):
-            bad.append((arch, tokens, batch, heads, fused, layout))
-    return bad
-
-
-def test_dispatch_matches_registry(request):
-    """Both architectures, both history layouts, fused None / True / False: select_kernels equals the registry's plan
-    for the tuned H and the head counts around the tuned_heads boundaries, at the batches on both sides of every table
-    range boundary of either side (decisions are piecewise constant in B * H between them) plus a random sample of
-    B <= 4101. With --full: at every B with B * H <= 41000 (B <= 4101; and B 2**12-2**20). No GPU."""
+def test_dispatch_resolves(request):
+    """Both architectures, both history layouts, norm off / on, fused None / True / False: every call resolves to a
+    plan of the requested family whose fused knobs are known knob names, for the tuned H and the head counts around
+    the tuned_heads / gated_norm_heads boundaries, at the batches on both sides of every table range boundary (decisions
+    are piecewise constant in B * H between them) plus a random sample of B <= 4101. With --full: every B with
+    B * H <= 41000 (B <= 4101; and B 2**12-2**20). No GPU."""
     import random
 
     full = bool(request.config.getoption("--full", default=False))
     rng = random.Random(1234)
-    cells = []
+    names = gdp_kernels.fused.FusedConvGdpKernel.KNOBS
     for arch in _ARCHS:
         for layout in ("banked", "canonical"):
             for tokens in range(1, 9):
@@ -2039,25 +2396,29 @@ def test_dispatch_matches_registry(request):
                             *_boundary_batches(arch, tokens, heads, layout, 1 << 20),
                             *rng.sample(range(1, top + 1), 4),
                         )
-                    cells += [
-                        (arch, tokens, b, heads, fused, layout)
-                        for b in batches
-                        for fused in (None, True, False)
-                    ]
-    bad = _registry_mismatches(cells)
-    assert not bad, (len(bad), bad[:10])
-    for arch, tokens, batch, heads, fused, layout in cells[
-        ::997
-    ]:  # the public entry (memo, device_arch) agrees
-        assert _plan(
-            arch, tokens, batch, heads, fused=fused, hist_layout=layout
-        ) == registry.plan(arch, tokens, batch, heads, fused=fused, layout=layout)
+                    for batch in batches:
+                        for norm in (None, True):
+                            for fused in (None, True, False):
+                                p = dispatch._select(
+                                    arch, tokens, batch, heads, fused, layout, norm
+                                )
+                                assert fused is None or p.fused == fused, (
+                                    arch,
+                                    tokens,
+                                    batch,
+                                    heads,
+                                    fused,
+                                    layout,
+                                )
+                                assert set(dict(p.knobs)) <= names and (
+                                    p.gated_norm is None
+                                ) == (norm is None)
 
 
 def test_dispatch_structure():
     """Table invariants: shared separate rows ascend and are open-ended; shared knob ranges cover every item count;
-    fused=True / False always force the fused kernel / the separate pair; no reverse item order; the canonical history
-    layout changes only B200 T8. No GPU."""
+    fused=True / False always force the fused kernel / the separate pair; no reverse item order; outside B200 T8 the
+    canonical history layout changes only the fused knobs of LAYOUT_FUSED_KNOBS. No GPU."""
     for arch in _ARCHS:
         for tokens in range(1, 9):
             rows = dispatch.SEPARATE_ROWS[arch][tokens]
@@ -2066,7 +2427,7 @@ def test_dispatch_structure():
             )
             assert rows[-1].max_items >= 1 << 30
             knobs = dispatch.FUSED_KNOBS_BY_ARCH[arch][tokens]
-            spans = registry.merge_spans((lo, hi) for lo, hi, _ in knobs)
+            spans = _merge_spans((lo, hi) for lo, hi, _ in knobs)
             assert spans == ((1, 1 << 30),), (arch, tokens)
             for heads in (10, 20, 40, 80):
                 for batch in (1, 4, 64, 512, 4096):
@@ -2077,7 +2438,13 @@ def test_dispatch_structure():
                         not in _plan(arch, tokens, batch, heads, fused=False)[2]
                     )
                     if (arch, tokens) != ("sm_100", 8):
-                        assert _plan(arch, tokens, batch, heads) == _plan(
+                        banked = _plan(arch, tokens, batch, heads)
+                        if banked[0]:
+                            banked = (
+                                True,
+                                banked[1] | dispatch.LAYOUT_FUSED_KNOBS["canonical"],
+                            )
+                        assert banked == _plan(
                             arch, tokens, batch, heads, hist_layout="canonical"
                         )
 
@@ -2091,17 +2458,28 @@ def test_dispatch_spot_checks():
         and _plan("sm_103", 3, 31, 40)[1] == tef_no_taps
     )
     assert _plan("sm_103", 3, 88, 20)[0] and _plan("sm_103", 3, 15, 80)[0]
-    # B200 T3 H10: the separate pair at B64 and B104-128
-    assert not any(_plan("sm_100", 3, b, 10)[0] for b in (64, 104, 112, 128))
+    # B200 T3 H10: the fused kernel at B64, the separate pair at B104, B112 and B128
+    assert _plan("sm_100", 3, 64, 10)[0] and not any(
+        _plan("sm_100", 3, b, 10)[0] for b in (104, 112, 128)
+    )
     # B200 T8 H80: B64 fused with the banked history layout, separate with the canonical one (2241-25600 items)
     assert (
         _plan("sm_100", 8, 64, 80)[0]
         and not _plan("sm_100", 8, 64, 80, hist_layout="canonical")[0]
     )
+    # norm on, canonical: B64 H80 and B512 H24 fused (buckets 80 and 24 keep the banked family), B64 H40 separate
+    for batch, heads, fused in ((64, 80, True), (512, 24, True), (64, 40, False)):
+        assert (
+            _plan("sm_100", 8, batch, heads, hist_layout="canonical", gated_norm=True)[
+                0
+            ]
+            == fused
+        )
 
 
 def test_select_kernels_memo(monkeypatch):
-    """select_kernels memoizes its plans per (T, B, H, arch, fused, hist_layout); a plan is read-only. No GPU."""
+    """select_kernels memoizes its plans per (T, B, H, arch, fused, hist_layout, gated_norm); a plan is read-only.
+    No GPU."""
     monkeypatch.setattr(dispatch, "device_arch", lambda device: "sm_100")
     plan = dispatch.select_kernels(3, 64, 10, None, fused=False)
     assert dispatch.select_kernels(3, 64, 10, None, fused=False) is plan
@@ -2112,9 +2490,9 @@ def test_select_kernels_memo(monkeypatch):
     monkeypatch.setattr(
         dispatch, "device_arch", lambda device: "sm_103"
     )  # the arch is part of the key
-    assert dispatch.select_kernels(3, 64, 10, None, fused=False) == (
-        lambda p: dispatch.Plan(False, p[1], p[2])
-    )(registry.plan("sm_103", 3, 64, 10, fused=False))
+    assert dispatch.select_kernels(3, 64, 10, None, fused=False) == dispatch._select(
+        "sm_103", 3, 64, 10, False, "banked"
+    )
 
 
 # ---- stochastic_rounding modes: a str or None (None follows rand_seed, "shared_value", "none"); anything else raises

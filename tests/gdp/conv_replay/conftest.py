@@ -7,9 +7,7 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(
-    0, str(HERE)
-)  # tests/gdp/conv_replay/ (reference, fixtures, dispatch_registry)
+sys.path.insert(0, str(HERE))  # tests/gdp/conv_replay/ (reference, fixtures)
 
 
 def pytest_addoption(parser):
@@ -39,6 +37,8 @@ def full_tier(config):
 # the kernel overview) always run. The set covers each kernel path (fused, the separate conv -> GDP pair), history
 # layout (banked, canonical), gated-norm placement, state dtype (FP16, BF16, FP32), materialize, gate prep, the
 # framework pool layouts, and the contract checks that launch, mostly at T 8 / 4 / 1 so the cases share compiles.
+# Tests with a state_dtype parameter (fixtures.STATE_DTYPES) list their fp16 and fp8 ids; float8_e4m3fn-only tests
+# (test_fp8.py, test_work_table.py) have their own rows.
 ALL = None
 SMOKE = {
     "test_gdp_conv_replay.py::test_step_matches_reference": {"8-1", "4-56", "1-100"},
@@ -48,8 +48,10 @@ SMOKE = {
     "test_gdp_conv_replay.py::test_fused_zero_inactive_out": {"8-4"},
     "test_gdp_conv_replay.py::test_conv_rows_need_not_divide_hist_slots": ALL,
     "test_hist_layout.py::test_banked_matches_canonical": {
-        "8-16-True-False-padded",
-        "4-16-False-False-padded",
+        "fp16-8-16-True-False-padded",
+        "fp8-8-16-True-False-padded",
+        "fp16-4-16-False-False-padded",
+        "fp8-4-16-False-False-padded",
     },
     "test_hist_layout.py::test_banked_input_checks": ALL,
     "test_hist_layout.py::test_two_layouts_one_process": {"True"},
@@ -81,9 +83,22 @@ SMOKE = {
     "test_materialize.py::test_chain_boundaries_and_restart": {"4-banked-16-float16"},
     "test_materialize.py::test_input_checks": ALL,
     "test_materialize.py::test_stochastic_rounding_bits": {"banked-float16"},
+    "test_materialize.py::test_fp8_matches_standard": {
+        "8-banked-16-sr-lsq",
+        "8-banked-16-rn-norm",
+    },
+    "test_materialize.py::test_fp8_matches_decode_flush": {
+        "4-banked-False",
+        "8-canonical-True",
+    },
+    "test_materialize.py::test_fp8_input_checks": ALL,
+    "test_materialize.py::test_fp8_scale_tables_match_pools": ALL,
+    "test_fp8_state.py::test_gpu_and_graph": ALL,
+    "test_fp8_state.py::test_dequantize_rounds_once": ALL,
     "test_gate_prep.py::test_gate_prep_identity": {"8-1-80"},
     "test_gate_prep.py::test_gate_prep_launch_configs": {"cfg0-canonical-False"},
     "test_gate_prep.py::test_gate_prep_misaligned": {"cfg0-canonical-logits"},
+    "test_gate_prep.py::test_gate_prep_softplus_log1p": {"1-600-8"},
     "test_pool_resize.py::test_pool_resize_one_compile": {"8-16-True-banked-None"},
     "test_framework_layouts.py::test_framework_layout_bytes": {
         "8-4-True-vllm",
@@ -99,9 +114,12 @@ SMOKE = {
     "test_contract.py::test_heads": {"8-8-1"},
     "test_contract.py::test_no_pdl": {"8-16"},
     "test_contract.py::test_pdl_off_keeps_internal_chaining": {"True-None"},
-    "test_contract.py::test_graph_replay": {"8-4"},
+    "test_contract.py::test_graph_replay": {"8-4-fp16", "8-4-fp8"},
     "test_contract.py::test_fast_path_matches_full_path": {"8-4-None-canonical"},
     "test_contract.py::test_fast_path_rejects_like_full_path": {"8-4-True"},
+    "test_contract.py::test_u_scale_after_warm_call_raises": ALL,
+    "test_contract.py::test_short_history_pool_after_warm_call_raises": ALL,
+    "test_contract.py::test_zero_line_pools_after_warm_call_raise": ALL,
     "test_contract.py::test_run_time_batch": {"8-batches0-True"},
     "test_contract.py::test_workspace": {"8-4-True"},
     "test_contract.py::test_heads_not_multiple_of_4": {"8-6-4-None"},
@@ -116,12 +134,12 @@ SMOKE = {
     "test_contract.py::test_minimal_hist": {"8-3-None"},
     "test_contract.py::test_undersized_hist_raise": {"8"},
     "test_contract.py::test_oversized_hist_raise": ALL,
-    "test_contract.py::test_all_padding": {"8-4"},
+    "test_contract.py::test_all_padding": {"8-4-fp16", "8-4-fp8"},
     "test_contract.py::test_padding_garbage_metadata": {"8-4"},
-    "test_contract.py::test_null_block_id": {"8-4-True"},
+    "test_contract.py::test_null_block_id": {"8-4-True-fp16", "8-4-True-fp8"},
     "test_contract.py::test_null_block_id_compile_keys": ALL,
     "test_contract.py::test_inproj_layout": {"8-4-compact"},
-    "test_contract.py::test_deterministic": {"8-16"},
+    "test_contract.py::test_deterministic": {"8-16-fp16", "8-16-fp8"},
     "test_contract.py::test_device_arch": ALL,
     "test_contract.py::test_shared_value_without_rand_seed_raises": ALL,
     "test_contract.py::test_unused_rand_seed_ignored": ALL,
@@ -138,6 +156,53 @@ SMOKE = {
     "test_validate.py::test_validate_workspace_overlap": ALL,
     "test_validate.py::test_validate_valid_call_bytes": ALL,
     "test_validate.py::test_flush_min_type_after_warm_call": ALL,
+    # float8_e4m3fn: the FP8-only checks (test_fp8.py: quantizer bits, the FP8 standard on steps and chains, the FP8
+    # dispatch tables; test_work_table.py), one representative each.
+    "test_fp8.py::test_bits_conv": {"8-16-80"},
+    "test_fp8.py::test_bits_u": {"8-16-80"},
+    "test_fp8.py::test_bits_state_fixture": {"7-False", "7-True"},
+    "test_fp8.py::test_bits_state_multi": ALL,
+    "test_fp8.py::test_kq_fixed_scale_guard": ALL,
+    "test_fp8.py::test_q_code_mul_guard": ALL,
+    "test_fp8.py::test_fp8_launcher_reuse": ALL,
+    "test_fp8.py::test_kq_fixed_gate_saturation": ALL,
+    # FP8 state flavours: the default tier runs the default one only (stochastic rounding, least-squares fit,
+    # "sr-lsq"); --full runs RNE and the norm fit too.
+    "test_fp8.py::test_step": {"8-16-80-sr-lsq", "4-4-80-sr-lsq"},
+    "test_fp8.py::test_gated_norm": {"8-64-80-epilogue_lanes"},
+    "test_fp8.py::test_edge_rows": {"zero_rows-1600"},
+    "test_fp8.py::test_chain_lockstep": {"8-False-100-8-6-sr-lsq"},
+    "test_fp8.py::test_strided_pools_match_dense": {"8-16"},
+    "test_fp8.py::test_d_range": {"16000.0-True"},
+    "test_fp8.py::test_fold_matches_emulator": {"8-16-80"},
+    "test_fp8.py::test_conv_rate_x2_exact": ALL,
+    "test_fp8.py::test_fp8_plan_delta": ALL,
+    "test_fp8.py::test_fp8_norm_on_table": ALL,
+    "test_fp8.py::test_fp8_table_plan_keys_and_seeds": ALL,
+    "test_fp8.py::test_fp8_path_order_knob": {"1-512-80-False-True-True"},
+    "test_fp8.py::test_fp8_run_time_batch": {"T4-fused", "T4-separate"},
+    "test_fp8.py::test_fp8_graph_run_time_batch": ALL,
+    "test_fp8.py::test_fp8_batch_limit": ALL,
+    "test_fp8.py::test_conv_g_log1p": {"1-600-8"},
+    "test_fp8.py::test_fused_chain": {"8-False-8-80-4"},
+    "test_fp8.py::test_negative_scale": ALL,
+    "test_fp8.py::test_flush_range": ALL,
+    "test_fp8.py::test_fused_default_and_regs": ALL,
+    "test_fp8.py::test_fp8_fused_flush_min_ct": ALL,
+    "test_fp8.py::test_fp8_fused_family": ALL,
+    "test_fp8.py::test_fp8_fused_phase_bytes": {"4-96-8-split-None"},
+    "test_fp8.py::test_fp8_fused_phase_needs_order": ALL,
+    "test_fp8.py::test_validation": ALL,
+    "test_fp8.py::test_l2qv_discard_matches_demote": ALL,
+    "test_work_table.py::test_work_table_bytes": {
+        "8-160-8-True-perm",
+        "4-64-8-False-rec",
+    },
+    "test_work_table.py::test_perm_table_large": {"8-1152"},
+    "test_work_table.py::test_work_table_banked_conv_row": {"7-24-8-rec"},
+    "test_work_table.py::test_work_table_rejects": ALL,
+    "test_work_table.py::test_work_table_hist_len_field": ALL,
+    "test_work_table.py::test_fused_work_table_rule": ALL,
 }
 GPU_REASON = (
     "needs an sm_100 / sm_103 GPU"  # fixtures.GPU's (and test_benchmark's) skip reason

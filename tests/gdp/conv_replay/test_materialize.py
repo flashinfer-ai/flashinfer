@@ -7,10 +7,11 @@ publishes, op chains restarted from the published slot, the selection walks, gra
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 
-from fixtures import GPU, SCALE, bits, make_step, tier
+from fixtures import GPU, SCALE, bits, flat_hist, make_step, tier
 from reference import reference_materialize, stochastic_round
 from test_bf16_state import TOL16
 from test_fp32_state import TOL32
@@ -1246,3 +1247,645 @@ def test_walk_mamba2_and_gdn():
         for lay, old in zip([bufs], before, strict=False):
             for n in lay:
                 lay[n].copy_(old[n])
+
+
+# ---- float8_e4m3fn state: E4M3 codes + per-dv-row scales in, E4M3 codes + scales out, judged by the FP8 standard
+# (fp8_reference/standard.py: the flush's checkpoint gates, the fold bound of the two-rounding D) against
+# the FP64 replay of the decoded source (checkpoint, K on the fixed grid 1/448, U with u_scale, FP32 g).
+FP8 = torch.float8_e4m3fn
+FP8_NAMES = (
+    "state",
+    "state_scale",
+    "k_hist",
+    "u_hist",
+    "u_scale",
+    "g_hist",
+    "conv_state",
+)
+# state flavours (rounding x fp8_scale_fit), as test_fp8's: the default tier runs the op's default "sr-lsq"
+FP8_FLAVOURS = ("sr-lsq", "rn-lsq", "sr-norm", "rn-norm")
+
+
+def _setup8(tokens, layout, heads, batch, seed, **meta):
+    """_setup with fixtures.fp8_bufs: E4M3 checkpoint codes + row scales, K codes on the fixed grid, U codes + u_scale
+    (banked: [pool, H, 2, S, 3])."""
+    from fixtures import fp8_bufs
+
+    step, _, ring, rows, modulus = _setup(tokens, layout, heads, batch, seed, **meta)
+    bufs = fp8_bufs(step)
+    bufs["conv_state"] = bufs["conv_state"][: step.state.shape[0]].contiguous()
+    bufs.pop("k_scale")
+    return step, bufs, ring, rows, modulus
+
+
+def _second_layer8(bufs):
+    """Another FP8 layer: the first layer's codes and scales permuted over the pool slots' heads, each pool a view of a
+    larger per-slot page (slot stride > block)."""
+    out = {}
+    for name in FP8_NAMES:
+        t = bufs[name]
+        v = t.flip(1) if name != "conv_state" else t.flip(-1)
+        block = v[0].numel()
+        per16 = 16 // t.element_size()
+        pad = 4 * per16 + (-block) % per16
+        page = torch.zeros(
+            (v.shape[0], block + pad),
+            dtype=torch.uint8 if t.dtype == FP8 else t.dtype,
+            device=t.device,
+        )
+        view = page[:, :block].view(v.shape)
+        view.copy_(v.view(torch.uint8) if t.dtype == FP8 else v)
+        out[name] = view.view(FP8) if t.dtype == FP8 else view
+    return out
+
+
+def _call8(layers, src, dst, ring_start, prefix, active, *, layout, bank, pad=-1, **kw):
+    tables = gdp_kernels.gdp_conv_replay_materialize_tables(
+        *(
+            [lay[n] for lay in layers]
+            for n in ("state", "k_hist", "u_hist", "g_hist", "conv_state")
+        )
+    )
+    scales = gdp_kernels.gdp_conv_replay_materialize_scale_tables(
+        [lay["state_scale"] for lay in layers], [lay["u_scale"] for lay in layers]
+    )
+    lay0 = layers[0]
+    gdp_kernels.gdp_conv_replay_materialize(
+        *tables,
+        src,
+        dst,
+        ring_start,
+        prefix,
+        active,
+        kw.pop("num_active", None),
+        num_heads=lay0["state"].shape[1],
+        hist_slots=_hist_slots(lay0),
+        conv_rows=lay0["conv_state"].shape[1],
+        state_dtype=FP8,
+        hist_layout=layout,
+        hist_bank=bank if layout == "banked" else None,
+        null_block_id=pad,
+        **scales._asdict(),
+        **kw,
+    )
+
+
+def _f8(codes, scale):
+    from fp8_reference import reference as R8
+
+    return R8.F8(codes.cpu().view(torch.uint8), scale.cpu().float())
+
+
+def _rn_code_viol(x, qd, E, cc):
+    """Round-to-nearest checkpoint codes: the S4a interval of the FP8 standard with the noise at one half (the codes
+    RN gives for any |y_c - y| <= dy); returns the number of codes outside it."""
+    from fp8_reference import quant, standard
+
+    y, r = qd["y"].astype(np.float64), qd["r"].astype(np.float64)
+    amax = qd["amax"].astype(np.float64)
+    rho = E.max(-1) / np.maximum(amax, float(quant.AMAX_FLOOR)) + 2.0**-22
+    dy = r[..., None] * (E + np.abs(x) * rho[..., None]) * (
+        1 + 2.0**-20
+    ) + 2.0**-22 * np.abs(y)
+    a = np.abs(y)
+    index = lambda v: standard.cont_index(v)[0]  # noqa: E731
+    lo = np.clip(np.ceil(index(np.maximum(a - dy, 0.0)) - 0.5), 0, 126)
+    hi = np.clip(np.floor(index(a + dy) + 0.5), 0, 126)
+    cross = a <= dy
+    opp = np.where(
+        cross, np.clip(np.floor(index(np.maximum(dy - a, 0.0)) + 0.5), 0, 126), 0
+    )
+    gc = standard.grid_index(cc) * np.where(y < 0, -1, 1)
+    ok = (
+        ((gc >= np.where(cross, -opp, lo)) & (gc <= hi))
+        | ((gc == 0) & (lo == 0))
+        | ((gc == 0) & cross)
+    )
+    return int((~ok).sum())
+
+
+def check8(
+    layers,
+    before,
+    src,
+    dst,
+    ring_start,
+    prefix,
+    active,
+    *,
+    layout,
+    bank,
+    flavour,
+    rbits,
+    pad=-1,
+):
+    """check() for a float8_e4m3fn state: every published (layer, request) judged by the FP8 standard's checkpoint
+    gates (S1-S3, S4a, S4b per item, S4c over the call, S5, the scale), m = 0 copies of the codes and scales bit for
+    bit, the conv window copy, and no other byte written (codes, scales, history buffers, conv state). Returns the
+    worst metrics."""
+    from fp8_reference import quant, standard
+
+    torch.cuda.synchronize()
+    mode, fit = flavour.split("-")
+    selected = [int(r) for r in active.tolist()]
+    selected = selected[: selected.index(-1)] if -1 in selected else selected
+    longest = max_prefix(layers, layout)
+    worst, mu, cnt = {}, 0.0, 0
+    for l, (lay, old) in enumerate(zip(layers, before, strict=False)):
+        written = set()
+        hist = {n: flat_hist(old[n]) for n in ("k_hist", "u_hist", "g_hist")}
+        hist["u_scale"] = (
+            old["u_scale"].flatten(2, 3)
+            if old["u_scale"].dim() == 5
+            else old["u_scale"]
+        )
+        R = hist["k_hist"].shape[2]
+        kscale = torch.full(
+            hist["k_hist"].shape[:4], float(np.float32(1 / 448)), dtype=torch.float32
+        )
+        state8 = _f8(old["state"], old["state_scale"])
+        k8, u8 = _f8(hist["k_hist"], kscale), _f8(hist["u_hist"], hist["u_scale"])
+        ring = dict(state=state8, k_ring=k8, u_ring=u8, g_ring=hist["g_hist"].cpu())
+        dec = dict(state=state8.decoded(), k=k8.decoded(), u=u8.decoded())
+        for r in selected:
+            s, d, m = int(src[l, r]), int(dst[l, r]), int(prefix[r])
+            if s <= pad or d <= pad or not 0 <= m <= longest:
+                continue
+            got_c, got_s = (
+                bits(lay["state"][d]).numpy(),
+                lay["state_scale"][d].cpu().numpy(),
+            )
+            written.add(d)
+            base = (
+                R // 2 * int(bank[r]) if layout == "banked" else int(ring_start[r]) % R
+            )
+            want, taps = reference_materialize(
+                dec["state"],
+                dec["k"],
+                dec["u"],
+                ring["g_ring"],
+                s,
+                int(ring_start[r]),
+                m,
+                hist_layout=layout,
+                bank=int(bank[r]) if layout == "banked" else 0,
+                conv_state=old["conv_state"],
+            )
+            x = want.numpy()
+            assert torch.equal(bits(lay["conv_state"][d, :3]), bits(taps)), (
+                f"layer {l} request {r}: conv window"
+            )
+            if m == 0:
+                assert np.array_equal(got_c, bits(old["state"][s]).numpy()), (
+                    f"layer {l} request {r}: m = 0 codes"
+                )
+                assert np.array_equal(
+                    got_s.view(np.int32),
+                    old["state_scale"][s].cpu().numpy().view(np.int32),
+                ), f"layer {l} request {r}: m = 0 scales"
+                continue
+            codes, _, qd = quant.quantize_rows(
+                x,
+                mode="sr",
+                rbits=rbits if mode == "sr" else 0,
+                norm=True,
+                diag=True,
+                fit=fit,
+            )
+            # the decode flush's two-rounding D, D = fl16(fl16(c) code) (FoldArith c16: its known shift and variance)
+            arith = standard.FoldArith(c16=True)
+            E, sig = standard.fold_bound(ring, s, base, m, x, arith)
+            shift, var = standard.c16_shift(ring, s, base, m, arith)
+            sig = np.sqrt(sig * sig + var)
+            mm, _ = standard.state_gates(
+                x,
+                qd,
+                codes,
+                got_c,
+                got_s,
+                E,
+                sig,
+                rbits if mode == "sr" else 0,
+                fit=fit,
+                bias_x=shift,
+            )
+            if mode == "sr":
+                mu, cnt = mu + mm["_mu"], cnt + mm["_cnt"]
+                gates = ("S1", "S2", "S3", "S4a_viol", "S4b", "S5")
+            else:
+                mm["S4a_viol"] = _rn_code_viol(x, qd, E, got_c)
+                gates = ("S1", "S2", "S3", "S4a_viol", "S5")
+            mm["m"] = m
+            for k in gates:
+                worst[k] = max(worst.get(k, 0.0), mm[k])
+            assert mm["scale_ok"] == 1, f"layer {l} request {r}: scale"
+            fails = [
+                k
+                for k in gates
+                if not mm[k] <= (0 if k == "S4a_viol" else standard.LIMITS[k])
+            ]
+            assert not fails, (
+                f"layer {l} request {r} m {m} {flavour}: {fails} {[mm[k] for k in fails]}"
+            )
+        keep = torch.ones(lay["state"].shape[0], dtype=torch.bool)
+        keep[list(written)] = False
+        for n in ("state", "state_scale"):
+            assert torch.equal(bits(lay[n])[keep], bits(old[n])[keep]), (
+                f"layer {l}: stray {n} write"
+            )
+        for n in ("k_hist", "u_hist", "u_scale", "g_hist"):
+            assert torch.equal(bits(lay[n]), bits(old[n])), f"layer {l}: {n} changed"
+        cmask = torch.ones(lay["conv_state"].shape[:2], dtype=torch.bool)
+        for d in written:
+            cmask[d, :3] = False
+        assert torch.equal(
+            bits(lay["conv_state"])[cmask], bits(old["conv_state"])[cmask]
+        ), f"layer {l}: conv"
+    if cnt or mu:
+        worst["S4c"] = float(cnt / standard.bern_limit(standard.KAPPA * mu))
+        assert worst["S4c"] <= 1, (
+            f"S4c {worst['S4c']:.3g} ({cnt} code mismatches, {mu:.1f} expected)"
+        )
+    return worst
+
+
+UNIT8 = [
+    (t, lay, 16, f)
+    for t in (8, 4, 1)
+    for lay in ("banked", "canonical")
+    for f in FP8_FLAVOURS
+] + [(t, lay, 5, "sr-lsq") for t in (2, 6) for lay in ("banked", "canonical")]
+
+
+@pytest.mark.parametrize(
+    "tokens,layout,heads,flavour",
+    tier(UNIT8, lambda c: c[0], lambda c: c[1], lambda c: c[3]),
+)
+def test_fp8_matches_standard(tokens, layout, heads, flavour):
+    """A float8_e4m3fn state: two layers (the second on paged pools), every request selected with random prefixes, the
+    empty and the whole history, an in-place publish and a destination padding row; every published row judged by
+    the FP8 standard's checkpoint gates against the FP64 replay of the decoded source (check8). flavour: rounding
+    ("sr": stochastic with the call's rand_seed, "rn": to nearest) and fp8_scale_fit."""
+    batch = 10
+    step, bufs, ring, rows, modulus = _setup8(
+        tokens, layout, heads, batch, seed=700 * tokens + heads
+    )
+    layers = [bufs, _second_layer8(bufs)]
+    slots = step.state_indices.cpu()
+    live = [r for r in range(batch) if int(slots[r]) >= 0]
+    free = [s for s in range(2 * batch + 4) if s not in set(slots.tolist())]
+    hist = step.hist_len.cpu()
+    g = torch.Generator().manual_seed(tokens)
+    prefix = torch.tensor(
+        [int(torch.randint(0, int(p) + 1, (1,), generator=g)) for p in hist],
+        dtype=torch.int32,
+    )
+    prefix[live[0]] = 0
+    prefix[live[1]] = hist[live[1]]
+    prefix[live[2]] = hist[live[2]]
+    src = slots.repeat(2, 1)
+    dst = torch.tensor(free[:batch], dtype=torch.int32).repeat(2, 1)
+    dst[1, live[2]] = src[1, live[2]]  # in-place publish (layer 1), the whole history
+    dst[0, live[3]] = -1  # destination padding (layer 0 only)
+    mode, fit = flavour.split("-")
+    seed = step.seed.clone() + 12345
+    before = _snap(layers)
+    active = _active(list(range(batch)), batch)
+    _call8(
+        layers,
+        src.cuda(),
+        dst.cuda(),
+        step.ring_start,
+        prefix.cuda(),
+        active,
+        layout=layout,
+        bank=step.hist_bank,
+        fp8_scale_fit=fit,
+        rand_seed=seed if mode == "sr" else None,
+    )
+    worst = check8(
+        layers,
+        before,
+        src,
+        dst,
+        step.ring_start.cpu(),
+        prefix,
+        active.cpu(),
+        layout=layout,
+        bank=step.hist_bank.cpu() if layout == "banked" else None,
+        flavour=flavour,
+        rbits=int(seed) & 0xFFFFFFFF,
+    )
+    print(
+        f"T{tokens} {layout} H{heads} {flavour}: "
+        + " ".join(f"{k} {v:.3g}" for k, v in worst.items())
+    )
+
+
+def _run_op8(step, bufs, meta, layout, **kw):
+    """One FP8 gdp_conv_replay call (separate pair unless kw says otherwise) on bufs with the metadata `meta`."""
+    out = gdp_kernels.gdp_conv_replay(
+        step.x,
+        step.ab,
+        step.conv_weight,
+        bufs["conv_state"],
+        meta["slots"].clamp(min=0).to(torch.int32),
+        step.gate_params,
+        bufs["state"],
+        bufs["k_hist"],
+        bufs["u_hist"],
+        bufs["g_hist"],
+        meta["slots"],
+        meta["ring_start"],
+        meta["hist_len"],
+        step.valid_len,
+        step.seed,
+        scale=SCALE,
+        hist_layout=layout,
+        hist_bank=meta.get("bank") if layout == "banked" else None,
+        state_scale=bufs["state_scale"],
+        u_scale=bufs["u_scale"],
+        **kw,
+    )
+    torch.cuda.synchronize()
+    return out
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize(
+    "tokens,layout", [(4, "banked"), (8, "canonical"), (1, "banked"), (2, "canonical")]
+)
+def test_fp8_matches_decode_flush(tokens, layout, fused):
+    """A float8_e4m3fn publish at m = hist_len against the decode op's own flush of the same history (flush_min=1, so
+    every request with history flushes; the same rand_seed and fp8_scale_fit). The separate pair's flush (the same
+    two-rounding D and quantizer): the same codes, the row scales a few FP32 ulps apart (another summation order).
+    The fused kernel (its quantizer scalars and, at some T, its D form may differ): codes rarely different, at most one
+    E4M3 step apart except near zero. Then requests restarted from the published slots (zero trackers) give the
+    original requests' out of the flushing step."""
+    from fp8_reference import quant
+
+    batch = 12
+    step, bufs, ring, rows, modulus = _setup8(
+        tokens, layout, 16, batch, seed=40 + tokens
+    )
+    slots = step.state_indices.cpu()
+    live = [r for r in range(batch) if int(slots[r]) >= 0 and int(step.hist_len[r]) > 0]
+    free = [s for s in range(2 * batch + 4) if s not in set(slots.tolist())]
+    dst = torch.tensor(free[:batch], dtype=torch.int32)
+    pub = {n: t.clone() for n, t in bufs.items()}
+    _call8(
+        [pub],
+        slots.view(1, -1).cuda(),
+        dst.view(1, -1).cuda(),
+        step.ring_start,
+        step.hist_len,
+        _active(live, batch),
+        layout=layout,
+        bank=step.hist_bank,
+        rand_seed=step.seed,
+    )
+    meta = dict(
+        slots=step.state_indices,
+        ring_start=step.ring_start,
+        hist_len=step.hist_len,
+        bank=step.hist_bank,
+    )
+    flushed = {n: t.clone() for n, t in bufs.items()}
+    out_orig = _run_op8(
+        step,
+        flushed,
+        meta,
+        layout,
+        flush_min=1,
+        fused=fused,
+        stochastic_rounding="shared_value",
+    )
+    mismatch, total, worst_scale, worst_value = 0, 0, 0.0, 0.0
+    index = lambda c: torch.where(c >= 128, -(c & 127), c & 127)  # noqa: E731
+    for r in live:
+        s, d = int(slots[r]), int(dst[r])
+        a = flushed["state"][s].cpu().view(torch.uint8).long()
+        b = pub["state"][d].cpu().view(torch.uint8).long()
+        sa, sb = (
+            flushed["state_scale"][s].cpu().double(),
+            pub["state_scale"][d].cpu().double(),
+        )
+        # codes one E4M3 step apart where they differ, except near zero (the row's fine grid there, below 2^-10 of
+        # the row's amax, is finer than the two folds' accumulation-order difference)
+        va, vb = a.to(torch.uint8).numpy(), b.to(torch.uint8).numpy()
+        da, db = quant.decode_rows(va, sa.numpy()), quant.decode_rows(vb, sb.numpy())
+        near = np.abs(da - db) <= 2.0**-10 * np.abs(da).max(-1, keepdims=True)
+        far = (index(a) - index(b)).abs()[~torch.from_numpy(near)]
+        assert far.numel() == 0 or int(far.max()) <= 1, (
+            f"request {r}: codes {int(far.max())} E4M3 steps apart"
+        )
+        mismatch, total = mismatch + int((a != b).sum()), total + a.numel()
+        worst_scale = max(worst_scale, float((sa / sb - 1).abs().max()))
+        worst_value = max(
+            worst_value, float((np.abs(da - db).max(-1) / np.abs(da).max(-1)).max())
+        )
+    print(
+        f"T{tokens} {layout} fused={fused}: code mismatch share {mismatch / total:.2e}, scale rel {worst_scale:.2e}, "
+        f"value / row amax {worst_value:.2e}"
+    )
+    if fused:
+        # a code changed by one step at the top of a row's grid moves its least-squares scale by up to ~2^-7
+        assert mismatch <= 0.01 * total and worst_scale <= 2.0**-6
+    else:
+        assert mismatch == 0 and worst_scale <= 2.0**-18
+    # restart from the published slots: zero trackers, the same tokens (the published conv window included)
+    zero = torch.zeros(batch, dtype=torch.int32, device="cuda")
+    restart = dict(
+        slots=torch.tensor(
+            [int(dst[r]) if r in live else -1 for r in range(batch)],
+            dtype=torch.int32,
+            device="cuda",
+        ),
+        ring_start=zero,
+        hist_len=zero,
+        bank=zero,
+    )
+    out_restart = _run_op8(
+        step,
+        {n: t.clone() for n, t in pub.items()},
+        restart,
+        layout,
+        flush_min=1,
+        fused=fused,
+        stochastic_rounding="shared_value",
+    )
+    for r in live:
+        n = int(step.valid_len[r])
+        a, b = out_orig[r, :n].double().cpu(), out_restart[r, :n].double().cpu()
+        err = float((a - b).abs().max() / a.abs().max())
+        assert err <= 2e-2, (
+            f"request {r}: restart out differs by {err:.3g} of max |out|"
+        )
+
+
+def test_fp8_input_checks():
+    """float8_e4m3fn arguments: the scale tables are required with an FP8 state and rejected with a 16-bit one,
+    fp8_scale_fit is validated, the tables builders check the FP8 buffers and the scale tensors."""
+    step, bufs, ring, rows, modulus = _setup8(4, "banked", 16, 4, seed=5)
+    tables = gdp_kernels.gdp_conv_replay_materialize_tables(
+        *([bufs[n]] for n in ("state", "k_hist", "u_hist", "g_hist", "conv_state"))
+    )
+    scales = gdp_kernels.gdp_conv_replay_materialize_scale_tables(
+        [bufs["state_scale"]], [bufs["u_scale"]]
+    )
+    src = step.state_indices.view(1, -1)
+    active = _active([], 4)
+    kw = dict(
+        num_heads=16,
+        hist_slots=ring,
+        conv_rows=rows,
+        hist_layout="banked",
+        hist_bank=step.hist_bank,
+    )
+    call = gdp_kernels.gdp_conv_replay_materialize
+    with pytest.raises(ValueError, match="scale tables"):
+        call(
+            *tables,
+            src,
+            src,
+            step.ring_start,
+            step.hist_len,
+            active,
+            state_dtype=FP8,
+            **kw,
+        )
+    with pytest.raises(ValueError, match="scale tables"):
+        call(
+            *tables,
+            src,
+            src,
+            step.ring_start,
+            step.hist_len,
+            active,
+            state_dtype=FP8,
+            **dict(scales._asdict(), u_scale_ptrs=None),
+            **kw,
+        )
+    with pytest.raises(ValueError, match="fp8_scale_fit"):
+        call(
+            *tables,
+            src,
+            src,
+            step.ring_start,
+            step.hist_len,
+            active,
+            state_dtype=FP8,
+            fp8_scale_fit="l2",
+            **scales._asdict(),
+            **kw,
+        )
+    with pytest.raises(ValueError, match="needs rand_seed"):
+        call(
+            *tables,
+            src,
+            src,
+            step.ring_start,
+            step.hist_len,
+            active,
+            state_dtype=FP8,
+            stochastic_rounding="shared_value",
+            **scales._asdict(),
+            **kw,
+        )
+    call(
+        *tables,
+        src,
+        src,
+        step.ring_start,
+        step.hist_len,
+        active,
+        state_dtype=FP8,
+        **scales._asdict(),
+        **kw,
+    )
+    step16, bufs16, *_ = _setup(4, "banked", 16, 4, seed=5)
+    tables16 = _tables([bufs16])
+    with pytest.raises(ValueError, match="float8_e4m3fn state only"):
+        call(
+            *tables16,
+            src,
+            src,
+            step.ring_start,
+            step.hist_len,
+            active,
+            **scales._asdict(),
+            **kw,
+        )
+    with pytest.raises(ValueError, match="k_hist"):  # FP16 K with an FP8 state
+        gdp_kernels.gdp_conv_replay_materialize_tables(
+            [bufs["state"]],
+            [bufs16["k_hist"]],
+            [bufs["u_hist"]],
+            [bufs["g_hist"]],
+            [bufs["conv_state"]],
+        )
+    with pytest.raises(ValueError, match="state_scale"):
+        gdp_kernels.gdp_conv_replay_materialize_scale_tables(
+            [bufs["state_scale"].double()], [bufs["u_scale"]]
+        )
+    with pytest.raises(ValueError, match="u_scale"):
+        gdp_kernels.gdp_conv_replay_materialize_scale_tables(
+            [bufs["state_scale"]], [bufs["u_scale"][:, :8]]
+        )
+    with pytest.raises(ValueError, match="adjacent banks"):
+        gap = torch.cat([bufs["u_scale"]] * 2, 3)[:, :, :, : bufs["u_scale"].shape[3]]
+        gdp_kernels.gdp_conv_replay_materialize_scale_tables(
+            [bufs["state_scale"]], [gap]
+        )
+    with pytest.raises(ValueError, match="one tensor per layer"):
+        gdp_kernels.gdp_conv_replay_materialize_scale_tables(
+            [bufs["state_scale"]] * 2, [bufs["u_scale"]]
+        )
+
+
+@pytest.mark.parametrize("layout", ["banked", "canonical"])
+def test_fp8_scale_tables_match_pools(layout):
+    """gdp_conv_replay_materialize_scale_tables with the layers' states and u_hists checks each scale tensor against
+    its layer's pools: a state_scale or u_scale with another H, slot count or pool size, on another device, or with a
+    16-bit state raises ValueError; matching tensors give the tables built without the check."""
+    step, bufs, *_ = _setup8(4, layout, 16, 4, seed=6)
+    build = gdp_kernels.gdp_conv_replay_materialize_scale_tables
+    ss, us, pools = (
+        [bufs["state_scale"]],
+        [bufs["u_scale"]],
+        dict(states=[bufs["state"]], u_hists=[bufs["u_hist"]]),
+    )
+    plain, checked = build(ss, us), build(ss, us, **pools)
+    for a, b in zip(plain, checked, strict=True):
+        assert torch.equal(a, b)
+    with pytest.raises(ValueError, match="both or neither"):
+        build(ss, us, states=pools["states"])
+    with pytest.raises(ValueError, match="one tensor per layer"):
+        build(ss, us, states=pools["states"] * 2, u_hists=pools["u_hists"])
+    slots = 3 if layout == "banked" else 2  # (u_scale's slot dimension)
+    bad = {
+        "state_scale": [
+            bufs["state_scale"][:, :8].clone(),  # another H
+            bufs["state_scale"][:-1].clone(),  # another pool size
+            bufs["state_scale"].cpu(),
+        ],  # another device
+        "u_scale": [
+            bufs["u_scale"][:, :8].clone(),  # another H
+            bufs["u_scale"]
+            .narrow(slots, 0, bufs["u_scale"].shape[slots] - 1)
+            .clone(),  # slot count
+            bufs["u_scale"][:-1].clone(),  # another pool size
+            bufs["u_scale"].cpu(),
+        ],
+    }  # another device
+    for name, tensors in bad.items():
+        for t in tensors:
+            with pytest.raises(ValueError, match=rf"{name} \(layer 0\)"):
+                build(
+                    [t] if name == "state_scale" else ss,
+                    [t] if name == "u_scale" else us,
+                    **pools,
+                )
+    bufs16 = _setup(4, layout, 16, 4, seed=6)[1]
+    with pytest.raises(ValueError, match="float8_e4m3fn"):
+        build(ss, us, states=[bufs16["state"]], u_hists=pools["u_hists"])

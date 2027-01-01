@@ -14,7 +14,7 @@ pytest.importorskip("cutlass")
 
 import flashinfer  # noqa: E402
 from flashinfer import gdp_conv_replay_decode as api  # noqa: E402
-from flashinfer.gdp_conv_replay_kernels import materialize, op  # noqa: E402
+from flashinfer.gdp_conv_replay_kernels import fp8_state, materialize, op  # noqa: E402
 
 WRAPPED = {
     "gdp_conv_replay": op.gdp_conv_replay,
@@ -25,6 +25,9 @@ WRAPPED = {
     "workspace_bytes": op.workspace_bytes,
     "gdp_conv_replay_materialize": materialize.gdp_conv_replay_materialize,
     "gdp_conv_replay_materialize_tables": materialize.gdp_conv_replay_materialize_tables,
+    "gdp_conv_replay_materialize_scale_tables": materialize.gdp_conv_replay_materialize_scale_tables,
+    "gdp_conv_replay_quantize_state": fp8_state.gdp_conv_replay_quantize_state,
+    "gdp_conv_replay_dequantize_state": fp8_state.gdp_conv_replay_dequantize_state,
 }
 
 
@@ -89,6 +92,7 @@ def test_exports():
     for name in ("HIST_LAYOUTS", "DEFAULT_HIST_LAYOUT"):
         assert getattr(api, name) is getattr(op, name)
     assert api.MaterializeTables is materialize.MaterializeTables
+    assert api.MaterializeScaleTables is materialize.MaterializeScaleTables
     assert set(api.__all__) <= set(dir(api))
 
 

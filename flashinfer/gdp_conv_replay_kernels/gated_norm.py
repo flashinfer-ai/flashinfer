@@ -12,10 +12,10 @@ which is vLLM / FLA RMSNormGated with group_size = 64 and norm_before_gate=False
 Numerics contract. Every placement (the epilogue forms and the standalone kernel) computes the same FP32 operations, so
 they write the same bytes: the gate factor silu(z) = z rcp.approx(1 + exp(-z)) with the fast exp (`silu_gate`),
 y = x silu(z), the pair sums fma(y_2i, y_2i, y_2i+1 y_2i+1), the butterfly 16, 8, 4, 2, 1 over the 32 pair sums (any
-lane layout reproduces it: `normalize`, `normalize_lanes`, `normalize_row`), inv = rsqrt.approx(sum / 64 + eps) (fast
-math, `inv_rms_of`), out = (y inv) w rounded once. This is not vLLM's Triton RMSNormGated operation order (sigmoid by
-reciprocal, div.full mean and 1 / sqrt); the two differ by at most 1 BF16 ulp on few elements, with the same error
-against FP64.
+lane layout reproduces it: `normalize`, `normalize4`, `normalize_lanes`, `normalize_row`), inv = rsqrt.approx(sum / 64
++ eps) (fast math, `inv_rms_of`), out = (y inv) w rounded once. This is not vLLM's Triton RMSNormGated operation order
+(sigmoid by reciprocal, div.full mean and 1 / sqrt); the two differ by at most 1 BF16 ulp on few elements, with the same
+error against FP64.
 
 Placements. "epilogue_lanes" (GdpStages._solve_output, the last epilogue slab, which holds every query target): every
 math warp has stored its 16 values x 16 targets of the slab (BF16-rounded for queries) into its 512-B epilogue scratch
@@ -24,8 +24,9 @@ normalizes tokens 4 m .. 4 m + 3: lane l takes token 4 m + l // 8 and values 8 j
 j // 2's scratch (segment j % 2), and stores them to out (the slab's U rows are stored by their own lanes, unchanged by
 the norm). The gate and weight words (16 B each per lane) are loaded by `prefetch` before the R / H wait, after the
 math warps' PDL wait (z is an in_proj output); the norm warps turn them into the gate factors (`gate`) after the
-barrier (computing them before the R / H wait is slower). "epilogue_smem_rows" (below) is the second
-epilogue form; "standalone" is GatedNormKernel, launched after the op's kernels.
+barrier (computing them before the R / H wait is slower). The separate GDP runs it at T5-T8 in a spread form with 16
+lanes per token (below; GdpStages.norm_spread). "epilogue_smem_rows" (below) is the second epilogue form; "standalone"
+is GatedNormKernel, launched after the op's kernels.
 """
 from __future__ import annotations
 
@@ -59,7 +60,7 @@ def _fma_rn(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float32
 @cute.jit
 def silu_gate(z):
     """The gate factor silu(z) = z / (1 + exp(-z)) as z rcp.approx.ftz(1 + exp(-z)) with the fast exp (every
-    placement). Over all 65,536 BF16 z the FP32 factor equals div.full's (the earlier form) except at z = -88.5, -88.0,
+    placement). Over all 65,536 BF16 z the FP32 factor equals the div.full form's except at z = -88.5, -88.0,
     -87.5, where 1 + exp(-z) >= 2^126 and the reciprocal flushes to 0: the factor is -0 instead of about -5e-37 (the
     normalized output is below 1e-33 in magnitude either way). Below about -88.7 both forms give -0 (the fast exp
     overflows)."""
@@ -144,6 +145,61 @@ def normalize(words, gated, eps: cutlass.Constexpr):
     return normed
 
 
+# ------------------------------------------------------------------------- "epilogue_lanes" spread form (T >= 5)
+# The same epilogue norm with 16 lanes per token instead of 8 (GdpStages.norm_spread): math warp m < ceil(T / 2)
+# normalizes tokens 2 m, 2 m + 1 (three math warps at T5 / T6, four at T7 / T8; at odd T the last warp's second token
+# is clamped to T - 1 and not stored); lane l takes token 2 m + l // 16 and values 4 j .. 4 j + 3, j = l % 16 (pair sums
+# 2 j, 2 j + 1). The butterfly runs at lane offsets 8, 4, 2, 1 (pair-index bits 16 .. 2), then the lane's two pair sums
+# (bit 1): `normalize`'s summation tree (bits 16, 8, 4, then 2, 1), so the same bytes. Per lane: 4 gate factors instead
+# of 8 and a shorter critical path; 3-4 normalizing warps instead of the 8-lane form's 2 at T5-T8.
+
+
+@cute.jit
+def prefetch4(z, weight, batch_idx, head_idx, warp_idx, lane, tokens: cutlass.Constexpr,
+              z_wide: cutlass.Constexpr = None):
+    """`prefetch` for the spread form: 8 B of gate and weight words per lane (token 2 (warp % 4) + lane // 16, clamped
+    to T - 1; values 4 (lane % 16) .. + 3). Returns (z words, w words), 2 Uint32 each."""
+    token = (warp_idx % 4) * 2 + lane // 16
+    token = sel(token < tokens, token, tokens - 1, Int32)
+    col = head_idx * HEAD_DIM + (lane % 16) * 4
+    row = batch_idx * tokens + token
+    z_address = (z.iterator + cute.crd2idx((wide_index(z, row, z_wide), col), z.layout)).toint()
+    w_address = (weight.iterator + col).toint()
+    return gload(z_address, 2), gload(w_address, 2)
+
+
+@cute.jit
+def gate4(prefetched):
+    """`gate` for prefetch4's words: (4 gate factors, the weight words)."""
+    zw, ww = prefetched
+    g = []
+    for k in cutlass.range_constexpr(2):
+        g.append(silu_gate(bf16x2_lo_f32(zw[k])))
+        g.append(silu_gate(bf16x2_hi_f32(zw[k])))
+    return g, ww
+
+
+@cute.jit
+def normalize4(words, gated, eps: cutlass.Constexpr):
+    """`normalize` for the spread form: this lane's 4 values (2 packed BF16x2 words) of its 16-lane group -> 2 packed
+    words; shuffles at 8, 4, 2, 1 within the 16-lane groups (`normalize`'s summation tree, so the same bytes)."""
+    g, ww = gated
+    ys = []
+    for k in cutlass.range_constexpr(2):
+        ys.append(_mul2((g[2 * k], g[2 * k + 1]), (bf16x2_lo_f32(words[k]), bf16x2_hi_f32(words[k]))))
+    odd = (ys[0][1], ys[1][1])
+    even = (ys[0][0], ys[1][0])
+    p = list(cute.arch.fma_packed_f32x2(even, even, _mul2(odd, odd)))
+    for offset in cutlass.range_constexpr(4):
+        other = [cute.arch.shuffle_sync_bfly(p[i], offset=8 >> offset) for i in range(2)]
+        p = list(_add2((p[0], p[1]), (other[0], other[1])))
+    inv_rms = inv_rms_of(p[0] + p[1], eps)
+    normed = cute.make_rmem_tensor((2,), Uint32)
+    for k in cutlass.range_constexpr(2):
+        o = _mul2(_mul2(ys[k], (inv_rms, inv_rms)), (bf16x2_lo_f32(ww[k]), bf16x2_hi_f32(ww[k])))
+        normed[k] = pack_bf16x2(o[0], o[1])
+    return normed
+
 # ---------------------------------------------------------------------------------------- "epilogue_smem_rows" form
 # The second epilogue implementation (EPILOGUE_IMPLS). The last slab's query lanes
 # publish their BF16 words as [T, 64] rows into SC (the history Gram), named barrier NBAR_NORM (128 math threads), then
@@ -162,10 +218,12 @@ def normalize(words, gated, eps: cutlass.Constexpr):
 
 @cute.jit
 def load_row_gates(z, weight, batch_idx, head_idx, warp_idx, lane, tokens: cutlass.Constexpr, valid_len,
-                   z_wide: cutlass.Constexpr = None):
+                   z_wide: cutlass.Constexpr = None, defer: cutlass.Constexpr = False):
     """epilogue_smem_rows: this warp's rows' gate factors (token 4 g + warp % 4, values 2 lane, 2 lane + 1), computed
     now, and the weight word; zero for warps / groups without a live row (z_wide: as `prefetch`). Returns
-    ([(g0, g1)] per group, weight word)."""
+    ([(g0, g1)] per group, weight word). defer (the float8_e4m3fn fused kernel): the raw z words
+    instead of the factors (+0 for rows without a live token: silu_gate(+0) = +0), so nothing waits for the loads
+    here; `norm_smem_rows(deferred=True)` forms the factors at their use."""
     m = warp_idx % 4
     col = head_idx * HEAD_DIM + 2 * lane
     w_word = Uint32(0)
@@ -176,12 +234,20 @@ def load_row_gates(z, weight, batch_idx, head_idx, warp_idx, lane, tokens: cutla
         token = 4 * g + m
         g0 = Float32(0.0)
         g1 = Float32(0.0)
+        if cutlass.const_expr(defer):
+            zw = Uint32(0)
         if token < tokens and token < valid_len:
             row = batch_idx * tokens + token
             zword = gload((z.iterator + cute.crd2idx((wide_index(z, row, z_wide), col), z.layout)).toint(), 1)[0]
-            g0 = silu_gate(bf16x2_lo_f32(zword))
-            g1 = silu_gate(bf16x2_hi_f32(zword))
-        gates.append((g0, g1))
+            if cutlass.const_expr(defer):
+                zw = zword
+            else:
+                g0 = silu_gate(bf16x2_lo_f32(zword))
+                g1 = silu_gate(bf16x2_hi_f32(zword))
+        if cutlass.const_expr(defer):
+            gates.append(zw)
+        else:
+            gates.append((g0, g1))
     return gates, w_word
 
 
@@ -200,7 +266,7 @@ def normalize_row(x0, x1, gates, w_word, eps: cutlass.Constexpr):
 
 @cute.jit
 def norm_smem_rows(row_gates, sc_address, output_rows, valid_len, warp_idx, lane, tokens: cutlass.Constexpr,
-                   eps: cutlass.Constexpr, zero_inactive_out: cutlass.Constexpr):
+                   eps: cutlass.Constexpr, zero_inactive_out: cutlass.Constexpr, deferred: cutlass.Constexpr = False):
     """epilogue_smem_rows: after every math warp has published its query values into SC (sc_address), named barrier
     NBAR_NORM, then warp m = warp % 4 normalizes tokens 4 g + m < T (< valid_len; tokens in [valid_len, T) get +0 with
     zero_inactive_out, else nothing) and stores 4 B per lane to out; finally the async-proxy fence for SC's next
@@ -214,7 +280,11 @@ def norm_smem_rows(row_gates, sc_address, output_rows, valid_len, warp_idx, lane
             address = (output_rows.iterator + cute.crd2idx((token, 2 * lane), output_rows.layout)).toint()
             if token < valid_len:
                 word = sload(sc_address + token * 128 + lane * 4, 1)[0]
-                gstore(address, [normalize_row(bf16x2_lo_f32(word), bf16x2_hi_f32(word), gates[g], w_word, eps)])
+                gate = gates[g]
+                if cutlass.const_expr(deferred):
+                    # SHARED_ROW_DEFER: the factors from load_row_gates(defer=True)'s raw z word, here at their use.
+                    gate = (silu_gate(bf16x2_lo_f32(gates[g])), silu_gate(bf16x2_hi_f32(gates[g])))
+                gstore(address, [normalize_row(bf16x2_lo_f32(word), bf16x2_hi_f32(word), gate, w_word, eps)])
             else:
                 if cutlass.const_expr(zero_inactive_out):
                     gstore(address, [Uint32(0)])
@@ -277,11 +347,16 @@ class GatedNormKernel:
     LANES lanes per (token, head) row (each 64 / LANES consecutive values, 16-B loads of out and z, the weight from
     L2), THREADS threads per CTA; `normalize_lanes` keeps the epilogue's operations and summation tree, so the bytes
     equal the epilogue form's. Rows the op leaves unspecified or +0 (tokens >= valid_len, padding requests) are not
-    written. With pdl, the kernel waits (griddepcontrol.wait) before reading out; it is launched as the GDP / fused
-    kernel's programmatic dependent, so its launch overlaps that kernel's tail. It is issue-bound (not DRAM-bound):
-    fewer lanes per row amortize the per-row work (the integer index divisions and the rsqrt) and drop shuffles."""
+    written. With pdl, the kernel loads z and the weight, then waits (griddepcontrol.wait) before reading out; it is
+    launched as the GDP / fused kernel's programmatic dependent, so its launch and those loads overlap that kernel's
+    tail. It is issue-bound (not DRAM-bound): fewer lanes per row amortize the per-row work (the integer index
+    divisions and the rsqrt) and drop shuffles."""
 
     LANES = 8
+    # the gate / weight loads before griddepcontrol.wait (the default; FP8: norm_grid None or "flat+pre"). False only
+    # for an FP8 norm_grid "flat" (FP8 dispatch FP8_NORM_GRID's default): the loads after the wait, an instance
+    # attribute set by standalone_kernel, so the default build is the 16-bit one.
+    pre = True
     # Row count (B T H) from which 4 lanes per row beat 8: the kernel is issue-bound, so fewer per-row instructions
     # win once enough rows are in flight. Tuned on B200, used on every arch.
     FOUR_LANES_FROM_ROWS = 98304
@@ -324,6 +399,17 @@ class GatedNormKernel:
         head = group % self.heads
         batch = row // self.tokens
         token = row % self.tokens
+        if cutlass.const_expr(self.pre):
+            # The gate (z) and weight loads go before the PDL wait: z is the in_proj output, complete before the GDP /
+            # fused kernel's own PDL wait returned (each of its CTAs triggers this kernel only after that wait, or
+            # exits), and the weight is a parameter; neither is written by the kernel this one waits for.
+            col = head * HEAD_DIM + j * n
+            z_address = (z.iterator + cute.crd2idx((wide_index(z, row, "z" in self.wide_rows), col), z.layout)).toint()
+            zw = []
+            ww = []
+            for c in cutlass.range_constexpr(n // 8):
+                zw.extend(gload(z_address + c * 16, 4))
+                ww.extend(gload((weight.iterator + col + c * 8).toint(), 4))
         if cutlass.const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
         live = in_range & (token < valid_len[batch]) & (state_indices[batch] >= self.live_min)
@@ -335,13 +421,14 @@ class GatedNormKernel:
                 chunk = gload(out_address + c * 16, 4)
                 for i in cutlass.range_constexpr(4):
                     words[4 * c + i] = chunk[i]
-        col = head * HEAD_DIM + j * n
-        z_address = (z.iterator + cute.crd2idx((wide_index(z, row, "z" in self.wide_rows), col), z.layout)).toint()
-        zw = []
-        ww = []
-        for c in cutlass.range_constexpr(n // 8):
-            zw.extend(gload(z_address + c * 16, 4))
-            ww.extend(gload((weight.iterator + col + c * 8).toint(), 4))
+        if cutlass.const_expr(not self.pre):
+            col = head * HEAD_DIM + j * n
+            z_address = (z.iterator + cute.crd2idx((wide_index(z, row, "z" in self.wide_rows), col), z.layout)).toint()
+            zw = []
+            ww = []
+            for c in cutlass.range_constexpr(n // 8):
+                zw.extend(gload(z_address + c * 16, 4))
+                ww.extend(gload((weight.iterator + col + c * 8).toint(), 4))
         if cutlass.const_expr(self.launch_dependents):
             # The caller's next kernel may start its pre-wait prologue now; its griddepcontrol.wait still waits for
             # this grid's completion and memory flush.
@@ -355,6 +442,18 @@ class GatedNormKernel:
                 gstore(out_address + c * 16, [normed[4 * c + i] for i in range(4)])
 
 
+NORM_GRIDS_HELP = "None | flat | flat+pre"
+
+
+def parse_norm_grid(spec):
+    """norm_grid spec -> GatedNormKernel.pre: None / "flat+pre" = the default kernel (loads before the wait), "flat" =
+    the loads after the wait. (A persistent one-wave grid was also built: slower at every measured cell, kept out of
+    the package.)"""
+    if spec not in (None, "flat", "flat+pre"):
+        raise ValueError(f"norm_grid: {NORM_GRIDS_HELP}")
+    return spec != "flat"
+
+
 _NORM_KERNELS = {}      # key -> GatedNormKernel; key = ('gated_norm_standalone', T, H, eps, null_block_id, pdl,
 #                         launch_dependents and pdl, lanes, wide_rows)
 
@@ -364,16 +463,23 @@ def lanes_for_rows(rows):
     return 4 if rows >= GatedNormKernel.FOUR_LANES_FROM_ROWS else GatedNormKernel.LANES
 
 
-def standalone_kernel(tokens, heads, eps, null_block_id, pdl, launch_dependents=False, rows=0, wide_rows=()):
+def standalone_kernel(tokens, heads, eps, null_block_id, pdl, launch_dependents=False, rows=0, wide_rows=(),
+                      norm_grid=None):
     """(compile-key part, GatedNormKernel) of the standalone placement (built once per key; compiled as part of the
     op's host function, fused.FusedThenNorm / pair.SeparatePair); its B-derived choices: rows = B T H picks the lanes
-    per row, wide_rows (host.wide_rows of out and z) the 64-bit row offsets."""
+    per row, wide_rows (host.wide_rows of out and z) the 64-bit row offsets. norm_grid
+    (the FP8 callers; None / "flat+pre" = the default kernel, the key unchanged): parse_norm_grid."""
     lanes = lanes_for_rows(rows)
     key = ("gated_norm_standalone", tokens, heads, float(eps), int(null_block_id), bool(pdl),
            bool(launch_dependents and pdl), lanes, tuple(wide_rows))
+    pre = parse_norm_grid(norm_grid)
+    if not pre:
+        key = key + (("norm_grid", "flat"),)
     if key not in _NORM_KERNELS:
-        _NORM_KERNELS[key] = GatedNormKernel(tokens, heads, eps, null_block_id, pdl, launch_dependents, lanes,
-                                             wide_rows)
+        kernel = GatedNormKernel(tokens, heads, eps, null_block_id, pdl, launch_dependents, lanes, wide_rows)
+        if not pre:
+            kernel.pre = False
+        _NORM_KERNELS[key] = kernel
     return key, _NORM_KERNELS[key]
 
 
