@@ -4391,39 +4391,57 @@ def test_chain_speculative_sampling_nonpositive_residual(deterministic):
 
     # 2. When target_probs <= draft_probs everywhere and draft_id is rejected
     #    (either q < p on unnormalized/rounded inputs or q == p == 0), pos must
-    #    fall back to target_probs rather than writing -1.
+    #    fall back to target_probs rather than writing -1 or defaulting to 0.
+    #    Exclude token 0 from the target support so a naive 0 fallback fails.
     small_b = 1024
-    dom_draft = p.view(1, 1, 4).expand(small_b, 1, 4).contiguous()
+    support_12 = torch.tensor([0.0, 0.5, 0.5, 0.0], device="cuda:0")
+    dom_draft = support_12.view(1, 1, 4).expand(small_b, 1, 4).contiguous()
     dom_target = (
-        torch.tensor([[0.25, 0.45, 0.0, 0.0], [0.5, 0.5, 0.0, 0.0]], device="cuda:0")
+        torch.tensor([[0.0, 0.25, 0.45, 0.0], [0.0, 0.5, 0.5, 0.0]], device="cuda:0")
         .unsqueeze(0)
         .expand(small_b, 2, 4)
         .contiguous()
     )
     out_dom, _, emit_dom = flashinfer.sampling.chain_speculative_sampling(
         dom_draft,
-        torch.zeros((small_b, 1), dtype=torch.int32, device="cuda:0"),
+        torch.ones((small_b, 1), dtype=torch.int32, device="cuda:0"),
         dom_target,
         deterministic=deterministic,
         seed=42,
         offset=0,
     )
-    assert torch.all((out_dom[:, 0] == 0) | (out_dom[:, 0] == 1))
+    assert torch.all((out_dom[:, 0] == 1) | (out_dom[:, 0] == 2))
+    assert torch.any(out_dom[:, 0] == 2)
     assert torch.all(emit_dom + 1 == (out_dom != -1).sum(dim=1))
 
-    zero_draft_ids = torch.full((small_b, 1), 2, dtype=torch.int32, device="cuda:0")
+    zero_draft_ids = torch.full((small_b, 1), 3, dtype=torch.int32, device="cuda:0")
     out_zero, acc_zero, emit_zero = flashinfer.sampling.chain_speculative_sampling(
         dom_draft,
         zero_draft_ids,
-        p.view(1, 1, 4).expand(small_b, 2, 4).contiguous(),
+        support_12.view(1, 1, 4).expand(small_b, 2, 4).contiguous(),
         deterministic=deterministic,
         seed=42,
         offset=0,
     )
     assert torch.all(acc_zero == 0)
     assert torch.all(emit_zero == 0)
-    assert torch.all((out_zero[:, 0] == 0) | (out_zero[:, 0] == 1))
+    assert torch.all((out_zero[:, 0] == 1) | (out_zero[:, 0] == 2))
+    assert torch.any(out_zero[:, 0] == 1) and torch.any(out_zero[:, 0] == 2)
     assert torch.all(out_zero[:, 1] == -1)
+
+    # 3. Degenerate all-zero target_probs still emits token 0 rather than -1.
+    out_degenerate, acc_deg, emit_deg = flashinfer.sampling.chain_speculative_sampling(
+        torch.zeros((8, 1, 4), device="cuda:0"),
+        torch.zeros((8, 1), dtype=torch.int32, device="cuda:0"),
+        torch.zeros((8, 2, 4), device="cuda:0"),
+        deterministic=deterministic,
+        seed=42,
+        offset=0,
+    )
+    assert torch.all(acc_deg == 0)
+    assert torch.all(emit_deg == 0)
+    assert torch.all(out_degenerate[:, 0] == 0)
+    assert torch.all(out_degenerate[:, 1] == -1)
 
 
 @pytest.mark.parametrize("batch_size", [1, 99, 989])
