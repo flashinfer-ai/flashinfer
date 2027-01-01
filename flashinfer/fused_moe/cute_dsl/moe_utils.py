@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 import ctypes
+from dataclasses import dataclass
 import functools
 import math
 from enum import IntEnum
@@ -39,6 +40,43 @@ PRE_FC2_DIM_ALIGNMENT = 128
 PRE_FC2_TILE_SIZE = 128
 PRE_FC2_MMA_SHAPE = (PRE_FC2_TILE_SIZE, PRE_FC2_TILE_SIZE)
 PRE_FC2_CLUSTER_SHAPE = (1, 1)
+
+
+@dataclass(frozen=True)
+class CuteDslPrecomputedRouting:
+    """Precomputed routing metadata matching :func:`moe_sort`'s output ABI."""
+
+    tile_size: int
+    tile_idx_to_expert_idx: torch.Tensor
+    tile_idx_to_mn_limit: torch.Tensor
+    expanded_idx_to_permuted_idx: torch.Tensor
+    permuted_idx_to_expanded_idx: torch.Tensor
+    total_num_padded_tokens: torch.Tensor
+    num_non_exiting_tiles: torch.Tensor
+
+    def as_routing_tuple(self) -> Tuple[torch.Tensor, ...]:
+        """Return the 6-tuple in :func:`moe_sort` order."""
+        return (
+            self.tile_idx_to_expert_idx,
+            self.tile_idx_to_mn_limit,
+            self.expanded_idx_to_permuted_idx,
+            self.permuted_idx_to_expanded_idx,
+            self.total_num_padded_tokens,
+            self.num_non_exiting_tiles,
+        )
+
+
+@dataclass(frozen=True)
+class CuteDslUnfinalizedMoEOutput:
+    """Permuted or expanded GEMM2 output returned when ``return_unfinalized=True``."""
+
+    gemm2_output: torch.Tensor
+    expanded_idx_to_permuted_idx: torch.Tensor
+    topk_scales: torch.Tensor
+    num_tokens: int
+    top_k: int
+    input_is_expanded: bool
+    enable_pdl: bool
 
 
 def _get_cuda_stream_ptr() -> int:

@@ -151,6 +151,7 @@ class MoEEpDispatchResult:
     hidden_states_scale: "torch.Tensor | None" = None
     eplb_gathered_stats: "torch.Tensor | None" = None
     extra_payloads: "tuple[torch.Tensor, ...]" = ()
+    precomputed_routing: "Any | None" = None
 
 
 class MoEEpCommunication(ABC):

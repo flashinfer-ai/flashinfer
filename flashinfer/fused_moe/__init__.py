@@ -332,6 +332,8 @@ try:
     from .cute_dsl import (
         cute_dsl_fused_moe,
         CuteDslMoEWrapper,
+        CuteDslPrecomputedRouting,
+        CuteDslUnfinalizedMoEOutput,
         cute_dsl_fused_moe_nvfp4,
         cute_dsl_fused_moe_mxfp8_mxfp4,
         CuteDslMxfp8Mxfp4MoEWrapper,
@@ -632,6 +634,8 @@ if _cute_dsl_available:
         "cute_dsl_fused_moe_nvfp4",
         "cute_dsl_fused_moe_mxfp8_mxfp4",
         "CuteDslMoEWrapper",
+        "CuteDslPrecomputedRouting",
+        "CuteDslUnfinalizedMoEOutput",
         "CuteDslMxfp8Mxfp4MoEWrapper",
         "b12x_fused_moe",
         "B12xMoEWrapper",
