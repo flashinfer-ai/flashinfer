@@ -1511,3 +1511,123 @@ def test_sm80_auto_cp_without_host_copy(
         assert torch.equal(without_copy_state, with_copy_state)
     torch.testing.assert_close(without_copy_o, fused_o, atol=4e-2, rtol=4e-2)
     torch.testing.assert_close(without_copy_state, fused_state, atol=4e-2, rtol=4e-2)
+
+
+@pytest.mark.parametrize("store_flag", ["store_final_state", "store_initial_state"])
+def test_sm120_fixup_rejects_skip_last_with_state_store(store_flag):
+    from flashinfer.gdn_kernels.delta_rule_dsl.delta_rule_cp_sm120 import (
+        CPDeltaRuleFixupHmmaSm120,
+        CPDeltaRuleFixupSimtSm120,
+    )
+
+    for fixup in (CPDeltaRuleFixupHmmaSm120, CPDeltaRuleFixupSimtSm120):
+        with pytest.raises(ValueError, match="skip_last"):
+            fixup(skip_last=True, **{store_flag: True})
+        # SM100 uses these constructors with state stores and the default mode.
+        assert not fixup(**{store_flag: True}).skip_last
+
+
+@pytest.mark.parametrize("has_initial", [False, True])
+@pytest.mark.parametrize("checkpoint_every_n_tokens", [0, 512])
+@pytest.mark.parametrize(
+    "cu, heads",
+    [
+        ([0, 4096], 1),
+        ([0, 5000], 9),
+        ([0, 8192], 9),
+        ([0, 12288], 17),
+        ([0, 16384], 1),
+        ([0, 2048, 6144, 14336], 1),
+        ([0, 9000, 9000, 22000], 17),
+    ],
+)
+@torch.inference_mode()
+def test_cp_skip_last_summary(
+    monkeypatch, qkv_factory, cu, heads, has_initial, checkpoint_every_n_tokens
+):
+    """Verify skipping last-partition M/N summaries is bitwise identical on SM8x/SM90/SM12x."""
+    device = torch.device("cuda")
+    if cp_delta_rule_dsl is None or get_compute_capability(device)[0] not in (8, 9, 12):
+        pytest.skip("requires SM8x, SM90, or SM12x CP")
+    native = sys.modules[cp_delta_rule_dsl.__module__]
+
+    chunk = 4096
+    lengths = [end - start for start, end in zip(cu[:-1], cu[1:], strict=True)]
+    with torch.device(device):
+        q, k, v = qkv_factory(lengths, heads, heads, heads, 128, dtype=torch.bfloat16)
+        k = torch.nn.functional.normalize(k.float(), dim=-1).to(q.dtype)
+        alpha = torch.full((cu[-1], heads), 0.9999, dtype=torch.float32)
+        beta = torch.full_like(alpha, 0.5)
+        state_shape = (len(lengths), heads, 128, 128)
+        initial = torch.randn(state_shape, dtype=torch.float32) if has_initial else None
+        offsets = torch.tensor(cu, dtype=torch.int64)
+
+    workspaces = {}
+    get_workspace = native._get_cache_buf_view
+
+    def poisoned(name, *args, **kwargs):
+        buf = get_workspace(name, *args, **kwargs)
+        if name.endswith(("_local_transfer", "_local_state", "_fixed_state")):
+            workspaces[name] = buf.fill_(float("nan"))
+        return buf
+
+    monkeypatch.setattr(native, "_get_cache_buf_view", poisoned)
+    last_rows = [
+        chunk_bound_host(seq, cu[seq], chunk) + (length - 1) // chunk
+        for seq, length in enumerate(lengths)
+        if length > 0
+    ]
+
+    def run(skip_last: bool):
+        workspaces.clear()
+        # Empty sequences leave their output row untouched.
+        state = alpha.new_zeros(state_shape)
+        checkpoints = checkpoint_cu_starts = None
+        if checkpoint_every_n_tokens:
+            counts = [length // checkpoint_every_n_tokens for length in lengths]
+            checkpoint_cu_starts = _make_cu_seqlens(counts, device)
+            checkpoints = state.new_full((sum(counts), heads, 128, 128), float("nan"))
+        with monkeypatch.context() as mp:
+            # A warm plan bypasses both workspace allocation and kernel selection.
+            mp.setattr(native, "_cp_plans", {})
+            if not skip_last:
+                mn_fn = native._get_mn_precompute_kernel
+                fx_fn = native._get_fixup_kernel
+                mp.setattr(
+                    native,
+                    "_get_mn_precompute_kernel",
+                    lambda *a, **kw: mn_fn(*a, **{**kw, "skip_last": False}),
+                )
+                mp.setattr(
+                    native,
+                    "_get_fixup_kernel",
+                    lambda *a, **kw: fx_fn(*a, **{**kw, "skip_last": False}),
+                )
+            result = chunk_gated_delta_rule(
+                q,
+                k,
+                v,
+                alpha,
+                beta,
+                initial_state=initial,
+                output_final_state=True,
+                output_state=state,
+                cu_seqlens=offsets,
+                state_checkpoints=checkpoints,
+                checkpoint_cu_starts=checkpoint_cu_starts,
+                checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+                use_cp=True,
+                backend="flashinfer",
+                _cp_chunk_len=chunk,
+                max_seqlen=max(lengths),
+            )
+        assert len(workspaces) == 3
+        for buf in workspaces.values():
+            rows = buf[last_rows]
+            assert torch.isnan(rows).all() if skip_last else torch.isfinite(rows).all()
+        return result if checkpoints is None else (*result, checkpoints)
+
+    baseline = run(False)
+    for actual, expected in zip(run(True), baseline, strict=True):
+        assert torch.isfinite(expected).all()
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
