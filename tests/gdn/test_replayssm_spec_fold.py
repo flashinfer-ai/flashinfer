@@ -1042,3 +1042,24 @@ def test_replayssm_verify_dispatch_sm120(
     )
     gated_delta_rule_mtp(**args, cache_replayssm=True, **cache)
     assert selected == ([] if expected is None else [expected])
+
+
+@requires_sm120
+def test_replayssm_tree_parents_rejected_before_hmma_sm120(monkeypatch):
+    """Tree parents must be rejected before the chain-only HMMA runner."""
+    from flashinfer.gdn_kernels import gdn_decode_mtp_replayssm_hmma as hmma
+
+    args, cache = _inputs(1, 8, 2, 8)
+    parents = torch.zeros((1, 8), dtype=torch.int32, device=args["q"].device)
+    parents[:, 0] = -1
+    selected = []
+    monkeypatch.setattr(
+        hmma,
+        "run_gdn_verify_kernel_mtp_replayssm_hmma",
+        lambda *args, **kwargs: selected.append(True),
+    )
+    with pytest.raises(ValueError, match="tcgen05"):
+        gated_delta_rule_mtp(
+            **args, cache_replayssm=True, verify_parents=parents, **cache
+        )
+    assert selected == []
