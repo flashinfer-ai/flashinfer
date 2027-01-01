@@ -685,6 +685,106 @@ void invokeNvfp4PermutedRowsToExpanded(uint32_t m, uint32_t n,
 #undef LAUNCH_NVFP4_PERMUTED_ROWS_TO_EXPANDED
 }
 
+template <typename T, QuantizationSFLayout SF_LAYOUT>
+struct Nvfp4QuantWithStaticScaleLauncher {
+  static constexpr uint32_t BLOCK_SIZE = 128;
+  uint32_t m;
+  uint32_t n;
+  T const* input;
+  float globalEncodeScale;
+  int32_t* expandedIdxToPermutedIdx;
+  uint8_t* weightOutput;
+  uint8_t* scaleOutput;
+  dim3 block;
+  dim3 grid;
+  cudaStream_t stream;
+  bool enable_pdl;
+
+  template <typename DisableFP4QuantFastMathTag, typename NVFP4ConfigTag>
+  void operator()(DisableFP4QuantFastMathTag, NVFP4ConfigTag) const {
+    launchWithPdlWhenEnabled(
+        "nvfp4QuantWithStaticScaleKernel", enable_pdl,
+        nvfp4QuantWithStaticScaleKernel<T, BLOCK_SIZE, SF_LAYOUT, DisableFP4QuantFastMathTag::value,
+                                        NVFP4ConfigTag>,
+        grid, block, 0, stream, m, n, input, globalEncodeScale, expandedIdxToPermutedIdx,
+        weightOutput, scaleOutput);
+  }
+};
+
+template <typename T, QuantizationSFLayout SF_LAYOUT>
+void dispatchNvfp4QuantWithStaticScale(bool use4Over6, bool disableFP4QuantFastMath,
+                                       NVFP44Over6ErrMode errMode, bool errUseFastMath, int e4m3Max,
+                                       uint32_t m, uint32_t n, T const* input,
+                                       float globalEncodeScale, int32_t* expandedIdxToPermutedIdx,
+                                       uint8_t* weightOutput, uint8_t* scaleOutput, dim3 block,
+                                       dim3 grid, cudaStream_t stream, bool enable_pdl) {
+  Nvfp4QuantWithStaticScaleLauncher<T, SF_LAYOUT> launcher{m,
+                                                           n,
+                                                           input,
+                                                           globalEncodeScale,
+                                                           expandedIdxToPermutedIdx,
+                                                           weightOutput,
+                                                           scaleOutput,
+                                                           block,
+                                                           grid,
+                                                           stream,
+                                                           enable_pdl};
+  dispatchConfiguredNVFP44Over6(use4Over6, disableFP4QuantFastMath, errMode, errUseFastMath,
+                                e4m3Max, launcher);
+}
+
+template <typename T>
+void invokeNvfp4QuantWithStaticScale(uint32_t m, uint32_t n, T const* input,
+                                     float globalEncodeScale, int32_t* expandedIdxToPermutedIdx,
+                                     uint8_t* weightOutput, uint8_t* scaleOutput,
+                                     QuantizationSFLayout sfLayout, NVFP4RecipeSpec const& recipe,
+                                     cudaStream_t stream, bool enable_pdl) {
+  TLLM_CHECK_WITH_INFO(n % 16 == 0, "n must be a multiple of 16 for NVFP4 quantization");
+  constexpr uint32_t BLOCK_SIZE = 128;
+  dim3 block(BLOCK_SIZE);
+  dim3 grid(m);
+  bool const disableFP4QuantFastMath = tensorrt_llm::common::getEnvDisableFP4QuantFastMath();
+
+#define DISPATCH_NVFP4_STATIC_SCALE_LAYOUT(SF_LAYOUT)                                              \
+  dispatchNvfp4QuantWithStaticScale<T, SF_LAYOUT>(                                                 \
+      recipe.use4Over6, disableFP4QuantFastMath, recipe.errMode, recipe.errUseFastMath,            \
+      recipe.e4m3Max, m, n, input, globalEncodeScale, expandedIdxToPermutedIdx, weightOutput,      \
+      scaleOutput, block, grid, stream, enable_pdl)
+
+  switch (sfLayout) {
+    case QuantizationSFLayout::LINEAR:
+      DISPATCH_NVFP4_STATIC_SCALE_LAYOUT(QuantizationSFLayout::LINEAR);
+      break;
+    case QuantizationSFLayout::SWIZZLED_128x4:
+      DISPATCH_NVFP4_STATIC_SCALE_LAYOUT(QuantizationSFLayout::SWIZZLED_128x4);
+      break;
+    case QuantizationSFLayout::SWIZZLED_8x4:
+      DISPATCH_NVFP4_STATIC_SCALE_LAYOUT(QuantizationSFLayout::SWIZZLED_8x4);
+      break;
+    default:
+      TLLM_CHECK_WITH_INFO(false,
+                           "Unsupported QuantizationSFLayout. Supported values are: LINEAR,"
+                           " SWIZZLED_128x4 and SWIZZLED_8x4.");
+  }
+
+#undef DISPATCH_NVFP4_STATIC_SCALE_LAYOUT
+}
+
+template void invokeNvfp4QuantWithStaticScale<half>(uint32_t m, uint32_t n, half const* input,
+                                                    float globalEncodeScale,
+                                                    int32_t* expandedIdxToPermutedIdx,
+                                                    uint8_t* weightOutput, uint8_t* scaleOutput,
+                                                    QuantizationSFLayout sfLayout,
+                                                    NVFP4RecipeSpec const& recipe,
+                                                    cudaStream_t stream, bool enable_pdl);
+#ifdef ENABLE_BF16
+template void invokeNvfp4QuantWithStaticScale<__nv_bfloat16>(
+    uint32_t m, uint32_t n, __nv_bfloat16 const* input, float globalEncodeScale,
+    int32_t* expandedIdxToPermutedIdx, uint8_t* weightOutput, uint8_t* scaleOutput,
+    QuantizationSFLayout sfLayout, NVFP4RecipeSpec const& recipe, cudaStream_t stream,
+    bool enable_pdl);
+#endif
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // FP4/MXFP8 Quantization
 

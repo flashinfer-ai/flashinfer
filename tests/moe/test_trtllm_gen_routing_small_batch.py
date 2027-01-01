@@ -685,6 +685,7 @@ def _first_config_per_tile(T):
         True,  # use_shuffled_weight
         0,  # weight_layout: MajorK
         False,  # use_per_token_scaling
+        False,  # gemm2_use_per_token_scaling
         T,
         False,  # has_gemm1_lora_delta
     )
@@ -722,6 +723,7 @@ def _run_fp4_ffi(kw, logits, bias, tactic):
         kw["output1_scale_gate_scalar"],
         kw["output2_scale_scalar"],
         None,
+        False,  # gemm2_use_per_token_scaling
         NUM_EXPERTS,
         TOP_K,
         0,
