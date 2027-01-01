@@ -235,6 +235,54 @@ validate_jit_cache_cuda_toolchain() {
   echo "nvcc CUDA version check passed: ${nvcc_cuda_version}"
 }
 
+# CuTe-DSL provider objects load only on the exact TVM-FFI / CuTe-DSL stack
+# they were built with, so every provider build uses provider_runtime_stack in
+# ci/cuda-versions.json (the serving engines' pins), not the newest release.
+# Prints it as pip constraint lines.
+#
+# Args: $1 - Python executable (default python3).
+provider_runtime_stack_constraints() {
+  PYTHONPATH="${_JIT_CACHE_COMMON_DIR}/../.." "${1:-python3}" -c \
+    'from build_utils import get_provider_runtime_stack_constraints as c; print(*c(), sep="\n")'
+}
+
+# Install provider_runtime_stack into the current environment. For builds that
+# use the environment as is (--no-isolation, e.g. the PR AOT lane), where the
+# constraints of setup_jit_cache_python_build never apply. The DSL goes through
+# install_cutlass_dsl.sh so its CUDA extra and libs packages stay consistent.
+# Fails before installing when a ci/setup_python.env override asks for another
+# stack: the objects built on it would load in no serving engine.
+install_provider_runtime_stack() {
+  local pinned_dsl
+  pinned_dsl=$(PYTHONPATH="${_JIT_CACHE_COMMON_DIR}/../.." python3 -c \
+    'from build_utils import get_provider_runtime_stack as s; print(s()["nvidia-cutlass-dsl"])') || return 1
+  if [ -n "${TVM_FFI_REF:-}" ]; then
+    echo "ERROR: TVM_FFI_REF=${TVM_FFI_REF} overrides apache-tvm-ffi, but CuTe-DSL provider objects must be built on provider_runtime_stack in ci/cuda-versions.json; unset TVM_FFI_REF or change provider_runtime_stack" >&2
+    return 1
+  fi
+  if [ -n "${CUTLASS_DSL_VERSION:-}" ] && [ "${CUTLASS_DSL_VERSION}" != "${pinned_dsl}" ]; then
+    echo "ERROR: CUTLASS_DSL_VERSION=${CUTLASS_DSL_VERSION} conflicts with nvidia-cutlass-dsl==${pinned_dsl} in provider_runtime_stack (ci/cuda-versions.json); unset CUTLASS_DSL_VERSION or change provider_runtime_stack" >&2
+    return 1
+  fi
+  local constraint
+  constraint=$(mktemp) || return 1
+  provider_runtime_stack_constraints python3 > "${constraint}" || {
+    rm -f "${constraint}"
+    return 1
+  }
+  echo "Installing provider_runtime_stack:"
+  cat "${constraint}"
+  local status=0
+  PIP_CONSTRAINT="${constraint}${PIP_CONSTRAINT:+ ${PIP_CONSTRAINT}}" \
+    python3 -m pip install apache-tvm-ffi || status=$?
+  if [ "${status}" -eq 0 ]; then
+    PIP_CONSTRAINT="${constraint}${PIP_CONSTRAINT:+ ${PIP_CONSTRAINT}}" \
+      bash "${_JIT_CACHE_COMMON_DIR}/install_cutlass_dsl.sh" || status=$?
+  fi
+  rm -f "${constraint}"
+  return "${status}"
+}
+
 # Install the matrix-selected PyTorch build environment and constrain every
 # later pip install, including the wheel's build requirements, to that exact
 # distribution.
@@ -317,6 +365,9 @@ PY
   "${python_bin}" -c \
     'import importlib.metadata as m; print("torch==" + m.version("torch"))' \
     > "${JIT_CACHE_TORCH_CONSTRAINT}"
+  provider_runtime_stack_constraints "${python_bin}" >> "${JIT_CACHE_TORCH_CONSTRAINT}"
+  echo "Build constraints:"
+  cat "${JIT_CACHE_TORCH_CONSTRAINT}"
   export PIP_CONSTRAINT="${JIT_CACHE_TORCH_CONSTRAINT}"
   export PIP_BUILD_CONSTRAINT="${JIT_CACHE_TORCH_CONSTRAINT}"
   case " ${PIP_EXTRA_INDEX_URL:-} " in

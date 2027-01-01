@@ -82,6 +82,14 @@ jobs:
       - name: Validate CUDA configuration
         run: python3 ci/validate_cuda_versions.py
 
+      - name: Check provider stack against vLLM / SGLang pins
+        run: |
+          if [ -f scripts/infra/check_engine_stack_pins.py ]; then
+            python3 scripts/infra/check_engine_stack_pins.py
+          else
+            echo "Release ref predates check_engine_stack_pins.py; skipping"
+          fi
+
       - name: Load CUDA wheel matrix
         id: cuda-versions
         run: |
