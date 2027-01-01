@@ -91,7 +91,9 @@ class PrepareSageScales:
     ``enable_pdl`` (part of the compiled kernel) launches the kernel with
     programmatic dependent launch (PDL): every thread waits for the
     preceding grid before it reads the source scales or writes the buffer,
-    and each CTA releases the dependent grid after its stores. A plan
+    and releases the dependent grid once its own stores are issued; the
+    dependent's ``griddepcontrol.wait`` returns only after this whole grid
+    has completed and its stores are visible. A plan
     compiles attention, and a block-sparse plan its route prepare, with the
     same flag. Under PDL the route prepare waits in-kernel for the grid
     launched before it ahead of its first global access, and attention ahead
@@ -195,7 +197,8 @@ class PrepareSageScales:
                     float4_in_section=float4_in_sequence - q_rows_first_float4,
                 )
         if cutlass.const_expr(self.enable_pdl):
-            cute.arch.sync_threads()
+            # No CTA-wide sync: a dependent's griddepcontrol.wait returns only
+            # after this whole grid has completed and its stores are visible.
             prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
 
 
