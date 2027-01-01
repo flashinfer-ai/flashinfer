@@ -21,6 +21,7 @@ import torch
 
 from .api_logging import flashinfer_api
 from .decode import BatchDecodeWithPagedKVCacheWrapper
+from .jit.attention import get_batch_prefill_uri
 from .jit.cascade import gen_cascade_module
 from .prefill import BatchPrefillWithPagedKVCacheWrapper, single_prefill_with_kv_cache
 from .trace.templates.attention import multi_level_cascade_run_trace
@@ -29,7 +30,13 @@ from .trace.templates.cascade import (
     merge_state_trace,
     merge_states_trace,
 )
-from .utils import register_custom_op, register_fake_op
+from .utils import (
+    PosEncodingMode,
+    _check_pos_encoding_mode,
+    canonicalize_torch_dtype,
+    register_custom_op,
+    register_fake_op,
+)
 
 
 @functools.cache
@@ -223,6 +230,78 @@ def _fake_merge_states(
     return v_merged, s_merged
 
 
+def _cascade_positions(
+    qo_indptr: List[torch.Tensor], kv_lens: List[torch.Tensor], use_alibi: bool
+) -> torch.Tensor:
+    """Compute positions relative to each KV segment, in flattened query order."""
+    num_levels = len(qo_indptr)
+    leaf = qo_indptr[-1]
+    rows = torch.arange(int(leaf[-1]), dtype=leaf.dtype, device="cpu")
+    positions = torch.empty(
+        (num_levels + int(use_alibi), len(rows)), dtype=rows.dtype, device="cpu"
+    )
+    request = torch.searchsorted(leaf[1:], rows, right=True)
+    # Row r of a request with Q queries starts at r - Q. Summing lengths
+    # from the leaf gives L + T - Q + r for segment L with T later keys.
+    position = rows - leaf[request + 1]
+    for i in reversed(range(num_levels)):
+        indptr = qo_indptr[i]
+        if int(indptr[-1]) != len(rows):
+            raise ValueError("All cascade levels must cover the same query rows")
+        node = (
+            request
+            if i == num_levels - 1
+            else torch.searchsorted(indptr[1:], rows, right=True)
+        )
+        position = position + kv_lens[i][node]
+        positions[i] = position
+    if use_alibi:
+        # Full prefill uses global key index minus request row before soft capping.
+        request_row = rows - leaf[request]
+        positions[-1] = positions[0] - request_row
+    return positions
+
+
+@functools.cache
+def _cascade_jit_args(
+    q_dtype, kv_dtype, idx_dtype, head_dim, pos_mode, window, soft_cap, fp16_qk
+):
+    """Specialize the FA2 variant only for position-dependent multi-level plans."""
+    pos_encoding = PosEncodingMode[pos_mode].value
+    types_and_dims = (q_dtype, kv_dtype, q_dtype, idx_dtype, head_dim, head_dim)
+    uri = get_batch_prefill_uri(
+        "fa2", *types_and_dims, pos_encoding, window, soft_cap, fp16_qk
+    )
+    tensor_names = ["maybe_q_rope_offset"]
+    tensor_types = ["IdType"]
+    if pos_mode == "ALIBI":
+        tensor_names.extend(["alibi_base", "maybe_alibi_slopes"])
+        tensor_types.extend(["IdType", "float"])
+    return [
+        "cascade_" + uri,
+        *types_and_dims,
+        tensor_names,
+        tensor_types,
+        [
+            "cascade_window_left",
+            "cascade_causal",
+            "logits_soft_cap",
+            "sm_scale",
+            "rope_rcp_scale",
+            "rope_rcp_theta",
+        ],
+        ["int32_t", "int32_t", "double", "double", "double", "double"],
+        f"CascadeAttention<use_custom_mask, USE_SLIDING_WINDOW, USE_LOGITS_SOFT_CAP, {str(pos_mode == 'ALIBI').lower()}>",
+        "#include <flashinfer/attention/variants.cuh>",
+    ], {
+        "pos_encoding_mode": pos_encoding,
+        "use_sliding_window": window,
+        "use_logits_soft_cap": soft_cap,
+        "use_fp16_qk_reduction": fp16_qk,
+        "paged_kv_stride_mode": "independent",
+    }
+
+
 class MultiLevelCascadeAttentionWrapper:
     r"""Attention wrapper for memory-efficient multi-level cascade inference. This API assumes
     the KV caches for all levels are stored in a unified paged table.
@@ -370,6 +449,70 @@ class MultiLevelCascadeAttentionWrapper:
             ]
         self._num_levels = num_levels
         self._kv_layout = kv_layout
+        if len(self._batch_prefill_wrappers) != num_levels:
+            raise ValueError("Expected one set of CUDA graph buffers per cascade level")
+        self._jit_key: Optional[tuple] = None
+        self._positions: Optional[torch.Tensor] = None
+        self._level_args: List[tuple] = [()] * num_levels
+
+    def _validate_metadata(self, qo, kv, indices, last):
+        arrays = (qo, kv, indices, last)
+        if any(len(arr) != self._num_levels for arr in arrays):
+            raise ValueError("Expected one set of metadata per cascade level")
+        dtype = kv[0].dtype
+        if dtype not in (torch.int32, torch.int64) or any(
+            t.ndim != 1 or t.dtype != dtype for arr in arrays for t in arr
+        ):
+            raise ValueError(
+                "Cascade metadata must be 1D tensors with a common int32 or int64 dtype"
+            )
+        for i, wrapper in enumerate(self._batch_prefill_wrappers):
+            if len(qo[i]) != len(kv[i]) or len(kv[i]) != len(last[i]) + 1:
+                raise ValueError("Query and KV segment counts must match at each level")
+            # Check all levels before overwriting any metadata used by a live graph.
+            if not self._use_cuda_graph:
+                continue
+            buffers = (
+                wrapper._qo_indptr_buf,
+                wrapper._paged_kv_indptr_buf,
+                wrapper._paged_kv_indices_buf,
+                wrapper._paged_kv_last_page_len_buf,
+            )
+            if any(
+                buf.ndim != 1
+                or buf.dtype != dtype
+                or buf.device != wrapper.device
+                or not buf.is_contiguous()
+                for buf in buffers
+            ):
+                raise ValueError(
+                    "CUDA graph buffers must be contiguous 1D device tensors matching the index dtype"
+                )
+            if len(qo[i]) != wrapper._fixed_batch_size + 1 or len(indices[i]) > len(
+                wrapper._paged_kv_indices_buf
+            ):
+                raise ValueError("Cascade metadata does not fit the CUDA graph buffers")
+
+    def _set_variant(
+        self, jit_args=None, jit_kwargs=None, masked_levels=0, graph_params=()
+    ):
+        # The head dimensions and position mode are first known in plan().
+        key = (jit_args[0], masked_levels, graph_params) if jit_args else ()
+        if key == self._jit_key:
+            return
+        if self._use_cuda_graph and self._jit_key is not None:
+            raise ValueError(
+                "Changing the cascade kernel or mask requires a new CUDA graph wrapper"
+            )
+        if key or self._jit_key:
+            for i, wrapper in enumerate(self._batch_prefill_wrappers):
+                wrapper._set_jit_module(
+                    "fa2" if jit_args else "auto",
+                    jit_args,
+                    jit_kwargs,
+                    variant_owns_mask=i < masked_levels,
+                )
+        self._jit_key = key
 
     @property
     def is_cuda_graph_enabled(self) -> bool:
@@ -423,6 +566,12 @@ class MultiLevelCascadeAttentionWrapper:
         forward calls within the same decode step. Please check
         :ref:`cascade-inference-data-layout` for data layout in cascade inference.
 
+        The last level defines request boundaries. Multi-level plans with a
+        sliding window, RoPE, ALiBi or queries spanning multiple causal segments
+        use FA2 with query positions relative to each KV segment. Causal CUDA
+        graphs also use this path so the partition may change between replays.
+        Keep position encoding and mask settings fixed for a captured graph.
+
         Parameters
         ----------
         qo_indptr_arr : List[torch.Tensor]
@@ -447,9 +596,7 @@ class MultiLevelCascadeAttentionWrapper:
         page_size : int
             The page size of the paged kv-cache.
         causal : bool
-            Whether to apply causal mask to the attention matrix.
-            This is only effective when :attr:`custom_mask` is not provided in
-            :meth:`plan`.
+            Whether to apply a causal mask over the complete sequence of each request.
         pos_encoding_mode : str
             The position encoding applied inside attention kernels, could be
             ``NONE``/``ROPE_LLAMA`` (LLAMA style rotary embedding) /``ALIBI``.
@@ -479,6 +626,107 @@ class MultiLevelCascadeAttentionWrapper:
         kv_data_type : Optional[Union[str, torch.dtype]]
             The data type of the key/value tensor. If None, will be set to :attr:`q_data_type`.
         """
+        windowed = window_left >= 0
+        use_positions = self._num_levels > 1 and (
+            windowed or pos_encoding_mode != "NONE"
+        )
+        mask_causal = False
+        kv_lens = None
+        if self._num_levels > 1 and (use_positions or causal):
+            self._validate_metadata(
+                qo_indptr_arr,
+                paged_kv_indptr_arr,
+                paged_kv_indices_arr,
+                paged_kv_last_page_len,
+            )
+            # Share these host copies and lengths with the per-level planners.
+            qo_indptr_arr = [t.cpu().contiguous() for t in qo_indptr_arr]
+            paged_kv_indptr_arr = [t.cpu().contiguous() for t in paged_kv_indptr_arr]
+            paged_kv_last_page_len = [
+                t.cpu().contiguous() for t in paged_kv_last_page_len
+            ]
+            kv_lens = []
+            for indptr, last in zip(
+                paged_kv_indptr_arr, paged_kv_last_page_len, strict=True
+            ):
+                # Like paged_kv_t::get_length, ignore the unused last-page length
+                # when a node has no pages.
+                pages = indptr.diff()
+                kv_lens.append(
+                    torch.where(pages == 0, 0, (pages - 1) * page_size + last)
+                )
+            # A native causal leaf suffices if all queries fit in their private
+            # segments. A graph can replay with a different partition of rows.
+            mask_causal = causal and (
+                self._use_cuda_graph
+                or bool((qo_indptr_arr[-1].diff() > kv_lens[-1]).any())
+            )
+        if use_positions or mask_causal:
+            _check_pos_encoding_mode(pos_encoding_mode)
+            use_alibi = pos_encoding_mode == "ALIBI"
+            positions = _cascade_positions(qo_indptr_arr, kv_lens, use_alibi)
+            jit_args, jit_kwargs = _cascade_jit_args(
+                canonicalize_torch_dtype(q_data_type),
+                canonicalize_torch_dtype(kv_data_type or q_data_type),
+                positions.dtype,
+                head_dim,
+                pos_encoding_mode,
+                windowed,
+                (logits_soft_cap or 0) > 0,
+                use_fp16_qk_reduction,
+            )
+            native_causal = causal and not mask_causal
+            masked_levels = (
+                self._num_levels - int(native_causal) if windowed or mask_causal else 0
+            )
+            self._set_variant(
+                jit_args,
+                jit_kwargs,
+                masked_levels,
+                (
+                    window_left,
+                    causal,
+                    num_qo_heads,
+                    num_kv_heads,
+                    page_size,
+                    sm_scale,
+                    logits_soft_cap,
+                    rope_scale,
+                    rope_theta,
+                )
+                if self._use_cuda_graph
+                else (),
+            )
+            if self._positions is None or not self._use_cuda_graph:
+                self._positions = positions.to(
+                    self._batch_prefill_wrappers[0].device, non_blocking=True
+                )
+            else:
+                # Captured kernels retain the first plan's pointers.
+                if positions.size(1) > self._positions.size(1):
+                    raise ValueError("Cascade query count exceeds CUDA graph capacity")
+                self._positions[:, : positions.size(1)].copy_(
+                    positions, non_blocking=True
+                )
+            extra = (self._positions[-1],) if use_alibi else ()
+            self._level_args = [
+                (self._positions[i], *extra, window_left, int(mask_causal))
+                for i in range(self._num_levels)
+            ]
+            # With a causal leaf only the last W shared keys can be visible.
+            # Otherwise bound all requests by the longest Q (or graph capacity).
+            # The kernel applies the true window and causal bounds per row.
+            if windowed and not native_causal:
+                window_left += (
+                    self._positions.size(1)
+                    if self._use_cuda_graph
+                    else int(qo_indptr_arr[-1].diff().max())
+                )
+        else:
+            self._set_variant()
+            self._positions = None
+            self._level_args = [()] * self._num_levels
+
         for i, (
             wrapper,
             qo_indptr,
@@ -504,7 +752,10 @@ class MultiLevelCascadeAttentionWrapper:
                 num_kv_heads,
                 head_dim,
                 page_size,
-                causal=causal if i == self._num_levels - 1 else False,
+                causal=causal and not mask_causal and i == self._num_levels - 1,
+                seq_lens=kv_lens[i]
+                if kv_lens is not None and paged_kv_indptr.dtype == torch.int32
+                else None,
                 pos_encoding_mode=pos_encoding_mode,
                 use_fp16_qk_reduction=use_fp16_qk_reduction,
                 sm_scale=sm_scale,
@@ -528,6 +779,9 @@ class MultiLevelCascadeAttentionWrapper:
             The paged-KV-stride variant to prewarm. The only supported value is
             ``"independent"`` (the default), for K and V with different data strides.
         """
+        if getattr(self, "_jit_key", None) and variant == "independent":
+            # The position-aware variant already handles independent K/V strides.
+            return
         for wrapper in self._batch_prefill_wrappers:
             wrapper.prewarm_paged_kv_stride_variant(variant)
 
@@ -562,10 +816,13 @@ class MultiLevelCascadeAttentionWrapper:
         out, lse = self._batch_prefill_wrappers[-1].run(
             q,
             paged_kv_cache,
+            *self._level_args[-1],
             return_lse=True,
         )
-        for wrapper in self._batch_prefill_wrappers[:-1]:
-            out_i, lse_i = wrapper.run(q, paged_kv_cache, return_lse=True)
+        for i, wrapper in enumerate(self._batch_prefill_wrappers[:-1]):
+            out_i, lse_i = wrapper.run(
+                q, paged_kv_cache, *self._level_args[i], return_lse=True
+            )
             merge_state_in_place(out, lse, out_i, lse_i)
 
         return out
