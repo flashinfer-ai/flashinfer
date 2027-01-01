@@ -1500,3 +1500,67 @@ class TestSelectiveStateUpdateMTPStochasticRoundingWithIntermediateStates(
                 )
 
             assert states_match, f"Intermediate state at step {t} mismatch"
+
+
+class TestMTPRowStrides:
+    """The MTP kernels assume packed groups in B and C and packed heads in z and out."""
+
+    NHEADS, DIM, DSTATE = 8, 64, 128
+
+    def _inputs(self, varlen, ngroups):
+        torch.manual_seed(0)
+        lead = (8,) if varlen else (2, 4)  # {total_tokens} or {batch, tokens}
+
+        def rand(*shape):
+            return torch.randn(*shape, dtype=torch.bfloat16, device="cuda")
+
+        heads, dim, dstate = self.NHEADS, self.DIM, self.DSTATE
+        inputs = {
+            "x": rand(*lead, heads, dim),
+            "dt": (0.1 * rand(*lead, heads, 1).abs()).expand(*lead, heads, dim),
+            "A": (-1 - torch.rand(heads, 1, 1, device="cuda")).expand(-1, dim, dstate),
+            "B": rand(*lead, ngroups, dstate),
+            "C": rand(*lead, ngroups, dstate),
+            "D": rand(heads, 1).expand(-1, dim),
+            "z": rand(*lead, heads, dim),
+            "out": torch.zeros(*lead, heads, dim, dtype=torch.bfloat16, device="cuda"),
+        }
+        if varlen:
+            inputs["cu_seqlens"] = torch.tensor(
+                [0, 4, 8], dtype=torch.int32, device="cuda"
+            )
+            inputs["cache_steps"] = 4
+        return inputs
+
+    def _run(self, inputs):
+        state = torch.zeros(
+            2, self.NHEADS, self.DIM, self.DSTATE, dtype=torch.bfloat16, device="cuda"
+        )
+        return flashinfer.mamba.selective_state_update(
+            state, **inputs, algorithm="simple"
+        )
+
+    @staticmethod
+    def _wide_view(t):
+        """Same values as t, as the first half of the last dimension of a wider tensor."""
+        return torch.cat([t, torch.zeros_like(t)], dim=-1)[..., : t.size(-1)]
+
+    @pytest.mark.parametrize("varlen", [False, True])
+    @pytest.mark.parametrize("name", ["B", "C", "z", "out"])
+    def test_rejects_strided_rows(self, name, varlen):
+        inputs = self._inputs(varlen, ngroups=4)
+        inputs[name] = self._wide_view(inputs[name])
+        with pytest.raises(
+            (RuntimeError, ValueError), match=f"{name} must have packed rows"
+        ):
+            self._run(inputs)
+
+    @pytest.mark.parametrize("varlen", [False, True])
+    def test_accepts_a_single_group(self, varlen):
+        # With one group the stride between groups is never used.
+        inputs = self._inputs(varlen, ngroups=1)
+        expected = self._run(inputs).clone()
+        inputs["out"] = torch.zeros_like(expected)
+        inputs["B"] = self._wide_view(inputs["B"])
+        inputs["C"] = self._wide_view(inputs["C"])
+        assert torch.equal(self._run(inputs), expected)
