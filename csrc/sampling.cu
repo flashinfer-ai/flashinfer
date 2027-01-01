@@ -234,7 +234,7 @@ void top_k_sampling_from_probs(TensorView probs, TensorView output, TensorView v
         maybe_indices.has_value() ? static_cast<IdType*>(maybe_indices.value().data_ptr())
                                   : nullptr,
         has_top_k_arr ? static_cast<float*>(maybe_top_k_arr.value().data_ptr()) : nullptr,
-        batch_size, top_k_val, vocab_size, deterministic,
+        batch_size, sampling::NormalizeTopK(top_k_val, vocab_size), vocab_size, deterministic,
         maybe_seed_arr.has_value() ? static_cast<uint64_t*>(maybe_seed_arr.value().data_ptr())
                                    : nullptr,
         seed_val,
@@ -325,6 +325,16 @@ void top_k_top_p_sampling_from_probs(TensorView probs, TensorView output, Tensor
   auto stream = get_stream(probs.device());
 
   DISPATCH_DLPACK_IDTYPE_TO_CTYPE(output.dtype(), IdType, [&] {
+    uint32_t norm_top_k_val;
+    if (vocab_size == 0) {
+      norm_top_k_val = 0u;
+    } else if (!(top_k_val >= 1.0)) {
+      norm_top_k_val = (top_k_val < 0.0) ? vocab_size : 1u;
+    } else if (top_k_val >= static_cast<double>(vocab_size)) {
+      norm_top_k_val = vocab_size;
+    } else {
+      norm_top_k_val = static_cast<uint32_t>(top_k_val);
+    }
     cudaError_t status = sampling::TopKTopPSamplingFromProb<float, IdType>(
         static_cast<float*>(probs.data_ptr()),
         has_top_k_arr ? static_cast<IdType*>(maybe_top_k_arr.value().data_ptr()) : nullptr,
@@ -332,7 +342,7 @@ void top_k_top_p_sampling_from_probs(TensorView probs, TensorView output, Tensor
         static_cast<IdType*>(output.data_ptr()), static_cast<bool*>(valid.data_ptr()),
         maybe_indices.has_value() ? static_cast<IdType*>(maybe_indices.value().data_ptr())
                                   : nullptr,
-        batch_size, top_k_val, top_p_val, vocab_size, deterministic,
+        batch_size, static_cast<IdType>(norm_top_k_val), top_p_val, vocab_size, deterministic,
         maybe_seed_arr.has_value() ? static_cast<uint64_t*>(maybe_seed_arr.value().data_ptr())
                                    : nullptr,
         seed_val,

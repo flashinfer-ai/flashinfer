@@ -478,9 +478,10 @@ def get_sampling_module():
         # output (IdType), so the threshold tensor has to carry that dtype. Casting
         # unconditionally to int32 makes an int64 indices path reinterpret two int32
         # entries as one int64 and read past the end of the array.
-        maybe_top_k_arr = (
-            maybe_top_k_arr.to(out_dtype) if maybe_top_k_arr is not None else None
-        )
+        if maybe_top_k_arr is not None:
+            if out_dtype == torch.int32 and maybe_top_k_arr.dtype == torch.int64:
+                maybe_top_k_arr = maybe_top_k_arr.clamp(-1, probs.size(1))
+            maybe_top_k_arr = maybe_top_k_arr.to(out_dtype)
         samples = torch.empty(batch_size, dtype=out_dtype, device=device)
         valid = torch.empty(batch_size, dtype=torch.bool, device=device)
         if seed is None or offset is None:
@@ -615,9 +616,10 @@ def get_sampling_module():
         batch_size = indices.size(0) if indices is not None else probs.size(0)
         out_dtype = indices.dtype if indices is not None else torch.int32
         # See top_k_sampling_from_probs: top_k_arr is read as IdType by the kernel.
-        maybe_top_k_arr = (
-            maybe_top_k_arr.to(out_dtype) if maybe_top_k_arr is not None else None
-        )
+        if maybe_top_k_arr is not None:
+            if out_dtype == torch.int32 and maybe_top_k_arr.dtype == torch.int64:
+                maybe_top_k_arr = maybe_top_k_arr.clamp(-1, probs.size(1))
+            maybe_top_k_arr = maybe_top_k_arr.to(out_dtype)
         samples = torch.empty(batch_size, dtype=out_dtype, device=device)
         valid = torch.empty(batch_size, dtype=torch.bool, device=device)
         if seed is None or offset is None:
@@ -718,7 +720,11 @@ def get_sampling_module():
         assert probs.dtype in [torch.float32, torch.float16, torch.bfloat16], (
             f"Unsupported dtype {probs.dtype}, expected float32, float16, or bfloat16"
         )
-        maybe_top_k_arr = maybe_top_k_arr.int() if maybe_top_k_arr is not None else None
+        if maybe_top_k_arr is not None:
+            if maybe_top_k_arr.dtype not in (torch.int32, torch.int64):
+                maybe_top_k_arr = maybe_top_k_arr.int()
+            if not maybe_top_k_arr.is_contiguous():
+                maybe_top_k_arr = maybe_top_k_arr.contiguous()
         renorm_probs = torch.empty_like(probs)
         module.top_k_renorm_probs(
             probs,
@@ -755,7 +761,11 @@ def get_sampling_module():
         assert logits.dtype in [torch.float32, torch.float16, torch.bfloat16], (
             f"Unsupported dtype {logits.dtype}, expected float32, float16, or bfloat16"
         )
-        maybe_top_k_arr = maybe_top_k_arr.int() if maybe_top_k_arr is not None else None
+        if maybe_top_k_arr is not None:
+            if maybe_top_k_arr.dtype not in (torch.int32, torch.int64):
+                maybe_top_k_arr = maybe_top_k_arr.int()
+            if not maybe_top_k_arr.is_contiguous():
+                maybe_top_k_arr = maybe_top_k_arr.contiguous()
         mask_logits = torch.empty_like(logits)
 
         module.top_k_mask_logits(
@@ -1699,6 +1709,8 @@ def top_p_sampling_from_probs(
         provided, representing the threshold for top-p sampling.
         If a float, the same threshold is used for all requests.
         If a tensor, each row of probs has its own threshold, and outputs that indices maps to the same row share it.
+        Values ``<= 0`` (or NaN) are greedy (keep only the row maximum, ties kept, ``valid=True`` for non-zero rows);
+        values ``>= 1`` disable filtering. Applied identically to scalars and CUDA tensors.
     indices: Optional[torch.Tensor]
         Optional indices tensor of shape ``(batch_size,)``, dtype ``torch.int32`` or ``torch.int64``
         that maps each output to a row in probs. The output tensor will have the same dtype as indices.
@@ -1749,9 +1761,8 @@ def top_p_sampling_from_probs(
         tensors of length ``batch_size``, or a scalar, a length-one tensor or the pair reserved from ``generator``
         for a single row (a key shared by several rows raises ``ValueError``); SM100 / SM103 / SM107): the token is
         drawn from the kept set's renormalised distribution at the row's key, ``-1`` (and ``valid`` False) for a row whose kept
-        weights do not sum to a positive finite number (nothing kept, no positive weight, a non-finite row; ``top_k <= 0``
-        keeps nothing under the flag where the operator's kernel treats it as no filter -- the engines map their disabled
-        sentinels to the vocabulary size (vLLM, Megatron-LM) or ``1 << 30`` (SGLang) before the call) or whose
+        weights do not sum to a positive finite number (nothing kept, no positive weight, a non-finite row;
+        scalar ``top_p`` must be finite and ``>= 0``, with ``top_p == 0`` greedy) or whose
         index lies outside the source rows. ``deterministic`` is ignored (the classes are deterministic by
         construction). Anything the classes do not cover raises
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` instead of falling back.
@@ -1871,6 +1882,9 @@ def top_k_sampling_from_probs(
         provided, representing the threshold for top-k sampling.
         If a scalar, the same threshold is used for all requests.
         If a tensor, each row of probs has its own threshold, and outputs that indices maps to the same row share it.
+        Values ``< 0`` or ``>= num_classes`` disable filtering; ``0`` is greedy (equivalent to ``top_k = 1``,
+        ties kept, ``valid=True`` for non-zero rows). Applied identically to scalars and CUDA tensors.
+        Under ``batch_invariant=True``, ``top_k <= 0`` instead keeps nothing (returns ``-1``, ``valid=False``).
     indices: Optional[torch.Tensor]
         Optional indices tensor of shape ``(batch_size,)``, dtype ``torch.int32`` or ``torch.int64``
         that maps each output to a row in probs. The output tensor will have the same dtype as indices.
@@ -1921,7 +1935,10 @@ def top_k_sampling_from_probs(
         tensors of length ``batch_size``, or a scalar, a length-one tensor or the pair reserved from ``generator``
         for a single row (a key shared by several rows raises ``ValueError``); SM100 / SM103 / SM107): the token is
         drawn from the kept set's renormalised distribution at the row's key, ``-1`` (and ``valid`` False) for a row whose kept
-        weights do not sum to a positive finite number (nothing kept, no positive weight, a non-finite row) or whose
+        weights do not sum to a positive finite number (nothing kept, no positive weight, a non-finite row; ``top_k <= 0``
+        keeps nothing under the flag where the operator's kernel treats ``top_k < 0`` as no filter and ``top_k == 0`` as
+        greedy -- the engines map their disabled sentinels to the vocabulary size (vLLM, Megatron-LM) or ``1 << 30``
+        (SGLang) before the call) or whose
         index lies outside the source rows. ``deterministic`` is ignored (the classes are deterministic by
         construction). Anything the classes do not cover raises
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` instead of falling back.
@@ -2228,7 +2245,9 @@ def _top_k_first_fast_path(
     of whether ``indices`` is provided, without expanding the compact rows.
 
     A ``top_k`` tensor selects ``top_k_max`` sorted entries, so masking each row past
-    its own k leaves exactly its top-k.
+    its own k leaves exactly its top-k (and for ``top_k == 0`` greedy rows, preserves
+    ties with the row maximum among those ``top_k_max`` entries without a host sync
+    or full-vocab fallback).
     """
     # Local import avoids a module-level cycle between sampling and topk.
     from .topk import top_k as _radix_top_k
@@ -2242,12 +2261,15 @@ def _top_k_first_fast_path(
     values = values.float()
     if not isinstance(top_k, int):
         # As in the fallback: k < 0 means no top-k, k == 0 is greedy.
-        k = top_k.int()
+        k = top_k if top_k.dtype in (torch.int32, torch.int64) else top_k.int()
         row_k = torch.where(k < 0, select_k, k.clamp(min=1)).unsqueeze(-1)
         cols = torch.arange(select_k, device=x.device)
-        values = values.masked_fill(
-            cols >= row_k, float("-inf") if from_logits else 0.0
-        )
+        mask = cols >= row_k
+        # For k == 0 (greedy), retain entries within the top_k_max radix selection
+        # tied with the row maximum (column 0 of the descending values), avoiding a
+        # host sync or full-vocab fallback.
+        mask = mask & ~((k == 0).unsqueeze(-1) & (values >= values[:, :1]))
+        values = values.masked_fill(mask, float("-inf") if from_logits else 0.0)
     if from_logits:
         # softmax over the k retained logits == top-k-masked softmax over the full vocab.
         probs_k = torch.softmax(values, dim=-1)
@@ -2335,11 +2357,17 @@ def top_k_top_p_sampling_from_logits(
         provided, representing the threshold for top-k sampling.
         If a scalar, the same threshold is used for all requests.
         If a tensor, each row of logits has its own threshold, and outputs that indices maps to the same row share it.
+        Values ``< 0`` or ``>= num_classes`` disable filtering; ``0`` is greedy (equivalent to ``top_k = 1``,
+        ties kept; bounded to ``top_k_max`` entries when the ``"top_k_first"`` tensor fast path is active).
+        Applied identically to scalars and CUDA tensors.
+        Under ``batch_invariant=True``, ``top_k <= 0`` instead keeps nothing (returns ``-1``).
     top_p: Union[torch.Tensor, float]
         Either a scalar or a tensor of shape ``(batch_size,)``, or ``(unique_batch_size,)`` when indices is
         provided, representing the threshold for top-p sampling.
         If a scalar, the same threshold is used for all requests.
         If a tensor, each row of logits has its own threshold, and outputs that indices maps to the same row share it.
+        Values ``<= 0`` (or NaN) are greedy (keep only the row maximum, ties kept); values ``>= 1`` disable filtering.
+        Applied identically to scalars and CUDA tensors.
     indices: Optional[torch.Tensor]
         Optional indices tensor of shape ``(batch_size,)``, dtype ``torch.int32`` or ``torch.int64``
         that maps each output to a row in logits. The output tensor will have the same dtype as indices.
@@ -2387,17 +2415,20 @@ def top_k_top_p_sampling_from_logits(
     top_k_max: Optional[int]
         Unchecked upper bound on a ``top_k`` tensor; keep it tight. Used only with
         ``"top_k_first"``, ``top_k_max <= 256`` and ``num_classes >= 65536``,
-        where rows above it (including "no top-k" rows) sample with ``top_k = top_k_max``.
-        Otherwise ignored. Default is ``None``.
+        where rows above it (including "no top-k" rows) sample with ``top_k = top_k_max``,
+        and ``top_k == 0`` greedy rows preserve ties only within those ``top_k_max``
+        selected entries. Otherwise ignored. Default is ``None``.
     batch_invariant : bool
         ``False`` (default): the operator's kernel above, unchanged. ``True``: the batch-invariant classes (bf16 / f16 / fp32 logits
         of shape ``(..., vocabulary)``; ``top_k`` / ``top_p`` scalars or tensors of one value or one per row, both orders; ``seed`` / ``offset`` one key per output row -- int64 / uint64
         tensors of length ``batch_size``, or a scalar, a length-one tensor or the pair reserved from ``generator``
         for a single row (a key shared by several rows raises ``ValueError``); SM100 / SM103 / SM107): the token is
         drawn from the kept set's renormalised distribution at the row's key, ``-1`` (the row invalid) for a row whose kept
-        weights do not sum to a positive finite number (nothing kept, no positive weight, a non-finite row; ``top_k <= 0``
-        keeps nothing under the flag where the operator's kernel treats it as no filter -- the engines map their disabled
-        sentinels to the vocabulary size (vLLM, Megatron-LM) or ``1 << 30`` (SGLang) before the call) or whose
+        weights do not sum to a positive finite number (nothing kept, no positive weight, a non-finite row;
+        ``top_k <= 0`` keeps nothing under the flag where the operator's kernel treats ``top_k < 0`` as no filter
+        and ``top_k == 0`` as greedy -- the engines map their disabled sentinels to the vocabulary size
+        (vLLM, Megatron-LM) or ``1 << 30`` (SGLang) before the call; scalar ``top_p`` must be finite and ``>= 0``,
+        with ``top_p == 0`` greedy) or whose
         index lies outside the source rows. ``deterministic`` is ignored (the classes are deterministic by
         construction), and so is ``top_k_max`` (one kernel, no fast path). Anything the classes do not cover raises
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` instead of falling back.
@@ -2604,11 +2635,17 @@ def top_k_top_p_sampling_from_probs(
         provided, representing the threshold for top-k sampling.
         If a scalar, the same threshold is used for all requests.
         If a tensor, each row of probs has its own threshold, and outputs that indices maps to the same row share it.
+        Values ``< 0`` or ``>= num_classes`` disable filtering; ``0`` is greedy (equivalent to ``top_k = 1``,
+        ties kept, ``valid=True`` for non-zero rows; ties are bounded to ``top_k_max`` entries when the
+        ``"top_k_first"`` tensor fast path is active). Applied identically to scalars and CUDA tensors.
+        Under ``batch_invariant=True``, ``top_k <= 0`` instead keeps nothing (returns ``-1``, ``valid=False``).
     top_p: Union[torch.Tensor, float]
         Either a scalar or a tensor of shape ``(batch_size,)``, or ``(unique_batch_size,)`` when indices is
         provided, representing the threshold for top-p sampling.
         If a scalar, the same threshold is used for all requests.
         If a tensor, each row of probs has its own threshold, and outputs that indices maps to the same row share it.
+        Values ``<= 0`` (or NaN) are greedy (keep only the row maximum, ties kept, ``valid=True`` for non-zero rows);
+        values ``>= 1`` disable filtering. Applied identically to scalars and CUDA tensors.
     indices: Optional[torch.Tensor]
         Optional indices tensor of shape ``(batch_size,)``, dtype ``torch.int32`` or ``torch.int64``
         that maps each output to a row in probs. The output tensor will have the same dtype as indices.
@@ -2660,17 +2697,20 @@ def top_k_top_p_sampling_from_probs(
     top_k_max: Optional[int]
         Unchecked upper bound on a ``top_k`` tensor; keep it tight. Used only with
         ``"top_k_first"``, ``top_k_max <= 256`` and ``num_classes >= 65536``,
-        where rows above it (including "no top-k" rows) sample with ``top_k = top_k_max``.
-        Otherwise ignored. Default is ``None``.
+        where rows above it (including "no top-k" rows) sample with ``top_k = top_k_max``,
+        and ``top_k == 0`` greedy rows preserve ties only within those ``top_k_max``
+        selected entries. Otherwise ignored. Default is ``None``.
     batch_invariant : bool
         ``False`` (default): the operator's kernel above, unchanged. ``True``: the batch-invariant classes (bf16 / f16 / fp32 probabilities or unnormalised weights ``>= 0``
         of shape ``(..., vocabulary)``; ``top_k`` / ``top_p`` scalars or tensors of one value or one per row, both orders; ``seed`` / ``offset`` one key per output row -- int64 / uint64
         tensors of length ``batch_size``, or a scalar, a length-one tensor or the pair reserved from ``generator``
         for a single row (a key shared by several rows raises ``ValueError``); SM100 / SM103 / SM107): the token is
         drawn from the kept set's renormalised distribution at the row's key, ``-1`` (and ``valid`` False) for a row whose kept
-        weights do not sum to a positive finite number (nothing kept, no positive weight, a non-finite row; ``top_k <= 0``
-        keeps nothing under the flag where the operator's kernel treats it as no filter -- the engines map their disabled
-        sentinels to the vocabulary size (vLLM, Megatron-LM) or ``1 << 30`` (SGLang) before the call) or whose
+        weights do not sum to a positive finite number (nothing kept, no positive weight, a non-finite row;
+        ``top_k <= 0`` keeps nothing under the flag where the operator's kernel treats ``top_k < 0`` as no filter
+        and ``top_k == 0`` as greedy -- the engines map their disabled sentinels to the vocabulary size
+        (vLLM, Megatron-LM) or ``1 << 30`` (SGLang) before the call; scalar ``top_p`` must be finite and ``>= 0``,
+        with ``top_p == 0`` greedy) or whose
         index lies outside the source rows. ``deterministic`` is ignored (the classes are deterministic by
         construction), and so is ``top_k_max`` (one kernel, no fast path). Anything the classes do not cover raises
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` instead of falling back.
@@ -2809,11 +2849,14 @@ def top_p_renorm_probs(
         Probabilities, shape ``(batch_size, num_classes)``.
     top_p: Union[torch.Tensor, float]
         Either a scalar or a tensor of shape ``(batch_size,)``, representing the top-p threshold for
-        re-normalizing probabilities, should be in ``(0, 1)``.
+        re-normalizing probabilities.
         If a scalar, the same threshold is used for all requests.
         If a tensor, each request has its own threshold.
         We mask out the probabilities less than `threshold` where the cumulative sum
         of ``probs[probs >= threshold]`` is `top_p`, and renormalize the probabilities.
+        Values ``<= 0`` (or NaN) are greedy (keep only the row maximum, ties kept, renormalized to sum
+        to 1; rows with kept mass ``<= 1e-8`` are left unnormalized). Values ``>= 1`` disable filtering
+        (renormalize the full row). Applied identically to scalars and CUDA tensors.
     is_deterministic: bool
         If True, use deterministic integer accumulation for reproducible results. This will affect performance.
         Default is False.
@@ -2861,7 +2904,8 @@ def top_p_renorm_probs(
     ``vocab_size``; below ``2**-41`` of the row's mass for ``V <= 2**18``). The kept set is what
     exact arithmetic keeps unless a prefix mass lies within that bound of the target; AIR's
     float32 sums may keep different entries where a prefix mass lies within float32 rounding of
-    the target. A NaN entry is never kept. Every other call takes the AIR top-p kernels;
+    the target. For ``top_p >= 1``, filtering is bypassed directly so all finite positive entries are
+    preserved. A NaN entry is never kept. Every other call takes the AIR top-p kernels;
     ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read on every call) forces them.
 
     See Also
@@ -2913,10 +2957,13 @@ def top_k_renorm_probs(
         Supported dtypes: ``float32``, ``float16``, ``bfloat16``.
     top_k: Union[torch.Tensor, int]
         Either a scalar or a tensor of shape ``(batch_size,)``, representing the top-k threshold for
-        re-normalizing probabilities, should be in ``(0, num_classes)``.
+        re-normalizing probabilities.
         If a scalar, the same threshold is used for all requests.
         If a tensor, each request has its own threshold.
-        We keep the top-k probabilities, set the rest to zero, and renormalize the probabilities.
+        For ``1 <= top_k < num_classes``, we keep the top-k probabilities (ties at the boundary kept),
+        set the rest to zero, and renormalize the probabilities. ``top_k == 0`` is greedy (equivalent
+        to ``top_k = 1``, ties kept). Values ``< 0`` or ``>= num_classes`` disable filtering (renormalize
+        all probabilities). Applied identically to scalars and CUDA tensors.
     is_deterministic: bool
         If True, accumulate the renormalization sum with order-independent
         fixed-point integer atomics so results are bitwise reproducible across
@@ -2994,10 +3041,13 @@ def top_k_mask_logits(
         Supported dtypes: ``float32``, ``float16``, ``bfloat16``.
     top_k: Union[torch.Tensor, int]
         Either a scalar or a tensor of shape ``(batch_size,)``, representing the top-k threshold for
-        masking logits, should be in ``(0, num_classes)``.
+        masking logits.
         If a scalar, the same threshold is used for all requests.
         If a tensor, each request has its own threshold.
-        We keep the top-k logits, set the rest to negative infinity.
+        For ``1 <= top_k < num_classes``, we keep the top-k logits (ties at the boundary kept) and
+        set the rest to negative infinity. ``top_k == 0`` is greedy (equivalent to ``top_k = 1``,
+        ties kept). Values ``< 0`` or ``>= num_classes`` disable masking (return logits unchanged).
+        Applied identically to scalars and CUDA tensors.
 
     Returns
     -------

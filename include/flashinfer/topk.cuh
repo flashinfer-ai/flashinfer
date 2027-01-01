@@ -1392,6 +1392,19 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKKernel_Unified(
 #undef shared_output_counter
 }
 
+__host__ __device__ __forceinline__ uint32_t NormalizeTopK(int64_t raw_k, uint32_t d) {
+  if (d == 0) {
+    return 0u;
+  }
+  if (raw_k < 0) {
+    return d;
+  }
+  if (raw_k == 0) {
+    return 1u;
+  }
+  return raw_k >= static_cast<int64_t>(d) ? d : static_cast<uint32_t>(raw_k);
+}
+
 template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE, bool SINGLE_CTA, typename DType,
           typename IdType>
 __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKMaskLogitsKernel_MultiCTA(
@@ -1450,7 +1463,9 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKMaskLogitsKernel_Multi
     const uint32_t chunk_end = min(chunk_start + chunk_size, vocab_size);
     const uint32_t actual_chunk_size = chunk_end - chunk_start;
 
-    uint32_t k = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
+    uint32_t k = NormalizeTopK(top_k_arr == nullptr ? static_cast<int64_t>(top_k_val)
+                                                    : static_cast<int64_t>(top_k_arr[row_idx]),
+                               vocab_size);
 
     DType pivot = Traits::NegInf();
 
@@ -1663,7 +1678,9 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
     const uint32_t chunk_end = min(chunk_start + chunk_size, vocab_size);
     const uint32_t actual_chunk_size = chunk_end - chunk_start;
 
-    uint32_t k = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
+    uint32_t k = NormalizeTopK(top_k_arr == nullptr ? static_cast<int64_t>(top_k_val)
+                                                    : static_cast<int64_t>(top_k_arr[row_idx]),
+                               vocab_size);
 
     // For RenormProb, pivot is compared with probs (must be non-negative)
     DType pivot = DType(0);
