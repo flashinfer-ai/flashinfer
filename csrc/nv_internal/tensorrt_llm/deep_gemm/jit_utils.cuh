@@ -65,8 +65,9 @@ int div_up(int a, int b);
 int get_smem_size(int num_stages, int k, int block_m, int block_n, int block_k, bool swap_ab);
 bool is_tma_multicast_legal(int n, int block_n, int num_tma_multicast, int num_sms);
 GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
-                                int num_groups, int num_device_sms, bool is_grouped_contiguous,
-                                bool swap_ab);
+                                int num_groups, int num_device_sms,
+                                bool is_grouped_contiguous = false, bool swap_ab = false,
+                                bool is_dense = false);
 }  // namespace deep_gemm::jit
 
 namespace deep_gemm::jit {
@@ -139,9 +140,11 @@ inline bool is_tma_multicast_legal(int n, int block_n, int num_tma_multicast, in
 
 inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
                                        int num_groups, int num_device_sms,
-                                       bool is_grouped_contiguous = false, bool swap_ab = false) {
+                                       bool is_grouped_contiguous, bool swap_ab, bool is_dense) {
   // Choose candidate block sizes
+  const bool dense_swap = is_dense && swap_ab && num_groups == 1;
   std::vector<int> block_ms;
+  if (dense_swap && !is_grouped_contiguous && shape_m > 64) block_ms.push_back(64);
   block_ms.push_back((!is_grouped_contiguous && shape_m <= 64) ? 64 : 128);
 
   // Candidate block sizes for N dimension
@@ -181,9 +184,18 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
         // Check last wave utilization
         int util = get_last_wave_util(block_m, block_n);
         int best_util = get_last_wave_util(best_block_m, best_block_n);
-        success = util > best_util ||
-                  (util == best_util &&
-                   (block_m > best_block_m || (block_m == best_block_m && block_n < best_block_n)));
+        success = util > best_util;
+        if (util == best_util) {
+          success = block_m > best_block_m || (block_m == best_block_m && block_n < best_block_n);
+          if (dense_swap) {
+            // After swapping, each additional N tile rereads the weight matrix.
+            const int n_blocks = div_up(shape_n, block_n);
+            const int best_n_blocks = div_up(shape_n, best_block_n);
+            if (n_blocks != best_n_blocks) {
+              success = n_blocks < best_n_blocks;
+            }
+          }
+        }
       }
 
       if (success) {

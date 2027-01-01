@@ -61,6 +61,8 @@ _DEPENDENCY_NAMES = (
     "nv_internal/tensorrt_llm/deep_gemm/tma_utils.cuh",
     "nv_internal/tensorrt_llm/deep_gemm/utils.cuh",
     "nv_internal/tensorrt_llm/kernels/cutlass_kernels/fp8_blockscale_gemm/"
+    "fp8_blockscale_gemm.h",
+    "nv_internal/tensorrt_llm/kernels/cutlass_kernels/fp8_blockscale_gemm/"
     "fp8_blockscale_gemm_kernel.cuh",
     "nv_internal/tensorrt_llm/kernels/cutlass_kernels/fp8_blockscale_gemm/"
     "fp8_blockscale_mma_utils.cuh",

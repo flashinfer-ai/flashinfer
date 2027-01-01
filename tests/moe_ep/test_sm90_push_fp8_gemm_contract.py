@@ -165,7 +165,7 @@ def test_private_fp8_jit_tactic_probe_matches_grouped_dispatch() -> None:
 
     def normalize_body(source: str) -> str:
         source = re.sub(r"static_cast<uint32_t>\(([^()]*)\)", r"\1", source)
-        return "".join(source.split()).replace("kNumDeviceSMs", "num_device_sms")
+        return "".join(source.split())
 
     def config_calls(source: str) -> list[str]:
         source = normalize_body(source)
@@ -178,7 +178,7 @@ def test_private_fp8_jit_tactic_probe_matches_grouped_dispatch() -> None:
         == normalized_upstream.count("constexpruint32_tblock_k=128;")
         == 1
     )
-    threshold = "m_per_expert_threshold=num_device_sms==78?64:32;"
+    threshold = "m_per_expert_threshold=getSwapAbMThreshold(num_device_sms);"
     assert threshold in normalized_upstream
     assert threshold in normalized_private
     assert "if(expected_m>=m_per_expert_threshold)" in normalized_upstream

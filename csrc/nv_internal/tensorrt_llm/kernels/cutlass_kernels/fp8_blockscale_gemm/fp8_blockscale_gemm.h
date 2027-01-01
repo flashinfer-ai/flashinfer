@@ -15,6 +15,7 @@
  */
 
 #pragma once
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime_api.h>
 
@@ -28,6 +29,16 @@
 TRTLLM_NAMESPACE_BEGIN
 
 namespace kernels::fp8_blockscale_gemm {
+
+// On 78-SM H20, non-SwapAB BLOCK_M=64 half-fills M-tiles at M=32..63; keep SwapAB until M=64.
+// Shared by dense gemm_dispatch and grouped_gemm_dispatch.
+inline constexpr uint32_t getSwapAbMThreshold(int num_device_sms) {
+  return num_device_sms == 78 ? 64u : 32u;
+}
+
+// Standalone quantization also accepts FP16, independently of GEMM input types.
+void fp8_1x128_cs(__nv_fp8_e4m3* mat_quant, float* scales, __half const* mat, int shape_x,
+                  int shape_y, cudaStream_t stream);
 
 class CutlassFp8BlockScaleGemmRunnerInterface {
  public:

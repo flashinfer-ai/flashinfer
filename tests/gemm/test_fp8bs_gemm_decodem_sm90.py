@@ -54,8 +54,16 @@ def _admit_numerical_probe(monkeypatch, backend, shape):
         monkeypatch.setattr(
             mod,
             "_auto_refusal",
-            lambda *dims: None if dims == shape else original(*dims),
+            lambda *dims: None if dims[:3] == shape else original(*dims),
         )
+
+
+def _auto_expects_specialized(shape, device):
+    from flashinfer.gemm import fp8bs_decodem_sm90 as mod
+    from flashinfer.utils import get_device_sm_count
+
+    M, N, K = shape
+    return mod._auto_refusal(M, N, K, sm_count=get_device_sm_count(device)) is None
 
 
 def _reference(x, wq, ws):
@@ -115,7 +123,11 @@ def test_specialized_matches_reference(backend, shape):
     _reset_fp8bs_decodem_stats()
     out = fp8_blockscale_gemm_sm90(x, wq, None, ws, backend=backend)
     st = _fp8bs_decodem_stats()
-    assert st["backend_dispatches"] == {"specialized": 1, "deepgemm": 0}, st
+    if backend == "specialized" or _auto_expects_specialized(shape, x.device):
+        assert st["backend_dispatches"] == {"specialized": 1, "deepgemm": 0}, st
+    else:
+        assert st["backend_dispatches"] == {"specialized": 0, "deepgemm": 1}, st
+        assert st["fallback_reasons"] == {"auto: sm_count": 1}, st
     assert out.shape == (M, N) and out.dtype == torch.bfloat16
     rel = _rel_fro(out, ref)
     assert rel <= 0.03, rel
@@ -155,10 +167,16 @@ def test_splitk_cancellation_exact(backend, shape, monkeypatch):
         _admit_numerical_probe(monkeypatch, backend, shape)
     _reset_fp8bs_decodem_stats()
     out = fp8_blockscale_gemm_sm90(x, wq, None, ws, backend=backend)
-    assert _fp8bs_decodem_stats()["backend_dispatches"] == {
-        "specialized": 1,
-        "deepgemm": 0,
-    }
+    st = _fp8bs_decodem_stats()
+    if (
+        backend == "specialized"
+        or shape == (20, 4096, 1024)
+        or _auto_expects_specialized(shape, x.device)
+    ):
+        assert st["backend_dispatches"] == {"specialized": 1, "deepgemm": 0}, st
+    else:
+        assert st["backend_dispatches"] == {"specialized": 0, "deepgemm": 1}, st
+        assert st["fallback_reasons"] == {"auto: sm_count": 1}, st
     assert torch.equal(out, torch.ones_like(out)), (
         float(out.min()),
         float(out.max()),
@@ -392,8 +410,8 @@ def test_n_zero_stays_on_stock_contract():
     with pytest.raises(NotImplementedError, match="n_zero"):
         fp8_blockscale_gemm_sm90(x, wq, None, ws, backend="specialized")
     for backend in ("auto", "deepgemm"):
-        with pytest.raises(RuntimeError, match=r"(?i)weight.*null"):
-            fp8_blockscale_gemm_sm90(x, wq, None, ws, backend=backend)
+        out = fp8_blockscale_gemm_sm90(x, wq, None, ws, backend=backend)
+        assert out.shape == (4, 0) and out.dtype == torch.bfloat16
     st = _fp8bs_decodem_stats()
     assert st["backend_dispatches"] == {"specialized": 0, "deepgemm": 2}
     assert st["fallback_reasons"] == {"specialized: n_zero": 1, "auto: n_zero": 1}
@@ -401,31 +419,30 @@ def test_n_zero_stays_on_stock_contract():
 
 @requires_sm90
 def test_k_zero_stays_on_stock_contract():
-    # the stock route rejects K == 0 (null input); the specialized backend
-    # must not serve it either (several routes would leave `out` unwritten)
     M, N, K = 4, 2048, 0
     x = torch.zeros((M, K), device="cuda", dtype=torch.bfloat16)
     wq = torch.zeros((N, K), device="cuda", dtype=torch.float8_e4m3fn)
     ws = torch.zeros(((N + G - 1) // G, 0), device="cuda", dtype=torch.float32)
-    out = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    out = torch.full((M, N), 7.0, device="cuda", dtype=torch.bfloat16)
     ok, reason = _eligibility(x, wq, None, ws, out)
     assert not ok and reason == "k_zero"
-    # auto routes around the refusal onto the stock path, which rejects
-    # K == 0 itself; explicit "deepgemm" goes there directly
+    _reset_fp8bs_decodem_stats()
     for backend in ("auto", "deepgemm"):
-        with pytest.raises(RuntimeError, match="input is null"):
-            fp8_blockscale_gemm_sm90(x, wq, None, ws, backend=backend)
-    # explicit "specialized" never falls back: it raises with the
-    # eligibility reason instead of reaching the stock route
+        out.fill_(7.0)
+        res = fp8_blockscale_gemm_sm90(x, wq, None, ws, out=out, backend=backend)
+        assert res is out and torch.equal(res, torch.zeros_like(out))
     with pytest.raises(NotImplementedError, match="k_zero"):
-        fp8_blockscale_gemm_sm90(x, wq, None, ws, backend="specialized")
+        fp8_blockscale_gemm_sm90(x, wq, None, ws, out=out, backend="specialized")
+    st = _fp8bs_decodem_stats()
+    assert st["backend_dispatches"] == {"specialized": 0, "deepgemm": 2}
+    assert st["fallback_reasons"] == {"auto: k_zero": 1, "specialized: k_zero": 1}
 
 
 @requires_sm90
 def test_jit_build_failure_falls_back_to_stock(monkeypatch):
     import flashinfer.gemm.fp8bs_decodem_sm90 as mod
 
-    x, wq, ws = _make(4, 2048, 2048, seed=13)
+    x, wq, ws = _make(1, 8192, 1536, seed=13)
     ref = _reference(x, wq, ws)
 
     calls = {"n": 0}
@@ -477,7 +494,7 @@ def test_cold_auto_build_failure(monkeypatch, caplog, concurrent):
 
     import flashinfer.gemm.fp8bs_decodem_sm90 as mod
 
-    x, wq, ws = _make(4, 2048, 2048, seed=37)
+    x, wq, ws = _make(1, 8192, 1536, seed=37)
     ref = _reference(x, wq, ws)
     torch.cuda.synchronize(x.device)
     build = Mock(side_effect=RuntimeError("injected cold build failure"))
@@ -653,6 +670,8 @@ def test_switch_stream_capacity(green8, shape, green_ok):
     for stream, ok in ((full, True), (green8, green_ok), (full, True)):
         with torch.cuda.stream(stream):
             for backend in ("specialized", "auto"):
+                if backend == "auto" and not _auto_expects_specialized(shape, x.device):
+                    continue
                 _reset_fp8bs_decodem_stats()
                 out.fill_(-32)
                 if not ok and backend == "specialized":
@@ -738,6 +757,8 @@ def test_native_rejection_and_recovery(
 ):
     import flashinfer.gemm.fp8bs_decodem_sm90 as mod
 
+    if backend == "auto" and not _auto_expects_specialized(shape, torch.device("cuda")):
+        pytest.skip("shape is outside backend='auto' SM-count policy on this GPU")
     monkeypatch.setattr(mod, "_get_module", lambda: native_rejection_module)
     monkeypatch.setitem(mod._stats, "jit_build", "built")
     monkeypatch.delenv(SPECIALIZED_KERNEL_DISABLE_ENV, raising=False)
@@ -787,7 +808,12 @@ def test_unmeasured_class_auto_stock_explicit_specialized():
 
 @requires_sm90
 def test_auto_equals_specialized_bitwise():
-    x, wq, ws = _make(12, 2624, 6144, seed=9)
+    shape = (
+        (12, 2624, 6144)
+        if _auto_expects_specialized((12, 2624, 6144), torch.device("cuda"))
+        else (8, 8192, 1536)
+    )
+    x, wq, ws = _make(*shape, seed=9)
     a = fp8_blockscale_gemm_sm90(x, wq, None, ws, backend="auto")
     b = fp8_blockscale_gemm_sm90(x, wq, None, ws, backend="specialized")
     assert torch.equal(a.view(torch.int16), b.view(torch.int16))

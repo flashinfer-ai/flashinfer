@@ -44,16 +44,16 @@ void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::gemm(
 
   if constexpr (internal_quantize_a) {
     fp8_mat_a = reinterpret_cast<__nv_fp8_e4m3*>(ws_ptr);
-    ws_ptr += max_shape_m_4_align_ * shape_k * sizeof(__nv_fp8_e4m3);
+    ws_ptr += getFP8DataSize(shape_m, shape_k, true);
     per_token_per_128c_scales = reinterpret_cast<float*>(ws_ptr);
-    ws_ptr += max_shape_m_4_align_ * div_up(shape_k, 128) * sizeof(float);
+    ws_ptr += getActScaleSize(shape_m, shape_k);
   }
 
   if constexpr (internal_quantize_b) {
     fp8_mat_b = reinterpret_cast<__nv_fp8_e4m3*>(ws_ptr);
-    ws_ptr += shape_n * shape_k * sizeof(__nv_fp8_e4m3);
+    ws_ptr += getFP8DataSize(shape_n, shape_k, false);
     per_block_scales = reinterpret_cast<float*>(ws_ptr);
-    ws_ptr += div_up(shape_n, 128) * div_up(shape_k, 128) * sizeof(float);
+    ws_ptr += getWeightScaleSize(shape_n, shape_k);
   }
 
 #ifdef COMPILE_HOPPER_TMA_GEMMS
@@ -223,6 +223,15 @@ void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::strideBatchGe
 #endif  // ENABLE_FP8_BLOCK_SCALE
 }
 
+void fp8_1x128_cs(__nv_fp8_e4m3* mat_quant, float* scales, __half const* mat, int shape_x,
+                  int shape_y, cudaStream_t stream) {
+#ifdef ENABLE_FP8_BLOCK_SCALE
+  launch_scale_1x128_kernel(mat_quant, scales, mat, shape_x, shape_y, stream);
+#else
+  TLLM_THROW("fp8 blockscale gemm only supported on cuda version 12.8 or higher.");
+#endif
+}
+
 template <typename ElementA, typename ElementB, typename ElementD>
 void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::fp8CS1x128(
     __nv_fp8_e4m3* mat_quant, float* scales, __nv_bfloat16 const* mat, int shape_x, int shape_y,
@@ -274,18 +283,19 @@ size_t CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::getWorkspac
 
   size_t total_workspace_size = 0;
   if constexpr (internal_quantize_a) {
-    // fp8_mat_a
-    total_workspace_size += max_shape_m_4_align_ * shape_k * sizeof(__nv_fp8_e4m3);
-    // scales_a
-    total_workspace_size += max_shape_m_32_align_padded_ * div_up(shape_k, 128) * sizeof(float);
+    // Match gemm()'s 128B-aligned offsets while keeping moeGemm()'s padded scale rows.
+    int64_t const act_scale_rows = std::max(max_shape_m_4_align_, max_shape_m_32_align_padded_);
+    total_workspace_size +=
+        getFP8DataSize(static_cast<int>(max_shape_m_4_align_), static_cast<int>(shape_k), true);
+    total_workspace_size +=
+        getActScaleSize(static_cast<int>(act_scale_rows), static_cast<int>(shape_k));
   }
 
   if constexpr (internal_quantize_b) {
-    // fp8_mat_b
-    total_workspace_size += num_problems * shape_n * shape_k * sizeof(__nv_fp8_e4m3);
-    // scales_b
     total_workspace_size +=
-        num_problems * div_up(shape_k, 128) * div_up(shape_n, 128) * sizeof(float);
+        num_problems * getFP8DataSize(static_cast<int>(shape_n), static_cast<int>(shape_k), false);
+    total_workspace_size +=
+        num_problems * getWeightScaleSize(static_cast<int>(shape_n), static_cast<int>(shape_k));
   }
 
   return total_workspace_size;
@@ -312,7 +322,7 @@ size_t CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::getFP8DataS
                                                                                     int shape_n,
                                                                                     bool is_act) {
 #ifdef ENABLE_FP8_BLOCK_SCALE
-  int shape_m_4_align = div_up(shape_m, 4) * 4;
+  const size_t shape_m_4_align = div_up(static_cast<size_t>(shape_m), 4) * 4;
   constexpr bool internal_quantize_a = !std::is_same_v<ElementA, __nv_fp8_e4m3>;
   constexpr bool internal_quantize_b = !std::is_same_v<ElementB, __nv_fp8_e4m3>;
   if (is_act && internal_quantize_a) {
@@ -320,7 +330,7 @@ size_t CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::getFP8DataS
   }
 
   if ((!is_act) && internal_quantize_b) {
-    return div_up(shape_m * shape_n * sizeof(__nv_fp8_e4m3), 128) * 128;
+    return div_up(static_cast<size_t>(shape_m) * shape_n * sizeof(__nv_fp8_e4m3), 128) * 128;
   }
   return 0;
 #else   // ENABLE_FP8_BLOCK_SCALE
@@ -333,13 +343,12 @@ template <typename ElementA, typename ElementB, typename ElementD>
 size_t CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::getActScaleSize(int shape_m,
                                                                                      int shape_k) {
 #ifdef ENABLE_FP8_BLOCK_SCALE
-  int shape_m_4_align = div_up(shape_m, 4) * 4;
+  const size_t shape_m_4_align = div_up(static_cast<size_t>(shape_m), 4) * 4;
   constexpr bool internal_quantize_a = !std::is_same_v<ElementA, __nv_fp8_e4m3>;
   size_t total_workspace_size = 0;
   if constexpr (internal_quantize_a) {
-    // scales_a
-    total_workspace_size +=
-        div_up(shape_m_4_align * div_up(shape_k, 128) * sizeof(float), 128) * 128;
+    const size_t blocks_k = div_up(static_cast<size_t>(shape_k), 128);
+    total_workspace_size += div_up(shape_m_4_align * blocks_k * sizeof(float), 128) * 128;
   }
   return total_workspace_size;
 #else   // ENABLE_FP8_BLOCK_SCALE
@@ -356,8 +365,9 @@ size_t CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::getWeightSc
   size_t total_workspace_size = 0;
   if constexpr (internal_quantize_b) {
     // scales_b
-    total_workspace_size +=
-        div_up(div_up(shape_k, 128) * div_up(shape_n, 128) * sizeof(float), 128) * 128;
+    const size_t blocks_k = div_up(static_cast<size_t>(shape_k), 128);
+    const size_t blocks_n = div_up(static_cast<size_t>(shape_n), 128);
+    total_workspace_size += div_up(blocks_k * blocks_n * sizeof(float), 128) * 128;
   }
 
   return total_workspace_size;
