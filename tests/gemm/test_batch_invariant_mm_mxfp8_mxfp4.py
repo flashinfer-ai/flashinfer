@@ -710,8 +710,8 @@ def test_exact_single_product_step():
 def test_matches_flashinfer_sm107_kernel_on_its_mixed_path():
     """On SM107 FlashInfer's own sm107 block-scaled kernel computes the pair through its pointer entry (``A{e4m3} x B{e2m1}``:
     the same instruction, the packed weight, K ascending, alpha then one conversion): bit-identical to
-    ``gemm.mxfp4w8a.kfold64`` at six (shape, tile, cluster) points incl. 2-CTA and 4-CTA clusters, for bf16 / f16 (a
-    power-of-two alpha: that kernel rounds alpha to the output type) and f32 (any alpha), and at the B-reuse record."""
+    ``gemm.mxfp4w8a.kfold64`` at six (shape, tile, cluster) points incl. 2-CTA and 4-CTA clusters, for bf16 / f16 and
+    f32, and at the B-reuse record."""
     if part_of(torch.device("cuda"))[1] != "sm_107":
         pytest.skip("the SM107 class and FlashInfer's sm107 kernel exist on SM107 only")
     points = [

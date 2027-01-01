@@ -2296,3 +2296,35 @@ def test_mm_fp4_sm_budget_skips_oversized_split_k():
         budgeted.float().flatten(), full.float().flatten(), dim=0
     )
     assert cos > 0.999, cos
+
+
+@pytest.mark.parametrize(
+    "dtype,scale,expected",
+    [(torch.bfloat16, 1 + 7 / 2048, 1288), (torch.float16, 1 + 7 / 16384, 1281)],
+)
+def test_mm_fp4_sm107_fp32_alpha(dtype, scale, expected):
+    """Rounding the scale before multiplication would give 1280 in both cases."""
+    if get_compute_capability(torch.device("cuda")) != (10, 7):
+        pytest.skip("SM107 kernel")
+    from flashinfer.gemm import gemm_base
+
+    # Packed E2M1 ones and E4M3 unit scales give an exact dot product of k.
+    m, n, k = 256, 2048, 1280
+
+    def ones(rows):
+        data = torch.full((rows, k // 2), 0x22, device="cuda", dtype=torch.uint8)
+        sf = torch.full((rows, k // 16), 0x38, device="cuda", dtype=torch.uint8)
+        return data, sf
+
+    a, sa = ones(m)
+    b, sb = ones(n)
+    alpha = torch.tensor([scale], device="cuda", dtype=torch.float32)
+    out = torch.full((m, n), float("nan"), device="cuda", dtype=dtype)
+    inputs = [a, b.T, sa, sb.T, alpha, dtype, out, 16, True, None]
+    runner = gemm_base._cute_dsl_gemm_fp4_runner(10, 7, True, dtype, True)
+    tactics = runner.get_valid_tactics(inputs, None)
+    tactic = next((t for t in tactics if t[4] == "sm107"), None)
+    if tactic is None:
+        pytest.skip("No SM107 tactic in this CuTe DSL build")
+    runner(inputs=inputs, tactic=tactic)
+    torch.testing.assert_close(out, torch.full_like(out, expected), rtol=0, atol=0)
