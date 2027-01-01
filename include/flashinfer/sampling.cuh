@@ -885,6 +885,26 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromPro
   }
 }
 
+// A normalized row has at most 1 - x mass above a sampled probability x. Allow delta
+// for input rounding (including probabilities promoted from BF16) and another delta
+// for the FP32 reduction. With delta >= d * 2^-24, the latter can inflate a nonnegative
+// sum by at most 1 / (1 - delta). Keep the bound exactly representable in FP32.
+__device__ __forceinline__ float RejectionSamplingMassBound(uint32_t d) {
+  if (d > (1u << 23)) return cuda::std::numeric_limits<float>::infinity();
+  const float delta = fmaxf(d * 0x1p-24f, 0x1p-8f);
+  return 1.f + 2.f * delta;
+}
+
+__device__ __forceinline__ bool CanAcceptTopK(float x, uint32_t k, uint32_t d) {
+  // k strictly larger entries together with x would exceed the row mass.
+  return k > 0 && k <= d && x * (k + 1) > RejectionSamplingMassBound(d);
+}
+
+__device__ __forceinline__ bool CanAcceptTopP(float x, float p, uint32_t d) {
+  // The remaining mass is below p - delta <= p * (1 - delta).
+  return p > 0.f && p <= 1.f && x + p > RejectionSamplingMassBound(d);
+}
+
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
           typename DType, typename IdType>
@@ -956,8 +976,9 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKSamplingFro
       }
       sampled_id = temp_storage.last_valid_id;
     }
-    // IEEE-754 arithmetic (no FTZ) for pivot computation.  See #769 / #774.
     float pivot_0 = probs[row_idx * d + sampled_id];
+    if (CanAcceptTopK(pivot_0, k, d)) break;
+    // IEEE-754 arithmetic (no FTZ) for pivot computation.  See #769 / #774.
     float pivot_1 = ieee_mul(ieee_add(pivot_0, high), 0.5f);
 
     ValueCount<float> aggregate_gt_pivot_0{0, 0}, aggregate_gt_pivot_1{0, 0};
@@ -1089,8 +1110,9 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPSamplingFro
       }
       sampled_id = temp_storage.last_valid_id;
     }
-    // IEEE-754 arithmetic (no FTZ) for pivot computation.  See #769 / #774.
     float pivot_0 = probs[row_idx * d + sampled_id];
+    if (CanAcceptTopP(pivot_0, top_p, d)) break;
+    // IEEE-754 arithmetic (no FTZ) for pivot computation.  See #769 / #774.
     float pivot_1 = ieee_mul(ieee_add(pivot_0, high), 0.5f);
 
     float aggregate_gt_pivot_0 = 0, aggregate_gt_pivot_1 = 0;
@@ -1317,8 +1339,9 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKTopPSamplin
         return;
       }
     }
-    // IEEE-754 arithmetic (no FTZ) for pivot computation.  See #769 / #774.
     float pivot_0 = probs[row_idx * d + sampled_id];
+    if (CanAcceptTopK(pivot_0, k, d) && CanAcceptTopP(pivot_0, p, d)) break;
+    // IEEE-754 arithmetic (no FTZ) for pivot computation.  See #769 / #774.
     float pivot_1 = ieee_mul(ieee_add(pivot_0, high), 0.5f);
 
     ValueCount<float> aggregate_gt_pivot_0{0, 0}, aggregate_gt_pivot_1{0, 0};
