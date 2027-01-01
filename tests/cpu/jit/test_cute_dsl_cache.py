@@ -60,6 +60,7 @@ from flashinfer.quantization.kernels.nvfp4_quantize import (  # noqa: E402
     SF_LAYOUT_128x4,
     _get_compiled_kernel_nvfp4,
     _get_compiled_kernel_nvfp4_per_token,
+    _get_compiled_kernel_nvfp4_tile128x4,
     _get_compiled_kernel_nvfp4_tma,
     _nvfp4_kernel_name,
 )
@@ -92,6 +93,7 @@ NVFP4_NAME_BASELINE = {
     "global_scale_is_tensor": True,
     "smooth_quant": False,
     "fold_out_scale": False,
+    "is_global_scale_inversed": False,
 }
 
 SVDQUANT_NAME_BASELINE = {
@@ -155,6 +157,7 @@ def test_nvfp4_kernel_name_signature_covers_codegen_params(getter):
         pytest.param("sf_rows_per_group", 128, id="sf_rows_per_group"),
         pytest.param("threads_per_row", 16, id="threads_per_row"),
         pytest.param("sf_zero_alignment", 16, id="sf_zero_alignment"),
+        pytest.param("is_global_scale_inversed", True, id="is_global_scale_inversed"),
     ],
 )
 def test_nvfp4_kernel_name_varies_with_every_argument(param, alternate):
@@ -402,9 +405,24 @@ def test_nvfp4_kernel_name_is_symbol_safe():
     sanitization could collide with a different name that sanitizes to the
     same string, so the raw name must not need it.
     """
-    for cfg in (None, NVFP44Over6Config(err_mode="MSE")):
-        name = _nvfp4_kernel_name(**{**NVFP4_NAME_BASELINE, "nvfp4_4over6_config": cfg})
-        assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
+    for inv in (False, True):
+        for cfg in (None, NVFP44Over6Config(err_mode="MSE")):
+            name = _nvfp4_kernel_name(
+                **{
+                    **NVFP4_NAME_BASELINE,
+                    "is_global_scale_inversed": inv,
+                    "nvfp4_4over6_config": cfg,
+                }
+            )
+            assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
+
+
+@pytest.mark.cpu_only
+def test_nvfp4_tile128x4_getter_accepts_is_global_scale_inversed():
+    """The SM107 tile128x4 getter also compiles and caches is_global_scale_inversed."""
+    params = inspect.signature(_get_compiled_kernel_nvfp4_tile128x4).parameters
+    assert "is_global_scale_inversed" in params
+    assert params["is_global_scale_inversed"].default is False
 
 
 # ---------------------------------------------------------------------------
