@@ -1332,10 +1332,24 @@ def _compare_results(
             )
             return False
 
-        # Check values; apply relative and absolute tolerance.
-        if not torch.allclose(actual, expected, rtol=rtol, atol=atol):
-            diff = (actual - expected).abs().max().item()
-            _logger.warning(f"Value mismatch: max diff {diff}")
+        # Check values: exact equality for discrete dtypes (int/bool),
+        # relative and absolute tolerance for floating-point and complex dtypes.
+        expected_cmp = (
+            expected if actual.device == expected.device else expected.to(actual.device)
+        )
+        if not (actual.is_floating_point() or actual.is_complex()):
+            if not torch.equal(actual, expected_cmp):
+                mismatches = int((actual != expected_cmp).sum().item())
+                _logger.warning(f"Value mismatch: {mismatches} mismatched element(s)")
+                return False
+            return True
+
+        if not torch.allclose(actual, expected_cmp, rtol=rtol, atol=atol):
+            if actual.numel() == 0:
+                _logger.warning("Value mismatch: empty tensor values differ")
+            else:
+                diff = (actual - expected_cmp).abs().max().item()
+                _logger.warning(f"Value mismatch: max diff {diff}")
             return False
         return True
 
