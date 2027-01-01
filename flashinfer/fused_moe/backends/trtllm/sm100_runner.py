@@ -698,6 +698,7 @@ class MoERunner(TunableRunner):
                 # captures because the public op leaves it out of the kwargs it
                 # passes to the tuner.
                 list(kwargs.get("fc2_input_out") or ()),
+                False,  # return_activation_scale is only needed by the final routed call
             )
             if prepare_da_body or da_routing_metadata:
                 return list(result)

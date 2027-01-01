@@ -565,6 +565,11 @@ class Runner {
 
   [[nodiscard]] MoEConfig getConfigComponents(int64_t configIndex) const;
 
+  // GEMM2 consumes the permuted FC1 activation as operand B (transposed MMA output).
+  [[nodiscard]] btg::SfLayout getGemm2InputSfLayout(int64_t configIndex) const {
+    return mGemm2.mRunner.getSfLayoutB(getConfigComponents(configIndex).gemm2Config);
+  }
+
   [[nodiscard]] bool isValidConfigIndex(int64_t configIndex, int32_t topK, int32_t hiddenSize,
                                         int32_t intermediateSize, int32_t numLocalExperts,
                                         int32_t numTokens, int32_t hiddenSizeOutput = -1) const;
