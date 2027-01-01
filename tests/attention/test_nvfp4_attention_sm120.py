@@ -853,3 +853,67 @@ def test_nvfp4_split_kv_gate_arch_scope(monkeypatch):
         torch.float8_e5m2,
     ):
         assert not prefill._nvfp4_kv_requires_disabled_split_kv(dtype, device)
+
+
+@pytest.mark.parametrize("tensor_layout", [0, 1])
+@torch.inference_mode()
+def test_scaled_fp4_quant_requires_padded_outputs(tensor_layout):
+    _require_sm120()
+    from flashinfer.nvfp4_attention_sm120 import get_nvfp4_attention_sm120_module
+
+    mod = get_nvfp4_attention_sm120_module()
+    num_tokens = 1
+    padded_tokens = 128
+    head_dim = 128
+
+    if tensor_layout == 0:
+        q = torch.ones(1, num_tokens, 1, head_dim, dtype=torch.float16, device="cuda")
+        out_unpadded = torch.empty(
+            1, num_tokens, 1, head_dim // 2, dtype=torch.uint8, device="cuda"
+        )
+        sf_unpadded = torch.empty(
+            1, num_tokens, 1, head_dim // 16, dtype=torch.float8_e4m3fn, device="cuda"
+        )
+        out_padded = torch.empty(
+            1, padded_tokens, 1, head_dim // 2, dtype=torch.uint8, device="cuda"
+        )
+        sf_padded = torch.empty(
+            1,
+            padded_tokens,
+            1,
+            head_dim // 16,
+            dtype=torch.float8_e4m3fn,
+            device="cuda",
+        )
+    else:
+        q = torch.ones(1, 1, num_tokens, head_dim, dtype=torch.float16, device="cuda")
+        out_unpadded = torch.empty(
+            1, 1, num_tokens, head_dim // 2, dtype=torch.uint8, device="cuda"
+        )
+        sf_unpadded = torch.empty(
+            1, 1, num_tokens, head_dim // 16, dtype=torch.float8_e4m3fn, device="cuda"
+        )
+        out_padded = torch.empty(
+            1, 1, padded_tokens, head_dim // 2, dtype=torch.uint8, device="cuda"
+        )
+        sf_padded = torch.empty(
+            1,
+            1,
+            padded_tokens,
+            head_dim // 16,
+            dtype=torch.float8_e4m3fn,
+            device="cuda",
+        )
+
+    with pytest.raises(RuntimeError, match="output shape mismatch"):
+        mod.scaled_fp4_quant(q, out_unpadded, sf_unpadded, tensor_layout)
+
+    with pytest.raises(RuntimeError, match="output_sf shape mismatch"):
+        mod.scaled_fp4_quant(q, out_padded, sf_unpadded, tensor_layout)
+
+    mod.scaled_fp4_quant(q, out_padded, sf_padded, tensor_layout)
+    torch.cuda.synchronize()
+    if tensor_layout == 0:
+        assert torch.all(out_padded[:, num_tokens:] == 0)
+    else:
+        assert torch.all(out_padded[:, :, num_tokens:] == 0)
