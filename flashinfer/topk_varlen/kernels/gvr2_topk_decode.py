@@ -212,6 +212,17 @@ def fkey(x):
     return fkey_bits(u32_of_f32(x))
 
 
+def _pack_candidate(key, idx):
+    """Match main/clus: descending unsigned radix key, then descending column."""
+    return (cutlass.Uint64(cutlass.Uint32(key)) << cutlass.Uint64(32)) | cutlass.Uint64(
+        cutlass.Uint32(idx)
+    )
+
+
+def _candidate_index(word):
+    return cutlass.Int32(cutlass.Uint32(cutlass.Uint64(word) & cutlass.Uint64(0xFFFFFFFF)))
+
+
 def invkey_bits(K):
     """CUDA invkey without the final bitcast: key -> fp32 bits."""
     s = K >> cutlass.Uint32(31)  # 1 iff key top bit set
@@ -611,6 +622,20 @@ def _lds_v2_u64(saddr, *, loc=None, ip=None):
         cutlass.Uint64(llvm.extractvalue(T.i64(), ret, [0])),
         cutlass.Uint64(llvm.extractvalue(T.i64(), ret, [1])),
     )
+
+
+@cute.jit
+def _quad_rank(ck64, mc, word):
+    """Count candidates ahead of word in unsigned (key, column) order."""
+    # Let ptxas unroll a single-word loop. Explicit pairs and an odd tail
+    # grow both copies of row_topk in the main decode kernel.
+    r = cutlass.Int32(0)
+    j = cutlass.Int32(0)
+    while j < mc:
+        # The DSL re-wraps loop-carried values as signed. Cast at the comparison.
+        r = r + cutlass.Int32(cutlass.Uint64(ck64[j]) > cutlass.Uint64(word))
+        j = j + cutlass.Int32(1)
+    return r
 
 
 # ---------------------------------------------------------------------------
@@ -3733,9 +3758,8 @@ matches nvcc's static+dynamic sum):
     [48..48+NW)   wmn      (Uint32 warp min partials)
     [80..80+NW)   wmx      (Uint32 warp max partials)
     [128..128+NBH)          hist
-    [128+NBH..128+NBH+CMP)  ck     (Uint32 crossing keys; CMP dynamic)
-    [128+NBH+CMP..+2CMP)    ci     (Int32 crossing indices)
-    img/bm alias ck at word 128+NBH (IMGOFF==NBH)
+    [128+NBH..128+NBH+2CMP) ck64   (Uint64 crossing key/index pairs; CMP dynamic)
+    img/bm alias ck64 at word 128+NBH (IMGOFF==NBH)
 
 Launch smem = 512 + dispatch_smem_bytes (dynamic Int32).
 
@@ -4195,7 +4219,6 @@ class GvrTopkRegKernel:
         i = cutlass.Int32(0)
         j = cutlass.Int32(0)
         r = cutlass.Int32(0)
-        tinc = cutlass.Int32(0)
         okl = cutlass.Int32(1)
         lmask = cutlass.Int32(0xF)
         nA = cutlass.Int32(0)
@@ -4226,7 +4249,6 @@ class GvrTopkRegKernel:
         quad = cutlass.Int32(0)
         lim1 = cutlass.Int32(0)
         p = cutlass.Int32(0)
-        q2i = cutlass.Int32(0)
         idx = cutlass.Int32(0)
         m1 = cutlass.Int32(0)
         m2 = cutlass.Int32(0)
@@ -4241,8 +4263,6 @@ class GvrTopkRegKernel:
         wm = cutlass.Int32(0)
         sdyn = cutlass.Int32(0)
         nbw = cutlass.Int32(0)
-        uq = cutlass.Uint32(0)
-        vq = cutlass.Uint32(0)
         kv = cutlass.Uint32(0)
         rlo = cutlass.Uint32(0)
         rhi = cutlass.Uint32(0)
@@ -4311,31 +4331,22 @@ class GvrTopkRegKernel:
             s_wmx = _smem_view(cutlass.Uint32, sbase, 80, 32)
             s_hist = _smem_view(cutlass.Int32, sbase, STATIC_WORDS, self.nbh)
             ck_base = sbase + cutlass.Int32((STATIC_WORDS + self.nbh) * 4)
-            ck = cute.make_tensor(
-                cute.make_ptr(cutlass.Uint32, ck_base, cute.AddressSpace.smem, assumed_align=16),
+            ck64 = cute.make_tensor(
+                cute.make_ptr(cutlass.Uint64, ck_base, cute.AddressSpace.smem, assumed_align=16),
                 cute.make_layout((65536,)),
             )  # typed view, no bound
-            ci = cute.make_tensor(
-                cute.make_ptr(
-                    cutlass.Int32,
-                    ck_base + cmp_ * cutlass.Int32(4),
-                    cute.AddressSpace.smem,
-                    assumed_align=4,
-                ),
-                cute.make_layout((65536,)),
-            )
-            img_f = cute.make_tensor(  # aliases ck/ci
+            img_f = cute.make_tensor(  # aliases ck64
                 cute.make_ptr(cutlass.Float32, ck_base, cute.AddressSpace.smem, assumed_align=16),
                 cute.make_layout((65536,)),
             )
-            bm = cute.make_tensor(  # aliases ck
+            bm = cute.make_tensor(  # aliases ck64
                 cute.make_ptr(cutlass.Int32, ck_base, cute.AddressSpace.smem, assumed_align=16),
                 cute.make_layout((65536,)),
             )
 
             # ---- paged: stage this request's page-table row (tail of the dynamic
             # smem window; visible to the emit sites after the first barrier) ----
-            s_pt = ck  # placeholder view when the page table is read from global
+            s_pt = bm  # placeholder view when the page table is read from global
             if cutlass.const_expr(self.paged and self.pt_smem > 0):
                 pt_base = sbase + smem_bytes - cutlass.Int32(self.pt_smem * 4)
                 s_pt = cute.make_tensor(
@@ -4355,7 +4366,7 @@ class GvrTopkRegKernel:
             # cursors), so direct global stores cost one L1 sector per index (5x the
             # sectors of a coalesced write, ~1 us at k=2048 on B200). Stage the k
             # outputs in smem and write them coalesced at the end (see the tail).
-            s_out = ck  # placeholder view when the output is written directly
+            s_out = bm  # placeholder view when the output is written directly
             if cutlass.const_expr(self.stage_out):
                 s_out = cute.make_tensor(
                     cute.make_ptr(
@@ -4725,7 +4736,7 @@ class GvrTopkRegKernel:
                 # key itself (in-window -inf entries are admissible).
                 nvec = n4 << cutlass.Int32(2)
                 # Narrow LNBH bits per level over the register batch — the
-                # same descent the Phase-3 ck fallback below runs — instead of
+                # same descent the Phase-3 ck64 fallback below runs — instead of
                 # one rescan per key bit: ceil(32/LNBH) levels at worst and
                 # two in practice, since the first level's LNBH bits already
                 # cut inside the exponent field, where the bisection took 32.
@@ -4915,9 +4926,15 @@ class GvrTopkRegKernel:
                     ofs_e = cutlass.Int32(0) - lead
                     if cutlass.const_expr(self.prefill_abs):
                         ofs_e = ks & cutlass.Int32(-4)
+                    # Bias the byte address once so the unrolled stores use p
+                    # directly. Store the column low and the radix key high.
+                    # Only [lim1, cross_end) is staged: empty for a whole bin,
+                    # otherwise m <= cmp_ by the escape check above.
+                    cross_end = above + m
+                    cross_base = ck_base - above * cutlass.Int32(8)
                     lim1 = above
                     if whole == cutlass.Int32(1):
-                        lim1 = above + m
+                        lim1 = cross_end
                     for s in cutlass.range_constexpr(S):
                         if cutlass.const_expr(self.brl):
                             q = _fmaf__reg(_val(frags, s), SC, CQ)  # bit-identical to classify
@@ -4941,12 +4958,12 @@ class GvrTopkRegKernel:
                                         s_out[p] = idx + ofs_e
                                     else:
                                         out_row[p] = self._ox(pre_idx, s_pt, idx + ofs_e)
-                                else:
-                                    if whole == cutlass.Int32(0):
-                                        q2i = p - above
-                                        if q2i < cmp_:  # escape-made-safe guard
-                                            ck[q2i] = fkey(_val(frags, s))
-                                            ci[q2i] = idx + ofs_e
+                                elif p < cross_end:
+                                    _st_s_v2_u32(
+                                        cross_base + p * cutlass.Int32(8),
+                                        cutlass.Uint32(idx + ofs_e),
+                                        fkey(_val(frags, s)),
+                                    )
                     # tail
                     if cutlass.const_expr(self.brl):
                         qt2 = _fmaf__reg(tval, SC, CQ)
@@ -4961,12 +4978,12 @@ class GvrTopkRegKernel:
                                 s_out[p] = tix + ofs_e
                             else:
                                 out_row[p] = self._ox(pre_idx, s_pt, tix + ofs_e)
-                        else:
-                            if whole == cutlass.Int32(0):
-                                q2i = p - above
-                                if q2i < cmp_:
-                                    ck[q2i] = fkey(tval)
-                                    ci[q2i] = tix + ofs_e
+                        elif p < cross_end:
+                            _st_s_v2_u32(
+                                cross_base + p * cutlass.Int32(8),
+                                cutlass.Uint32(tix + ofs_e),
+                                fkey(tval),
+                            )
                 else:
                     # two-mask ballot emit
                     HIf = cutlass.Float32(_POS_INF)
@@ -5056,13 +5073,11 @@ class GvrTopkRegKernel:
                                     (tid + cutlass.Int32((s // 4) * self.blk)) << cutlass.Int32(2)
                                 ) + cutlass.Int32(s % 4)
                                 if p2 < cmp_:
-                                    ck[p2] = fkey(_val(frags, s))
-                                    ci[p2] = idx + ofs_e
+                                    ck64[p2] = _pack_candidate(fkey(_val(frags, s)), idx + ofs_e)
                                 p2 = p2 + cutlass.Int32(1)
                     if t2 == cutlass.Int32(1):
                         if p2 < cmp_:
-                            ck[p2] = fkey(tval)
-                            ci[p2] = tix + ofs_e
+                            ck64[p2] = _pack_candidate(fkey(tval), tix + ofs_e)
                         p2 = p2 + cutlass.Int32(1)
 
                 # ---- refine (skipped when whole — CUDA returned inside emit)
@@ -5081,27 +5096,16 @@ class GvrTopkRegKernel:
                         if mc <= qc:
                             quad = cutlass.Int32(1)
                     if quad == cutlass.Int32(1):
-                        # O(mc^2) index-tie-broken rank
                         i = tid
                         while i < mc:
-                            uq = cutlass.Uint32(ck[i])
-                            r = cutlass.Int32(0)
-                            j = cutlass.Int32(0)
-                            while j < mc:
-                                vq = cutlass.Uint32(ck[j])
-                                tinc = cutlass.Int32(0)
-                                if vq > uq:
-                                    tinc = cutlass.Int32(1)
-                                if vq == uq:
-                                    if j < i:
-                                        tinc = cutlass.Int32(1)
-                                r = r + tinc
-                                j = j + cutlass.Int32(1)
+                            word = ck64[i]
+                            r = _quad_rank(ck64, mc, word)
                             if r < need:
+                                idv = _candidate_index(word)
                                 if cutlass.const_expr(self.stage_out):
-                                    s_out[above + r] = ci[i]
+                                    s_out[above + r] = idv
                                 else:
-                                    out_row[above + r] = self._ox(pre_idx, s_pt, ci[i])
+                                    out_row[above + r] = self._ox(pre_idx, s_pt, idv)
                             i = i + cutlass.Int32(BLK)
                     else:
                         # ---- fallback: exact key-space narrowing
@@ -5111,7 +5115,7 @@ class GvrTopkRegKernel:
                         cute.arch.barrier()  # kmm init
                         i = tid
                         while i < mc:
-                            kv = cutlass.Uint32(ck[i])
+                            kv = cutlass.Uint32(ck64[i] >> cutlass.Uint64(32))
                             atomic_min_cta(s_kmm.iterator, kv)
                             atomic_max_cta(s_kmm.iterator + 1, kv)
                             i = i + cutlass.Int32(BLK)
@@ -5150,7 +5154,7 @@ class GvrTopkRegKernel:
                                 cute.arch.barrier()  # level clear
                                 i = tid
                                 while i < mc:
-                                    unar = cutlass.Uint32(ck[i])
+                                    unar = cutlass.Uint32(ck64[i] >> cutlass.Uint64(32))
                                     if unar >= rlo:
                                         if unar <= rhi:
                                             bnn = (unar - rlo) >> cutlass.Uint32(sh2)
@@ -5193,8 +5197,9 @@ class GvrTopkRegKernel:
                             uke = cutlass.Uint32(0)
                             idv = cutlass.Int32(0)
                             if i < mc:
-                                uke = cutlass.Uint32(ck[i])
-                                idv = ci[i]
+                                pair = ck64[i]
+                                uke = cutlass.Uint32(cutlass.Uint64(pair) >> cutlass.Uint64(32))
+                                idv = _candidate_index(pair)
                             q1f = cutlass.Int32(0)
                             q2f = cutlass.Int32(0)
                             if i < mc:
@@ -6984,7 +6989,7 @@ CTA, a mapa/DSMEM requirement):
     [16..16+32)   ws      (scan_cross_w workspace)
     [48..48+32)   wmn     (Uint32 warp min partials)
     [80..80+32)   wmx     (Uint32 warp max partials)
-    [128..1152)   hist    (this CTA's raw counts)
+    [128..1152)   hist    (raw counts, then rank 0's packed quad candidates)
     [1152..2176)  mrg     (cluster totals -> per-CTA global write cursors)
     [2176..3200)  hoff    (this CTA's rank-exclusive bin offset)
     [3200..7296)  ck      (crossing keys, Uint32, CMPC=4096 slots)
@@ -7230,7 +7235,6 @@ class GvrRegClusKernel:
         i = cutlass.Int32(0)
         j = cutlass.Int32(0)
         rnk = cutlass.Int32(0)
-        tinc = cutlass.Int32(0)
         mc = cutlass.Int32(0)
         p = cutlass.Int32(0)
         q2i = cutlass.Int32(0)
@@ -7266,8 +7270,6 @@ class GvrRegClusKernel:
         pre_a = cutlass.Int32(0)
         tot_a = cutlass.Int32(0)
         uk = cutlass.Uint32(0)
-        uq = cutlass.Uint32(0)
-        vq = cutlass.Uint32(0)
         kv = cutlass.Uint32(0)
         rlo = cutlass.Uint32(0)
         rhi = cutlass.Uint32(0)
@@ -7556,26 +7558,19 @@ class GvrRegClusKernel:
                         mc = cutlass.Int32(0)
                     if degen == cutlass.Int32(0):
                         if mc <= cutlass.Int32(QUADC__regclus):
-                            # (1) quad-96: all candidates LOCAL (96 < CMPC),
-                            # O(mc^2) slot-order tie-broken rank
-                            i = tid
-                            while i < mc:
-                                uq = cutlass.Uint32(s_ck[i])
-                                rnk = cutlass.Int32(0)
-                                j = cutlass.Int32(0)
-                                while j < mc:
-                                    vq = cutlass.Uint32(s_ck[j])
-                                    tinc = cutlass.Int32(0)
-                                    if vq > uq:
-                                        tinc = cutlass.Int32(1)
-                                    if vq == uq:
-                                        if j < i:
-                                            tinc = cutlass.Int32(1)
-                                    rnk = rnk + tinc
-                                    j = j + cutlass.Int32(1)
+                            # (1) quad-96: all candidates are local to rank 0.
+                            # Reuse the dead histogram for the packed words.
+                            ck64 = _smem_view__regclus(cutlass.Uint64, sbase, W_HIST, QUADC__regclus)
+                            if tid < mc:
+                                ck64[tid] = _pack_candidate(s_ck[tid], s_ci[tid])
+                            cute.arch.barrier()
+                            if tid < mc:
+                                word = ck64[tid]
+                                rnk = _quad_rank(ck64, mc, word)
                                 if rnk < need:
-                                    self._emit(out_row, above + rnk, s_ci[i], pre_idx, s_pt, stage_addr)
-                                i = i + cutlass.Int32(BLK)
+                                    self._emit(
+                                        out_row, above + rnk, _candidate_index(word), pre_idx, s_pt, stage_addr
+                                    )
                         else:
                             # (2) key-space narrowing over striped DSMEM slabs:
                             # slot = i & (CMPC-1), rank = i >> LCMPC

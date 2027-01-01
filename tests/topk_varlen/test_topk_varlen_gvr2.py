@@ -3068,3 +3068,55 @@ def test_gvr2_first_call_gate_serializes_only_the_first_call():
     for t in ts:
         t.join(30)
     assert peak[0] > 1, "warm calls must not be serialized"
+
+
+@requires_gvr2
+def test_gvr2_cutoff_tie_breaks_by_original_column_index():
+    """Register prefill quadratic refinement favors the larger column on ties."""
+    rows, width, top_k = 4096, 3072, 512
+    plan = _host._prefill_reg_route(rows, top_k, width)
+    assert plan is not None and plan["kernel"] == "reg"
+    scores = torch.full((rows, width), -1.0, device=_DEV, dtype=torch.float32)
+    scores[:, 1:top_k] = 4.0
+    scores[:, 830] = 0.0
+    scores[:, 919] = 0.0
+    # Same bin as zero, but the radix key's high bit is clear.
+    scores[::2, 1122] = -1e-5
+    lengths = torch.full((rows,), 1123, device=_DEV, dtype=torch.int32)
+    indices, _ = flashinfer.top_k_varlen(
+        scores,
+        lengths,
+        top_k,
+        row_starts=torch.zeros_like(lengths),
+        backend="gvr_2",
+    )
+    expected = torch.arange(1, top_k + 1, device=_DEV, dtype=torch.int32)
+    expected[-1] = 919
+    assert torch.equal(indices.sort(dim=-1).values, expected.expand_as(indices))
+
+
+@requires_gvr2
+@pytest.mark.parametrize(
+    "rows,width,n,ties,stride,family",
+    [(8, 32768, 32768, 64, 256, "reg_clus"), (16, 131072, 12000, 90, 100, "main")],
+)
+def test_gvr2_decode_cutoff_tie_breaks_by_original_column_index(
+    rows, width, n, ties, stride, family
+):
+    """Clustered and embedded register decode favor the largest tied column."""
+    top_k = 2048
+    if family == "main":
+        assert n <= _main_reg_cap(rows, width, top_k)
+    scores = torch.full((rows, width), -1.0, device=_DEV, dtype=torch.float32)
+    # Sample both endpoints and keep zero inside a bin on both routes.
+    scores[:, 1:top_k] = 4.0
+    scores[:, n - ties * stride : n : stride] = 0.0
+    # Same bin, smaller unsigned key. Also exercise an odd candidate count.
+    scores[::2, n - 1] = -1e-5
+    lengths = torch.full((rows,), n, device=_DEV, dtype=torch.int32)
+    _forget_launcher(rows, width, top_k, 1, 1, hint_free=True)
+    indices, _ = _run_gvr2(scores, lengths, top_k, None)
+    _assert_family(rows, width, top_k, 1, 1, family, hint_free=True)
+    expected = torch.arange(1, top_k + 1, device=_DEV, dtype=torch.int32)
+    expected[-1] = n - stride
+    assert torch.equal(indices.sort(dim=-1).values, expected.expand_as(indices))
