@@ -26,7 +26,7 @@ from typing import Optional
 
 import torch
 
-from ...utils import experimental_backend, supported_compute_capability
+from ...utils import experimental_backend, round_up, supported_compute_capability
 
 CAKE_K_TILE = 256  # smallest mainloop K tile of the generated GEMM programs
 
@@ -97,4 +97,26 @@ def cake_mm_fp4_requirement(
             "the cake mm_fp4 backend builds its programs with programmatic "
             "dependent launch; enable_pdl=False is not available"
         )
+
+    # Cake flattens A's scales and the transpose of B's scales. K is a
+    # multiple of 256, so the scale columns already align to a 128x4 tile.
+    if b_descale.ndim > 2:
+        return reject("cake requires b_descale as a vector or a transposed matrix")
+    cols = 2 * a.shape[1] // block_size
+    for name, sf, rows in (
+        ("a_descale", a_descale, round_up(a.shape[0], 128)),
+        ("b_descale", b_descale.t(), round_up(b.shape[1], 128)),
+    ):
+        if sf.numel() != rows * cols or not sf.is_contiguous():
+            return reject(
+                f"cake requires {name} to hold {rows * cols} contiguous scale bytes "
+                "(pass a_sf and b_sf.T)"
+            )
+        # A square transpose copied into contiguous storage has the same
+        # shape and strides as valid scales. Only reject reversed dimensions.
+        shape = sf.squeeze().shape if sf.ndim > 2 else sf.shape
+        if rows != cols and shape == (cols, rows):
+            return reject(
+                f"{name} has the shape of a transposed copy (pass a_sf and b_sf.T)"
+            )
     return True
