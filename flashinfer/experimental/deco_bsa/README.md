@@ -30,11 +30,13 @@ binades of headroom. The normalizer, natural-log LSE and V mean correction
 use the E4M3 probabilities of the FP8 PV product. SM100 and SM103 use
 tcgen05. Two softmax warp groups process alternating tiles of each list.
 They pass each row's anchor to the next tile and accumulate PV in list
-order. With mass voting off, SM100 transfers each FP32 anchor and the
-step number together in a single 64-bit shared memory word. Each warp
-group reads the previous step before it can publish its own. With voting
-on, the groups use a barrier to share both the anchor and the row sum.
-SM103 uses the barrier in both modes.
+order. SM100 with mass voting off transfers each FP32 anchor and the
+step number together in one 64-bit shared memory word. SM103 uses that
+handoff with both switches off for H=1 and either B=1 or B=8 with fewer
+than 2,560 blocks per sequence. It reads the word before waiting for QK
+and retries a stale read. Other SM103 layouts use per-warp barriers.
+With mass voting on, both architectures use barriers to share the anchor
+and the row sum.
 
 Q and its scales stay in tensor memory for the entire list. The
 issuer stages the next K scales before waiting for the score buffer.
@@ -64,12 +66,30 @@ reuses dense DeCo's warp-level MMAs. The SM120 prologue and the optional
 mass vote round the 16-key sums to BF16. Starting with the second tile,
 the default path reuses the normalizer's FP16 partial sums for V mean
 correction. It combines each lane's two partials in FP32 and rescales
-pending weights in FP32 when a row maximum changes. It combines up to eight means, sending the high and
-middle parts of each weight to the BF16 MMA and adding the remaining
+pending weights in FP32 when a row maximum changes. It combines up to
+eight means, sending the high and middle parts of each weight to the BF16 MMA and adding the remaining
 residual with FP32 FMA. Very small weights take the FP32 path in full.
 The optional PV mask uses the original two-tile correction. Expect
 small numerical differences across backends and KV traversal orders.
 The output is BF16. Warm up each shape and option combination before graph capture.
+
+### Numerical contract
+
+For each query, let `S` be its selected blocks and `p[j]` the rounded
+DeCo weight of a selected key in the final row scale. With both switches
+off the kernel evaluates the following expression, up to rounding.
+`v8[j]` denotes a dequantized centered value and `mean[b]` its block mean.
+
+```text
+mass[b] = sum(p[j] for j in b)
+out = sum(sum(p[j] * v8[j] for j in b) + mass[b] * mean[b] for b in S)
+out /= sum(mass[b] for b in S)
+```
+
+Only selected keys enter the numerator, normalizer and LSE. Reordering
+reductions, rescaling pending weights and changing intermediate rounding
+can change the last bits of the output or LSE. Compare identical packed
+operands and identical lists when checking two implementations.
 
 Both switches default to false and can be combined. These are the only
 opt-in approximations on top of the DeCo arithmetic described above.
@@ -83,6 +103,8 @@ Reordering floating-point operations can change rounding.
 * `skip_v_mean_compensation` directly encodes uncentered V into FP8 with one
   power-of-two scale. It omits both the per-block mean calculation and the
   correction. This can reduce accuracy on channels with a large offset.
+
+### Benchmark
 
 Run `python benchmarks/experimental/bench_sparse_deco.py --flash --switches`
 to time a 10-second video shape. Its 63 latent frames of 45 by 80 tokens

@@ -401,6 +401,33 @@ class TestSparseDeco:
         assert torch.equal(out, torch.full_like(out, (16 - 7.5) / mass))
         assert torch.isfinite(lse).all()
 
+    @pytest.mark.parametrize("keep", [1, 8, 9, 16, 17])
+    def test_selected_blocks_only(self, keep):
+        from flashinfer.experimental.deco_bsa import attention, prepare
+
+        # A changed global scale can affect even the selected blocks, so
+        # perturb the excluded keys and values *after* packing. Each half
+        # of the query blocks uses a different, disjoint list.
+        n = 2 * keep
+        torch.manual_seed(271)
+        q, k, v = torch.randn(
+            3, 1, n * 128, 1, 128, device="cuda", dtype=torch.bfloat16
+        )
+        buf = prepare(q, k, v, None, False)
+        ids = torch.arange(n, device=q.device, dtype=torch.int32)
+        ids = ids.view(1, 1, 2, keep).repeat_interleave(keep, dim=2)
+        before, z = attention(buf, ids, False, False)
+        split = 128 * keep
+        buf["k4"][:, split:].zero_()
+        buf["v8"][:, split:].zero_()
+        buf["v_mean"].unflatten(2, (n, -1))[:, :, keep:].fill_(16)
+        after, z2 = attention(buf, ids, False, False)
+        assert torch.equal(before[:, :split], after[:, :split])
+        assert torch.equal(z[:, :, :split], z2[:, :, :split])
+        assert not torch.equal(before[:, split:], after[:, split:])
+        assert not torch.equal(z[:, :, split:], z2[:, :, split:])
+        assert torch.isfinite(after).all() and torch.isfinite(z2).all()
+
     def test_long_lists(self):
         # Stress repeated reuse of the K/V stages and the last, odd step.
         # With zero logits each complete block has equal weight.
@@ -561,9 +588,9 @@ class TestSparseDeco:
             )
             assert torch.isfinite(z).all()
 
-    @pytest.mark.parametrize("blocks", [3071, 3072, 3073])
+    @pytest.mark.parametrize("blocks", [2559, 2560, 3071, 3072, 3073])
     def test_long_single_head(self, blocks):
-        # Exercise the SM100 launch boundary, including the last block of
+        # Exercise the SM103 and SM100 dispatch boundaries and the last block of
         # every sample. One V tile per sample has a different mean.
         keep = 513
         q = torch.zeros(8, blocks * 128, 1, 128, device="cuda", dtype=torch.bfloat16)

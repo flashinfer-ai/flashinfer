@@ -319,6 +319,9 @@ __device__ __forceinline__ void rescale(unsigned pv, float alpha) {
 template <bool SkipMass, bool SkipMean, bool PerLane>
 __device__ __forceinline__ void stage_means(Shared<PerLane>& sm, int r, unsigned pv, int bank,
                                             float& mass) {
+  // With both options enabled, voting already computed the normalizer
+  // and raw V has no pending mean correction.
+  if constexpr (SkipMass && SkipMean) return;
   unsigned sums[kMeanTiles], zero[kMeanTiles] = {};
   if constexpr (SkipMass) {
 #pragma unroll
@@ -585,13 +588,11 @@ __device__ __forceinline__ void softmax(unsigned source, Shared<PerLane>& sm, in
     wait_stage(sm.free_slot + (step - 1) % kStages, ((step - 1) / kStages) & 1);
     float alpha = next == anchor ? 1.f : exp2f(anchor - next);
     rescale<SkipMass>(pv, alpha);
-    if constexpr (SkipMass) {
-      if constexpr (!SkipMean) {
-#pragma unroll
-        for (int j = 0; j < kMeanTiles; j++) sm.weights[j][r] *= alpha;
-      }
-    } else {
+    if constexpr (!SkipMass) {
       mass = sm.mass[r] * alpha;
+    } else if constexpr (!SkipMean) {
+#pragma unroll
+      for (int j = 0; j < kMeanTiles; j++) sm.weights[j][r] *= alpha;
     }
     if (!(step % kMeanTiles))
       stage_means<SkipMass, SkipMean>(sm, r, pv, ((step - 1) / kMeanTiles) & 1, mass);
@@ -722,14 +723,16 @@ __global__ __launch_bounds__(kThreads<Paired>,
     stage_qk(sm.q, p.q + start + qb * stride, p.qs + (tile + qb) * 1536, p.heads);
     sm.mass[r] = 0;
     if constexpr (Tagged) sm.tagged_anchor[r] = __float_as_uint(-CUDART_INF_F);
-    if constexpr (SkipMass) {
+    if constexpr (!SkipMean) {
+      if constexpr (SkipMass) {
 #pragma unroll
-      for (int j = 0; j < kMeanTiles; j++) sm.weights[j][r] = 0;
-    }
+        for (int j = 0; j < kMeanTiles; j++) sm.weights[j][r] = 0;
+      }
 #pragma unroll
-    for (int i = r >> 4; i < kMeanTiles; i += 8) {
-      *reinterpret_cast<uint4*>(sm.vmean[0][i] + (r & 15) * 8) = make_uint4(0, 0, 0, 0);
-      *reinterpret_cast<uint4*>(sm.vmean[1][i] + (r & 15) * 8) = make_uint4(0, 0, 0, 0);
+      for (int i = r >> 4; i < kMeanTiles; i += 8) {
+        *reinterpret_cast<uint4*>(sm.vmean[0][i] + (r & 15) * 8) = make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(sm.vmean[1][i] + (r & 15) * 8) = make_uint4(0, 0, 0, 0);
+      }
     }
   }
   // Validation already reads the indices. Stage short lists here to

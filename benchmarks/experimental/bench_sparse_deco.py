@@ -51,8 +51,8 @@ def measure(cases, args):
 
     results = {name: [] for name in cases}
     names = list(cases)
-    for r in range(3):
-        idx = len(names) * r // 3
+    for r in range(args.rounds):
+        idx = len(names) * r // args.rounds
         for name in names[idx:] + names[:idx]:
             times = bench_gpu_time(
                 cases[name],
@@ -97,6 +97,8 @@ def main():
     parser.add_argument("--seq-len", type=int, default=(63 * 45 * 80 // 128) * 128)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--rounds", type=int, default=3, help="Rotated timing rounds")
+    parser.add_argument("--seed", type=int, default=42, help="QKV and mask seed")
     parser.add_argument("--heads", type=int, default=1)
     parser.add_argument(
         "--flash", action="store_true", help="Include FA4 and, on SM90, FA3"
@@ -111,7 +113,7 @@ def main():
     )
     args = parser.parse_args()
     b, s, h = args.batch_size, args.seq_len, args.heads
-    if s % 128 or min(b, s, h, args.warmup, args.repeats) <= 0:
+    if s % 128 or min(b, s, h, args.warmup, args.repeats, args.rounds) <= 0:
         parser.error(
             "expected a multiple of 128 tokens and positive dimensions and iteration counts"
         )
@@ -119,9 +121,9 @@ def main():
     keeps = {pct: max(1, (n * (100 - pct) + 50) // 100) for pct in (75, 80, 85, 90, 95)}
     if args.check_linear and len(set(keeps.values())) != len(keeps):
         parser.error("sequence is too short to distinguish all sparsity levels")
-    torch.manual_seed(42)
+    torch.manual_seed(args.seed)
     q, k, v = torch.randn(3, b, s, h, 128, device="cuda", dtype=torch.bfloat16)
-    print(torch.cuda.get_device_name(), torch.__version__, q.shape)
+    print(torch.cuda.get_device_name(), torch.__version__, q.shape, "seed", args.seed)
     print(
         "Eager attention only. Preparation, mask selection and graph replay excluded."
     )
