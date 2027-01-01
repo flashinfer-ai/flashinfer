@@ -29,37 +29,46 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cute.nvgpu import cpasync
+from cutlass.cutlass_dsl import dsl_user_op
 
 from ...cute_dsl.attention.deco_attention import inputs, runtime
-from ...cute_dsl.attention.deco_attention.sm120 import fp8pv
-from ...cute_dsl.attention.deco_attention.sm120.prep import chain
-from ...cute_dsl.attention.deco_attention.sm120.prep.basis import basis_cta
 from ...cute_dsl.attention.deco_attention.common.expmath import bf16x2, u2f
 from ...cute_dsl.attention.deco_attention.common.mem import gptr, load_invariant, sptr
+from ...cute_dsl.attention.deco_attention.common.ptx import asm, early, f32, i32, tied
 from ...cute_dsl.attention.deco_attention.constants import RESCALE_THRESHOLD
 from ...cute_dsl.attention.deco_attention.runtime import (
     compiled,
     current_stream,
     gmem_ptr,
 )
+from ...cute_dsl.attention.deco_attention.sm120 import fp8pv
 from ...cute_dsl.attention.deco_attention.sm120.fp8pv import kernel as K
 from ...cute_dsl.attention.deco_attention.sm120.fp8pv.layout import (
     EP,
+    K_BYTES,
     K_STEPS,
     KA_BYTES,
-    K_BYTES,
     KT,
     NTHR,
     QT,
     SF_BYTES,
     SMEM_BYTES,
-    STAGES,
     STAGE_BYTES,
+    STAGES,
+    V_BYTES,
     VM_BYTES,
     VMP_OFF,
-    V_BYTES,
 )
 from ...cute_dsl.attention.deco_attention.sm120.fp8pv.mma import means_pair
+from ...cute_dsl.attention.deco_attention.sm120.fp8pv.softmax import rescale_o, tile_max
+from ...cute_dsl.attention.deco_attention.sm120.prep import chain
+from ...cute_dsl.attention.deco_attention.sm120.prep.basis import basis_cta
+from ...cute_dsl.attention.deco_attention.sm120.ptx.fp8pv import (
+    compare,
+    expcast_guard,
+    land_pack,
+    landed_flags,
+)
 from ...cute_dsl.attention.deco_attention.sm120.ptx.nvfp4pv import bulk_complete
 
 
@@ -348,9 +357,119 @@ def _raw_phase(st, stage, parity, sm, refill):
     return K.softmax_step(st, acc, sm, KT, stage=stage, refill=refill)
 
 
+@dsl_user_op
+def _pack_and_sum(xs, l0, l1, *, loc=None, ip=None):
+    """Pack P for PV and retain the normalizer's partial sums for V means.
+
+    Each lane owns two rows, with two groups of 16 keys per row. Before
+    updating each row's running sum, save the sum of its two FP16 partials
+    in FP32. The quad finishes the reduction after the second tile.
+    """
+    li, bsi, xi = 16, 18, 20
+    body = [
+        "{",
+        ".reg .b16 hl, hh, ul, uh;",
+        ".reg .b32 q<32>, y<8>, c<3>, w;",
+        ".reg .f32 val;",
+    ]
+    for i in range(4):
+        for e in range(4):
+            # the unpack reads the two 16-bit halves of the packed word
+            xa, xb = 8 * i + 2 * e, 8 * i + 2 * e + 1
+            body += [
+                f"cvt.rn.satfinite.e4m3x2.f16x2 hl, ${xi + xa};",
+                f"cvt.rn.satfinite.e4m3x2.f16x2 hh, ${xi + xb};",
+                "mov.b32 w, {hl, hh};",
+                f"mov.b32 ${4 * i + e}, w;",
+                "mov.b32 {ul, uh}, w;",
+                f"cvt.rn.f16x2.e4m3x2 q{xa}, ul;",
+                f"cvt.rn.f16x2.e4m3x2 q{xb}, uh;",
+            ]
+    for row in range(2):
+        for i in range(4):
+            b = 8 * i + 4 * row
+            body += [
+                f"add.rn.f16x2 c0, q{b}, q{b + 1};",
+                f"add.rn.f16x2 c1, q{b + 2}, q{b + 3};",
+                f"add.rn.f16x2 y{4 * row + i}, c0, c1;",
+            ]
+        y = 4 * row
+        body += [
+            f"add.rn.f16x2 c0, y{y}, y{y + 1};",
+            f"add.rn.f16x2 c1, y{y + 2}, y{y + 3};",
+            "add.rn.f16x2 c2, c0, c1;",
+            "mov.b32 {hl, hh}, c2;",
+            "cvt.f32.f16 val, hl;",
+            f"add.rn.f32.f16 ${bsi + row}, hh, val;",
+            f"add.rn.f32.f16 ${li + row}, hl, ${li + row};",
+            f"add.rn.f32.f16 ${li + row}, hh, ${li + row};",
+        ]
+
+    body.append("}")
+    result = asm(
+        "\n".join(body),
+        [i32(x) for x in xs] + [tied(li, f32(l0)), tied(li + 1, f32(l1))],
+        [early(Int32)] * 16 + [Float32] * 2 + [early(Float32)] * 2,
+        side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+    return result[:16], result[16], result[17], result[18:20]
+
+
+@cute.jit
+def _grouped_softmax(st, carry, acc, sm, stage, refill):
+    """Use one anchor update for the output, the pending tile and completed pairs."""
+    anc0, anc1, l0, l1, exp_path = sm
+    P, O, sc, q = st.P, st.O, st.sc, st.q
+    acc = [list(r) for r in acc]
+    na0, na1 = anc0, anc1
+    old = K.release_count(st, stage)
+    xs = land_pack(acc, sc, anc0, anc1, exp_path)
+    refill(old)
+    # Only overflow changes the anchor. All four PV fragments run.
+    fl = landed_flags(xs)
+    if (fl & 1) != 0:
+        m0, m1 = tile_max(acc, sc)
+        mv0 = compare(m0, anc0 + RESCALE_THRESHOLD, "gt", Float32)
+        mv1 = compare(m1, anc1 + RESCALE_THRESHOLD, "gt", Float32)
+        na0 = Float32(cutlass.select_(mv0 != 0, m0, anc0))
+        na1 = Float32(cutlass.select_(mv1 != 0, m1, anc1))
+        exp_path = expcast_guard(sc, na0, na1)
+        al0 = Float32(
+            cutlass.select_(mv0 != 0, cute.arch.exp2(anc0 - na0), Float32(1.0))
+        )
+        al1 = Float32(
+            cutlass.select_(mv1 != 0, cute.arch.exp2(anc1 - na1), Float32(1.0))
+        )
+        l0 = l0 * al0
+        l1 = l1 * al1
+        rescale_o(O, al0, al1, q)
+        # Unissued mean weights must use the same scale as the accumulator.
+        carry[0] = carry[0] * al0
+        carry[1] = carry[1] * al1
+        carry[2] = carry[2] * al0
+        carry[3] = carry[3] * al1
+        P[16] = (Int32(P[16]).bitcast(Float32) * al0).bitcast(Int32)
+        P[17] = (Int32(P[17]).bitcast(Float32) * al1).bitcast(Int32)
+        xs = land_pack(acc, sc, na0, na1, exp_path)
+
+    P[18], P[19] = P[16], P[17]
+    packed, l0, l1, sums = _pack_and_sum(xs, l0, l1)
+    for e in cutlass.range_constexpr(16):
+        P[e] = packed[e]
+    P[16] = Float32(sums[0]).bitcast(Int32)
+    P[17] = Float32(sums[1]).bitcast(Int32)
+    return na0, na1, l0, l1, exp_path
+
+
 @cute.jit
 def _grouped_phases(st, sm, base, n, nt):
     carry = cute.make_rmem_tensor(cute.make_layout(4), Float32)
+    # The prologue is shared with the native path. Convert its local
+    # BF16 pair once. Subsequent steps write an FP32 partial directly.
+    for h in cutlass.range_constexpr(2):
+        st.P[16 + h] = _sum_bf16_pair(st.P[16 + h]).bitcast(Int32)
     carry.fill(0.0)
     stage, parity = Int32(1), Int32(0)
     # Rows (2i, 2i+1) read one physical mean. A quad owns two
@@ -359,7 +478,6 @@ def _grouped_phases(st, sm, base, n, nt):
         (st.lane >> 4) * 512 + ((st.lane & 7) >> 1) * 128 + ((st.lane >> 3) & 1) * 16
     )
     for j in cutlass.range(1, n, unroll=1):
-        prev = sm
         acc = [[Float32(0.0)] * 4 for _ in range(16)]
         addr = st.smem + stage * STAGE_BYTES
         wait = (st.fbar + stage * 8, parity)
@@ -370,27 +488,19 @@ def _grouped_phases(st, sm, base, n, nt):
             carry.fill(0.0)
         else:
             acc = K.pv_qk_phase(st, addr, wait)
-        sm = K.softmax_step(
+        sm = _grouped_softmax(
             st,
+            carry,
             acc,
             sm,
-            KT,
             stage=stage,
             refill=lambda old: _refill(st, base, old, j, stage, n, nt, False),
         )
-        # Previously completed pairs are still absent from O. Any
-        # anchor change must also rescale those pending contributions.
-        for h in cutlass.range_constexpr(2):
-            if prev[h] != sm[h]:
-                alpha = cute.arch.exp2(prev[h] - sm[h])
-                carry[h] = carry[h] * alpha
-                carry[h + 2] = carry[h + 2] * alpha
-        # Retain the native BF16 rounding of an even tile if the next
-        # tile moves the anchor. Reduce only after processing both tiles.
+        # The second tile may rescale the first. Reduce both only now.
         if (j & 1) != 0:
             for h in cutlass.range_constexpr(2):
-                a = _sum_bf16_pair(st.P[18 + h])
-                b = _sum_bf16_pair(st.P[16 + h])
+                a = Int32(st.P[18 + h]).bitcast(Float32)
+                b = Int32(st.P[16 + h]).bitcast(Float32)
                 x = Float32(cutlass.select_((st.q & 1) == 0, a, b))
                 y = Float32(cutlass.select_((st.q & 1) == 0, b, a))
                 tmp = x + cute.arch.shuffle_sync_bfly(y, offset=1)
@@ -402,16 +512,12 @@ def _grouped_phases(st, sm, base, n, nt):
                     )
         stage, parity = K.stage_next(stage, parity, STAGES)
     K.take_turn(st, (st.fbar + stage * 8, parity))
-    K.pv_sparse_quarters(
-        st.P,
-        st.O,
-        st.smem + stage * STAGE_BYTES + K.V_OFF,
-        st.voff,
-        st.P[20] | (st.vnan * 15),
+    K.mma_phase(
+        st.P, st.O, st.smem + stage * STAGE_BYTES + K.V_OFF, None, None, *st.mma
     )
     if (n & 1) != 0:
         for h in cutlass.range_constexpr(2):
-            val = _sum4(_sum_bf16_pair(st.P[16 + h]))
+            val = _sum4(Int32(st.P[16 + h]).bitcast(Float32))
             for g in cutlass.range_constexpr(2):
                 carry[h + 2 * g] = Float32(
                     cutlass.select_(

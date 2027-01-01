@@ -419,10 +419,24 @@ __device__ inline float exp_scale(float x) {
   return value;
 }
 
+// A producer cannot overwrite a row until the other group
+// consumes it and publishes the next step. The aligned 64-bit word
+// contains the step and the unmodified FP32 anchor. Relaxed
+// accesses suffice because no other payload is published here.
+__device__ __forceinline__ unsigned long long read_anchor(unsigned long long* ptr) {
+  unsigned long long value;
+  asm volatile("ld.relaxed.cta.shared::cta.u64 %0, [%1];"
+               : "=l"(value)
+               : "r"(addr(ptr))
+               : "memory");
+  return value;
+}
+
 template <bool SkipMass, bool SkipMean, bool Tagged, bool PerLane>
 __device__ __forceinline__ void softmax(unsigned source, Shared<PerLane>& sm, int wg, int r,
                                         float scale, float& anchor, float& mass, int step,
-                                        float scale_sub, unsigned& scores_ready) {
+                                        float scale_sub, unsigned& scores_ready,
+                                        unsigned long long hint) {
   const unsigned start = source;
   source += 128 * wg;
   // The previous group can publish its anchor while we load scores.
@@ -431,23 +445,10 @@ __device__ __forceinline__ void softmax(unsigned source, Shared<PerLane>& sm, in
     if (step > 0)
       anchor_ready = probe_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1);
   }
-  // A producer cannot overwrite a row until the other group
-  // consumes it and publishes the next step. The aligned 64-bit word
-  // contains the step and the unmodified FP32 anchor. Relaxed
-  // accesses suffice because no other payload is published here.
-  auto read_anchor = [&]() {
-    unsigned long long value;
-    asm volatile("ld.relaxed.cta.shared::cta.u64 %0, [%1];"
-                 : "=l"(value)
-                 : "r"(addr(sm.tagged_anchor + r))
-                 : "memory");
-    return value;
-  };
   unsigned scores[4][32];
 #if __CUDA_ARCH__ == 1030
-  // Probe the preceding anchor while issuing the four fused loads and reductions.
-  unsigned long long tagged = 0;
-  if constexpr (Tagged) tagged = read_anchor();
+  // The speculative read precedes the QK wait. Check its step after the loads.
+  unsigned long long tagged = hint;
   float peaks[4];
 #pragma unroll
   for (int block = 0; block < 4; block++) {
@@ -470,7 +471,8 @@ __device__ __forceinline__ void softmax(unsigned source, Shared<PerLane>& sm, in
 #pragma unroll
   for (int i = 1; i < 4; i++) peak = fmaxf(peak, peaks[i]);
   if constexpr (Tagged) {
-    while (!__all_sync(0xffffffff, (tagged >> 32) == unsigned(step))) tagged = read_anchor();
+    while (!__all_sync(0xffffffff, (tagged >> 32) == unsigned(step)))
+      tagged = read_anchor(sm.tagged_anchor + r);
     anchor = __uint_as_float(unsigned(tagged));
   } else if (step > 0) {
     wait_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1, anchor_ready);
@@ -481,13 +483,14 @@ __device__ __forceinline__ void softmax(unsigned source, Shared<PerLane>& sm, in
 #pragma unroll
   for (int i = 0; i < 4; i++) ptx::tcgen05_ld_32x32b(scores[i], source + i * 32);
   if constexpr (Tagged) {
-    unsigned long long tagged = read_anchor();
+    unsigned long long tagged = read_anchor(sm.tagged_anchor + r);
     if constexpr (PerLane) {
       // Let QK reuse the score slot while we wait for the previous anchor.
       ptx::tcgen05_wait_ld();
       commit_ready<PerLane>(sm.drained + wg);
     }
-    while (!__all_sync(0xffffffff, (tagged >> 32) == unsigned(step))) tagged = read_anchor();
+    while (!__all_sync(0xffffffff, (tagged >> 32) == unsigned(step)))
+      tagged = read_anchor(sm.tagged_anchor + r);
     anchor = __uint_as_float(unsigned(tagged));
   } else if (step > 0) {
     wait_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1, anchor_ready);
@@ -822,13 +825,17 @@ __global__ __launch_bounds__(kThreads<Paired>,
     float anchor = -CUDART_INF_F, mass = 0;
     unsigned scores_ready = 0;
     for (int i = wg; i < p.keep; i += 2) {
+      // Probe before waiting for QK so the shared load can overlap the MMA.
+      // The previous group may still be writing. Softmax retries a stale read.
+      unsigned long long hint = 0;
+      if constexpr (kSm103 && Tagged) hint = read_anchor(sm.tagged_anchor + r);
       wait_stage(sm.qk_ready + wg, (i >> 1) & 1, scores_ready);
       if constexpr (kSm103 && !Tagged) {
         scale = *p.score_scale;
         scale_sub = exp_scale(scale);
       }
       softmax<SkipMass, SkipMean, Tagged>(row, sm, wg, r, scale, anchor, mass, i, scale_sub,
-                                          scores_ready);
+                                          scores_ready, hint);
       commit_ready<notify_p>(sm.p_ready + wg);
     }
     if (!wg) {

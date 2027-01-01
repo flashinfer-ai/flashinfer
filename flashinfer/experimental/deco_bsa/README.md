@@ -60,10 +60,11 @@ side stream concurrently with Q/K preparation. Each host thread reuses
 one stream per device. It joins the caller stream before attention.
 Use a separate workspace for each concurrent call.
 SM120 gathers selected K, V, scale and mean tiles with TMA and
-reuses dense DeCo's warp-level MMAs. SM120 reduces each tile's probabilities
-in FP16 and rounds the 16-key sums for mean correction to BF16. The
-default path preserves these partial sums and the original pairwise
-rescaling rule. It combines up to eight means, sending the high and
+reuses dense DeCo's warp-level MMAs. The SM120 prologue and the optional
+mass vote round the 16-key sums to BF16. Starting with the second tile,
+the default path reuses the normalizer's FP16 partial sums for V mean
+correction. It combines each lane's two partials in FP32 and rescales
+pending weights in FP32 when a row maximum changes. It combines up to eight means, sending the high and
 middle parts of each weight to the BF16 MMA and adding the remaining
 residual with FP32 FMA. Very small weights take the FP32 path in full.
 The optional PV mask uses the original two-tile correction. Expect

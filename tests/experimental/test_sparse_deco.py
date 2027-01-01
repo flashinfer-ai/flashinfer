@@ -88,25 +88,26 @@ def _reference(buf, ids, skip_mass, skip_mean):
         weight = p.sum(-1)
         correction = weight
         if sm120:
-            # The warp builds its normalizer in half2 and casts the
-            # reduce-scattered 16-key sums to BF16 for the means MMA.
+            # Reproduce the denominator's FP16 partials over 16 keys.
             x = p.index_select(-1, perm).half().unflatten(-1, (4, 2, 2, 4, 2))
             x = x[..., 0, :, :] + x[..., 1, :, :]
             x = x[..., 0] + x[..., 1]
-            lo = x[..., 0] + x[..., 2]
-            upper = x[..., 1] + x[..., 3]
-            parts = (lo + upper).bfloat16().float()
-            correction = parts.sum((-1, -2))
-            if not skip_mean:
+            a, b1, c, d = x.unbind(-3)
+            weight = ((a + b1) + (c + d)).float().sum((-1, -2))
+            # Only the prologue and optional vote use a separate
+            # reduce-scatter. The default loop retains FP32 partials.
+            correction = weight
+            if step == 0 or skip_mass:
+                lo = x[..., 0] + x[..., 2]
+                upper = x[..., 1] + x[..., 3]
+                parts = (lo + upper).bfloat16().float()
+                correction = parts.sum((-1, -2))
+            if skip_mass and not skip_mean:
                 if step % 2:
-                    # Means are accumulated in pairs. The first step's
-                    # pending sums are rounded again after rescaling.
                     scaled = pending * alpha[..., None, None]
                     residual = (scaled.bfloat16().float() - scaled).sum((-1, -2))
                 else:
                     pending, pending_mean = parts, means[block].float()
-            a, b1, c, d = x.unbind(-3)
-            weight = ((a + b1) + (c + d)).float().sum((-1, -2))
         mass = mass * alpha
         if skip_mass:
             rows = 16 if sm120 else 128
@@ -122,7 +123,7 @@ def _reference(buf, ids, skip_mass, skip_mean):
         pv = p @ v[block]
         if not skip_mean:
             pv += correction[..., None] * means.float()[block].unsqueeze(-2)
-            if sm120 and step % 2:
+            if sm120 and skip_mass and step % 2:
                 pv += residual[..., None] * pending_mean.unsqueeze(-2)
         out = out * alpha[..., None] + pv
         mass += weight
@@ -370,6 +371,34 @@ class TestSparseDeco:
         ids = ids.expand(1, 1, 2, 2).contiguous()
         out, lse = attention(buf, ids, skip_mass, False)
         assert torch.equal(out, torch.full_like(out, value))
+        assert torch.isfinite(lse).all()
+
+    def test_sm120_reuse_normalizer_partials(self):
+        from flashinfer.experimental.deco_bsa import attention, prepare
+
+        if get_compute_capability(torch.device("cuda")) != (12, 0):
+            pytest.skip("SM120 partial-sum layout")
+        x = torch.zeros(1, 256, 1, 128, device="cuda", dtype=torch.bfloat16)
+        buf = prepare(x, x, x, None, False)
+        for name in ("q_sf", "k_sf"):
+            buf[name].fill_(0x38)
+        buf["q4"].fill_(0x22)
+        buf["k4"].zero_()
+        # One score on the second tile is -36/32. I-ExpCast gives
+        # 7.5 instead of 16. The normalizer retains that half unit,
+        # whereas rounding a separate 247.5 partial to BF16 loses it.
+        buf["k4"][:, 128, :, :18] = 0xAA
+        buf["score_scale"].fill_(1 / 32)
+        buf["v8_scale"].fill_(1)
+        buf["v8"].zero_()
+        means = buf["v_mean"].unflatten(2, (2, -1))
+        means[:, :, 0] = 1
+        means[:, :, 1] = -1
+        ids = torch.tensor([0, 1], dtype=torch.int32, device=x.device)
+        ids = ids.expand(1, 1, 2, 2).contiguous()
+        out, lse = attention(buf, ids, False, False)
+        mass = 255 * 16 + 7.5
+        assert torch.equal(out, torch.full_like(out, (16 - 7.5) / mass))
         assert torch.isfinite(lse).all()
 
     def test_long_lists(self):
