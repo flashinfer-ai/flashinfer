@@ -561,6 +561,8 @@ class _ExportedKernel:
 
 @pytest.fixture
 def cute_dsl_cache(monkeypatch, tmp_path):
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL, CuteExperimentalDSL
+
     from flashinfer.jit import cute_dsl_core
 
     monkeypatch.setattr(cute_dsl_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path)
@@ -570,7 +572,12 @@ def cute_dsl_cache(monkeypatch, tmp_path):
         "_load_from_disk",
         lambda spec: spec.object_path.read_bytes(),
     )
-    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_80")
+    # Match the live environments in the parent to the inherited settings
+    # that the spawned workers see when they import CuTe DSL.
+    for dsl in (CuTeDSL, CuteExperimentalDSL):
+        environment = dsl._get_dsl().envar
+        monkeypatch.setenv(f"{environment.prefix}_ARCH", "sm_80")
+        monkeypatch.setattr(environment, "arch", "sm_80")
     monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
     monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
     return cute_dsl_core
@@ -614,6 +621,100 @@ def test_different_kernels_compile_concurrently(cute_dsl_cache, tmp_path):
             "shared", name, lambda: pytest.fail("cache miss"), "source"
         )
         assert spec.build_and_load() == b"kernel"
+
+
+@pytest.mark.cpu_only
+def test_device_free_worker_preserves_mixed_gpu_cache_key(cute_dsl_cache, monkeypatch):
+    import torch
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL, CuteExperimentalDSL
+
+    from flashinfer.gemm.gemm_bf16_cute_dsl_precompile import _worker_env
+
+    cache = cute_dsl_cache
+    monkeypatch.setenv("CUTE_DSL_ARCH", "")
+    monkeypatch.setenv("FLASHINFER_CUDA_ARCH_LIST", "10.0a 10.3a")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 3))
+    # The module targets device 1 while the standard compiler follows device 0.
+    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "arch", "sm_100a")
+    monkeypatch.setattr(CuteExperimentalDSL._get_dsl().envar, "arch", "sm_103a")
+    caller = cache.JitSpecCuteDsl("shared", "k", lambda: None, "source")
+    env = _worker_env(1)
+
+    for dsl in (CuTeDSL, CuteExperimentalDSL):
+        environment = dsl._get_dsl().envar
+        monkeypatch.setattr(environment, "arch", env[f"{environment.prefix}_ARCH"])
+    monkeypatch.setenv(
+        cache._WORKER_TARGET_ARCH_ENV, env[cache._WORKER_TARGET_ARCH_ENV]
+    )
+    monkeypatch.setenv("CUTE_DSL_ARCH", env["CUTE_DSL_ARCH"])
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda: pytest.fail("GPU probe")
+    )
+    worker = cache.JitSpecCuteDsl("shared", "k", lambda: None, "source")
+    assert worker.expected_meta == caller.expected_meta
+    assert worker.module_dir == caller.module_dir
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("change_before_compile", [True, False])
+def test_changed_compiler_settings_cannot_publish_under_old_key(
+    cute_dsl_cache, monkeypatch, change_before_compile
+):
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    cache = cute_dsl_cache
+    environment = CuTeDSL._get_dsl().envar
+    monkeypatch.setattr(environment, "enable_assertions", False)
+    compiler_called = False
+
+    def compile_kernel():
+        nonlocal compiler_called
+        compiler_called = True
+        monkeypatch.setattr(environment, "enable_assertions", True)
+        return _ExportedKernel(b"wrong settings")
+
+    spec = cache.JitSpecCuteDsl("shared", "kernel", compile_kernel, "source")
+    if change_before_compile:
+        monkeypatch.setattr(environment, "enable_assertions", True)
+    with pytest.raises(RuntimeError, match="compiler settings changed"):
+        spec.compile_and_persist()
+    assert compiler_called is not change_before_compile
+    assert not spec.object_path.exists()
+
+
+@pytest.mark.cpu_only
+def test_warm_lookup_proceeds_during_unrelated_compile(cute_dsl_cache, monkeypatch):
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    cache = cute_dsl_cache
+    environment = CuTeDSL._get_dsl().envar
+    monkeypatch.setattr(environment, "enable_assertions", False)
+    entered, finish = Event(), Event()
+
+    def load_warm(compile_fn):
+        return cache.JitSpecCuteDsl(
+            "shared", "warm", compile_fn, "src"
+        ).build_and_load()
+
+    def compile_cold():
+        with monkeypatch.context() as compile_context:
+            compile_context.setattr(environment, "enable_assertions", True)
+            assert load_warm(lambda: _ExportedKernel(b"assertions")) == b"assertions"
+            entered.set()
+            assert finish.wait(10)
+        return _ExportedKernel(b"cold")
+
+    assert load_warm(lambda: _ExportedKernel(b"warm")) == b"warm"
+    cold = cache.JitSpecCuteDsl("shared", "cold", compile_cold, "src")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        compiling = pool.submit(cold.build_and_load)
+        try:
+            assert entered.wait(5)
+            warm = pool.submit(load_warm, lambda: pytest.fail("warm object missed"))
+            assert warm.result(timeout=5) == b"warm"
+        finally:
+            finish.set()
+        assert compiling.result(timeout=5) == b"cold"
 
 
 @pytest.mark.cpu_only
@@ -736,16 +837,20 @@ def test_failed_export_does_not_retry_an_unloadable_object(
 
 @pytest.mark.cpu_only
 def test_same_kernel_lock_is_held_until_publication(cute_dsl_cache, monkeypatch):
+    from flashinfer.gdn_kernels.cute_dsl_cache_naming import make_kernel_name
+
     cache = cute_dsl_cache
     exporting, release = Event(), Event()
     builds = []
+    module_name = "gdn_blackwell_prefill"
+    long_name = make_kernel_name("state_pool", "x" * 256)
 
     def compile_kernel():
         builds.append(1)
         return _ExportedKernel(b"kernel")
 
-    def spec(kernel_name="same"):
-        return cache.JitSpecCuteDsl("shared", kernel_name, compile_kernel, "source")
+    def spec(kernel_name=long_name):
+        return cache.JitSpecCuteDsl(module_name, kernel_name, compile_kernel, "source")
 
     first_spec = spec()
     export = first_spec._export_object
@@ -766,7 +871,7 @@ def test_same_kernel_lock_is_held_until_publication(cute_dsl_cache, monkeypatch)
                 missed.set()
             return hit
 
-    waiter = CacheFillingSpec("shared", "same", compile_kernel, "source")
+    waiter = CacheFillingSpec(module_name, long_name, compile_kernel, "source")
     with ThreadPoolExecutor(max_workers=3) as pool:
         first = pool.submit(first_spec.build_and_load)
         try:
@@ -1417,6 +1522,7 @@ def test_sm120_b12x_runner_raster_order(monkeypatch, op, tactic, m, expected):
         inputs = [a, b.T, sa, sb, out.dtype, out, None]
     else:
         module = gemm_base
+        monkeypatch.setattr(module, "get_device_index", lambda device: 0)
         runner = module._b12x_gemm_fp4_runner(12, 0, False, out.dtype, True)
         a = torch.empty(m, k // 2, dtype=torch.uint8)
         b = torch.empty(n, k // 2, dtype=a.dtype)
@@ -1425,10 +1531,11 @@ def test_sm120_b12x_runner_raster_order(monkeypatch, op, tactic, m, expected):
         inputs = [a, b.T, sa, sb.T, None, out.dtype, out, 16, True, None]
 
     calls = []
+    launch_args = []
 
     def fake_compile(cache, key, make_kernel, **kwargs):
         calls.append((key, make_kernel(), kwargs))
-        return (lambda *args: None), 110
+        return (lambda *args: launch_args.append(args)), 110
 
     monkeypatch.setattr(module, "get_device_sm_count", lambda device: 110)
     monkeypatch.setattr(module, "_compile_block_scaled_gemm", fake_compile)
@@ -1437,10 +1544,14 @@ def test_sm120_b12x_runner_raster_order(monkeypatch, op, tactic, m, expected):
     ((key, kernel, kwargs),) = calls
     assert key[-1] is expected
     assert kernel.raster_along_m is expected
-    if op == "mxfp8":
-        assert kwargs["cache_module_name"] == "mm_mxfp8_sm120_raster"
-        name = kwargs["disk_kernel_name_fn"](key, 1, 110)
-        assert f"_rm{int(expected)}_" in name
+    expected_module = "mm_mxfp8_sm120_raster" if op == "mxfp8" else "mm_fp4_sm120_b12x"
+    assert kwargs["cache_module_name"] == expected_module
+    name = kwargs["disk_kernel_name_fn"](key, 1, 110)
+    assert f"_rm{int(expected)}_" in name
+    # Disk-reloaded kernels have no Python defaults; verify explicit SVDQuant None args.
+    (args,) = launch_args
+    assert len(args) == 12
+    assert args[-3:] == (None, None, None)
 
 
 def test_mm_mxfp8_sm120_source_fingerprint_covers_kernel():
@@ -1449,6 +1560,18 @@ def test_mm_mxfp8_sm120_source_fingerprint_covers_kernel():
 
     # cute_dsl.utils builds the kernel's scale-factor shared-memory layouts.
     sources = _blockscaled_mxfp8_sm120_cache_key_files()
+    assert dense_blockscaled_gemm_sm120_b12x.__file__ in sources
+    assert cute_dsl_utils.__file__ in sources
+
+
+def test_mm_fp4_sm120_b12x_source_fingerprint_covers_kernel():
+    from flashinfer.cute_dsl import utils as cute_dsl_utils
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import (
+        _blockscaled_fp4_sm120_cache_key_files,
+    )
+    from flashinfer.gemm.kernels import dense_blockscaled_gemm_sm120_b12x
+
+    sources = _blockscaled_fp4_sm120_cache_key_files()
     assert dense_blockscaled_gemm_sm120_b12x.__file__ in sources
     assert cute_dsl_utils.__file__ in sources
 

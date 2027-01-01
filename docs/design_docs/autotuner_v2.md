@@ -351,6 +351,9 @@ on disk until its atomic overwrite, avoiding a missing-file window for concurren
 Single-process retuning preserves the previous winner if no candidate succeeds.
 Coordinated tuning must retire rejected selections before profiling, so a
 failed retune cannot restore a selection that the group already rejected (§2.7).
+A group rejection also removes the entries stored under a runner's read-only legacy keys
+(`legacy_cache_key_extras`), which a restarted process would otherwise replay. Ordinary
+retuning keeps them, since other configurations may share them.
 
 `rank_tactics` uses the same measurement overrides, store/policy partition, and winner publication
 as `choose_one`. Full shortlists remain memory-only and are rebuilt after reload; their first

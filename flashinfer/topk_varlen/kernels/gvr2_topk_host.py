@@ -967,6 +967,19 @@ def _main_reg_vpt(blk: int, split: bool, n_env: int) -> int:
     return 4 if blk in (512, 1024) and n_env >= _MAIN_REG_ENV * blk * 16 else 0
 
 
+def _wide_verify(arch, sms, rows, n, k, plan):
+    """Keep the 1024-thread streaming tile for long SM107 decode rows."""
+    return (
+        arch == "sm107"  # Rubin target
+        and sms == 212  # measured GPU configuration
+        and k == 2048  # smaller k often regresses on short rows
+        and n >= 1 << 20  # long rows after compression
+        and rows > 148  # smaller batches already use 1024 threads
+        and plan["rt"]["R"] == 1  # one block per row
+        and not plan["tpl"][5]  # unsplit scan only
+    )
+
+
 def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page_shift=None):
     """Capture-time varlen plan + compiled launcher.  The gvr_main port is
     the universally correct fallback; specialist family tiers below.  Every
@@ -993,7 +1006,8 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         need_pages = (min(n_env, npad) + (1 << page_shift) - 1) >> page_shift
         if need_pages <= 1024:
             pt_smem = 1 << max(need_pages - 1, 0).bit_length()
-    key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, _arch_token(), sms)
+    arch = _arch_token()
+    key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, arch, sms)
     hit = _VARLEN_CACHE.get(key)
     if hit is not None:
         return hit
@@ -1114,6 +1128,11 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
     tpl = tuple(plan["tpl"])  # (BLK, U, MINB, SNB, KPT, SPLIT, TSHG)
     rt = plan["rt"]
     r_const = rt["R"]
+    if hint_free and not paged and _wide_verify(
+        arch, sms, num_rows, n_kernel, k, plan
+    ):
+        # Only change the single-block scan. Keep the existing sampling plan.
+        tpl = (1024, 8, 1, SNB, 2, False, False)
     # TSHG (tpl[6]) is dead under varlen (the ctor compiles the TSH
     # machinery in whenever SPLIT); normalize it out of the compile key so
     # row counts differing only in that slot share one engine
@@ -2846,6 +2865,7 @@ def warmup_varlen(
     r = nn
     r_max = req_rows[-1]
     sms = _sm_count()
+    arch = _arch_token()
     while r <= r_max:
         plan_free = route(
             r, max(min(n_env_c, npad_c), int(top_k) + 1), npad_c, int(top_k), sms=sms
@@ -2866,7 +2886,12 @@ def warmup_varlen(
                 int(top_k),
                 force_main=True,
             )
-            ekey = ("main", tuple(p["tpl"][:6]), p["rt"]["R"])
+            # Warm both hinted and hint-free engines. The latter can change
+            # at a row boundary inside an otherwise identical hinted band.
+            wide = _wide_verify(
+                arch, sms, r, min(n_env_c, npad_c), int(top_k), p
+            )
+            ekey = ("main", tuple(p["tpl"][:6]), p["rt"]["R"], wide)
         if ekey not in seen_keys:
             seen_keys.add(ekey)
             rows_list.append(r)

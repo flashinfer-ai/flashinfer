@@ -112,6 +112,22 @@ def test_capture_ignores_warm_device_caches(warm, arch):
         aot._captured.cache_clear()
 
 
+def test_capture_ignores_cp_plans_of_other_devices(monkeypatch):
+    """CP plans hold one simulated device's choices and no-op kernels; another
+    capture must not reuse them, however many plans a driver keeps."""
+    from flashinfer.gdn_kernels.delta_rule_dsl import varlen_helper
+
+    monkeypatch.setattr(varlen_helper, "CP_PLAN_CACHE_SIZE", 1 << 10)
+    aot._captured.cache_clear()
+    try:
+        clean = set(_OPS["gdn_delta_rule_dsl"].configs("sm121a"))
+        aot._captured.cache_clear()
+        assert _OPS["gdn_delta_rule_dsl"].configs("sm120a")
+        assert set(_OPS["gdn_delta_rule_dsl"].configs("sm121a")) == clean
+    finally:
+        aot._captured.cache_clear()
+
+
 def test_fake_arg_keeps_dlpack_layout():
     from cutlass.cute.runtime import from_dlpack
 

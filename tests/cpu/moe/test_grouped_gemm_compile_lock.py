@@ -4,7 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from importlib import import_module
 from inspect import signature
-from threading import Event
+from threading import Event, current_thread
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -77,7 +78,7 @@ def test_grouped_gemm_compile_lock(monkeypatch, stage, module_name, kernel_name)
     compiler.assert_not_called()
 
 
-def _native_call(monkeypatch, module):
+def _backend_call(monkeypatch, module):
     import torch
 
     def tensor(dtype, shape):
@@ -94,7 +95,9 @@ def _native_call(monkeypatch, module):
 
     monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(module, "current_cuda_stream", Mock())
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda _: SimpleNamespace(cuda_stream=0)
+    )
     monkeypatch.setattr(module, "make_ptr", Mock())
     if module.__name__.endswith("moe_finalize"):
         monkeypatch.setattr(module, "_kernel_cache", {})
@@ -113,13 +116,21 @@ def _native_call(monkeypatch, module):
         monkeypatch.setattr(module, "get_max_active_clusters", lambda *_: 128)
         overrides = dict(
             weight=tensor(torch.uint8, (1, 128, 128)),
+            weight_sf=tensor(torch.uint8, (1, 128, 8)),
             activation=tensor(torch.uint8, (128, 128)),
+            activation_sf=tensor(torch.uint8, (128, 8)),
             output=tensor(torch.bfloat16, (128, 128)),
+            alpha=tensor(torch.float32, (1,)),
             token_mapping=tensor(torch.int32, (128, 1)),
+            expert_idx=tensor(torch.int32, (1,)),
+            mn_limit=tensor(torch.int32, (1,)),
+            num_tiles=tensor(torch.int32, (1,)),
+            num_tokens=128,
             mma_tiler_mn=(128, 128),
             use_dynamic_scheduler=False,
         )
     else:
+        monkeypatch.setattr(module, "current_cuda_stream", Mock())
         fn = module._get_compiled_kernel
         monkeypatch.setattr(module, "_kernel_cache", {})
         kernel = Mock()
@@ -136,12 +147,12 @@ def _native_call(monkeypatch, module):
 
 
 @pytest.mark.parametrize("backend", ["moe_finalize", "moe_swap_ab", "moe_w4a16"])
-def test_native_miss_waits_for_ffi_compile(monkeypatch, backend):
+def test_backend_miss_waits_for_ffi_compile(monkeypatch, backend):
     pytest.importorskip("cutlass")
     from flashinfer.jit import cute_dsl_core as core
 
     module = import_module(f"flashinfer.fused_moe.cute_dsl.blackwell.{backend}")
-    native = _native_call(monkeypatch, module)
+    launch = _backend_call(monkeypatch, module)
     _, gather, args = _grouped_getter(
         monkeypatch,
         "gather",
@@ -150,6 +161,7 @@ def test_native_miss_waits_for_ffi_compile(monkeypatch, backend):
     )
     lock = core._compile_lock
     reached = Event()
+    gather_thread = current_thread()
 
     class ObservedLock:
         def __enter__(self):
@@ -162,14 +174,14 @@ def test_native_miss_waits_for_ffi_compile(monkeypatch, backend):
 
     def compile_kernel(*args, **kwargs):
         nonlocal future
-        if kwargs.get("options") == "--enable-tvm-ffi":
-            # Start a native miss while the FFI getter holds the real lock.
-            future = worker.submit(native)
+        if current_thread() is gather_thread:
+            # The worker may also use TVM-FFI, so identify the gather by thread.
+            future = worker.submit(launch)
             future.add_done_callback(lambda _: reached.set())
             assert reached.wait(timeout=10)
             if future.done():
                 future.result()
-                pytest.fail("Native compilation bypassed the shared lock")
+                pytest.fail("Backend compilation bypassed the shared lock")
         return Mock()
 
     monkeypatch.setattr(core, "_compile_lock", ObservedLock())
@@ -181,5 +193,5 @@ def test_native_miss_waits_for_ffi_compile(monkeypatch, backend):
         future.result(timeout=10)
     assert compiler.call_count == 2
     monkeypatch.setattr(core, "_compile_lock", None)
-    native()
+    launch()
     assert compiler.call_count == 2

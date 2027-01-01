@@ -97,13 +97,13 @@ def _run_mxfp4_mxfp8_moe() -> torch.Tensor:
 )
 def test_compiled_gemms_are_reused_from_disk(monkeypatch, request, tmp_path):
     compiles = []
-    compile_for_launch = batched_gemm_run._compile_for_launch
+    compile_gemm = batched_gemm_run._compile_gemm
 
-    def counting_compile(io, stream, **kwargs):
+    def counting_compile(io, stream):
         compiles.append(io["cfg"])
-        return compile_for_launch(io, stream, **kwargs)
+        return compile_gemm(io, stream)
 
-    monkeypatch.setattr(batched_gemm_run, "_compile_for_launch", counting_compile)
+    monkeypatch.setattr(batched_gemm_run, "_compile_gemm", counting_compile)
     request.addfinalizer(compile_cache._COMPILED_GEMM_CACHE.clear)
 
     # Reference: kernels compiled in-process, nothing read from or written to disk.
