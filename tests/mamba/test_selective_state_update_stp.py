@@ -940,3 +940,58 @@ def test_dim_not_divisible_by_16():
         RuntimeError, match="Simple MTP kernel requires DIM divisible by"
     ):
         test.run_kernel(mtp_inputs)
+
+
+def test_negative_dt_softplus_tail():
+    """Verify selective_state_update does not collapse dt to 0 in the negative softplus tail."""
+    batch, nheads, dim, dstate = 4, 8, 64, 64
+    test = TestSelectiveStateUpdate()
+    inputs = test.make_inputs(batch, nheads, dim, dstate, torch.float32, torch.float32)
+
+    # In the negative tail (x <= -16.64), __logf(1 + __expf(x)) rounds to 0, freezing state decay.
+    # Build broadcast tensors matching create_test_inputs strides (avoid in-place fill on stride-0 views).
+    dt_val = -17.0
+    a_val = -1.0e7
+    inputs["dt"] = torch.full(
+        (batch, nheads), dt_val, dtype=torch.float32, device="cuda"
+    ).as_strided((batch, nheads, dim), (nheads, 1, 0))
+    inputs["dt_bias"] = torch.zeros(
+        nheads, dtype=torch.float32, device="cuda"
+    ).as_strided((nheads, dim), (1, 0))
+    inputs["A"] = torch.full(
+        (nheads,), a_val, dtype=torch.float32, device="cuda"
+    ).as_strided((nheads, dim, dstate), (1, 0, 0))
+    inputs["x"].zero_()
+    inputs["state_cache"].fill_(1.0)
+
+    # Independent FP64 reference (triton_reference/softplus.py uses log(exp(dt)+1) under Triton 3,
+    # which itself collapses to 0 at dt = -17). With x = 0, state_new = state_old * exp(A * softplus(dt)).
+    dt_sp_fp64 = torch.log1p(
+        torch.exp(torch.tensor(dt_val, dtype=torch.float64, device="cuda"))
+    )
+    expected_dA = torch.exp(
+        torch.tensor(a_val, dtype=torch.float64, device="cuda") * dt_sp_fp64
+    )
+    state_ref = inputs["state_cache"].clone()
+    state_ref[inputs["slot_idx"]] = expected_dA.to(torch.float32)
+    c_expanded = (
+        inputs["C"].to(torch.float64).repeat_interleave(nheads // test.NGROUPS, dim=1)
+    )
+    y_ref = (
+        (expected_dA * c_expanded.sum(dim=-1, keepdim=True))
+        .expand(batch, nheads, dim)
+        .to(test.INPUT_DTYPE)
+    )
+
+    y_test = test.run_kernel(inputs, algorithm="auto")
+
+    test.assert_outputs_match(y_ref, y_test, msg_prefix="[neg_tail] ")
+    test.assert_states_match(
+        state_ref,
+        inputs["state_cache"],
+        inputs["slot_idx"],
+        msg_prefix="[neg_tail] ",
+    )
+    # Confirm state actually decayed (~0.661) rather than freezing at 1.0.
+    active_states = inputs["state_cache"][inputs["slot_idx"]]
+    assert torch.all(active_states < 0.75) and torch.all(active_states > 0.55)
