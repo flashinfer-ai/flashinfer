@@ -197,3 +197,111 @@ def test_hash_topk_invalid_args():
     # wrong dtype
     with pytest.raises(ValueError):
         hash_topk(router_logits.to(torch.bfloat16), input_ids, tid2eid)
+
+
+def test_hash_topk_deep_negative_logits():
+    """Deeply negative selected logits must not underflow to NaN or lose subnormal precision."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    device = torch.device("cuda")
+    tid2eid = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
+    input_ids = torch.zeros(1, dtype=torch.int64, device=device)
+
+    # Equal extreme negative logits (including exact #11346 repro) -> uniform weights.
+    for val in (-90.0, -1000.0, -3.4e38):
+        logits = torch.full((1, 8), val, dtype=torch.float32, device=device)
+        weights, _ = hash_topk(logits, input_ids, tid2eid)
+        assert torch.isfinite(weights).all()
+        torch.testing.assert_close(
+            weights, torch.full((1, 4), 0.25, device=device), rtol=1e-5, atol=1e-5
+        )
+
+    # Distinct deep negative logits (including mixed-magnitude and subnormal ranges) match FP64 shifted softmax.
+    for row in (
+        [-68.0, -88.0, -88.0, -88.0],
+        [-90.0, -91.0, -92.0, -100.0],
+        [-102.0, -103.0, -104.0, -105.0],
+        [-170.0, -180.0, -180.0, -180.0],
+    ):
+        logits = torch.tensor([row], dtype=torch.float32, device=device)
+        weights, _ = hash_topk(logits, input_ids, tid2eid)
+        expected = torch.softmax(0.5 * logits.double(), dim=-1).float()
+        assert torch.isfinite(weights).all()
+        torch.testing.assert_close(weights, expected, rtol=1e-5, atol=1e-5)
+
+    # Mixed -inf and finite deep negative logits.
+    mixed_inf = torch.tensor(
+        [[-90.0, float("-inf"), -91.0, float("-inf")]],
+        dtype=torch.float32,
+        device=device,
+    )
+    weights, _ = hash_topk(mixed_inf, input_ids, tid2eid)
+    expected_inf = torch.softmax(0.5 * mixed_inf.double(), dim=-1).float()
+    assert torch.isfinite(weights).all()
+    torch.testing.assert_close(weights, expected_inf, rtol=1e-5, atol=1e-5)
+
+    # Mixed batch (normal + deep negative) with a fused shared expert.
+    batch_logits = torch.tensor(
+        [[0.5, -0.3, 1.2, -2.0], [-1000.0, -1002.0, -1004.0, -1006.0]],
+        dtype=torch.float32,
+        device=device,
+    )
+    batch_ids = torch.zeros(2, dtype=torch.int64, device=device)
+    weights, ids = hash_topk(
+        batch_logits,
+        batch_ids,
+        tid2eid,
+        num_fused_shared_experts=1,
+        routed_scaling_factor=2.5,
+    )
+    ref_normal, _ = _ref_hash_topk(
+        batch_logits[:1], batch_ids[:1], tid2eid, 1, 2.5
+    )
+    expected_deep = torch.softmax(0.5 * batch_logits[1:].double(), dim=-1).float()
+    torch.testing.assert_close(weights[:1], ref_normal, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(weights[1:, :4], expected_deep, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(
+        weights[:, 4], torch.full((2,), 0.4, device=device), rtol=1e-5, atol=1e-5
+    )
+    assert (ids[:, 4] == 4).all()
+
+    # All -inf routed logits keep NaN on routed slots while preserving shared-expert output.
+    all_inf = torch.full((1, 4), float("-inf"), dtype=torch.float32, device=device)
+    weights, ids = hash_topk(
+        all_inf,
+        input_ids,
+        tid2eid,
+        num_fused_shared_experts=1,
+        routed_scaling_factor=2.5,
+    )
+    assert torch.isnan(weights[:, :4]).all()
+    torch.testing.assert_close(
+        weights[:, 4], torch.tensor([0.4], device=device), rtol=1e-5, atol=1e-5
+    )
+    assert ids[0, 4].item() == 4
+
+    # topk=1 deep negative logit -> weight 1.0.
+    w1, _ = hash_topk(
+        torch.tensor([[-90.0]], dtype=torch.float32, device=device),
+        input_ids,
+        torch.tensor([[0]], dtype=torch.int32, device=device),
+    )
+    assert torch.isfinite(w1).all()
+    torch.testing.assert_close(
+        w1, torch.tensor([[1.0]], device=device), rtol=1e-5, atol=1e-5
+    )
+
+    # topk=32 (full warp) deep negative distinct logits match FP64 shifted softmax.
+    logits32 = (-120.0 - 0.25 * torch.arange(32, dtype=torch.float32, device=device)).unsqueeze(0)
+    tid2eid32 = torch.arange(32, dtype=torch.int32, device=device).unsqueeze(0)
+    w32, _ = hash_topk(logits32, input_ids, tid2eid32)
+    expected32 = torch.softmax(0.5 * logits32.double(), dim=-1).float()
+    assert torch.isfinite(w32).all()
+    torch.testing.assert_close(w32, expected32, rtol=1e-5, atol=1e-5)
+
+    # Selected NaN propagates instead of entering the shifted fallback.
+    nan_logits = torch.tensor(
+        [[float("nan"), -90.0, -90.0, -90.0]], dtype=torch.float32, device=device
+    )
+    w_nan, _ = hash_topk(nan_logits, input_ids, tid2eid)
+    assert torch.isnan(w_nan).all()
