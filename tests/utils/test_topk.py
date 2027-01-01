@@ -1121,6 +1121,25 @@ def test_top_k_page_table_transform_misaligned_scores_without_row_starts(
     )
 
 
+def test_top_k_ragged_transform_unaligned_contiguous_slice(set_topk_algo):
+    """Ragged top-k should accept a contiguous slice whose base is not 16-byte aligned."""
+    set_topk_algo("multi_cta")
+    batch_size, vocab_size, k = 128, 16384, 256
+    buf = torch.randn(batch_size * vocab_size + 1, dtype=torch.float32, device="cuda")
+    x = buf[1:].view(batch_size, vocab_size)
+    assert x.is_contiguous()
+    assert x.data_ptr() % 16 != 0
+
+    offsets = torch.arange(
+        0, batch_size * vocab_size, vocab_size, device="cuda", dtype=torch.int32
+    )
+    lengths = torch.full((batch_size,), vocab_size, device="cuda", dtype=torch.int32)
+    out = flashinfer.top_k_ragged_transform(x, offsets, lengths, k)
+    torch.cuda.synchronize()
+    ref = reference_ragged_transform(x, offsets, lengths, k)
+    assert compute_transform_accuracy(out, ref, batch_size, k) >= 0.98
+
+
 @pytest.mark.parametrize("page_size", [64])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
