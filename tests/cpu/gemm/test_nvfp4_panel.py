@@ -65,10 +65,11 @@ def test_nvfp4_panel_raster_key(monkeypatch, m, n, l2_mib, group_m, along_m):
     pytest.importorskip("cutlass")
     props = SimpleNamespace(L2_cache_size=l2_mib * 1024**2)
     monkeypatch.setattr(gemm_base, "get_device_properties", lambda device: props)
+    monkeypatch.setattr(gemm_base, "get_device_index", lambda device: 0)
     calls = []
 
     def fake_compile(cache, key, make_kernel, **kwargs):
-        calls.append((key, make_kernel()))
+        calls.append((key, make_kernel(), kwargs))
         return (lambda *args: None), 48
 
     monkeypatch.setattr(gemm_base, "_compile_block_scaled_gemm", fake_compile)
@@ -81,8 +82,10 @@ def test_nvfp4_panel_raster_key(monkeypatch, m, n, l2_mib, group_m, along_m):
     inputs = [a, b.T, sa, sb.T, None, out.dtype, out, 16, True, None]
     runner = gemm_base._b12x_gemm_fp4_runner(12, 1, False, out.dtype, True)
     runner.forward(inputs, tactic=((64, 128), (1, 1), False, True, "sm120", None))
-    ((key, kernel),) = calls
+    ((key, kernel, kwargs),) = calls
     assert key[2] == (1, 1)
     assert key[-2:] == (group_m, along_m)
     assert kernel.group_m == group_m
     assert kernel.raster_along_m is along_m
+    name = kwargs["disk_kernel_name_fn"](key, 1, 48)
+    assert f"_gm{group_m}_rm{int(along_m)}_" in name

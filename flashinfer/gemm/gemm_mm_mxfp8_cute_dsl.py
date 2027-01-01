@@ -274,6 +274,7 @@ def _b12x_gemm_mxfp8_runner(
                 use_tma_store,
                 enable_pdl,
                 out_dtype,
+                1,
                 raster_along_m,
             )
 
