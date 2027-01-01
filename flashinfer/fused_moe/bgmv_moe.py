@@ -149,6 +149,11 @@ def bgmv_moe_expand(
         lora_stride: Stride between LoRA adapters in weight tensor.
         finalize: Combine + weight per token (True) vs per-pair unweighted store (False).
     """
+    if not output_slices or any(w != output_slices[0] for w in output_slices):
+        raise ValueError(
+            "all output_slices widths must be equal, "
+            f"but got output_slices={output_slices}"
+        )
     mod = _get_bgmv_moe_module()
     mod.bgmv_moe_expand(
         y,
