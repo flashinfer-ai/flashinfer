@@ -48,8 +48,10 @@ def sparse_deco_attention(
     skip_v_mean_compensation quantizes V directly instead of centering each
     block and restoring its mean. Both approximations are opt-in.
 
-    The optional uint8 workspace is sized by deco_attention_workspace_size
-    for FP8 PV at rank 32. Use a separate workspace for overlapping calls.
+    The optional workspace is a contiguous 1D uint8 tensor on q.device,
+    aligned to 256 bytes and sized by deco_attention_workspace_size for
+    FP8 PV at rank 32. It must not overlap q, k, v or block_indices.
+    Use separate workspace regions for concurrent calls.
     Returns BF16 output [B, S, H, 128] and FP32 natural-log LSE [B, H, S]
     computed from the rounded FP8 probabilities.
     """

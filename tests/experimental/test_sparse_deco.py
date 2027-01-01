@@ -147,6 +147,57 @@ def _inputs(blocks, keep):
     return q, k, v, ids
 
 
+# Even a CUDA runner without the target SM can check the public API before JIT.
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA tensors")
+def test_metadata():
+    q, k, v, ids = _inputs(3, 2)
+    with pytest.raises(ValueError, match="block_indices"):
+        sparse_deco_attention(q, k, v, ids.long())
+    with pytest.raises(ValueError, match="block_indices"):
+        sparse_deco_attention(q, k, v, ids[..., :0])
+    with pytest.raises(ValueError, match="divisible by 128"):
+        sparse_deco_attention(q[:, :-1], k, v, ids)
+    for bad in (
+        ids[0],
+        ids.expand(2, 2, 3, 2).transpose(1, 2),
+        ids[..., :1],
+        ids.repeat(1, 1, 1, 2),
+    ):
+        with pytest.raises(ValueError, match="block_indices"):
+            sparse_deco_attention(q, k, v, bad)
+    with pytest.raises(ValueError, match="BF16"):
+        sparse_deco_attention(q, k.float(), v, ids)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA tensors")
+@pytest.mark.parametrize("which", range(4), ids=["q", "k", "v", "block_indices"])
+def test_workspace_overlap(which):
+    args = list(_inputs(3, 2))
+    x = args[which]
+    storage = torch.empty(x.nbytes + 512, device=x.device, dtype=torch.uint8)
+    # An interior slice catches implementations that only compare base pointers.
+    args[which] = storage[256:-256].view(x.dtype).view_as(x)
+    args[which].copy_(x)
+    with pytest.raises(ValueError, match="workspace must not overlap"):
+        sparse_deco_attention(*args, workspace=storage)
+    assert torch.equal(args[which], x)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA tensors")
+def test_workspace_metadata():
+    args = _inputs(3, 2)
+    storage = torch.empty(512, dtype=torch.uint8, device="cuda")
+    for bad in (
+        storage[1:],
+        storage[::2],
+        storage.view(2, -1),
+        storage.float(),
+        storage.cpu(),
+    ):
+        with pytest.raises(ValueError, match="workspace"):
+            sparse_deco_attention(*args, workspace=bad)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available()
     or get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (12, 0)),
@@ -647,22 +698,19 @@ class TestSparseDeco:
             torch.testing.assert_close(out, v, rtol=0, atol=0)
             torch.testing.assert_close(lse, torch.full_like(lse, 256).log())
 
-    def test_metadata(self):
+    def test_workspace_slices(self):
+        from flashinfer.deco import deco_attention_workspace_size
+
         q, k, v, ids = _inputs(3, 2)
-        with pytest.raises(ValueError, match="block_indices"):
-            sparse_deco_attention(q, k, v, ids.long())
-        with pytest.raises(ValueError, match="block_indices"):
-            sparse_deco_attention(q, k, v, ids[..., :0])
-        with pytest.raises(ValueError, match="divisible by 128"):
-            sparse_deco_attention(q[:, :-1], k, v, ids)
-        for bad in (
-            ids[0],
-            ids.expand(2, 2, 3, 2).transpose(1, 2),
-            ids[..., :1],
-            ids.repeat(1, 1, 1, 2),
-        ):
-            with pytest.raises(ValueError, match="block_indices"):
-                sparse_deco_attention(q, k, v, bad)
+        size = deco_attention_workspace_size(*q.shape[:3], q.device, "fp8")
+        storage = torch.empty(size + 256, device=q.device, dtype=torch.uint8)
+        adjacent = storage[: ids.nbytes].view(torch.int32).view_as(ids)
+        adjacent.copy_(ids)
+        expected = sparse_deco_attention(q, k, v, ids)
+        actual = sparse_deco_attention(q, k, v, adjacent, workspace=storage[256:])
+        assert torch.equal(adjacent, ids)
+        for x, y in zip(actual, expected, strict=True):
+            assert torch.equal(x, y)
         with pytest.raises(ValueError, match="workspace"):
             sparse_deco_attention(
                 q,
@@ -671,5 +719,3 @@ class TestSparseDeco:
                 ids,
                 workspace=torch.empty(1, device=q.device, dtype=torch.uint8),
             )
-        with pytest.raises(ValueError, match="BF16"):
-            sparse_deco_attention(q, k.float(), v, ids)

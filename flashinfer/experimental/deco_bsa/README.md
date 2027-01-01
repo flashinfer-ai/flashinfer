@@ -60,7 +60,10 @@ the dense token reduction order, the BF16 mean and the global V scale.
 For H=1 and 131072 <= B * S <= 2097152, centered V encoding runs on a
 side stream concurrently with Q/K preparation. Each host thread reuses
 one stream per device. It joins the caller stream before attention.
-Use a separate workspace for each concurrent call.
+Use a separate workspace for each concurrent call. A caller-provided
+workspace must be a contiguous, 256-byte aligned 1D uint8 tensor on the
+input device, disjoint from Q, K, V and the KV list. Non-overlapping
+slices of the same allocation are allowed.
 SM120 gathers selected K, V, scale and mean tiles with TMA and
 reuses dense DeCo's warp-level MMAs. The SM120 prologue and the optional
 mass vote round the 16-key sums to BF16. Starting with the second tile,

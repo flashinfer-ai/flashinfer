@@ -45,27 +45,45 @@ def _module(cc):
     ).build_and_load()
 
 
-def prepare(q, k, v, workspace, skip_mean):
+def prepare(q, k, v, workspace, skip_mean, *, indices=None):
+    if workspace is not None:
+        if (
+            not torch.is_tensor(workspace)
+            or workspace.device != q.device
+            or workspace.dtype != torch.uint8
+            or workspace.ndim != 1
+            or not workspace.is_contiguous()
+            or workspace.data_ptr() % 256
+        ):
+            raise ValueError(
+                "expected a contiguous 256-byte aligned uint8 workspace on q.device"
+            )
+        # Preparation writes scratch before the kernel reads the block list.
+        # Compare byte ranges so disjoint views of one allocation remain valid.
+        start = workspace.data_ptr()
+        end = start + workspace.nbytes
+        for x in (q, k, v, indices):
+            if x is None:
+                continue
+            ptr = x.data_ptr()
+            if ptr < end and start < ptr + x.nbytes:
+                raise ValueError("workspace must not overlap q, k, v or block_indices")
+    cc = get_compute_capability(q.device)
+    if cc not in ((10, 0), (10, 3), (12, 0)):
+        raise ValueError("sparse DeCo requires SM100, SM103 or SM120")
+
     from ...cute_dsl.attention import deco_attention as deco
     from ...cute_dsl.attention.deco_attention import target
 
-    if (target.arch().major, target.arch().minor) != get_compute_capability(q.device):
+    if (target.arch().major, target.arch().minor) != cc:
         raise ValueError("CuTe DSL target does not match the CUDA device")
     b, s, h, _ = q.shape
     if workspace is None:
         size = deco.workspace_size(b, s, h, q.device, "fp8", rank=32)
         workspace = torch.empty(size, dtype=torch.uint8, device=q.device)
-    cc = get_compute_capability(q.device)
     # One independently reordered head per batch entry leaves only 16
     # active lanes in the generic V pass. Parallelize over full tiles.
     if skip_mean or (cc != (12, 0) and h == 1):
-        if (
-            workspace.device != q.device
-            or workspace.dtype != torch.uint8
-            or workspace.ndim != 1
-            or not workspace.is_contiguous()
-        ):
-            raise ValueError("expected contiguous 1D uint8 workspace on q.device")
         if cc == (12, 0):
             from .sm120 import prepare_raw_v
 
@@ -104,12 +122,8 @@ def attention(buffers, indices, skip_mass, skip_mean):
 
 
 def run(q, k, v, indices, skip_mass, skip_mean, workspace):
-    if not q.is_cuda or get_compute_capability(q.device) not in (
-        (10, 0),
-        (10, 3),
-        (12, 0),
-    ):
-        raise ValueError("sparse DeCo requires SM100, SM103 or SM120")
+    if not torch.is_tensor(q) or not q.is_cuda:
+        raise ValueError("sparse DeCo requires CUDA input tensors")
     if q.ndim != 4 or q.shape[-1] != 128 or q.shape[1] % 128 or min(q.shape) < 1:
         raise ValueError("expected [B, S, H, 128] with S divisible by 128")
     b, s, h, _ = q.shape
@@ -118,7 +132,8 @@ def run(q, k, v, indices, skip_mass, skip_mean, workspace):
     if b * h > 65535 or s >= 2**31 or 2 * b * h * (s // 128) >= 2**31:
         raise ValueError("shape exceeds the grid or DeCo preparation limits")
     if any(
-        x.dtype != torch.bfloat16
+        not torch.is_tensor(x)
+        or x.dtype != torch.bfloat16
         or x.shape != q.shape
         or x.device != q.device
         or not x.is_contiguous()
@@ -127,7 +142,8 @@ def run(q, k, v, indices, skip_mass, skip_mean, workspace):
     ):
         raise ValueError("expected matching contiguous 256-byte aligned BF16 q, k, v")
     if (
-        indices.ndim != 4
+        not torch.is_tensor(indices)
+        or indices.ndim != 4
         or indices.shape[:3] != (b, h, s // 128)
         or not 1 <= indices.shape[-1] <= s // 128
         or indices.dtype != torch.int32
@@ -138,5 +154,5 @@ def run(q, k, v, indices, skip_mass, skip_mean, workspace):
             "expected contiguous int32 block_indices [B, H, S/128, keep] on q.device"
         )
     with torch.cuda.device(q.device):
-        buffers = prepare(q, k, v, workspace, skip_mean)
+        buffers = prepare(q, k, v, workspace, skip_mean, indices=indices)
         return attention(buffers, indices, skip_mass, skip_mean)
