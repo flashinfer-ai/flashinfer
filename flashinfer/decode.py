@@ -2085,7 +2085,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         pos_encoding_mode: str = "NONE",
         window_left: int = -1,
         logits_soft_cap: Optional[float] = None,
-        q_data_type: Optional[Union[str, torch.dtype]] = "float16",
+        q_data_type: Optional[Union[str, torch.dtype]] = None,
         kv_data_type: Optional[Union[str, torch.dtype]] = None,
         o_data_type: Optional[Union[str, torch.dtype]] = None,
         data_type: Optional[Union[str, torch.dtype]] = None,
@@ -2230,6 +2230,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 q_data_type = data_type
             if kv_data_type is None:
                 kv_data_type = data_type
+        elif q_data_type is None:
+            q_data_type = "float16"
         q_data_type = canonicalize_torch_dtype(q_data_type)
         if kv_data_type is None:
             kv_data_type = q_data_type
@@ -2681,6 +2683,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
         likewise the fast replan's: it has no ``use_token_head_sf`` / ``v_sf_swizzled`` and keeps those of the wrapper's
         last plan."""
         assert self._batch_invariant is not None
+        resolved_q_data_type = q_data_type if q_data_type is not None else data_type
+        resolved_kv_data_type = kv_data_type if kv_data_type is not None else data_type
         self._batch_invariant.plan(
             qo_indptr=None,
             kv_indptr=indptr,
@@ -2695,8 +2699,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
             window_left=window_left,
             logits_soft_cap=logits_soft_cap,
             pos_encoding_mode=pos_encoding_mode,
-            q_data_type=q_data_type if q_data_type is not None else data_type,
-            kv_data_type=kv_data_type if kv_data_type is not None else data_type,
+            q_data_type=resolved_q_data_type,
+            kv_data_type=resolved_kv_data_type,
             o_data_type=o_data_type,
             sm_scale=sm_scale,
             q_len_per_req=q_len_per_req,
@@ -2717,8 +2721,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._batch_size = len(indptr) - 1
         self._num_qo_heads = num_qo_heads
         self._num_kv_heads = num_kv_heads
-        self._cached_q_data_type = q_data_type
-        self._cached_kv_data_type = kv_data_type
+        self._cached_q_data_type = resolved_q_data_type
+        self._cached_kv_data_type = resolved_kv_data_type
         self._window_left = window_left
         self._q_len_per_req = q_len_per_req
         self._sm_scale = sm_scale
@@ -2743,7 +2747,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         window_left: int = -1,
         window_right: int = 0,
         logits_soft_cap: Optional[float] = None,
-        q_data_type: Optional[Union[str, torch.dtype]] = "float16",
+        q_data_type: Optional[Union[str, torch.dtype]] = None,
         kv_data_type: Optional[Union[str, torch.dtype]] = None,
         o_data_type: Optional[Union[str, torch.dtype]] = None,
         data_type: Optional[Union[str, torch.dtype]] = None,
@@ -2777,6 +2781,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
             self._float_workspace_buffer.numel()
             * self._float_workspace_buffer.element_size()
         )
+
+        if q_data_type is None and data_type is None:
+            q_data_type = "float16"
 
         if self._batch_invariant is not None:
             # the class's own checks run in the delegate; the arguments it does not take are refused there, before the plan
