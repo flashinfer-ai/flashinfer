@@ -7,6 +7,7 @@ header, the Windows build compiles against a patched copy of the export headers
 that sits in front of the artifact directory on the include path.
 """
 
+import hashlib
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -23,6 +24,7 @@ def get_windows_header_overlay(
     module_name: str,
     headers: Sequence[str],
     export_subdir: Sequence[str],
+    checksums: bytes,
 ) -> Optional[Path]:
     """Return an include root holding the patched export headers, None off Windows.
 
@@ -32,9 +34,9 @@ def get_windows_header_overlay(
     if not is_windows:
         return None
 
-    overlay_root = (
-        jit_env.FLASHINFER_GEN_SRC_DIR / module_name / "windows_header_overlay"
-    )
+    # Another worker may prepare a different revision while this one compiles.
+    revision = hashlib.sha256(checksums).hexdigest()[:16]
+    overlay_root = jit_env.FLASHINFER_GEN_SRC_DIR / module_name / f"win_{revision}"
     for header in headers:
         source = source_root / header
         # Skip stubbed downloads (CPU tests); verify_symlinked_headers flags real gaps.
