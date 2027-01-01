@@ -3090,6 +3090,13 @@ __global__ void finalize(const XT* __restrict__ y, const WT* __restrict__ w,
   fin_sum<WT, U>(y, w, ids, out, idx / h8, idx % h8, top_k, H, id_end);
 }
 
+// A rejected launch reports only through the last error: call this after every launch.
+inline void check_launch(const char* kernel) {
+  const cudaError_t e = cudaGetLastError();
+  TVM_FFI_ICHECK(e == cudaSuccess)
+      << "W4A16 MoE: " << kernel << " launch failed: " << cudaGetErrorString(e);
+}
+
 template <cudaDeviceAttr A>
 int dev_attr(int dev) {  // attribute A of device dev, cached for the first 64 devices
   static std::atomic<int> cache[64] = {};
@@ -3151,6 +3158,7 @@ void launch_gemm(GemmParamsT<FQ> const& p, int grid, cudaStream_t st) {
   cudaFuncSetAttribute(gemm<R, WC, NW, ACT, STAGES, KT, NC, G1E, Q12F, VS, FQ, PT>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   gemm<R, WC, NW, ACT, STAGES, KT, NC, G1E, Q12F, VS, FQ, PT><<<grid, NW * 32, smem, st>>>(p);
+  check_launch("gemm");
 }
 
 // R 32 at 2 stages where an SM has at most 100 KiB; R 64 at 3 stages fits two CTAs per SM.
@@ -3260,6 +3268,7 @@ void launch_gemm_ow(GemmParamsT<false, true, MX, F8> const& p, int grid, cudaStr
         gemm_ow_sk3_f16<R, WC, NW, STAGES><<<P, NW * 32, smem, st>>>(p);
       else
         gemm_ow<R, WC, NW, STAGES, false, false, false, 0, false, 3><<<P, NW * 32, smem, st>>>(p);
+      check_launch("grouped split-K gemm");
       return;
     }
     if (spl == 1) {  // the whole k loop (SK 0) unswitched on nq >= Q
@@ -3267,6 +3276,7 @@ void launch_gemm_ow(GemmParamsT<false, true, MX, F8> const& p, int grid, cudaStr
                            cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
       gemm_ow<R, WC, NW, STAGES, false, false, false, 0, false, 0, true>
           <<<grid, NW * 32, smem, st>>>(p);
+      check_launch("gemm");
       return;
     }
   }
@@ -3277,6 +3287,7 @@ void launch_gemm_ow(GemmParamsT<false, true, MX, F8> const& p, int grid, cudaStr
                            cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
       gemm_ow<R, WC, NW, STAGES, false, false, false, 0, false, 1>
           <<<dim3(grid, spl), NW * 32, smem, st>>>(p);
+      check_launch("split-K gemm");
       return;
     }
   }
@@ -3284,6 +3295,7 @@ void launch_gemm_ow(GemmParamsT<false, true, MX, F8> const& p, int grid, cudaStr
   cudaFuncSetAttribute(gemm_ow<R, WC, NW, STAGES, KT, MX, SH, F8, GW>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   gemm_ow<R, WC, NW, STAGES, KT, MX, SH, F8, GW><<<grid, NW * 32, smem, st>>>(p);
+  check_launch("gemm");
 }
 
 // OW: launch_tile's kBase tiles
@@ -3349,8 +3361,12 @@ static void check_row_tile(int64_t row_tile, bool r96 = false) {
 // The blocked GEMM parameters every launch shares: meta (block count, then each block's expert and
 // row count), the row map, the output and the shape.
 template <class P>
-static void set_blocks(P& p, TensorView meta, int64_t max_blocks, TensorView rowmap, TensorView out,
-                       int64_t N, int64_t K, int64_t Nout) {
+static void set_blocks(P& p, TensorView meta, int64_t max_blocks, TensorView rowmap,
+                       int64_t row_tile, TensorView out, int64_t N, int64_t K, int64_t Nout) {
+  CHECK_INPUT_AND_TYPE(meta, dl_int32);
+  CHECK_INPUT_AND_TYPE(rowmap, dl_int32);
+  TVM_FFI_ICHECK(meta.numel() >= 1 + 2 * max_blocks && rowmap.numel() >= max_blocks * row_tile)
+      << "meta or rowmap is too small";
   const int* m = static_cast<const int*>(meta.data_ptr());
   p.nblocks = m;
   p.block_expert = m + 1;
@@ -3546,6 +3562,7 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
     d.ncnt = static_cast<int>(ncnt);
     auto run = [&](auto kern) {
       kern<<<1 + (units + nt - 1) / nt, nt, 0, st>>>(M, R, nb, m, rm, d);
+      check_launch("dense prep");
     };
     d.gs         ? (pair            ? run(prep_dense<2, true>)
                     : d.kbi != d.kb ? run(prep_dense<2, false, true>)
@@ -3586,6 +3603,7 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
       if (!one && dyn + stat > 48 * 1024) raise_smem_limit(kern, max_smem);
       d.cta0 = 1;
       kern<<<1 + dq_ctas, nt, dyn, st>>>(ids, M, e, W, Q, m, m + 1, m + 1 + nb, rm, d, al);
+      check_launch("prep");
     };
     auto pick = [&](auto tile) {
       constexpr int RT = decltype(tile)::value;
@@ -3685,8 +3703,11 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
       prepx_count<2><<<nC + dq_ctas, 1024, sm_e, st>>>(ids, M, e, ch, pc, d, al);
     else
       prepx_count<1><<<nC + dq_ctas, 1024, sm_e, st>>>(ids, M, e, ch, pc, d, al);
+    check_launch("prep count");
     prepx_scan<RT><<<1, 1024, sm_e, st>>>(e, nC, pc, off, m, m + 1, m + 1 + nb, rm);
+    check_launch("prep scan");
     prepx_place<RT><<<nC, 1024, sm_p, st>>>(ids, M, e, ch, W, Q, pc, off, rm);
+    check_launch("prep place");
   };
   if (R == 96)
     route(std::integral_constant<int, 96>{});
@@ -3762,7 +3783,7 @@ void w4a16_moe_sm80_gemm(
   p.w = static_cast<const uint8_t*>(packed_weights.data_ptr());
   p.alpha = static_cast<const float*>(alpha.data_ptr());
   p.act = static_cast<const XT*>(act.data_ptr());
-  set_blocks(p, meta, max_blocks, rowmap, out, N, K, Nout);
+  set_blocks(p, meta, max_blocks, rowmap, row_tile, out, N, K, Nout);
   if (g1) p.topk_dm = cutlass::FastDivmod(static_cast<int>(top_k));  // G1 only; G2 keeps identity
   p.id_end = static_cast<int>(id_end);
   const bool fq = fc2_num.has_value();
@@ -4007,7 +4028,7 @@ static void gemm_fp4_sk_on(cudaStream_t st, TensorView w, TensorView sf, TensorV
   p.alpha_rows = alpha_rows;
   p.alpha = static_cast<const float*>(alpha.data_ptr());
   p.act = static_cast<const XT*>(act.data_ptr());
-  set_blocks(p, meta, max_blocks, rowmap, out, N, K, Nout);
+  set_blocks(p, meta, max_blocks, rowmap, row_tile, out, N, K, Nout);
   p.asf = mx ? static_cast<const uint8_t*>(act_sf.value().data_ptr()) : nullptr;
   p.asf_off =
       act_sf_off.has_value() ? static_cast<const int*>(act_sf_off.value().data_ptr()) : nullptr;
@@ -4063,6 +4084,7 @@ static void gemm_fp4_sk_on(cudaStream_t st, TensorView w, TensorView sf, TensorV
                          cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount,
                                                 act.device().device_id) == cudaSuccess &&
                          l2 > 0 && sms > 0;
+    if (!queried) cudaGetLastError();  // not the launch's error
     if (queried) {
       const int64_t half = std::max(l2 / 2, 1), wbytes = N * (K / 2) + n_pad * nka * 4;
       nslice = static_cast<int>(std::min((wbytes + half - 1) / half, n_chunks));
@@ -4281,6 +4303,7 @@ void w4a16_moe_sm80_prep_fp8(TensorView x, TensorView x_out, TensorView meta, Te
         static_cast<int*>(rowmap.data_ptr()), static_cast<int>(max_blocks), static_cast<int>(R),
         static_cast<int>(nbb), rows, static_cast<int>(bm), static_cast<int>(K),
         static_cast<int>(kp));
+    check_launch("prep_fp8");
   };
   if constexpr (kF16)
     run(prep_fp8<0>);
@@ -4382,7 +4405,7 @@ void w4a16_moe_sm80_gemm_fp8(TensorView w, TensorView alpha, tvm::ffi::Optional<
   p.alpha = static_cast<const float*>(alpha.data_ptr());
   p.bs = bs.has_value() ? static_cast<const float*>(bs.value().data_ptr()) : nullptr;
   p.act = static_cast<const XT*>(act.data_ptr());
-  set_blocks(p, meta, max_blocks, rowmap, out, N, K, Nout);
+  set_blocks(p, meta, max_blocks, rowmap, row_tile, out, N, K, Nout);
   p.kp = static_cast<int>(act.size(1));
   p.row_stride = row_stride;
   p.kstep_stride = kstep_stride;
@@ -4473,6 +4496,7 @@ void w4a16_moe_sm80_row_quant(
         o1 == 1 ? 0 : 1,
         gs.has_value() ? static_cast<const float*>(gs.value().data_ptr()) : nullptr,
         static_cast<float*>(row_scales.data_ptr()), extra...);
+    check_launch("row_quant");
   };
   const bool fo = fc2_ts.has_value();
   TVM_FFI_ICHECK(fo == rowmap.has_value() && fo == fc2_codes.has_value() &&
@@ -4545,6 +4569,7 @@ void w4a16_moe_sm80_row_mx(TensorView y, TensorView meta, int64_t row_tile, int6
         static_cast<XT*>(y.data_ptr()), static_cast<const int*>(meta.data_ptr()),
         static_cast<int>(max_blocks), R, kb,
         inv.has_value() ? static_cast<const float*>(inv.value().data_ptr()) : nullptr, extra...);
+    check_launch("row_mx");
   };
   fmt == 1   ? run(row_mx<1>)
   : fmt == 2 ? run(row_mx<2>)
@@ -4585,6 +4610,7 @@ void w4a16_moe_sm80_finalize(TensorView y, TensorView topk_weights, TensorView t
                                           static_cast<const int*>(topk_ids.data_ptr()),
                                           static_cast<XT*>(out.data_ptr()), tokens,
                                           static_cast<int>(top_k), H, static_cast<int>(id_end));
+    check_launch("finalize");
   };
   if (w16)
     run(static_cast<const XT*>(topk_weights.data_ptr()));
