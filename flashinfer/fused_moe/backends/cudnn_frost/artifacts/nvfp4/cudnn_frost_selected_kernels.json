@@ -363,7 +363,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd.py",
           "source": {
             "path": "sources/sm107_fc1_gated_normal_bf16_tma.py",
-            "sha256": "bf874b87935de1082783708e969b9080a38486e0dda0cd984025b39aba8fcb43"
+            "sha256": "e7de0f579b06c8589df47869e7c041803b136d34d6e522ec271b04224f36d7c3"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -857,7 +857,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd.py",
           "source": {
             "path": "sources/sm107_fc1_gated_normal_quantized_tmastg.py",
-            "sha256": "e9e792958a6d3a033c41fa7ebd97bf1bd9a13e9c93113d2eda7adc510a8b785f"
+            "sha256": "363856f32a2a67a81e2cd645f7de980d63b60072e0297b443d015e938506afe0"
           },
           "store_policy": "tmastg",
           "tile_parameters": {
@@ -1363,7 +1363,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_gated_swap_bf16_tma.py",
-            "sha256": "13940d43cc8c4ed7fbcc125fff658cd1c7589fe2a2abd9ecb5a24bae54b06f2d"
+            "sha256": "cbc7a8e1058d54bac3e5467f543a476d42c21077abe68d3275814095b39c8535"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -1910,7 +1910,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode.py",
           "source": {
             "path": "sources/sm107_fc1_gated_normal_bf16_tma_gather.py",
-            "sha256": "d4ab3155c26d847364ce26079c524cc8d781c1d18213699db1baee01bd06116f"
+            "sha256": "e0698e7295b9d681dba6ea252b4006b6811d52deb02051deb2106c3794b9d425"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -2467,7 +2467,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode.py",
           "source": {
             "path": "sources/sm107_fc1_gated_normal_quantized_tmastg_gather.py",
-            "sha256": "c4b3ad16508757333e7c5fff58aaa2f6ee092435698acd14d967d0090646d234"
+            "sha256": "23713c95a4c622277ec2f076551d9f395bf4dcebb10be16fd96921a088205abf"
           },
           "store_policy": "tmastg",
           "tile_parameters": {
@@ -2620,7 +2620,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode.py",
           "source": {
             "path": "sources/sm107_fc1_gated_normal_quantized_tmastg_gather.py",
-            "sha256": "c4b3ad16508757333e7c5fff58aaa2f6ee092435698acd14d967d0090646d234"
+            "sha256": "23713c95a4c622277ec2f076551d9f395bf4dcebb10be16fd96921a088205abf"
           },
           "store_policy": "tmastg",
           "tile_parameters": {
@@ -3327,7 +3327,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_gated_swap_bf16_tma_gather.py",
-            "sha256": "b5e93d714c82652e8eafcba13dbe6e9e918998f82978166a4e667c7397cbe341"
+            "sha256": "a607c05c243567551a413183539b4eac54613f8056ff0acf55f5a51e5ce3fd84"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -3459,7 +3459,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_gated_swap_bf16_tma_gather.py",
-            "sha256": "b5e93d714c82652e8eafcba13dbe6e9e918998f82978166a4e667c7397cbe341"
+            "sha256": "a607c05c243567551a413183539b4eac54613f8056ff0acf55f5a51e5ce3fd84"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -4006,7 +4006,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_normal_bf16_tma.py",
-            "sha256": "64014794ae23b77378d2483580e01f5668b731ca8cea831ab45c2148bd0610d6"
+            "sha256": "1be786618b7ceaa8fc4ca9ad6a87df814836ad8ed560c8d2d61aa49da8ac47c6"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -4188,7 +4188,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_normal_bf16_tma.py",
-            "sha256": "64014794ae23b77378d2483580e01f5668b731ca8cea831ab45c2148bd0610d6"
+            "sha256": "1be786618b7ceaa8fc4ca9ad6a87df814836ad8ed560c8d2d61aa49da8ac47c6"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -4639,7 +4639,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_normal_quantized_tmastg.py",
-            "sha256": "86576b24b30e466b86a6b08eeb2ca04656ba769b8522ee533d6d24fb38437fb8"
+            "sha256": "a0aaf2089b5fa747b71af084791b0359a21300df3b339c5d9a49b0c88606eb4d"
           },
           "store_policy": "tmastg",
           "tile_parameters": {
@@ -4885,7 +4885,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_swap_bf16_tma.py",
-            "sha256": "4d4d556d8dc0f059d779a0cf42f792fdfa2e09b761ea6384e281c74b65f2f17d"
+            "sha256": "cd7d6a34aa5d912a18299cfe8fe2b7a8a112acca5e19a65340d4153ca7987ac6"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -5070,7 +5070,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_swap_bf16_tma.py",
-            "sha256": "4d4d556d8dc0f059d779a0cf42f792fdfa2e09b761ea6384e281c74b65f2f17d"
+            "sha256": "cd7d6a34aa5d912a18299cfe8fe2b7a8a112acca5e19a65340d4153ca7987ac6"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -5432,7 +5432,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_normal_bf16_tma_gather.py",
-            "sha256": "878703f06678ab0cf484f4c30053adfbe810e2a0a2d9ea938d7836f836e3e76f"
+            "sha256": "758036a87d508955da439d3b77eb3944c5ff06091de5ea8f10326267a6b48737"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -5650,7 +5650,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_normal_bf16_tma_gather.py",
-            "sha256": "878703f06678ab0cf484f4c30053adfbe810e2a0a2d9ea938d7836f836e3e76f"
+            "sha256": "758036a87d508955da439d3b77eb3944c5ff06091de5ea8f10326267a6b48737"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -6149,7 +6149,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_normal_quantized_tmastg_gather.py",
-            "sha256": "d338a8f1697ba410c3214ba4ff497e6b988fde954179cfe3709f3b8a8dbd0c9c"
+            "sha256": "7ede3e1c0012f047af8ad493a933914043421647de8d6298027a004b034ec10b"
           },
           "store_policy": "tmastg",
           "tile_parameters": {
@@ -6564,7 +6564,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_swap_bf16_tma_gather.py",
-            "sha256": "8ca9c755271e1ae793f8e7d152332ca9df4125159e899c5c4f4dc72a79d4c335"
+            "sha256": "fa1a77971f31379e0cc9c870e29efb021f891ae24a64b5e9c451e241ad242116"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -6834,7 +6834,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc1_non_gated_swap_bf16_tma_gather.py",
-            "sha256": "8ca9c755271e1ae793f8e7d152332ca9df4125159e899c5c4f4dc72a79d4c335"
+            "sha256": "fa1a77971f31379e0cc9c870e29efb021f891ae24a64b5e9c451e241ad242116"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -7176,7 +7176,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd.py",
           "source": {
             "path": "sources/sm107_fc2_non_gated_normal_bf16_tma.py",
-            "sha256": "1e1b835a04680b1a749165febd7c930ca626ca098beeed294cf159f0ab29b7f9"
+            "sha256": "9ff3a95d374474e54f5e52ebb8f80af2ac4d133df3a97d8e50ef1462596115db"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -7578,7 +7578,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc2_non_gated_swap_bf16_tma.py",
-            "sha256": "cc338aa29e068ab747a0535e5a76a37b1a7e87db4f74db3fc626443147783a2d"
+            "sha256": "86e6693ad1e9075c351d23e6266b2ba8b07ba974a16bb7c43618fba9d952c3eb"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -7657,7 +7657,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc2_non_gated_swap_bf16_tma.py",
-            "sha256": "cc338aa29e068ab747a0535e5a76a37b1a7e87db4f74db3fc626443147783a2d"
+            "sha256": "86e6693ad1e9075c351d23e6266b2ba8b07ba974a16bb7c43618fba9d952c3eb"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -7760,7 +7760,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc2_non_gated_swap_bf16_tma.py",
-            "sha256": "cc338aa29e068ab747a0535e5a76a37b1a7e87db4f74db3fc626443147783a2d"
+            "sha256": "86e6693ad1e9075c351d23e6266b2ba8b07ba974a16bb7c43618fba9d952c3eb"
           },
           "store_policy": "tma",
           "tile_parameters": {
@@ -7941,7 +7941,7 @@
           "producer_template": "sm100_moe_grouped_block_scale_matmul_fwd_swap_ab.py",
           "source": {
             "path": "sources/sm107_fc2_non_gated_swap_bf16_tma.py",
-            "sha256": "cc338aa29e068ab747a0535e5a76a37b1a7e87db4f74db3fc626443147783a2d"
+            "sha256": "86e6693ad1e9075c351d23e6266b2ba8b07ba974a16bb7c43618fba9d952c3eb"
           },
           "store_policy": "tma",
           "tile_parameters": {
