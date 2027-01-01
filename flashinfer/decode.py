@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Literal, Optional, Tuple, Union, overload
 
 import torch
 
+from ._decode_head_validation import validate_gqa_head_counts
 from .api_logging import flashinfer_api, flashinfer_experimental_api
 from .trace.templates.attention import (
     gqa_paged_decode_trace,
@@ -2209,6 +2210,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 causal=_batch_invariant_decode_causal(q_len_per_req, is_causal),
                 kv_data_type=kv_data_type if kv_data_type is not None else data_type,
             ), 0
+        validate_gqa_head_counts(num_qo_heads, num_kv_heads)
+
         if is_causal is not None and is_causal != (q_len_per_req > 1):
             raise NotImplementedError(
                 f"backend={self._backend!r} derives the decode mask from "
@@ -2813,6 +2816,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 v_sf_swizzled=v_sf_swizzled,
             )
             return
+        validate_gqa_head_counts(num_qo_heads, num_kv_heads)
+
         check_has_sinks_undeclared(has_sinks)
 
         # Normalized: the planner and kernels read these as raw pointers (#5260).
@@ -3923,6 +3928,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
                 enable_pdl=enable_pdl,
             )
+
+        kv_head_axis = -2 if self._kv_layout == "NHD" else -3
+        validate_gqa_head_counts(q.size(1), k_cache.size(kv_head_axis))
 
         if getattr(self, "_use_token_head_sf", False):
             # FP8 token-head scale uses the standard KV layout (last dim == head_dim);
