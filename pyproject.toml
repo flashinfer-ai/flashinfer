@@ -204,6 +204,8 @@ exclude = [
 "flashinfer.experimental.gdn_sm120_cute.autocp" = [
   "coefs/*.csv",
 ]
+# Experimental SM120 decode attention over a page-interleaved NVFP4 KV cache.
+"flashinfer.experimental.sm120_nvfp4_gqa_decode" = ["README.md"]
 # Generated sources for the experimental exact-SM103a MXFP8 MegaMoE backend.
 "flashinfer.experimental.cake_mxfp8_megamoe_ep16" = ["csrc/**"]
 # Generated programs, hand-written bindings and manifest of the experimental

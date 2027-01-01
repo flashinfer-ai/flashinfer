@@ -5100,6 +5100,9 @@ def trtllm_batch_decode_with_kv_cache(
         The implementation backend, could be ``auto``/``xqa``/``trtllm-gen`` or
         ``cake``. Defaults to ``auto``. ``cake`` selects the separately versioned
         Cake FMHA product and never participates in automatic backend selection.
+        ``sm120_cute`` selects an experimental SM120 kernel for one NVFP4 KV cache
+        layout (see ``flashinfer/experimental/sm120_nvfp4_gqa_decode/README.md``). It
+        is never selected automatically, and it never falls back to another backend.
         When set to ``auto``, the backend will be chosen based on the device architecture and kernel availability.
         For sm_100 and sm_103 (blackwell architecture), ``auto`` will choose ``trtllm-gen`` backend.
         For sm_90 (hopper architecture) and sm_120/sm_121 (blackwell architecture), ``auto`` will choose ``xqa`` backend.
@@ -5492,6 +5495,41 @@ def trtllm_batch_decode_with_kv_cache(
     if backend != "trtllm-gen" and bf16q_fp8kv_transform_mode is not None:
         raise ValueError(
             "bf16q_fp8kv_transform_mode is only supported by backend='trtllm-gen'"
+        )
+
+    if backend == "sm120_cute":
+        from .api_logging import warn_experimental_backend_once
+        from .experimental.sm120_nvfp4_gqa_decode import run
+
+        warn_experimental_backend_once(
+            "trtllm_batch_decode_with_kv_cache", "sm120_cute"
+        )
+        return run(
+            query,
+            k_cache,
+            v_cache,
+            kv_cache_sf,
+            workspace_buffer,
+            block_tables,
+            seq_lens,
+            q_len_per_req=q_len_per_req,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
+            kv_layout=kv_layout,
+            out=out,
+            out_dtype=out_dtype,
+            window_left=window_left,
+            sinks=sinks,
+            mask=mask,
+            max_q_len=max_q_len,
+            cum_seq_lens_q=cum_seq_lens_q,
+            skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+            uses_shared_paged_kv_idx=uses_shared_paged_kv_idx,
+            lse=lse,
+            return_lse=return_lse,
+            o_scale=o_scale,
+            o_sf_scale=o_sf_scale,
+            o_sf_vec_size=o_sf_vec_size,
         )
 
     if backend == "xqa":
