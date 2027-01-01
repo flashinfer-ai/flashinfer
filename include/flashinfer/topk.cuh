@@ -2449,7 +2449,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
           : row_start;
   const auto row_stride = page_table_policy.get_input_stride(max_len);
   const DType* score = input + static_cast<size_t>(bid) * row_stride + row_start;
-  IdType* dst = output + bid * top_k;
+  IdType* dst = output + static_cast<size_t>(bid) * top_k;
   IdType* dst_raw = nullptr;
   if constexpr (!IsDirectPageTableKernelPolicy<PageTablePolicy, IdType>) {
     dst_raw = page_table_policy.get_row_raw_output(bid, top_k);
@@ -2466,7 +2466,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
   } else if constexpr (MODE == FilteredTopKMode::Ragged) {
     offset_val = aux_input[bid];
   } else {  // Plain
-    dst_values = (aux_output != nullptr) ? aux_output + bid * top_k : nullptr;
+    dst_values = (aux_output != nullptr) ? aux_output + static_cast<size_t>(bid) * top_k : nullptr;
   }
 
   // Trivial case: length <= top_k
