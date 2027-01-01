@@ -1965,17 +1965,20 @@ def chunk_gated_delta_rule(
         sequence's tiles fill in one wave), one chunk per segment at least,
         even at 960 tokens or fewer.
     batch_invariant : bool
-        Keyword-only. ``True`` runs the batch-invariant class ``gdn.bf16.c64``
-        (``flashinfer.batch_invariant``) in place of the backends: every
-        output row and every state at a multiple of 64 tokens is the native
-        SM100 / SM103 / SM107 chunked prefill kernel's without context parallelism,
+        Keyword-only. ``True`` runs cuDNN Frontend's batch-invariant class
+        ``gdn.bf16.c64`` (requires ``nvidia-cudnn-frontend>=1.36.0``). Its
+        output rows and states at multiples of 64 tokens match the native
+        SM100 / SM103 / SM107 chunked prefill without context parallelism,
         so decode row ``p`` of a request is bit for bit the row a prefill of
         the whole sequence gives at ``p``, whatever the batch, the neighbours
         or the slot. The state is an fp32 pool ``initial_state``
         ``[slots, HV, 128, 128]`` addressed by ``state_indices`` (int32,
         ``arange`` when omitted) and updated in place; a slot holds the state
         at the sequence's last 64-token boundary and the class keeps the rows
-        since it next to the pool. A call with one token per sequence is a
+        since it next to the pool. Pass the full pool on first use. Later
+        calls may use a shorter prefix of that pool. Keep the pool and
+        ``output`` disjoint from each other and from the inputs.
+        A call with one token per sequence is a
         decode step and continues the slot's open chunk. A call with more
         tokens than sequences is a prefill from the slot's state as a chunk
         boundary (the slot's open rows are dropped), so a chunked prefill

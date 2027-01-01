@@ -23,7 +23,6 @@ from flashinfer.batch_invariant import (
     fingerprint,
 )
 from flashinfer.batch_invariant.gdn import spec
-from flashinfer.batch_invariant.gdn.pool import get_pool
 from flashinfer.utils import get_compute_capability
 
 D = 128
@@ -158,7 +157,7 @@ def test_prefill_then_decode_is_one_call_prefill(heads, steep, L, n0):
     if L % CHUNK == 0:
         assert torch.equal(pool[3], ref_state[0])
     else:
-        b = spec.boundary(L)
+        b = (L // CHUNK) * CHUNK
         expect = _reference(_cut(x, 0, b), s0)[1][0] if b else s0
         assert torch.equal(pool[3], expect)
     _record(f"split-{HQ}-{HV}-{int(steep)}-{L}-{n0}", out, pool[3])
@@ -218,7 +217,7 @@ def test_batch_and_slots_do_not_enter_the_bits(heads):
     rows = torch.stack(rows)
     for i, n in enumerate(lens):
         assert torch.equal(rows[:, i], refs[i][0][n : n + steps])
-        b = spec.boundary(n + steps)
+        b = ((n + steps) // CHUNK) * CHUNK
         x, s0 = seqs[i]
         assert torch.equal(pool[slots[i]], _reference(_cut(x, 0, b), s0)[1][0])
     # the same request alone, on another slot of another pool
@@ -387,25 +386,27 @@ def test_cuda_graph_step_equals_eager():
 
 @needs_device
 def test_step_without_rebuild_returns_nan():
-    """A prefill leaves its open tail's cached rows to the next call; a step launched past that returns NaN."""
-    from flashinfer.batch_invariant.gdn import pool as gdn_pool
-
+    """Replaying an existing graph before an eager tail rebuild must not consume stale rows."""
     HQ, HV = 4, 8
     x, s0 = _inputs(110, HQ, HV, 11)
     ref, _ = _reference(x, s0)
     pool = _pool(HV, 2)
+    slots, cu = _i32([0]), _i32([0, 1])
+    inputs = _cut(x, 100, 101)
+    out = torch.empty_like(inputs[2])
+
+    def step():
+        return _default_slots(pool, inputs, cu, output=out, state_indices=slots)
+
+    step()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
     pool[0] = s0
     assert torch.equal(_bi(pool, [0], _cut(x, 0, 100)), ref[:100])
-    gp = get_pool(pool, HQ)
-    assert gp.pending == {0: 36}
-    q, k, v, g, beta = _cut(x, 100, 101)
-    out = torch.empty_like(v)
-    gdn_pool._module().gdn_batch_invariant_decode_step(
-        q, k, v, g, beta, _i32([0]), out, pool, *gp._side(), D**-0.5
-    )
+    graph.replay()
     assert torch.isnan(out.float()).all()
-    assert torch.equal(_bi(pool, [0], _cut(x, 100, 101)), ref[100:101])
-    assert not gp.pending
+    assert torch.equal(step(), ref[100:101])
     assert torch.equal(_bi(pool, [0], _cut(x, 101, 110), prefix=[101]), ref[101:110])
 
 
@@ -512,10 +513,7 @@ def test_calls_after_a_ragged_prefill():
     for slot in range(3):
         pool[slot] = s0
         assert torch.equal(_bi(pool, [slot], _cut(x, 0, 101)), ref[:101])
-    gp = get_pool(pool, HQ)
-    assert sorted(gp.pending) == [0, 1, 2]
     assert torch.equal(_bi(pool, [0], _cut(x, 101, 110), prefix=[101]), ref[101:110])
-    assert not gp.pending
     with pytest.raises(BatchInvariantUnsupportedError):
         _bi(pool, [1], _cut(x, 101, 300), prefix=[100])
     assert torch.equal(_bi(pool, [1], _cut(x, 101, 300), prefix=[101]), ref[101:300])
@@ -652,19 +650,16 @@ def test_other_routes_are_other_terms():
 
 
 def test_fingerprint_and_registry():
-    assert class_name("chunk_gated_delta_rule") == spec.CLASS
+    from cudnn.linear_attention.batch_invariant.gdn import spec as provider_spec
+
+    assert class_name("chunk_gated_delta_rule") == provider_spec.CLASS == spec.CLASS
+    assert (spec.CHUNK, spec.HEAD_DIM, spec.GDN_ARCHS) == (
+        provider_spec.CHUNK,
+        provider_spec.HEAD_DIM,
+        provider_spec.GDN_ARCHS,
+    )
     fp = fingerprint("chunk_gated_delta_rule")
-    assert fp.startswith("gdn-bf16-c64-") and fp == spec.spec_fingerprint()
-
-
-def test_spec_arithmetic():
-    for count in range(CHUNK):
-        for n in (1, 2, 15, 16, 63, 64, 65, 200):
-            whole, tail = spec.extend_split(count, n)
-            assert whole % CHUNK == 0 and 0 <= tail < CHUNK
-            assert whole + tail == count + n
-        assert spec.commits(count) == (spec.next_count(count) == 0)
-    assert spec.uses_step_kernel(63) and not spec.uses_step_kernel(64)
+    assert fp.startswith("gdn-bf16-c64-") and fp == provider_spec.spec_fingerprint()
 
 
 @needs_device
@@ -830,12 +825,9 @@ def test_pending_tail_survives_a_shorter_view():
     pool = _pool(HV, 2)
     pool[1] = s0
     assert torch.equal(_bi(pool, [1], _cut(x, 0, 100)), ref[:100])
-    gp = get_pool(pool, HQ)
     _bi(pool[:1], [0], _cut(y, 0, 1), prefix=[0])
     _bi(pool[:1], [0], _cut(y, 1, 2))
-    assert gp.pending == {1: 36}
     assert torch.equal(_bi(pool, [1], _cut(x, 100, 101)), ref[100:101])
-    assert not gp.pending
     assert torch.equal(_bi(pool, [1], _cut(x, 101, 110), prefix=[101]), ref[101:110])
 
 
@@ -847,7 +839,7 @@ def test_slot_outside_a_view_raises_on_the_host_checked_path():
     before = buf.clone()
     with pytest.raises(BatchInvariantUnsupportedError):
         _bi(buf[:2], [3], x)
-    assert torch.equal(buf, before) and not get_pool(buf, HQ).pending
+    assert torch.equal(buf, before)
 
 
 @needs_device
@@ -947,11 +939,8 @@ def test_restarted_slot_drops_its_pending_tail():
     pool = _pool(HV, 2)
     pool[1] = s0
     _bi(pool, [1], x)
-    gp = get_pool(pool, HQ)
-    assert gp.pending == {1: 36}
     pool[1] = s1
     assert torch.equal(_bi(pool, [1], _cut(y, 0, 64)), ref[:64])
-    assert not gp.pending
     graph = torch.cuda.CUDAGraph()
     bufs = tuple(t.clone() for t in _cut(y, 64, 65))
     out = torch.empty(1, HV, D, dtype=torch.bfloat16, device="cuda")
@@ -1004,14 +993,12 @@ def test_default_slots_prefill_then_decode(lens):
     offs = [0]
     for n in lens:
         offs.append(offs[-1] + n)
-    gp = get_pool(pool, HQ)
     for _ in range(2):
         for i, (_, s0) in enumerate(xs):
             pool[i] = s0
         out = _default_slots(pool, _packed(xs, 0, lens), offs)
         for i, n in enumerate(lens):
             assert torch.equal(out[offs[i] : offs[i + 1]], refs[i][:n]), i
-        assert sorted(gp.pending) == [i for i, n in enumerate(lens) if n % 64]
         for p in range(3):
             step = tuple(
                 torch.cat(
@@ -1025,7 +1012,6 @@ def test_default_slots_prefill_then_decode(lens):
             row = _default_slots(pool, step, [0, 1, 2, 3])
             for i, n in enumerate(lens):
                 assert torch.equal(row[i : i + 1], refs[i][n + p : n + p + 1]), (i, p)
-    assert not gp.pending
 
 
 @needs_device
@@ -1039,9 +1025,6 @@ def test_captured_whole_chunk_prefill_keeps_pending_tails(explicit):
     for i, (_, s0) in enumerate(xs):
         pool[i] = s0
     _default_slots(pool, _packed(xs, 0, [70, 5, 200]), [0, 70, 75, 275])
-    gp = get_pool(pool, HQ)
-    before = dict(gp.pending)
-    assert before == {0: 6, 1: 5, 2: 8}
     extra = dict(state_indices=_i32([0, 1, 2])) if explicit else {}
     rows, cu = _packed(xs, 300, [64, 64, 64]), _i32([0, 64, 128, 192])
     torch.cuda.synchronize()
@@ -1049,7 +1032,6 @@ def test_captured_whole_chunk_prefill_keeps_pending_tails(explicit):
     with torch.cuda.graph(graph):
         _default_slots(pool, rows, cu, cu_seqlens_cpu=[0, 64, 128, 192], **extra)
     torch.cuda.synchronize()
-    assert gp.pending == before
     step, slot, cu1 = _cut(xs[0][0], 70, 71), _i32([0]), _i32([0, 1])
     graph2 = torch.cuda.CUDAGraph()
     with pytest.raises(RuntimeError, match="open tail"), torch.cuda.graph(graph2):
@@ -1082,3 +1064,134 @@ def test_more_sequences_than_slots_raises():
     pool = _pool(HV, 2)
     with pytest.raises(BatchInvariantUnsupportedError, match="3 sequences"):
         _bi(pool, [0, 1, 0], x, cu=[0, 2, 4, 6], prefix=[0, 0, 0])
+
+
+@needs_device
+def test_state_follows_the_pool_through_another_tensor_object():
+    """A pool handed over as another storage object on the same memory (DLPack) keeps its open rows."""
+    HV = 8
+    x, s0 = _inputs(6, 4, HV, 13)
+    ref, _ = _reference(x, s0)
+    pool = torch.zeros(2, HV, D, D, device="cuda")
+    pool[1] = s0
+    aliases = []
+    rows = []
+    for t in range(6):
+        p = pool if t % 2 == 0 else torch.from_dlpack(pool)
+        aliases.append(p)
+        rows.append(_bi(p, [1], _cut(x, t, t + 1)))
+    assert torch.equal(torch.cat(rows), ref)
+
+
+@needs_device
+@pytest.mark.parametrize("dlpack", [False, True])
+def test_pool_cannot_grow_after_the_first_call(dlpack):
+    """A larger view exceeds cuDNN's registered slot count. A refusal leaves the open rows intact."""
+    HV = 8
+    x, s0 = _inputs(4, 4, HV, 21)
+    ref, _ = _reference(x, s0)
+    whole = torch.zeros(6, HV, D, D, device="cuda")
+    whole[0] = s0
+    short = torch.from_dlpack(whole[:2]) if dlpack else whole[:2]
+    assert torch.equal(_bi(short, [0], _cut(x, 0, 1)), ref[0:1])
+    with pytest.raises(BatchInvariantUnsupportedError):
+        _bi(whole, [0], _cut(x, 1, 2))
+    assert torch.equal(_bi(short, [0], _cut(x, 1, 2)), ref[1:2])
+
+
+@needs_device
+def test_decode_equals_prefill_when_a_decay_is_subnormal():
+    """Rows whose only term is a decay below 2^-126: the step and span kernels flush it to zero as the prefill does."""
+    HV = 8
+    (q, k, v, g, beta), s0 = _inputs(128, 4, HV, 12)
+    g = torch.full_like(g, -1.4405)
+    beta = beta.clone()
+    beta[:64] = 0
+    x = (q, k, v, g, beta)
+
+    def pool():
+        p = torch.zeros(2, HV, D, D, device="cuda")
+        p[0] = s0 * 40
+        return p
+
+    a, b, c = pool(), pool(), pool()
+    ref = _bi(a, [0], x, cu=[0, 128])
+    steps = torch.cat([_bi(b, [0], _cut(x, p, p + 1)) for p in range(128)])
+    spans = torch.cat(
+        [
+            _bi(c, [0], _cut(x, p, p + 8), cu=[0, 8], prefix=[p])
+            for p in range(0, 128, 8)
+        ]
+    )
+    # the input reaches the regime: late rows of the first chunk are the flushed decay alone
+    assert (ref[60:64] == 0).all() and (ref[:40] != 0).any(dim=-1).all()
+    assert torch.equal(steps.view(torch.int16), ref.view(torch.int16))
+    assert torch.equal(spans.view(torch.int16), ref.view(torch.int16))
+    assert torch.equal(b, a) and torch.equal(c, a)
+
+
+@needs_device
+def test_strided_pool_metadata_and_explicit_output():
+    """Strided slot ids, offsets and host prefixes still name the original pool and rows."""
+    x, _ = _inputs(6, 4, 8, 51)
+    pool, expected = _pool(8, 2), _pool(8, 2)
+    out = torch.empty_like(x[2])
+    ref = _bi(expected, [1, 0], x, cu=[0, 2, 6], prefix=[0, 0])
+    got, final = _default_slots(
+        pool,
+        x,
+        _i32([0, 9, 2, 9, 6])[::2],
+        state_indices=_i32([1, 9, 0])[::2],
+        prefix_lens=torch.tensor([0, 9, 0])[::2],
+        output=out,
+        output_state=pool,
+        output_final_state=True,
+    )
+    assert got is out and final is pool
+    assert torch.equal(got, ref)
+    step, _ = _inputs(2, 4, 8, 52)
+    assert torch.equal(
+        _bi(pool, [0, 1], step, cu=[0, 1, 2]),
+        _bi(expected, [0, 1], step, cu=[0, 1, 2]),
+    )
+
+
+@needs_device
+@pytest.mark.parametrize(
+    "infer_pool,infer_output",
+    [(True, False), (False, True), (True, True), (True, None)],
+)
+def test_inference_buffers_on_pool_calls(infer_pool, infer_output):
+    x, s0 = _inputs(64, 4, 8, 91)
+    ref, final = _reference(x, s0)
+    with torch.inference_mode(infer_pool):
+        pool = s0[None].clone()
+    if not infer_pool:
+        pool_version = pool._version
+    out = None
+    if infer_output is not None:
+        with torch.inference_mode(infer_output):
+            out = torch.empty_like(x[2])
+        if not infer_output:
+            out_version = out._version
+    got, state = _bi(pool, [0], x, output=out, output_final_state=True)
+    assert state is pool and torch.equal(state, final)
+    assert (out is None or got is out) and torch.equal(got, ref)
+    assert got.is_inference() is bool(infer_output)
+    if not infer_pool:
+        assert pool._version > pool_version
+    if infer_output is False:
+        assert out._version > out_version
+
+
+@needs_device
+def test_inference_output_still_checks_overlap_before_writing():
+    x, _ = _inputs(2, 4, 8, 93)
+    pool = _pool(8, 2)
+    with torch.inference_mode():
+        out = x[2].clone()
+    before = out.clone()
+    with pytest.raises(BatchInvariantUnsupportedError, match="shares memory"):
+        _bi(pool, [0], (*x[:2], out, *x[3:]), output=out)
+    assert torch.equal(out, before)
+    assert torch.count_nonzero(pool) == 0
