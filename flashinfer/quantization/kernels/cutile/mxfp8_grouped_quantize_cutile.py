@@ -312,8 +312,6 @@ def _quantize_one_128x128_tile(
     )
     scale_byte = _float_to_e8m0_rp_u8(scale_float)
     inverse_bits = (254 - scale_byte.astype(ct.uint32)) << 23
-    # Match the standalone CUDA/CuTe convention: SF byte zero has no payload.
-    inverse_bits = ct.where(scale_byte == 0, 0, inverse_bits)
     reciprocal_scale = ct.bitcast(inverse_bits, ct.float32)
 
     quant_grouped = ct.mul(
