@@ -9,18 +9,9 @@ from tests.trace.reference_utils import (
 )
 
 
-def _class_runs_here() -> bool:
-    if not torch.cuda.is_available():
-        return False
-    import flashinfer.batch_invariant as bi
-    from flashinfer.batch_invariant.sampling.api import LSE_ROW_ARCHS
-
-    return bi.is_supported_device(torch.device("cuda"), LSE_ROW_ARCHS)
-
-
 pytestmark = pytest.mark.skipif(
-    not _class_runs_here(),
-    reason="the batch-invariant sampling class runs on SM100 / SM103 / SM107 only",
+    not torch.cuda.is_available(),
+    reason="CUDA device required for log_softmax",
 )
 
 

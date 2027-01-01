@@ -1292,13 +1292,13 @@ def test_sanity_against_torch(dtype):
         assert lp16.dtype == dtype and same(lp16, lpf.to(dtype))
         assert torch.allclose(lp16.float(), lpt, rtol=2e-2, atol=2e-2)
         other = torch.float16 if dtype == torch.bfloat16 else torch.bfloat16
-        with pytest.raises(bi.BatchInvariantUnsupportedError, match="out_dtype"):
+        with pytest.raises(ValueError, match="out_dtype"):
             flashinfer.sampling.log_softmax(x, temps, out_dtype=other)
     else:
         assert same(
             flashinfer.sampling.log_softmax(x, temps, out_dtype=torch.float32), lpf
         )
-        with pytest.raises(bi.BatchInvariantUnsupportedError, match="out_dtype"):
+        with pytest.raises(ValueError, match="out_dtype"):
             flashinfer.sampling.log_softmax(x, temps, out_dtype=torch.bfloat16)
 
 
@@ -1681,3 +1681,178 @@ def test_every_vocabulary_up_to_the_covered_size_has_a_member():
             assert C.default_config(N, 64, eb, 148, True) in set(space), (N, eb)
     with pytest.raises(ValueError, match="no configuration"):
         C.default_config(C.VOCAB_COVERED + 1, 64, 4, 148, True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dtype", DT, ids=["bf16", "f16", "f32"])
+def test_log_softmax_default_on_any_cuda_device(dtype):
+    """Default log_softmax and log_probs (batch_invariant=False) on any CUDA arch (#10091)."""
+    on_lse_row = bi.is_supported_device(torch.device("cuda"), LSE_ROW_ARCHS)
+    x = torch.randn(4, 33, device="cuda", dtype=dtype)
+    ref_fp32 = torch.log_softmax(x.float(), dim=-1)
+
+    out = flashinfer.sampling.log_softmax(x)
+    assert out.dtype == torch.float32 and out.shape == (4, 33)
+    if on_lse_row:
+        assert torch.equal(out, flashinfer.sampling.log_softmax(x, batch_invariant=True))
+    else:
+        assert torch.equal(out, ref_fp32)
+
+    # Preallocated out= and in-place out=x (32-column 16-byte aligned).
+    x_aligned = torch.randn(4, 32, device="cuda", dtype=dtype)
+    ref_aligned = torch.log_softmax(x_aligned.float(), dim=-1)
+    out_buf = torch.empty(4, 32, device="cuda", dtype=torch.float32)
+    assert flashinfer.sampling.log_softmax(x_aligned, out=out_buf) is out_buf
+    if on_lse_row:
+        assert torch.equal(
+            out_buf, flashinfer.sampling.log_softmax(x_aligned, batch_invariant=True)
+        )
+    else:
+        assert torch.equal(out_buf, ref_aligned)
+
+    x_ip = x_aligned.clone()
+    out_dt = None if dtype == torch.float32 else dtype
+    assert flashinfer.sampling.log_softmax(x_ip, out_dtype=out_dt, out=x_ip) is x_ip
+    if on_lse_row:
+        assert torch.equal(
+            x_ip,
+            flashinfer.sampling.log_softmax(
+                x_aligned, out_dtype=out_dt, batch_invariant=True
+            ),
+        )
+    else:
+        assert torch.equal(x_ip, ref_aligned.to(dtype))
+
+    # Default log_probs with return_lse, out=, lse_out=, and per-row temperature.
+    temps = torch.tensor([0.5, 1.0, 1.5, 2.0], device="cuda", dtype=dtype)
+    ids = torch.tensor(
+        [[1, 7], [0, 32], [15, 20], [3, 9]], device="cuda", dtype=torch.int64
+    )
+    lp_buf = torch.empty(4, 2, device="cuda", dtype=torch.float32)
+    lse_buf = torch.empty(4, device="cuda", dtype=torch.float32)
+    lp, lse = flashinfer.sampling.log_probs(
+        x, ids, temperature=temps, return_lse=True, out=lp_buf, lse_out=lse_buf
+    )
+    assert lp is lp_buf and lse is lse_buf
+    if on_lse_row:
+        bi_lp, bi_lse = flashinfer.sampling.log_probs(
+            x, ids, temperature=temps, return_lse=True, batch_invariant=True
+        )
+        assert torch.equal(lp, bi_lp) and torch.equal(lse, bi_lse)
+    else:
+        scaled_x = x.float() / temps.float().unsqueeze(-1)
+        torch.testing.assert_close(
+            lp, torch.log_softmax(scaled_x, dim=-1).gather(-1, ids), rtol=1e-4, atol=1e-4
+        )
+        torch.testing.assert_close(
+            lse, torch.logsumexp(scaled_x, dim=-1), rtol=1e-4, atol=1e-4
+        )
+
+    # Transposed 2-D and permuted 3-D logits with scalar and per-row temperatures.
+    xt = torch.randn(33, 4, device="cuda", dtype=dtype).t()
+    xp = torch.randn(3, 64, 2, device="cuda", dtype=dtype).permute(2, 0, 1)
+    temps_3d = torch.tensor([[0.5, 1.0, 1.5], [2.0, 0.8, 1.2]], device="cuda", dtype=dtype)
+    ids_2d = torch.tensor([0, 17, 32, 5], device="cuda", dtype=torch.int64)
+    ids_3d = torch.tensor([[1, 20, 63], [0, 31, 42]], device="cuda", dtype=torch.int64)
+    for inp, row_t, tok in ((xt, temps, ids_2d), (xp, temps_3d, ids_3d)):
+        for t in (0.7, row_t):
+            ref = inp.float() / (t if isinstance(t, float) else t.float().unsqueeze(-1))
+            got_lsm = flashinfer.sampling.log_softmax(inp, temperature=t)
+            got_lp, got_lse = flashinfer.sampling.log_probs(
+                inp, tok, temperature=t, return_lse=True
+            )
+            if on_lse_row:
+                assert torch.equal(
+                    got_lsm,
+                    flashinfer.sampling.log_softmax(inp, temperature=t, batch_invariant=True),
+                )
+                bi_lp, bi_lse = flashinfer.sampling.log_probs(
+                    inp, tok, temperature=t, return_lse=True, batch_invariant=True
+                )
+                assert torch.equal(got_lp, bi_lp) and torch.equal(got_lse, bi_lse)
+            else:
+                ref_lsm = torch.log_softmax(ref, dim=-1)
+                torch.testing.assert_close(got_lsm, ref_lsm, rtol=1e-4, atol=1e-4)
+                torch.testing.assert_close(
+                    got_lp,
+                    ref_lsm.gather(-1, tok.unsqueeze(-1)).squeeze(-1),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+                torch.testing.assert_close(
+                    got_lse, torch.logsumexp(ref, dim=-1), rtol=1e-4, atol=1e-4
+                )
+            if dtype != torch.float32:
+                got_16 = flashinfer.sampling.log_softmax(
+                    inp, temperature=t, out_dtype=dtype
+                )
+                if on_lse_row:
+                    assert torch.equal(
+                        got_16,
+                        flashinfer.sampling.log_softmax(
+                            inp, temperature=t, out_dtype=dtype, batch_invariant=True
+                        ),
+                    )
+                else:
+                    torch.testing.assert_close(
+                        got_16.float(),
+                        torch.log_softmax(ref, dim=-1),
+                        rtol=2e-2,
+                        atol=2e-2,
+                    )
+
+    # Grad-tracked logits (leaf and non-leaf): return values with no grad, matching SM100.
+    xg = torch.randn(4, 32, device="cuda", dtype=dtype, requires_grad=True) * 1.25
+    ids_g = torch.tensor([0, 7, 15, 31], device="cuda", dtype=torch.int64)
+    got_lsm_g = flashinfer.sampling.log_softmax(xg, temperature=0.7)
+    got_lp_g, got_lse_g = flashinfer.sampling.log_probs(
+        xg, ids_g, temperature=0.7, return_lse=True
+    )
+    assert (
+        not got_lsm_g.requires_grad
+        and not got_lp_g.requires_grad
+        and not got_lse_g.requires_grad
+    )
+    if on_lse_row:
+        assert torch.equal(
+            got_lsm_g,
+            flashinfer.sampling.log_softmax(
+                xg.detach(), temperature=0.7, batch_invariant=True
+            ),
+        )
+        bi_lp_g, bi_lse_g = flashinfer.sampling.log_probs(
+            xg.detach(), ids_g, temperature=0.7, return_lse=True, batch_invariant=True
+        )
+        assert torch.equal(got_lp_g, bi_lp_g) and torch.equal(got_lse_g, bi_lse_g)
+    else:
+        ref_g = torch.log_softmax(xg.detach().float() / 0.7, dim=-1)
+        torch.testing.assert_close(got_lsm_g, ref_g, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(
+            got_lp_g,
+            ref_g.gather(-1, ids_g.unsqueeze(-1)).squeeze(-1),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        torch.testing.assert_close(
+            got_lse_g,
+            torch.logsumexp(xg.detach().float() / 0.7, dim=-1),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+    xg_ip = torch.randn(4, 32, device="cuda", dtype=dtype, requires_grad=True) * 1.25
+    ref_ip_g = flashinfer.sampling.log_softmax(
+        xg_ip.detach(), temperature=0.7, out_dtype=out_dt
+    )
+    assert (
+        flashinfer.sampling.log_softmax(
+            xg_ip, temperature=0.7, out_dtype=out_dt, out=xg_ip
+        )
+        is xg_ip
+    )
+    torch.testing.assert_close(xg_ip.detach(), ref_ip_g, rtol=1e-4, atol=1e-4)
+
+    if not on_lse_row:
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="lse.row"):
+            flashinfer.sampling.log_softmax(x, batch_invariant=True)
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="lse.row"):
+            flashinfer.sampling.log_probs(x, ids, batch_invariant=True)
