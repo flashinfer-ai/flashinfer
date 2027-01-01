@@ -2778,7 +2778,14 @@ def gated_delta_rule(
     if scale is None:
         scale = 1.0 / math.sqrt(K)
 
-    if output_state_indices is not None and output_state_indices.dtype != torch.int32:
+    # The kernels read int32 slot indices. A tensor passed for both reading and
+    # writing must stay one tensor to keep the single-pool variant.
+    aliased = output_state_indices is initial_state_indices
+    if initial_state_indices.dtype != torch.int32:
+        initial_state_indices = initial_state_indices.to(torch.int32)
+    if aliased:
+        output_state_indices = initial_state_indices
+    elif output_state_indices is not None and output_state_indices.dtype != torch.int32:
         output_state_indices = output_state_indices.to(torch.int32)
 
     # Wide_vec T=1 fast path. Wide_vec uses LDG.E.128 / STG.E.128 on H, halving
@@ -3678,7 +3685,14 @@ def gated_delta_rule_mtp(
     if scale is None:
         scale = 1.0 / math.sqrt(K)
 
-    if output_state_indices is not None and output_state_indices.dtype != torch.int32:
+    # The kernels read int32 slot indices. A tensor passed for both reading and
+    # writing must stay one tensor to keep the single-pool variant.
+    aliased = output_state_indices is initial_state_indices
+    if initial_state_indices.dtype != torch.int32:
+        initial_state_indices = initial_state_indices.to(torch.int32)
+    if aliased:
+        output_state_indices = initial_state_indices
+    elif output_state_indices is not None and output_state_indices.dtype != torch.int32:
         output_state_indices = output_state_indices.to(torch.int32)
 
     # Pass the 4D [pool_size, HV, V, K] tensor as-is — the kernel uses cute's
