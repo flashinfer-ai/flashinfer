@@ -1943,3 +1943,50 @@ def test_uniform_fp8_grid_is_the_lean_launch_plan_grid():
     assert grid("sm100a", 3) == 24, "eight splits, one cluster per item"
     assert grid("sm100a", 3, max_pages=6) == 3, "under four page pairs: one split"
     assert grid("sm103a", 256, num_sms=152) == 256, "two CTAs per SM"
+
+
+@pytest.mark.cpu_only
+def test_validate_attention_tensors_requires_16b_aligned_q2k_indices():
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    total_q, num_q_heads, num_kv_heads = 16, 4, 4
+    q = torch.zeros(
+        (total_q, num_q_heads, backend._HEAD_DIM), dtype=torch.bfloat16
+    ).as_subclass(_FakeCudaTensor)
+    k = torch.zeros(
+        (128, num_kv_heads, backend._HEAD_DIM), dtype=torch.bfloat16
+    ).as_subclass(_FakeCudaTensor)
+    v = torch.zeros_like(k).as_subclass(_FakeCudaTensor)
+
+    elems = num_kv_heads * total_q * backend._TOPK
+    raw = torch.full((elems + 8,), -1, dtype=torch.int32)
+    base_mod = (raw.data_ptr() % 16) // 4
+    aligned_start = (4 - base_mod) % 4
+
+    aligned_q2k = (
+        raw[aligned_start : aligned_start + elems]
+        .view(num_kv_heads, total_q, backend._TOPK)
+        .as_subclass(_FakeCudaTensor)
+    )
+    assert aligned_q2k.is_contiguous()
+    assert aligned_q2k.data_ptr() % 16 == 0
+    assert backend._validate_attention_tensors(q, k, v, aligned_q2k) == (
+        total_q,
+        num_q_heads,
+        num_kv_heads,
+        1,
+    )
+
+    for shift in (1, 2, 3):
+        unaligned_q2k = (
+            raw[aligned_start + shift : aligned_start + shift + elems]
+            .view(num_kv_heads, total_q, backend._TOPK)
+            .as_subclass(_FakeCudaTensor)
+        )
+        assert unaligned_q2k.is_contiguous()
+        assert unaligned_q2k.data_ptr() % 16 == shift * 4
+        with pytest.raises(ValueError, match="q2k_indices must be 16-byte aligned"):
+            backend._validate_attention_tensors(q, k, v, unaligned_q2k)

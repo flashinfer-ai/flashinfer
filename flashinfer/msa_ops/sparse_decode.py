@@ -232,7 +232,8 @@ def msa_sparse_decode_attention(
     q2k_indices : torch.Tensor
         ``(num_kv_heads, batch_size * seqlen_q, topk)`` int32, ascending,
         ``-1`` tail-padded (the format produced by
-        :func:`msa_topk_select`).
+        :func:`msa_topk_select`). On compute capability 10.0/10.3,
+        ``q2k_indices`` must be 16-byte aligned.
     seqlen_q : int
         Uniform query length per request (e.g. 1, or >1 for speculative
         decoding).

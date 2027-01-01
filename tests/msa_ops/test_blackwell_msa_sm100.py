@@ -2277,3 +2277,33 @@ def test_uniform_fp8_prefill_box_is_the_bf16_q_call_bitwise(
     zero_q = (inputs["q"].float() * 0.0).to(inputs["q"].dtype)
     blind = _reference_attention({**inputs, "q": zero_q})
     assert not torch.allclose(blind[1], expected[1], atol=0.05, rtol=0.01)
+
+
+@pytest.mark.parametrize("shift", [1, 2, 3])
+def test_unaligned_q2k_indices_raises_value_error(shift: int) -> None:
+    device = _require_supported_gpu()
+    from flashinfer.msa_ops import (
+        msa_sparse_attention,
+        msa_sparse_decode_attention,
+    )
+
+    total_q, total_k, heads = 256, 128, 4
+    q = torch.zeros((total_q, heads, HEAD_DIM), dtype=torch.bfloat16, device=device)
+    k = torch.zeros((total_k, heads, HEAD_DIM), dtype=torch.bfloat16, device=device)
+    v = torch.ones((total_k, heads, HEAD_DIM), dtype=torch.bfloat16, device=device)
+    elems = heads * total_q * 16
+    buf = torch.full((elems + 8,), -1, dtype=torch.int32, device=device)
+    q2k_indices = buf[shift : shift + elems].view(heads, total_q, 16)
+    q2k_indices[:, :, 0] = 0
+    cu_q = torch.tensor([0, total_q], dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, total_k], dtype=torch.int32, device=device)
+
+    with pytest.raises(ValueError, match="q2k_indices must be 16-byte aligned"):
+        msa_sparse_attention(q, k, v, q2k_indices, cu_q, cu_k)
+
+    q_dec = q[:1]
+    dec_elems = heads * 1 * 16
+    q2k_dec = buf[shift : shift + dec_elems].view(heads, 1, 16)
+    cu_k_dec = torch.tensor([0, total_k], dtype=torch.int32, device=device)
+    with pytest.raises(ValueError, match="q2k_indices must be 16-byte aligned"):
+        msa_sparse_decode_attention(q_dec, k, v, q2k_dec, cu_seqlens_k=cu_k_dec)
