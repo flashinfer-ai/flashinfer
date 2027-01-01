@@ -60,20 +60,19 @@ __forceinline__ typename Kernel::Arguments make_launch_args(
   }
 }
 
+// No kernel under csrc/cute_sm12x_gemm waits on the previous grid, so launch
+// with ordinary stream ordering. Re-enable programmatic stream serialization
+// here once the kernels execute a dependency wait (#11182, #7188).
 template <typename Kernel>
 __forceinline__ void launch_kernel(typename Kernel::Params const& params, int num_sms,
                                    cudaStream_t stream) {
   cudaLaunchConfig_t launch_config;
-  cudaLaunchAttribute attrs[1];
-  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attrs[0].val.programmaticStreamSerializationAllowed = 1;
-
   launch_config.gridDim = Kernel::get_grid_shape(num_sms);
   launch_config.blockDim = Kernel::get_block_shape();
   launch_config.dynamicSmemBytes = Kernel::kSmemSize;
   launch_config.stream = stream;
-  launch_config.attrs = attrs;
-  launch_config.numAttrs = 1;
+  launch_config.attrs = nullptr;
+  launch_config.numAttrs = 0;
 
   auto kernel_ptr = &cutlass::device_kernel<Kernel>;
   CUTE_CHECK_ERROR(cudaFuncSetAttribute(kernel_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize,

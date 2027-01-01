@@ -13,11 +13,57 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
 #include "cute_sm12x_gemm/cute_sm12x_fp8_runner.h"
 #include "tvm_ffi_utils.h"
+
+void CuteFP8GroupwiseMaskedGEMMSM120(TensorView a, TensorView b, TensorView a_scale,
+                                     TensorView b_scale, TensorView masked_m, TensorView out,
+                                     int64_t expected_m) {
+  CHECK_INPUT_AND_TYPE(a, dl_float8_e4m3fn);
+  CHECK_INPUT_AND_TYPE(b, dl_float8_e4m3fn);
+  CHECK_INPUT_AND_TYPE(a_scale, dl_float32);
+  CHECK_INPUT_AND_TYPE(b_scale, dl_float32);
+  CHECK_INPUT_AND_TYPE(masked_m, dl_int32);
+  CHECK_INPUT_AND_TYPE(out, dl_bfloat16);
+  CHECK_DEVICE(a, b);
+  CHECK_DEVICE(a, a_scale);
+  CHECK_DEVICE(a, b_scale);
+  CHECK_DEVICE(a, masked_m);
+  CHECK_DEVICE(a, out);
+  CHECK_DIM(3, a);
+  CHECK_DIM(3, b);
+  CHECK_DIM(3, a_scale);
+  CHECK_DIM(3, b_scale);
+  CHECK_DIM(1, masked_m);
+  CHECK_DIM(3, out);
+  int64_t const groups = a.size(0), m = a.size(1), n = b.size(1), k = a.size(2);
+  TVM_FFI_ICHECK(groups > 0 && m > 0 && n > 0 && k > 0 && expected_m > 0);
+  TVM_FFI_ICHECK(groups <= INT32_MAX && m <= INT32_MAX - 127 && n <= INT32_MAX && k <= INT32_MAX);
+  TVM_FFI_ICHECK(m % 4 == 0 && n % 128 == 0 && k % 128 == 0);
+  TVM_FFI_ICHECK(b.size(0) == groups && b.size(2) == k && masked_m.size(0) == groups);
+  TVM_FFI_ICHECK(out.size(0) == groups && out.size(1) == m && out.size(2) == n);
+  // The native TMA descriptors read scales with contiguous M/N, not K.
+  TVM_FFI_ICHECK(a_scale.size(0) == groups && a_scale.size(1) == k / 128 && a_scale.size(2) == m);
+  TVM_FFI_ICHECK(b_scale.size(0) == groups && b_scale.size(1) == k / 128 &&
+                 b_scale.size(2) == n / 128);
+  for (auto ptr : {a.data_ptr(), b.data_ptr(), a_scale.data_ptr(), out.data_ptr()}) {
+    TVM_FFI_ICHECK(reinterpret_cast<std::uintptr_t>(ptr) % 16 == 0)
+        << "SM120 masked GEMM TMA pointers must be 16-byte aligned";
+  }
+
+  ffi::CUDADeviceGuard device_guard(a.device().device_id);
+  flashinfer::gemm::cute_sm12x_gemm::CuteSm12xFp8GemmRunner<cute::float_e4m3_t, cute::bfloat16_t,
+                                                            float, float>
+      runner;
+  runner.group_gemm_fp8_nt_groupwise_masked(
+      out.data_ptr(), a.data_ptr(), b.data_ptr(), static_cast<int32_t const*>(masked_m.data_ptr()),
+      groups, m, std::min(expected_m, m), n, k, get_stream(a.device()),
+      static_cast<float const*>(a_scale.data_ptr()), static_cast<float const*>(b_scale.data_ptr()));
+}
 
 static void CutlassFP8GroupwiseMoeGEMMSM120Impl(TensorView a, TensorView b, TensorView a_scale,
                                                 TensorView b_scale, TensorView m_indptr,

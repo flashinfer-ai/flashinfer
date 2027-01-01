@@ -46,9 +46,9 @@ class CuteSm12xFp8GemmRunnerInterface {
 
   virtual void group_gemm_fp8_nt_groupwise_masked(void* D, void const* A, void const* B,
                                                   int32_t const* masked_m, int num_groups,
-                                                  int max_m, int n, int k, cudaStream_t stream,
-                                                  float const* SFA, float const* SFB,
-                                                  int scale_granularity_m = 1,
+                                                  int max_m, int expected_m, int n, int k,
+                                                  cudaStream_t stream, float const* SFA,
+                                                  float const* SFB, int scale_granularity_m = 1,
                                                   int scale_granularity_n = 128,
                                                   int scale_granularity_k = 128) = 0;
 
@@ -91,9 +91,10 @@ class CuteSm12xFp8GemmRunner : public CuteSm12xFp8GemmRunnerInterface {
                                    int scale_granularity_k = 128) override;
 
   void group_gemm_fp8_nt_groupwise_masked(void* D, void const* A, void const* B,
-                                          int32_t const* masked_m, int num_groups, int max_m, int n,
-                                          int k, cudaStream_t stream, float const* SFA,
-                                          float const* SFB, int scale_granularity_m = 1,
+                                          int32_t const* masked_m, int num_groups, int max_m,
+                                          int expected_m, int n, int k, cudaStream_t stream,
+                                          float const* SFA, float const* SFB,
+                                          int scale_granularity_m = 1,
                                           int scale_granularity_n = 128,
                                           int scale_granularity_k = 128) override;
 
@@ -128,8 +129,8 @@ class CuteSm12xFp8GemmRunner : public CuteSm12xFp8GemmRunnerInterface {
 
   void group_gemm_fp8_nt_groupwise_masked_impl(void* D, void const* A, void const* B,
                                                int32_t const* masked_m, int num_groups, int max_m,
-                                               int n, int k, cudaStream_t stream, float const* SFA,
-                                               float const* SFB);
+                                               int expected_m, int n, int k, cudaStream_t stream,
+                                               float const* SFA, float const* SFB);
 
   void moe_gemm_fp8_nt_groupwise_impl(void* D, void const* A, void const* B,
                                       int32_t const* token_offset, int num_groups, int max_shape_m,
