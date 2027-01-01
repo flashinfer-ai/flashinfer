@@ -250,7 +250,8 @@ class MnnvlMemory:  # type: ignore[no-redef]
         return int(record.mem_handles[record.comm_rank])
 
     def as_torch_strided_tensor(self, dtype):
-        num_segments = MnnvlMemory.comm.Get_size()
+        # Another group may have replaced the current communicator since allocation.
+        num_segments = MnnvlMemory.allocated_map[self.ptr].comm_size
         return pack_strided_memory(
             self.ptr,
             self.segment_size,
