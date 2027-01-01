@@ -499,6 +499,27 @@ void rope_quantize_append_paged_kv_cache(
   CHECK_DIM(3, q_nope_in);
   CHECK_DIM(3, q_rope_out);
   CHECK_DIM(3, q_nope_out);
+  TVM_FFI_CHECK(q_nope_in.size(0) == static_cast<int64_t>(nnz) &&
+                    q_nope_in.size(1) == static_cast<int64_t>(num_qo_heads),
+                ValueError)
+      << "rope_quantize_fp8_append_paged_kv_cache: q_nope shape mismatch, expected (" << nnz << ", "
+      << num_qo_heads << ", " << no_rope_dim << "), got (" << q_nope_in.size(0) << ", "
+      << q_nope_in.size(1) << ", " << q_nope_in.size(2) << ")";
+  TVM_FFI_CHECK(q_rope_out.size(0) == static_cast<int64_t>(nnz) &&
+                    q_rope_out.size(1) == static_cast<int64_t>(num_qo_heads),
+                ValueError)
+      << "rope_quantize_fp8_append_paged_kv_cache: q_rope_out shape mismatch, expected (" << nnz
+      << ", " << num_qo_heads << ", " << rope_dim << "), got (" << q_rope_out.size(0) << ", "
+      << q_rope_out.size(1) << ", " << q_rope_out.size(2) << ")";
+  TVM_FFI_CHECK(q_nope_out.size(0) == static_cast<int64_t>(nnz) &&
+                    q_nope_out.size(1) == static_cast<int64_t>(num_qo_heads),
+                ValueError)
+      << "rope_quantize_fp8_append_paged_kv_cache: q_nope_out shape mismatch, expected (" << nnz
+      << ", " << num_qo_heads << ", " << no_rope_dim << "), got (" << q_nope_out.size(0) << ", "
+      << q_nope_out.size(1) << ", " << q_nope_out.size(2) << ")";
+  TVM_FFI_CHECK(q_nope_out.dtype() == q_rope_out.dtype(), ValueError)
+      << "rope_quantize_fp8_append_paged_kv_cache: q_nope_out must have the same dtype as "
+         "q_rope_out";
 
   // Detect architecture based on cache presence/layout (not K dimensionality)
   QKVLayout kv_layout = QKVLayout(kv_layout_code);
