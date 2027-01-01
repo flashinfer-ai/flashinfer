@@ -365,6 +365,8 @@ struct MoERunnerArgs {
 
   void* gemm1_bias = nullptr;
   batchedGemm::gemm::BiasType gemm1_bias_type{batchedGemm::gemm::BiasType::None};
+  // Materialize the BF16 pre-activation before adding the per-route LoRA delta.
+  bool split_gemm1_mn_bias{false};
   float* gemm1_alpha = nullptr;
   float* gemm1_beta = nullptr;
   float* gemm1_clamp_limit = nullptr;

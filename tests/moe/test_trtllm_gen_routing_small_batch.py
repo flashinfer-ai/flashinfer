@@ -751,6 +751,7 @@ def _run_fp4_ffi(kw, logits, bias, tactic):
         [],  # localized_streams
         0,  # localized_sm_count
         [],  # fc2_input_out
+        False,  # split_gemm1_lora_delta
     )
     return [output]
 
