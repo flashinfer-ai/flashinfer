@@ -1227,6 +1227,101 @@ def test_batch_prefill_with_ragged_kv_cache_head_dim_512(
     _assert_no_ref_mismatch(mismatch_counts)
 
 
+@pytest.mark.parametrize("kv_cache", ["paged", "ragged"])
+@pytest.mark.parametrize("causal", [False, True])
+def test_batch_prefill_split_kv_head_dim_192(kv_cache, causal):
+    # 192 passes _check_head_dim but is not one of the runtime merge dispatch's
+    # head dims; forcing split-KV makes the run go through the merge kernel.
+    head_dim = 192
+    batch_size, qo_len, kv_len, page_size = 2, 7, 257, 16
+    num_qo_heads, num_kv_heads = 4, 2
+    q = torch.randn(
+        batch_size * qo_len, num_qo_heads, head_dim, device="cuda:0", dtype=torch.half
+    )
+    k = torch.randn(
+        batch_size * kv_len, num_kv_heads, head_dim, device="cuda:0", dtype=torch.half
+    )
+    v = torch.randn_like(k)
+    q_indptr = torch.arange(0, batch_size + 1, dtype=torch.int32, device="cuda:0")
+    q_indptr *= qo_len
+    workspace_buffer = torch.empty(128 * 1024 * 1024, dtype=torch.int8, device="cuda:0")
+    if kv_cache == "paged":
+        num_pages = (kv_len + page_size - 1) // page_size
+
+        def to_pages(t):
+            padded = t.new_zeros(
+                batch_size, num_pages * page_size, num_kv_heads, head_dim
+            )
+            padded[:, :kv_len] = t.view(batch_size, kv_len, num_kv_heads, head_dim)
+            return padded.view(-1, page_size, num_kv_heads, head_dim)
+
+        kv_data = torch.stack([to_pages(k), to_pages(v)], dim=1)
+        kv_indptr = torch.arange(0, batch_size + 1, dtype=torch.int32, device="cuda:0")
+        kv_indptr *= num_pages
+        kv_indices = torch.arange(
+            0, batch_size * num_pages, dtype=torch.int32, device="cuda:0"
+        )
+        last_page_len = torch.full(
+            (batch_size,),
+            (kv_len - 1) % page_size + 1,
+            dtype=torch.int32,
+            device="cuda:0",
+        )
+        wrapper = flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper(
+            workspace_buffer, "NHD", backend="fa2"
+        )
+        wrapper.plan(
+            q_indptr,
+            kv_indptr,
+            kv_indices,
+            last_page_len,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            causal=causal,
+            q_data_type=torch.half,
+            kv_data_type=torch.half,
+            fixed_split_size=4,
+        )
+        o, lse = wrapper.run(q, kv_data, return_lse=True)
+    else:
+        kv_indptr = torch.arange(0, batch_size + 1, dtype=torch.int32, device="cuda:0")
+        kv_indptr *= kv_len
+        wrapper = flashinfer.prefill.BatchPrefillWithRaggedKVCacheWrapper(
+            workspace_buffer, "NHD", backend="fa2"
+        )
+        wrapper.plan(
+            q_indptr,
+            kv_indptr,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            causal=causal,
+            q_data_type=torch.half,
+            kv_data_type=torch.half,
+            fixed_split_size=4,
+        )
+        o, lse = wrapper.run(q, k, v, return_lse=True)
+    for i in range(batch_size):
+        rows = slice(i * qo_len, (i + 1) * qo_len)
+        kv_rows = slice(i * kv_len, (i + 1) * kv_len)
+        o_ref, _ = ref_single_prefill(q[rows], k[kv_rows], v[kv_rows], causal=causal)
+        torch.testing.assert_close(o[rows], o_ref, rtol=1e-2, atol=1e-2)
+        # base-2 logsumexp of the scaled scores, in fp64
+        scores = torch.einsum(
+            "qhd,khd->qhk",
+            q[rows].double(),
+            k[kv_rows].double().repeat_interleave(num_qo_heads // num_kv_heads, 1),
+        ) / math.sqrt(head_dim)
+        if causal:
+            mask = torch.ones(qo_len, kv_len, dtype=torch.bool, device="cuda:0")
+            mask = mask.tril(kv_len - qo_len)
+            scores = scores.masked_fill(~mask[:, None, :], float("-inf"))
+        lse_ref = torch.logsumexp(scores, dim=-1) / math.log(2)
+        torch.testing.assert_close(lse[rows].double(), lse_ref, rtol=1e-2, atol=1e-2)
+
+
 @pytest.mark.parametrize(
     "kv_len,qo_len",
     [
