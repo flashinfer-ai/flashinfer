@@ -1076,6 +1076,8 @@ def _dist_override_worker(rank: int, world: int, init_method: str, root_str: str
     from flashinfer.autotuner.autotuner import _TuningGroupError
 
     os.environ["FLASHINFER_AUTOTUNER_LOAD_FROM_FILE"] = "0"
+    # The patched profile all-reduces every tactic: lockstep.
+    os.environ["FLASHINFER_AUTOTUNE_SPLIT"] = "0"
     root = Path(root_str)
     torch.cuda.is_current_stream_capturing = lambda: False
     calls: list[object] = []

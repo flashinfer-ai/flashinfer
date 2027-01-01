@@ -961,6 +961,7 @@ class PcieIpcAllReduceWorkspace:
             get_autotune_process_group,
             set_autotune_process_group,
         )
+        from ..autotuner import autotuner as _autotuner
 
         hiddens = tuple(int(h) for h in hiddens)
         path = cache or self._tune_cache
@@ -993,6 +994,8 @@ class PcieIpcAllReduceWorkspace:
 
         tuner = AutoTuner.get()
         previous_group = get_autotune_process_group()
+        # 0 is lockstep; restoring the group alone would reset it.
+        previous_finalists = _autotuner._tune_split_finalists
         previous_counts = (tuner.warmup, tuner.repeat)
         set_autotune_process_group(tune_group)
         # The library defaults time too short a span to resolve candidates at
@@ -1040,7 +1043,11 @@ class PcieIpcAllReduceWorkspace:
             tuner.warmup, tuner.repeat = previous_counts
             # Restore rather than clear: a caller may be tuning something else
             # around this.
-            set_autotune_process_group(previous_group)
+            set_autotune_process_group(
+                previous_group,
+                split=previous_finalists > 0,
+                split_finalists=max(1, previous_finalists),
+            )
 
         if skipped:
             message = (

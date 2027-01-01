@@ -297,6 +297,33 @@ def test_pdl_modes_are_distinct_kernels_with_one_tactic_list():
         assert on_name.replace("_pdl1_", "_pdl0_") == off_name
 
 
+def test_precompile_fails_only_on_the_default_tactic(monkeypatch):
+    # Split autotuning passes subsets, so the default need not come first.
+    gemm = PrimsTsGemmRunner(
+        "prims_ts_fp4_linear",
+        GemmIdentity(
+            arch=103,
+            operand_format="nvfp4_e2m1",
+            output_format="bf16",
+            epilogue="linear",
+            has_bias=False,
+            head_dim=None,
+            is_neox=None,
+            has_qkv_scale=False,
+            enable_pdl=False,
+        ),
+    )
+    default, other = gemm.get_valid_tactics(None, None)[:2]
+
+    def forward(inputs, tactic=-1, **kwargs):
+        raise RuntimeError(tactic)
+
+    monkeypatch.setattr(gemm, "forward", forward)
+    assert gemm.precompile_tactics(None, [other], None)
+    with pytest.raises(RuntimeError):
+        gemm.precompile_tactics(None, [other, default], None)
+
+
 def test_each_mode_loads_its_own_kernel_module():
     modules = {
         value: api._load_kernel(_base_config(enable_pdl=value))
