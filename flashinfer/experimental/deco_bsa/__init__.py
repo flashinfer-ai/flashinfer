@@ -17,16 +17,29 @@ from pathlib import Path
 
 import torch
 
-from ...jit.core import gen_jit_spec, sm100a_nvcc_flags, sm103a_nvcc_flags
+from ...jit.core import (
+    gen_jit_spec,
+    sm100a_nvcc_flags,
+    sm103a_nvcc_flags,
+    sm120a_nvcc_flags,
+)
 from ...utils import get_compute_capability
 
 
 @functools.cache
 def _module(cc):
-    flags = sm100a_nvcc_flags if cc == (10, 0) else sm103a_nvcc_flags
+    flags = {
+        (10, 0): sm100a_nvcc_flags,
+        (10, 3): sm103a_nvcc_flags,
+        (12, 0): sm120a_nvcc_flags,
+    }[cc]
+    src = Path(__file__).parent / "csrc"
+    sources = [src / "raw_v.cu"]
+    if cc != (12, 0):
+        sources.append(src / "sparse_deco.cu")
     return gen_jit_spec(
         f"deco_bsa_sm{cc[0]}{cc[1]}",
-        [Path(__file__).parent / "csrc" / "sparse_deco.cu"],
+        sources,
         extra_cuda_cflags=list(flags),
     ).build_and_load()
 
@@ -42,7 +55,10 @@ def prepare(q, k, v, workspace, skip_mean):
         size = deco.workspace_size(b, s, h, q.device, "fp8", rank=32)
         workspace = torch.empty(size, dtype=torch.uint8, device=q.device)
     if skip_mean:
-        from .raw_v import prepare_raw_v
+        if get_compute_capability(q.device) == (12, 0):
+            from .sm120 import prepare_raw_v
+        else:
+            from .raw_v import prepare_raw_v
 
         if (
             workspace.device != q.device
@@ -61,6 +77,11 @@ def attention(buffers, indices, skip_mass, skip_mean):
     out = torch.empty_like(buffers["q4"], dtype=torch.bfloat16)
     b, s, h, _ = out.shape
     lse = torch.empty((b, h, s), dtype=torch.float32, device=out.device)
+    if get_compute_capability(out.device) == (12, 0):
+        from . import sm120
+
+        sm120.run(buffers, indices, out, lse, skip_mass, skip_mean)
+        return out, lse
     _module(get_compute_capability(out.device)).run(
         buffers["q4"],
         buffers["k4"],
@@ -80,8 +101,12 @@ def attention(buffers, indices, skip_mass, skip_mean):
 
 
 def run(q, k, v, indices, skip_mass, skip_mean, workspace):
-    if not q.is_cuda or get_compute_capability(q.device) not in ((10, 0), (10, 3)):
-        raise ValueError("sparse DeCo requires SM100 or SM103")
+    if not q.is_cuda or get_compute_capability(q.device) not in (
+        (10, 0),
+        (10, 3),
+        (12, 0),
+    ):
+        raise ValueError("sparse DeCo requires SM100, SM103 or SM120")
     if q.ndim != 4 or q.shape[-1] != 128 or q.shape[1] % 128 or min(q.shape) < 1:
         raise ValueError("expected [B, S, H, 128] with S divisible by 128")
     b, s, h, _ = q.shape

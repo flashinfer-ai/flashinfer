@@ -24,36 +24,30 @@ void check_cuda(cudaError_t err) {
   TVM_FFI_ICHECK(err == cudaSuccess) << "sparse DeCo: " << cudaGetErrorString(err);
 }
 
-void encode_raw_v(TensorView v, TensorView codes, TensorView scale) {
-  CHECK_INPUT_AND_TYPE(v, dl_bfloat16);
-  CHECK_INPUT_AND_TYPE(codes, dl_uint8);
-  CHECK_INPUT_AND_TYPE(scale, dl_float32);
-  CHECK_DEVICE(v, codes);
-  CHECK_DEVICE(v, scale);
-  TVM_FFI_ICHECK(v.numel() > 0 && v.numel() % 2048 == 0 && v.numel() / 2048 <= INT_MAX);
-  TVM_FFI_ICHECK_EQ(codes.numel(), v.numel());
-  TVM_FFI_ICHECK_EQ(scale.numel(), 1);
-  TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(v.data_ptr()) % 16, 0);
-  TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(codes.data_ptr()) % 8, 0);
-  ffi::CUDADeviceGuard guard(v.device().device_id);
-  auto stream = get_stream(v.device());
-  auto src = static_cast<const Vector*>(v.data_ptr());
-  auto dst = static_cast<uint2*>(codes.data_ptr());
-  auto s = static_cast<float*>(scale.data_ptr());
-  check_cuda(cudaMemsetAsync(s, 0, sizeof(float), stream));
-  int grid = v.numel() / 2048;
-  raw_v_kernel<true><<<grid, 256, 0, stream>>>(src, dst, s);
-  check_cuda(cudaGetLastError());
-  raw_v_kernel<false><<<grid, 256, 0, stream>>>(src, dst, s);
-  check_cuda(cudaGetLastError());
-}
-
 template <bool SkipMass, bool SkipMean>
 void launch(Params p, int bh, cudaStream_t stream) {
   check_cuda(cudaFuncSetAttribute(sparse_kernel<SkipMass, SkipMean>,
                                   cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Shared)));
-  sparse_kernel<SkipMass, SkipMean><<<dim3(p.blocks, bh), 256, sizeof(Shared), stream>>>(p);
+  sparse_kernel<SkipMass, SkipMean><<<dim3(p.blocks, bh), 384, sizeof(Shared), stream>>>(p);
   check_cuda(cudaGetLastError());
+}
+
+void encode_tile(CUtensorMap& map, TensorView tensor, int heads, int64_t tokens) {
+  static const auto encode = [] {
+    void* ptr = nullptr;
+    cudaDriverEntryPointQueryResult status;
+    check_cuda(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &ptr, 12000,
+                                                cudaEnableDefault, &status));
+    TVM_FFI_ICHECK(status == cudaDriverEntryPointSuccess && ptr);
+    return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(ptr);
+  }();
+  cuuint64_t dims[] = {128, cuuint64_t(heads), cuuint64_t(tokens)};
+  cuuint64_t strides[] = {128, cuuint64_t(heads) * 128};
+  cuuint32_t box[] = {128, 1, 128}, steps[] = {1, 1, 1};
+  auto status = encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, tensor.data_ptr(), dims, strides,
+                       box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                       CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  TVM_FFI_ICHECK_EQ(status, CUDA_SUCCESS);
 }
 
 void run(TensorView q, TensorView k, TensorView qs, TensorView ks, TensorView v, TensorView mean,
@@ -79,10 +73,8 @@ void run(TensorView q, TensorView k, TensorView qs, TensorView ks, TensorView v,
   check(lse, dl_float32, tiles * 128);
   ffi::CUDADeviceGuard guard(ids.device().device_id);
   Params p{static_cast<uint8_t*>(q.data_ptr()),
-           static_cast<uint8_t*>(k.data_ptr()),
            static_cast<uint8_t*>(qs.data_ptr()),
            static_cast<uint8_t*>(ks.data_ptr()),
-           static_cast<uint8_t*>(v.data_ptr()),
            static_cast<bf16*>(mean.data_ptr()),
            static_cast<float*>(sc.data_ptr()),
            static_cast<float*>(vs.data_ptr()),
@@ -92,6 +84,9 @@ void run(TensorView q, TensorView k, TensorView qs, TensorView ks, TensorView v,
            int(n),
            int(h),
            int(keep)};
+  TVM_FFI_ICHECK_LE(b * n * 128, INT_MAX);
+  encode_tile(p.k_map, k, h, b * n * 128);
+  encode_tile(p.v_map, v, h, b * n * 128);
   auto fn = skip_mass ? (skip_mean ? launch<true, true> : launch<true, false>)
                       : (skip_mean ? launch<false, true> : launch<false, false>);
   fn(p, b * h, get_stream(ids.device()));
@@ -100,4 +95,3 @@ void run(TensorView q, TensorView k, TensorView qs, TensorView ks, TensorView v,
 }  // namespace flashinfer::deco_bsa
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, flashinfer::deco_bsa::run);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(encode_raw_v, flashinfer::deco_bsa::encode_raw_v);

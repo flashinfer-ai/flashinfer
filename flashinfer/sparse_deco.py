@@ -32,7 +32,7 @@ def sparse_deco_attention(
     skip_v_mean_compensation: bool = False,
     workspace: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute experimental noncausal DeCo attention on SM100 and SM103.
+    """Compute experimental noncausal DeCo attention on SM100, SM103 or SM120.
 
     Q, K and V are contiguous BF16 tensors at 256-byte aligned addresses
     with shape [B, S, H, 128] and S divisible by 128. Both block sizes must
@@ -41,8 +41,9 @@ def sparse_deco_attention(
     KV block IDs for one query block. An invalid list yields NaN for that
     query block without a CPU synchronization.
 
-    pv_mass_skip allows skipping a 32-key PV fragment when every query in
-    the tile assigns it at most 0.0008 times its previous, rescaled mass.
+    pv_mass_skip allows skipping a 32-key PV fragment when each query
+    assigns it at most 0.0008 times its previous, rescaled mass. The vote
+    spans a 128-row CTA on SM100/103 and a 16-row warp on SM120.
     Normalization and any V mean correction still use all probabilities.
     skip_v_mean_compensation quantizes V directly instead of centering each
     block and restoring its mean. Both approximations are opt-in.
@@ -54,7 +55,7 @@ def sparse_deco_attention(
     """
     if q_block_size != 128 or kv_block_size != 128:
         raise ValueError("q_block_size and kv_block_size must both be 128")
-    from .experimental.deco_bsa_sm100 import run
+    from .experimental.deco_bsa import run
 
     return run(
         q, k, v, block_indices, pv_mass_skip, skip_v_mean_compensation, workspace

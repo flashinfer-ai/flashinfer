@@ -31,7 +31,7 @@ def test_block_sizes(q_block, kv_block):
 
 
 def _unpack(codes, scales):
-    # Invert the tcgen05 scale-atom layout independently of the kernel.
+    # Invert the NVFP4 scale-atom layout independently of the kernel.
     b, s, h, _ = codes.shape
     data = codes.transpose(1, 2)[..., :96].int()
     idx = torch.stack((data & 15, data >> 4), -1).flatten(-2)
@@ -46,6 +46,9 @@ def _reference(buf, ids, skip_mass, skip_mean):
     q, k = [_unpack(buf[name + "4"], buf[name + "_sf"]) for name in ("q", "k")]
     b, h, n, _, _ = q.shape
     v = buf["v8"].transpose(1, 2).float().reshape(b, h, n, 128, 128)
+    sm120 = "v_flags" in buf
+    means = buf["v_mean"][:, :, ::8] if sm120 else buf["v_mean"]
+    shift = 4
     out = torch.zeros_like(v)
     mass = torch.zeros_like(out[..., 0])
     anchor = torch.full_like(mass, -torch.inf)
@@ -54,25 +57,43 @@ def _reference(buf, ids, skip_mass, skip_mean):
     for index in ids.long().unbind(-1):
         block = (bi, hi, index)
         score = (q @ k[block].transpose(-1, -2)) * buf["score_scale"]
-        new = torch.maximum(anchor, score.amax(-1))
+        maximum = score.amax(-1)
+        # Both paths use lazy rescaling and I-ExpCast. Interpolate in the
+        # bit pattern of a half, then round the landed values to E4M3.
+        new = torch.where(maximum > anchor + shift, maximum, anchor)
+        bias = ((15 + shift - new[..., None]) * 1024).round()
+        bits = (score * 1024 + bias).round()
+        p = bits.clamp(0, 0x7BFF).short().view(torch.float16).float()
+        p = p.to(torch.float8_e4m3fn).float()
         alpha = torch.exp2(anchor - new)
-        p = torch.exp2(score - new[..., None] + 8).to(torch.float8_e4m3fn).float()
         weight = p.sum(-1)
+        correction = weight
+        if sm120:
+            # The warp builds its normalizer in half2 and casts the
+            # reduce-scattered 16-key sums to BF16 for the means MMA.
+            x = p.half().unflatten(-1, (4, 2, 2, 4, 2))
+            x = x[..., 0] + x[..., 1]
+            x = x[..., 0, :] + x[..., 1, :]
+            lo = x[..., 0] + x[..., 2]
+            upper = x[..., 1] + x[..., 3]
+            correction = (lo + upper).bfloat16().float().sum((-1, -2))
+            a, b1, c, d = x.unbind(-3)
+            weight = ((a + b1) + (c + d)).float().sum((-1, -2))
         mass = mass * alpha
         if skip_mass:
-            fragments = p.unflatten(-1, (4, 32))
-            active = (fragments.sum(-1) > 0.0008 * mass[..., None]).any(
-                -2, keepdim=True
-            )
-            p = (fragments * active[..., None]).flatten(-2)
+            rows = 16 if sm120 else 128
+            fragments = p.reshape(b, h, n, -1, rows, 4, 32)
+            threshold = 0.0008 * mass.reshape(b, h, n, -1, rows, 1)
+            active = (fragments.sum(-1) > threshold).any(-2, keepdim=True)
+            p = (fragments * active[..., None]).reshape_as(p)
         pv = p @ v[block]
         if not skip_mean:
-            pv += weight[..., None] * buf["v_mean"].float()[block].unsqueeze(-2)
+            pv += correction[..., None] * means.float()[block].unsqueeze(-2)
         out = out * alpha[..., None] + pv
         mass += weight
         anchor = new
     out = out * (buf["v8_scale"] / mass)[..., None]
-    lse = (anchor - 8 + mass.log2()) * 0.6931471805599453
+    lse = (anchor - shift + mass.log2()) * 0.6931471805599453
     return out.flatten(2, 3).transpose(1, 2), lse.flatten(2, 3)
 
 
@@ -92,8 +113,8 @@ def _inputs(blocks, keep):
 
 @pytest.mark.skipif(
     not torch.cuda.is_available()
-    or get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)),
-    reason="requires SM100 or SM103",
+    or get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (12, 0)),
+    reason="requires SM100, SM103 or SM120",
 )
 class TestSparseDeco:
     @pytest.mark.parametrize("blocks,keep", [(1, 1), (5, 3), (4, 4), (17, 9)])
@@ -101,7 +122,7 @@ class TestSparseDeco:
         "skip_mass,skip_mean", itertools.product((False, True), repeat=2)
     )
     def test_reference(self, blocks, keep, skip_mass, skip_mean):
-        from flashinfer.experimental.deco_bsa_sm100 import prepare
+        from flashinfer.experimental.deco_bsa import prepare
 
         q, k, v, ids = _inputs(blocks, keep)
         v.add_(3)
@@ -112,6 +133,35 @@ class TestSparseDeco:
         )
         torch.testing.assert_close(out.float(), expected, rtol=0.005, atol=0.001)
         torch.testing.assert_close(lse, z, rtol=1e-5, atol=5e-4)
+
+    def test_long_lists(self):
+        # Stress repeated reuse of the K/V stages and the last, odd step.
+        # With zero logits each complete block has equal weight.
+        blocks, keep = 263, 251
+        q = torch.zeros(1, blocks * 128, 1, 128, device="cuda", dtype=torch.bfloat16)
+        values = (torch.arange(blocks, device=q.device) % 16).float()
+        v = (
+            values.repeat_interleave(128)
+            .view(1, -1, 1, 1)
+            .expand_as(q)
+            .bfloat16()
+            .contiguous()
+        )
+        ids = (
+            torch.rand(1, 1, blocks, blocks, device=q.device)
+            .topk(keep)
+            .indices.sort()
+            .values.int()
+        )
+        out, lse = sparse_deco_attention(q, q.clone(), v, ids)
+        expected = values[ids.long()].mean(-1).repeat_interleave(128, -1)
+        torch.testing.assert_close(
+            out,
+            expected.transpose(1, 2).unsqueeze(-1).expand_as(out).bfloat16(),
+            atol=0,
+            rtol=0,
+        )
+        torch.testing.assert_close(lse, torch.full_like(lse, keep * 128).log())
 
     def test_invalid_lists(self):
         q, k, v, ids = _inputs(4, 2)
@@ -147,7 +197,7 @@ class TestSparseDeco:
 
     @pytest.mark.parametrize("skip_mean", [False, True])
     def test_low_mass_fragments(self, skip_mean):
-        from flashinfer.experimental.deco_bsa_sm100 import attention, prepare
+        from flashinfer.experimental.deco_bsa import attention, prepare
 
         # Log2 scores by tile: [0], [-12, 0, 0, 0], [-12]. The second
         # tile loses exactly one fragment, the last loses all four.
@@ -165,7 +215,11 @@ class TestSparseDeco:
         buf["v8"][:, 128:160].fill_(448)
         buf["v8"][:, 256:].fill_(448)
         buf["v_mean"].zero_()
-        buf["v_mean"][:, :, 2].fill_(128)
+        if not skip_mean:
+            if "v_flags" in buf:
+                buf["v_mean"][:, :, 16:24].fill_(128)
+            else:
+                buf["v_mean"][:, :, 2].fill_(128)
         default, z0 = attention(buf, ids, False, skip_mean)
         actual, z = attention(buf, ids, True, skip_mean)
         expected, expected_z = _reference(buf, ids, True, skip_mean)

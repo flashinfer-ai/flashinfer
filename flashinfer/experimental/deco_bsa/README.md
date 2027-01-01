@@ -1,7 +1,7 @@
 # Experimental block-sparse DeCo attention
 
 Opt in by calling `flashinfer.sparse_deco.sparse_deco_attention`. This JIT-only
-forward path targets SM100 and SM103. It requires CUDA, the FlashInfer JIT
+forward path targets SM100, SM103 and SM120. It requires CUDA, the FlashInfer JIT
 toolchain and the CuTe DSL dependencies of [dense DeCo](../../cute_dsl/attention/deco_attention/README.md).
 It does not change dense attention or automatic backend selection.
 
@@ -25,14 +25,20 @@ one and S/128 distinct, increasing block IDs in [0, S/128). Invalid IDs,
 duplicates and out-of-order entries produce NaN only in the affected rows.
 
 The kernel reuses rank-32 DeCo preparation. NVFP4 QK includes 64 compensation
-channels. Online softmax packs probabilities into E4M3 for FP8 PV. The FP32
-normalizer, natural-log LSE and V mean correction use the rounded probabilities.
+channels. Online softmax uses DeCo's I-ExpCast and lazy rescaling with four
+binades of headroom. The normalizer, natural-log LSE and V mean correction
+use the E4M3 probabilities of the FP8 PV product. SM100 and SM103 use
+tcgen05. SM120 gathers selected K, V, scale and mean tiles with TMA and
+reuses dense DeCo's warp-level MMAs. SM120 reduces each tile's probabilities
+in FP16 and rounds the 16-key sums for mean correction to BF16. Expect
+small numerical differences across backends and KV traversal orders.
 The output is BF16. Warm up each shape and option combination before graph capture.
 
 Both switches default to false and can be combined.
 
-* `pv_mass_skip` skips a 32-key PV product if all 128 query rows assign that
-  fragment at most 0.0008 times their prior accumulated mass after rescaling.
+* `pv_mass_skip` skips a 32-key PV product when all queries sharing the MMA
+  assign the fragment at most 0.0008 times their prior mass after rescaling.
+  The vote covers 128 rows on SM100/103 and 16 rows on SM120.
   The first tile establishes the normalizer. All probabilities still contribute
   to the denominator and any mean correction. Savings depend on the input.
 * `skip_v_mean_compensation` directly encodes uncentered V into FP8 with one
@@ -45,3 +51,8 @@ It reports GPU time from BF16 inputs and separately times attention on prepared
 operands. Install FlashAttention-4 for `--flash`. On SM90 that option runs
 only the separate FA3 and FA4 comparison and requires an FA3-enabled
 `sgl_kernel` installation.
+
+To check the scaling target, add `--check-linear`. The benchmark compares
+the default full call with dense NVFP4 DeCo on the same device. The target
+is 4× at 75%, 5× at 80%, 20/3× at 85% and 10× at 90%. The 95% measurement
+is reported separately and never contributes to the exit status.
