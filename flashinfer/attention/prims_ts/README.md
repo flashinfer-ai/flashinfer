@@ -6,7 +6,9 @@ decode, block-sparse FMHA, QToken-KV-block sparse attention, and dense and
 sparse MLA decode. Scheduling, tile selection, and split-KV reduction are
 private; the public interfaces describe attention and cache semantics and
 expose only opt-in compile-time numerical tuning via `AttentionTuning`
-(`softmax_rescale_threshold_log2`, default `0.0` for exact rescaling).
+(`softmax_rescale_threshold_log2`, default `0.0` for exact rescaling;
+`fp8_probability_residual`, default `False`, used only by the SM107 H96
+row-persistent sparse MLA schedule and the exact fallbacks of its plans).
 
 - **API stability.** QToken-KV-block sparse attention entry points
   (`QTokenKvBlockSparsePagedTSWrapper`,

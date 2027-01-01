@@ -45,7 +45,7 @@ kv_cache_format="nvfp4")`, then `run(q, cache, indices, lengths)`. The eager one
 | Final LSE | Optional, base 2 (`lse_mode="base2"`) | Optional, natural log (`return_lse=True`) |
 | Sinks | None | Optional FP32 `attention_sinks[H]` |
 | Global scales | `softmax_scale`, `output_scale` (default 1.0) | `softmax_scale` (default `1/sqrt(D)`), `output_scale`, `kv_cache_scale` (FP8 primary only) |
-| Scheduling | Automatic 1CTA/2CTA and runtime split-KV | Automatic sparse profile (1CTA Swap-AB/Keep-AB, 2CTA, D576 reload); SM107 H96 D576 E4M3 with an explicit rescale threshold also row-persistent |
+| Scheduling | Automatic 1CTA/2CTA and runtime split-KV | Automatic sparse profile (1CTA Swap-AB/Keep-AB, 2CTA, D576 reload); SM107 H96 D576 E4M3 with an explicit rescale threshold or the FP8 probability residual also row-persistent |
 
 Sparse cache recipes (`R` is the record size per token; NVFP4 and FP8 records are `uint8`):
 
@@ -105,6 +105,9 @@ C = 1 is ordinary dense/causal MLA. CP adds no workspace.
 (0 to 8 for E4M3, 0 to 32 for BF16). Positive T quantizes FP8 P at `448 * 2**-T`, trading tail
 precision for fewer corrections. `None` (default) and `0.0` rescale on every new maximum across
 both dense and sparse schedules, and each positive T compiles a kernel.
+`AttentionTuning(fp8_probability_residual=True)` is read only by the SM107 H96 row-persistent
+sparse schedule below (E5M2 residual of P; with `T = 0` its scaled-PV variant); the split-KV
+schedules of a plan it could serve then run exact, and all other plans ignore it.
 
 ## Kernel selection
 
@@ -140,13 +143,22 @@ The row-persistent schedule ([kernel/row_persistent/](kernel/row_persistent), se
 `select_sparse_mla_row_persistent` in [kernel/sparse_selection.py](kernel/sparse_selection.py)) serves
 SM107 sparse plans (compile target `sm_107a`) with H96, D576 E4M3 Q, a native E4M3 pool,
 `max_topk <= 2048`, host-float scales, no extra pool, sinks, LSE or output quantization, and an
-explicit `AttentionTuning(softmax_rescale_threshold_log2=T)` with `T > 0`. It keeps the numerics
-that T requests from the schedules above (T binades of anchor headroom, E4M3 P at `448 * 2**-T`);
-`tuning=None` and `T = 0` plans are unaffected. When planned row capacity
-(`batch_size * max_q_len`) is at least `resolve_row_persistent_min_rows`, those positive-threshold
-plans also compile it, and `run()` uses it for live launches of at least
-`resolve_row_persistent_min_rows` rows with compact Q, no caller `lse` and an output
-scale of at least `2**-126 * 512 * max_topk`; other launches keep the split-KV schedules. It
+explicit `AttentionTuning(softmax_rescale_threshold_log2=T)` with `T > 0`, or `T = 0` with
+`fp8_probability_residual=True`. A positive T keeps the numerics that T requests from the schedules
+above (T binades of anchor headroom, E4M3 P at `448 * 2**-T`); the residual adds
+`E5M2(P - E4M3(P))` as a second PV MMA for tiles with subnormal or flushed E4M3 P. `T = 0` with the
+residual is the scaled-PV variant: exact rescaling without O^T corrections, each 32-key half of a
+tile anchored at an integer `ceil(max)` and the factor `2**(anchor - reference)` applied as the
+UE8M0 P^T scale of a block-scaled (`kind::mxf8f6f4`) PV MMA; the residual is added for tiles with
+a key above 10 % of its running sum. Q latent channels 448..511 move to SMEM to free the TMEM
+scale columns. `tuning=None` and plain `T = 0` plans are unaffected. When planned row capacity
+(`batch_size * max_q_len`) is at least `resolve_row_persistent_min_rows`, those plans also
+compile it, and `run()` uses it for live launches of at least `resolve_row_persistent_min_rows`
+rows with compact Q, no caller `lse` and an output scale of at least `2**-126 * 512 * max_topk`
+(times `2**32` for scaled PV, whose sum is relative to a reference up to 32 binades back); other
+launches keep the split-KV schedules, which run exact (`T = 0`) when the residual is requested.
+Plans that miss a condition above other than the row capacity (for example `return_lse=True`,
+sinks, other head counts or GPUs) ignore the residual and keep T. It
 launches one CTA per row; one resident CTA per SM serves whole rows and takes over the rows of
 CTAs that have not started through cluster launch control. It keeps Q's latent channels in TMEM
 (QK A operand) and computes PV as O^T (swap-AB, P^T shared by four d-blocks through the B
@@ -208,10 +220,9 @@ store. Reducer and capacity rules: [runtime contract](../../docs/runtime_contrac
 - Row-persistent schedule: 96 heads only. More heads do not fit, since O^T, the Q latent
   channels and S fill all 576 TMEM columns (hardware/ABI); fewer are not implemented. `max_topk <= 2048`: the gather warps hold a row's indices in
   registers (hardware/ABI). Native E4M3 pool only; no LSE, sinks, extra pool, output
-  quantization, tensor scales or KV split (not implemented). Explicit `T > 0` only: exact
-  rescaling would need an O^T correction per new row maximum, so those plans keep the split-KV
-  schedules (not implemented). `sm_107a` compile target only (not yet validated on family
-  targets).
+  quantization, tensor scales or KV split (not implemented). Exact rescaling uses the scaled-PV
+  variant, which needs the probability residual: `T = 0` without it keeps the split-KV schedules
+  (not implemented). `sm_107a` compile target only (not yet validated on family targets).
 
 ## Source map
 

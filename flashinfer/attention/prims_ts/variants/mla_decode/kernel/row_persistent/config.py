@@ -29,6 +29,12 @@ O_COL0 = 0  # O^T block b at b * HEADS
 Q_COL0 = 4 * HEADS  # 384
 S_COL0 = Q_COL0 + D_V // 4  # 512
 TMEM_COLS = S_COL0 + KT  # 576
+# scaled_pv: UE8M0 scale columns in the TMEM that Q k-block 7 frees when it lives in SMEM.
+SFA_COL = Q_COL0 + (D_V - KB) // 4  # 496
+SFB_COL = SFA_COL + 4  # + 4 * P stage
+# scaled_pv: largest anchor - reference before O^T is rescaled. The running sum is relative
+# to the reference, so it can reach 2**REF_MOVE_BINADES times the row's exact-max sum.
+REF_MOVE_BINADES = 32
 MMA_WARP = 12
 QLOAD_WARP = 13
 GATHER_WARPS = (3, 7, 14, 15)

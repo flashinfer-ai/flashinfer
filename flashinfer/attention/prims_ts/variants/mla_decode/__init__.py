@@ -430,11 +430,17 @@ class BatchSparseMLADecodePagedTSWrapper:
         and an explicit ``softmax_rescale_threshold_log2`` T > 0 also compile
         the row-persistent schedule, with the numerics T requests from the
         other schedules (T binades of anchor headroom, E4M3 P at
-        ``448 * 2**-T``). ``run()`` uses it for live launches of at least that
-        row threshold with compact, 16-byte aligned Q, no
-        caller ``lse`` and an output scale of at least ``2**-126 * 512 * max_topk``;
-        other launches keep the split-KV schedules. ``tuning=None`` plans are
-        unaffected.
+        ``448 * 2**-T``). ``fp8_probability_residual=True`` adds the E5M2
+        residual of P to that schedule, and with T = 0 selects its scaled-PV
+        variant (exact rescaling inside a block-scaled PV MMA). The split-KV
+        schedules of a residual plan that meets these conditions, the row
+        capacity aside, run exact (T = 0), since they have no residual; plans
+        that miss any other condition ignore the residual.
+        ``run()`` uses the row-persistent schedule for live launches of at least
+        that row threshold with compact, 16-byte aligned Q, no caller ``lse``
+        and an output scale of at least ``2**-126 * 512 * max_topk`` (times
+        ``2**32`` for scaled PV); other launches keep the split-KV schedules.
+        ``tuning=None`` plans are unaffected.
         """
         (device, profile, spec, sections, byte_end, _, output_quant, row_profile) = (
             resolve_sparse_mla_plan(
@@ -2303,6 +2309,17 @@ def tuning_rescale_threshold(tuning: object) -> Optional[float]:
     if not isinstance(tuning, AttentionTuning):
         raise TypeError("tuning must be an AttentionTuning or None")
     return tuning.softmax_rescale_threshold_log2
+
+
+def tuning_fp8_probability_residual(tuning: object) -> bool:
+    if tuning is None:
+        return False
+    if not isinstance(tuning, AttentionTuning):
+        raise TypeError("tuning must be an AttentionTuning or None")
+    residual = tuning.fp8_probability_residual
+    if not isinstance(residual, bool):
+        raise TypeError("fp8_probability_residual must be a bool")
+    return residual
 
 
 __all__ = [
