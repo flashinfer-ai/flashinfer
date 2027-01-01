@@ -589,14 +589,16 @@ class B12xMoEWrapper:
                 or shared_output.shape[1] != self.hidden_size
                 or shared_output.dtype != self.output_dtype
                 or shared_output.device != expected_device
+                or not shared_output.is_contiguous()
             ):
                 raise ValueError(
-                    "shared_output must have shape (>=max_num_tokens, "
-                    f"hidden_size)=({self.max_num_tokens}, {self.hidden_size}), "
-                    f"dtype {self.output_dtype}, and device "
+                    "shared_output must be a contiguous tensor with shape "
+                    f"(>=max_num_tokens, hidden_size)=({self.max_num_tokens}, "
+                    f"{self.hidden_size}), dtype {self.output_dtype}, and device "
                     f"{expected_device}; got shape "
-                    f"{tuple(shared_output.shape)}, dtype {shared_output.dtype}, "
-                    f"device {shared_output.device}."
+                    f"{tuple(shared_output.shape)}, stride "
+                    f"{tuple(shared_output.stride())}, dtype "
+                    f"{shared_output.dtype}, device {shared_output.device}."
                 )
 
         if use_cuda_graph:
