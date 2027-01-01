@@ -270,6 +270,86 @@ def _install_slow_path(monkeypatch, module, getter):
     return pointers, compiled, get_compiled
 
 
+def test_gather_cache_separates_global_scale(monkeypatch, launch_env):
+    monkeypatch.setattr(gather, "_gather_kernel_cache", {})
+    original_getter = gather._get_compiled_gather_kernel
+    _, _, getter = _install_slow_path(
+        monkeypatch, gather, "_get_compiled_gather_kernel"
+    )
+    getter.side_effect = original_getter
+    unscaled, scaled = Mock(), Mock()
+    monkeypatch.setattr(
+        gather, "_compile_in_process", Mock(side_effect=[unscaled, scaled])
+    )
+    kwargs = _gather_inputs(launch_env)
+    kwargs.update(
+        a=FakeTensor(0x1000, (4, 256), torch.float8_e4m3fn),
+        a_dtype="float8_e4m3fn",
+        sf_dtype="float8_e8m0fnu",
+        sf_vec_size=32,
+        c_dtype="float8_e4m3fn",
+        quantize_output=True,
+        out=FakeTensor(0x5000, (128, 128), torch.float8_e4m3fn),
+        out_scale=FakeTensor(0x6000, (32, 4, 1, 4, 1, 1)),
+    )
+    for scale, kernel in (
+        (None, unscaled),
+        (FakeTensor(0xC000, (1,), torch.float32), scaled),
+        (None, unscaled),
+        (FakeTensor(0xD000, (1,), torch.float32), scaled),
+    ):
+        kwargs["global_scale"] = scale
+        kernel.reset_mock()
+        gather.blockscaled_contiguous_gather_grouped_gemm_act_fusion(**kwargs)
+        kernel.assert_called_once_with(*_gather_expected(kwargs))
+    assert getter.call_count == 2
+
+
+@pytest.mark.parametrize("is_rubin", [False, True], ids=["blackwell", "rubin"])
+def test_gather_cache_clamped_relu2_limit(monkeypatch, launch_env, is_rubin):
+    monkeypatch.setattr(gather, "_gather_kernel_cache", {})
+    original_getter = gather._get_compiled_gather_kernel
+    _, _, getter = _install_slow_path(
+        monkeypatch, gather, "_get_compiled_gather_kernel"
+    )
+    gather.blockscaled_contiguous_gather_grouped_gemm_act_fusion(
+        **_gather_inputs(launch_env)
+    )
+    # The public API ties the limit to the activation. Vary only the pointer here.
+    params = getter.call_args.kwargs.copy()
+    if is_rubin:
+        params.update(
+            mma_tiler_mn=None, mma_tiler=(128, 128, 128), mma_inst_shape=(128, 128, 64)
+        )
+        monkeypatch.setattr(gather, "_sm107_swiglu_kernel_cls", Mock())
+    monkeypatch.setattr(gather, "_compile_in_process", lambda _: Mock())
+    without_limit = original_getter(**params)
+    params["clamped_relu2_limit_ptr"] = FakeTensor(0xE000, (1,), torch.float32)
+    with_limit = original_getter(**params)
+    assert (with_limit is without_limit) == is_rubin
+
+
+@pytest.mark.parametrize("module", [gather, finalize], ids=["gather", "finalize"])
+def test_cache_hit_uses_input_device_stream(monkeypatch, launch_env, module):
+    compiled = Mock()
+    current_stream = Mock(return_value=launch_env)
+    monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
+    if module is gather:
+        monkeypatch.setattr(gather, "_gather_kernel_cache", HitCache(compiled))
+        launch = gather.blockscaled_contiguous_gather_grouped_gemm_act_fusion
+        kwargs = _gather_inputs(None)
+    else:
+        monkeypatch.setattr(finalize, "_finalize_kernel_cache", HitCache(compiled))
+        launch = finalize.blockscaled_contiguous_grouped_gemm_finalize_fusion
+        kwargs = _finalize_inputs(None)
+    for tensor in kwargs.values():
+        if isinstance(tensor, FakeTensor):
+            tensor.device = torch.device("cuda:1")
+    launch(**kwargs)
+    current_stream.assert_called_once_with(kwargs["a"].device)
+    assert compiled.call_args.args[-1] == launch_env.cuda_stream
+
+
 def test_gather_cache_miss_uses_gmem_pointers_and_raw_launch(monkeypatch, launch_env):
     monkeypatch.setattr(gather, "_gather_kernel_cache", {})
     pointers, compiled, get_compiled = _install_slow_path(
@@ -423,6 +503,8 @@ def test_cache_key_matches_compile_getter(monkeypatch, launch_env, module_name, 
             mode == "per_token",
             mode == "routing",
             False,
+            kwargs.get("global_scale") is not None,
+            kwargs.get("clamped_relu2_limit") is not None,
         )
     else:
         assert expected_key == (
