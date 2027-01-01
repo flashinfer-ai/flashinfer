@@ -355,6 +355,9 @@ inline __device__ float block_reduce_sum(float val) {
   }
   __syncthreads();
   val = lane_id < warp_num ? smem[lane_id] : 0.f;
+  // All warps must finish reading smem before the next call overwrites smem[warp_id], so the
+  // function can be called back-to-back (and once per norm in one_shot_all_reduce_norm_kernel).
+  __syncthreads();
   val = warp_reduce_sum(val);
   return val;
 }
@@ -484,31 +487,38 @@ __global__ void rms_pre_post_norm_kernel(
 #endif
 
   vec_t<T, VEC_SIZE> inter_vec, weight_vec, weight_vec_pre_residual_norm, bias_vec;
-  float acc = 0.f;
   float acc_pre_residual_norm = 0.f;
+  // Three passes over the row so that every block_reduce_sum() call is reached by the whole
+  // block: hidden_size is not always a multiple of blockDim.x * VEC_SIZE, so a reduction inside
+  // the offset loop is skipped by tail threads (divergent bar.sync -> deadlock) or executed a
+  // different number of times per thread (wrong sums).
   for (int offset = thread_offset; offset < params.fusion_params.hidden_size;
        offset += blockDim.x * VEC_SIZE) {
     inter_vec.load(intermediate_buffer + offset);
     if constexpr (Bias) {
       bias_vec.load(bias_buffer + offset);
-    }
-
-    if constexpr (Bias) {
       inter_vec = vec_add<T, VEC_SIZE>(inter_vec, bias_vec);
     }
-
     // pre-residual norm.
     acc_pre_residual_norm = accumulate<T, VEC_SIZE>(acc_pre_residual_norm, inter_vec);
-    acc_pre_residual_norm = block_reduce_sum(acc_pre_residual_norm);
-    float denom_pre_residual_norm =
-        rsqrtf(acc_pre_residual_norm / params.fusion_params.hidden_size + params.fusion_params.eps);
+  }
+  acc_pre_residual_norm = block_reduce_sum(acc_pre_residual_norm);
+  float denom_pre_residual_norm =
+      rsqrtf(acc_pre_residual_norm / params.fusion_params.hidden_size + params.fusion_params.eps);
 
+  float acc = 0.f;
+  for (int offset = thread_offset; offset < params.fusion_params.hidden_size;
+       offset += blockDim.x * VEC_SIZE) {
+    inter_vec.load(intermediate_buffer + offset);
+    if constexpr (Bias) {
+      bias_vec.load(bias_buffer + offset);
+      inter_vec = vec_add<T, VEC_SIZE>(inter_vec, bias_vec);
+    }
     if constexpr (Affine) {
-      weight_vec_pre_residual_norm.load(weight_buffer_pre_residual_norm + thread_offset);
+      weight_vec_pre_residual_norm.load(weight_buffer_pre_residual_norm + offset);
     }
     inter_vec = rms_norm<T, Affine, VEC_SIZE>(denom_pre_residual_norm, inter_vec,
                                               weight_vec_pre_residual_norm);
-
     if constexpr (Residual) {
       vec_t<T, VEC_SIZE> residual_vec;
       residual_vec.load(residual_buffer + offset);
@@ -519,8 +529,23 @@ __global__ void rms_pre_post_norm_kernel(
   }
   acc = block_reduce_sum(acc);
   float denom = rsqrtf(acc / params.fusion_params.hidden_size + params.fusion_params.eps);
+
   for (int offset = thread_offset; offset < params.fusion_params.hidden_size;
        offset += blockDim.x * VEC_SIZE) {
+    inter_vec.load(intermediate_buffer + offset);
+    if constexpr (!Residual) {
+      // The residual add was skipped above, so the intermediate buffer still holds the pre-norm
+      // input; recompute the pre-residual value for this chunk.
+      if constexpr (Bias) {
+        bias_vec.load(bias_buffer + offset);
+        inter_vec = vec_add<T, VEC_SIZE>(inter_vec, bias_vec);
+      }
+      if constexpr (Affine) {
+        weight_vec_pre_residual_norm.load(weight_buffer_pre_residual_norm + offset);
+      }
+      inter_vec = rms_norm<T, Affine, VEC_SIZE>(denom_pre_residual_norm, inter_vec,
+                                                weight_vec_pre_residual_norm);
+    }
     if constexpr (Affine) {
       weight_vec.load(weight_buffer + offset);
     }
@@ -908,6 +933,11 @@ __global__ void __launch_bounds__(1024, 1)
   block_barrier(params.peer_barrier_ptrs_in, params.barrier_flag, params.local_rank, RanksPerNode,
                 tid, bid, gridDim.x);
   for (int norm_idx = 0; norm_idx < norm_this_block; ++norm_idx) {
+    if constexpr (UseSmem) {
+      // The dynamic staging buffer is re-used for every norm, so wait until the previous norm's
+      // post-norm pass has finished reading it before this norm overwrites it.
+      __syncthreads();
+    }
     int norm_offset = norm_idx * params.fusion_params.hidden_size;
     float acc = 0.f;
     vec_t<T, VEC_SIZE> sum_vec, weight_vec, bias_vec, residual_vec;
@@ -1008,6 +1038,11 @@ __global__ void __launch_bounds__(1024, 1)
     float acc = 0.f;
     float acc_pre_residual_norm = 0.f;
     vec_t<T, VEC_SIZE> sum_vec, weight_vec, bias_vec, residual_vec, weight_vec_pre_residual_norm;
+    // Three passes over the row so every block_reduce_sum() call is reached by the whole block:
+    // hidden_size is not always a multiple of blockDim.x * VEC_SIZE, and an in-loop reduction is
+    // either skipped by tail threads (divergent bar.sync -> deadlock) or executed a different
+    // number of times per thread (wrong sums). The first pass writes the all-reduced, bias-added
+    // row to the intermediate buffer so the later passes do not re-read the peer buffers.
     for (int offset = thread_offset; offset < params.fusion_params.hidden_size;
          offset += blockDim.x * VEC_SIZE) {
       vec_t<T, VEC_SIZE> vals[RanksPerNode];
@@ -1015,7 +1050,6 @@ __global__ void __launch_bounds__(1024, 1)
       if constexpr (Bias) {
         bias_vec.load(bias_buffer + offset);
       }
-      residual_vec.load(residual_buffer + norm_offset + offset);
 #pragma unroll
       for (int ii = 0; ii < RanksPerNode; ++ii) {
         vals[ii].load(buffers[ii] + block_offset + norm_offset + offset);
@@ -1024,35 +1058,42 @@ __global__ void __launch_bounds__(1024, 1)
       for (int ii = 0; ii < RanksPerNode; ++ii) {
         sum_vec = vec_add<T, VEC_SIZE>(sum_vec, vals[ii]);
       }
-
       if constexpr (Bias) {
         sum_vec = vec_add<T, VEC_SIZE>(sum_vec, bias_vec);
       }
-
       // norm1 is pre-residual norm.
       acc_pre_residual_norm = accumulate<T, VEC_SIZE>(acc_pre_residual_norm, sum_vec);
+      sum_vec.store(&intermediate_buffer[norm_offset + offset]);
+    }
+    acc_pre_residual_norm = block_reduce_sum(acc_pre_residual_norm);
+    float denom_pre_residual_norm = rsqrtf(
+        acc_pre_residual_norm / params.fusion_params.hidden_size + params.fusion_params.eps);
 
-      acc_pre_residual_norm = block_reduce_sum(acc_pre_residual_norm);
-
-      float denom_pre_residual_norm = rsqrtf(
-          acc_pre_residual_norm / params.fusion_params.hidden_size + params.fusion_params.eps);
+    for (int offset = thread_offset; offset < params.fusion_params.hidden_size;
+         offset += blockDim.x * VEC_SIZE) {
+      sum_vec.load(&intermediate_buffer[norm_offset + offset]);
       if constexpr (Affine) {
-        weight_vec_pre_residual_norm.load(weight_buffer_pre_residual_norm + thread_offset);
+        weight_vec_pre_residual_norm.load(weight_buffer_pre_residual_norm + offset);
       }
       sum_vec = rms_norm<T, Affine, VEC_SIZE>(denom_pre_residual_norm, sum_vec,
                                               weight_vec_pre_residual_norm);
-
+      residual_vec.load(residual_buffer + norm_offset + offset);
       sum_vec = vec_add<T, VEC_SIZE>(sum_vec, residual_vec);
       sum_vec.store(&intermediate_buffer[norm_offset + offset]);
       acc = accumulate<T, VEC_SIZE>(acc, sum_vec);
     }
     acc = block_reduce_sum(acc);
     float denom = rsqrtf(acc / params.fusion_params.hidden_size + params.fusion_params.eps);
-    if constexpr (Affine) {
-      weight_vec.load(weight_buffer + thread_offset);
+
+    for (int offset = thread_offset; offset < params.fusion_params.hidden_size;
+         offset += blockDim.x * VEC_SIZE) {
+      sum_vec.load(&intermediate_buffer[norm_offset + offset]);
+      if constexpr (Affine) {
+        weight_vec.load(weight_buffer + offset);
+      }
+      sum_vec = rms_norm<T, Affine, VEC_SIZE>(denom, sum_vec, weight_vec);
+      sum_vec.store(&local_final_output_buffer[norm_offset + offset]);
     }
-    sum_vec = rms_norm<T, Affine, VEC_SIZE>(denom, sum_vec, weight_vec);
-    sum_vec.store(&local_final_output_buffer[norm_offset + thread_offset]);
   }
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaTriggerProgrammaticLaunchCompletion();
