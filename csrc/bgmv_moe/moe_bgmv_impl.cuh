@@ -393,11 +393,13 @@ void moe_bgmv_shrink_sliced(out_T* __restrict__ Y, const in_T* __restrict__ X,
   constexpr int gy = (feat_out + RT - 1) / RT;
   constexpr size_t fvs = MoeShrinkKernelConfig::vec_size;
 
-  // Runtime: detect sm_80+ for extended shared memory
-  int dev;
+  // Runtime: detect sm_90+ and query the device's opt-in dynamic shared-memory limit.
+  int dev = 0;
   cudaGetDevice(&dev);
   int sm_major = 0;
   cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, dev);
+  int max_smem_optin = 0;
+  cudaDeviceGetAttribute(&max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
   const bool extended = (sm_major >= 9);
   const bool decode = (num_pairs <= MoeShrinkKernelConfig::decode_threshold);
 
@@ -420,35 +422,41 @@ void moe_bgmv_shrink_sliced(out_T* __restrict__ Y, const in_T* __restrict__ X,
     }
   }
 
-  const int ppb = (extended && decode) ? MoeShrinkKernelConfig::pairs_per_block_decode
-                                       : MoeShrinkKernelConfig::pairs_per_block_prefill;
-  const int nstg = (extended && decode) ? MoeShrinkKernelConfig::num_stages_extended
-                                        : MoeShrinkKernelConfig::num_stages_default;
+#define SHRINK_SLICED_SHMEM(PPB, NSTG, VS)                                           \
+  (static_cast<size_t>((NSTG)) * (PPB) * cfg_tx * cfg_ty * (VS) * sizeof(in_T) +     \
+   static_cast<size_t>((NSTG)) * (PPB) * RT * cfg_tx * cfg_ty * (VS) * sizeof(W_T) + \
+   static_cast<size_t>((PPB)) * RT * cfg_ty * sizeof(float))
 
 #define LAUNCH(PPB, NSTG, VS)                                                                  \
   do {                                                                                         \
-    constexpr size_t ts = cfg_tx * cfg_ty * (VS);                                              \
-    constexpr size_t shmem = (NSTG) * (PPB) * ts * sizeof(in_T) +                              \
-                             (NSTG) * (PPB) * RT * ts * sizeof(W_T) +                          \
-                             (PPB) * RT * cfg_ty * sizeof(float);                              \
+    constexpr size_t shmem = SHRINK_SLICED_SHMEM((PPB), (NSTG), (VS));                         \
     auto kfn = &moe_bgmv_shrink_sliced_kernel<feat_in, feat_out, RT, (PPB), (NSTG), (VS),      \
                                               (VS) * sizeof(in_T), (VS) * sizeof(W_T), cfg_tx, \
                                               cfg_ty, in_T, out_T, W_T, PER_PAIR_INPUT>;       \
-    if constexpr (shmem > 48 * 1024)                                                           \
-      cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shmem);      \
+    if constexpr (shmem > 48 * 1024) {                                                         \
+      const cudaError_t attr_err = cudaFuncSetAttribute(                                       \
+          kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shmem));          \
+      if (attr_err != cudaSuccess) return;                                                     \
+    }                                                                                          \
     dim3 g((int)((num_pairs + (PPB) - 1) / (PPB)), gy, num_slices);                            \
     kfn<<<g, dim3(cfg_tx, cfg_ty), shmem, stream>>>(Y, X, w_ptr, sorted_token_ids, expert_ids, \
                                                     lora_indices, num_pairs, num_experts,      \
                                                     num_tokens, lora_stride, scale);           \
   } while (0)
 
-#define DISPATCH(VS)             \
-  do {                           \
-    if (ppb == 4 && nstg == 3) { \
-      LAUNCH(4, 3, VS);          \
-    } else {                     \
-      LAUNCH(1, 2, VS);          \
-    }                            \
+#define DISPATCH(VS)                                                              \
+  do {                                                                            \
+    constexpr int PPB_DEC = MoeShrinkKernelConfig::pairs_per_block_decode;        \
+    constexpr int NSTG_EXT = MoeShrinkKernelConfig::num_stages_extended;          \
+    constexpr int PPB_PRE = MoeShrinkKernelConfig::pairs_per_block_prefill;       \
+    constexpr int NSTG_DEF = MoeShrinkKernelConfig::num_stages_default;           \
+    constexpr size_t decode_shmem = SHRINK_SLICED_SHMEM(PPB_DEC, NSTG_EXT, (VS)); \
+    if (extended && decode && max_smem_optin > 0 &&                               \
+        decode_shmem <= static_cast<size_t>(max_smem_optin)) {                    \
+      LAUNCH(PPB_DEC, NSTG_EXT, VS);                                              \
+    } else {                                                                      \
+      LAUNCH(PPB_PRE, NSTG_DEF, VS);                                              \
+    }                                                                             \
   } while (0)
 
   if constexpr (feat_in % (fvs * cfg_tx) == 0) {
@@ -463,6 +471,7 @@ void moe_bgmv_shrink_sliced(out_T* __restrict__ Y, const in_T* __restrict__ X,
 
 #undef DISPATCH
 #undef LAUNCH
+#undef SHRINK_SLICED_SHMEM
 }
 
 // ============================================================
