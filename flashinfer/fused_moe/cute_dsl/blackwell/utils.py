@@ -60,7 +60,6 @@ from cutlass.cutlass_dsl import dsl_user_op
 
 # Re-export all shared utilities so existing imports continue to work
 from ..common.kernel_utils import (  # noqa: F401
-    _Pointer,
     _nvvm_fmin_needs_res,
     atomic_add_func,
     f32_reciprocal,

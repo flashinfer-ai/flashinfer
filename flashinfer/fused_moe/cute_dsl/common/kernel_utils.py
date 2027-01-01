@@ -52,121 +52,13 @@ and grid dependency control.
 
 import ctypes
 import functools
-import math
 from typing import Union
 
 import cutlass
-import cutlass._mlir.dialects.cute as _cute_ir
 import cutlass.cute as cute
-from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
-from cutlass.cute.typing import AddressSpace, Numeric, Pointer, Type
+from cutlass.cute.runtime import make_ptr  # noqa: F401
 from cutlass.cutlass_dsl import T, dsl_user_op
-
-
-class _Pointer(Pointer):
-    """Runtime pointer that interoperates with numpy arrays and device memory.
-
-    WAR for CuTeDSL make_ptr implementation.
-    """
-
-    def __init__(
-        self,
-        pointer,
-        dtype,
-        mem_space: _cute_ir.AddressSpace = _cute_ir.AddressSpace.generic,
-        assumed_align=None,
-    ):
-        self._pointer = pointer
-        self._dtype = dtype
-        self._addr_space = mem_space
-
-        if assumed_align is None:
-            self._assumed_align = dtype.width // 8
-        else:
-            self._assumed_align = assumed_align
-
-        self._desc = None
-        self._c_pointer = None
-        assert int(self._pointer) % self._assumed_align == 0, (
-            f"pointer must be {self._assumed_align} bytes aligned"
-        )
-
-    def __add__(self, offset: int) -> Pointer:  # type: ignore[override]
-        # An offset pointer may be less aligned than its base: keep the gcd of the two
-        # instead of inheriting the base's assumed_align (TensorRT-LLM #19184).
-        offset_bytes = offset * self._dtype.width // 8
-        assumed_align = math.gcd(offset_bytes, self._assumed_align)
-        return _Pointer(
-            self._pointer + offset_bytes, self._dtype, self._addr_space, assumed_align
-        )
-
-    def size_in_bytes(self) -> int:
-        return ctypes.sizeof(ctypes.c_void_p(int(self._pointer)))
-
-    def __get_mlir_types__(self):
-        return [self.mlir_type]
-
-    def __c_pointers__(self):
-        if self._c_pointer is None:
-            self._desc = ctypes.c_void_p(int(self._pointer))
-            self._c_pointer = ctypes.addressof(self._desc)
-        return [self._c_pointer]
-
-    def __new_from_mlir_values__(self, values):
-        assert len(values) == 1
-        return values[0]
-
-    @property
-    def mlir_type(self) -> ir.Type:
-        return _cute_ir.PtrType.get(
-            self._dtype.mlir_type, self._addr_space, self._assumed_align
-        )
-
-    @property
-    def dtype(self) -> Type[Numeric]:
-        return self._dtype
-
-    @property
-    def memspace(self):
-        return self._addr_space
-
-    def align(self, min_align: int, *, loc=None, ip=None) -> Pointer:
-        raise NotImplementedError("align is not supported in runtime")
-
-    def verify(self, expected_py_type):
-        if expected_py_type is Pointer or (
-            isinstance(expected_py_type, ir.Value) and expected_py_type.ty is Pointer
-        ):
-            return True
-
-        return False
-
-    def __str__(self) -> str:
-        return f"Ptr<0x{int(self._pointer):016x}@{self._addr_space}>"
-
-    def __repr__(self):
-        return self.__str__()
-
-
-def make_ptr(
-    dtype: Type[Numeric],
-    value: Union[int, ctypes._Pointer],
-    mem_space: AddressSpace = AddressSpace.generic,
-    assumed_align=None,
-) -> Pointer:
-    """Creates a pointer from a memory address."""
-    if isinstance(value, int):
-        address_value = value
-    elif isinstance(value, ctypes._Pointer):
-        address_value = ctypes.cast(value, ctypes.c_void_p).value
-        assert address_value is not None, "Pointer address is None"
-    else:
-        raise TypeError(
-            f"Expect int or ctypes.POINTER for value but got {type(value)=}"
-        )
-
-    return _Pointer(address_value, dtype, mem_space, assumed_align=assumed_align)
 
 
 def is_power_of_2(x: int) -> bool:
