@@ -388,10 +388,13 @@ def test_gqa_append_rejects_mismatched_cache_shape(kv_layout, target, mismatch):
     good_page = make_page(_PAGE_SIZE, num_kv_heads, head_dim)
     if mismatch == "narrow_head_dim":
         bad_page = make_page(_PAGE_SIZE, num_kv_heads, head_dim - 16)
+        expected_msg = "head_dim mismatch"
     elif mismatch == "fewer_kv_heads":
         bad_page = make_page(_PAGE_SIZE, num_kv_heads - 1, head_dim)
+        expected_msg = "num_kv_heads mismatch"
     else:
         bad_page = make_page(_PAGE_SIZE // 2, num_kv_heads, head_dim)
+        expected_msg = "page_size mismatch"
 
     k_store = _poisoned(
         _NUM_PAGES, *(bad_page if target in ("both", "k_cache") else good_page)
@@ -400,7 +403,7 @@ def test_gqa_append_rejects_mismatched_cache_shape(kv_layout, target, mismatch):
         _NUM_PAGES, *(bad_page if target in ("both", "v_cache") else good_page)
     )
 
-    with pytest.raises(ValueError, match="shape mismatch"):
+    with pytest.raises(ValueError, match=expected_msg):
         _append(
             q,
             k,
@@ -434,11 +437,12 @@ def test_mla_append_rejects_mismatched_cache_shape(mismatch):
     kpe_ps = _PAGE_SIZE // 2 if mismatch == "kpe_page_size" else _PAGE_SIZE
     ckv_dim = no_rope_dim - 16 if mismatch == "ckv_dim" else no_rope_dim
     kpe_dim = rope_dim - 16 if mismatch == "kpe_dim" else rope_dim
+    expected_msg = "page_size mismatch" if "page_size" in mismatch else "dim mismatch"
 
     ckv_store = _poisoned(_NUM_PAGES, ckv_ps, ckv_dim)
     kpe_store = _poisoned(_NUM_PAGES, kpe_ps, kpe_dim)
 
-    with pytest.raises(ValueError, match="shape mismatch"):
+    with pytest.raises(ValueError, match=expected_msg):
         _append(
             q,
             k,

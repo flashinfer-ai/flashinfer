@@ -551,6 +551,27 @@ void rope_quantize_append_paged_kv_cache(
     // Cache must be 4D
     CHECK_DIM(4, k_cache);
     CHECK_DIM(4, v_cache);
+    TVM_FFI_CHECK(kv_layout == QKVLayout::kNHD || kv_layout == QKVLayout::kHND, ValueError)
+        << "rope_quantize_fp8_append_paged_kv_cache: unsupported kv_layout_code " << kv_layout_code;
+    const int64_t expected_head_dim = static_cast<int64_t>(rope_dim) + no_rope_dim;
+    auto check_gqa_cache_shape = [&](const TensorView& cache, const char* name) {
+      const int64_t cache_page_size =
+          (kv_layout == QKVLayout::kNHD) ? cache.size(1) : cache.size(2);
+      const int64_t cache_num_kv_heads =
+          (kv_layout == QKVLayout::kNHD) ? cache.size(2) : cache.size(1);
+      const int64_t cache_head_dim = cache.size(3);
+      TVM_FFI_CHECK(cache_page_size == page_size, ValueError)
+          << "rope_quantize_fp8_append_paged_kv_cache: " << name << " page_size mismatch, expected "
+          << page_size << ", got " << cache_page_size;
+      TVM_FFI_CHECK(cache_num_kv_heads == static_cast<int64_t>(num_kv_heads), ValueError)
+          << "rope_quantize_fp8_append_paged_kv_cache: " << name
+          << " num_kv_heads mismatch, expected " << num_kv_heads << ", got " << cache_num_kv_heads;
+      TVM_FFI_CHECK(cache_head_dim == expected_head_dim, ValueError)
+          << "rope_quantize_fp8_append_paged_kv_cache: " << name << " head_dim mismatch, expected "
+          << expected_head_dim << ", got " << cache_head_dim;
+    };
+    check_gqa_cache_shape(k_cache, "k_cache");
+    check_gqa_cache_shape(v_cache, "v_cache");
     // K and V are addressed with one page size, head count and head dim (their strides may
     // differ). Both are indexed with the same kv_indices, so each must hold every page listed
     // there; the number of pages is not checked here as that would need a device-to-host copy.
@@ -559,23 +580,6 @@ void rope_quantize_append_paged_kv_cache(
           << "v_cache and k_cache must have the same shape except for dim 0 (num_pages); dim " << i
           << " differs";
     }
-    TVM_FFI_CHECK(kv_layout == QKVLayout::kNHD || kv_layout == QKVLayout::kHND, ValueError)
-        << "rope_quantize_fp8_append_paged_kv_cache: unsupported kv_layout_code " << kv_layout_code;
-    const int64_t expected_head_dim = static_cast<int64_t>(rope_dim) + no_rope_dim;
-    const int64_t cache_page_size =
-        (kv_layout == QKVLayout::kNHD) ? k_cache.size(1) : k_cache.size(2);
-    const int64_t cache_num_kv_heads =
-        (kv_layout == QKVLayout::kNHD) ? k_cache.size(2) : k_cache.size(1);
-    const int64_t cache_head_dim = k_cache.size(3);
-    TVM_FFI_CHECK(cache_page_size == page_size, ValueError)
-        << "rope_quantize_fp8_append_paged_kv_cache: cache page_size mismatch, expected "
-        << page_size << ", got " << cache_page_size;
-    TVM_FFI_CHECK(cache_num_kv_heads == static_cast<int64_t>(num_kv_heads), ValueError)
-        << "rope_quantize_fp8_append_paged_kv_cache: cache num_kv_heads mismatch, expected "
-        << num_kv_heads << ", got " << cache_num_kv_heads;
-    TVM_FFI_CHECK(cache_head_dim == expected_head_dim, ValueError)
-        << "rope_quantize_fp8_append_paged_kv_cache: cache head_dim mismatch, expected "
-        << expected_head_dim << ", got " << cache_head_dim;
   }
 
   // The kernel works in 16-element vectors: each RoPE lane covers one vector, and V rows

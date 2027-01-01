@@ -1738,9 +1738,6 @@ def rope_quantize_fp8_append_paged_kv_cache(
             raise ValueError("MLA should not have V input (pass None)")
 
     # Unpack and validate cache tensors
-    if page_size <= 0:
-        raise ValueError(f"page_size must be positive, got {page_size}")
-
     if len(paged_kv_cache) != 2:
         raise ValueError("paged_kv_cache must be a tuple of 2 tensors")
 
@@ -1759,18 +1756,6 @@ def rope_quantize_fp8_append_paged_kv_cache(
             raise ValueError(
                 f"MLA cache must be 3D: (max_pages, page_size, dim), "
                 f"got ckv={ckv_cache.ndim}D, kpe={kpe_cache.ndim}D"
-            )
-        expected_ckv_tail = (page_size, q_nope.shape[-1])
-        expected_kpe_tail = (page_size, q_rope.shape[-1])
-        if tuple(ckv_cache.shape[1:]) != expected_ckv_tail:
-            raise ValueError(
-                f"MLA ckv_cache shape mismatch: expected (max_pages, {page_size}, "
-                f"{q_nope.shape[-1]}), got {tuple(ckv_cache.shape)}"
-            )
-        if tuple(kpe_cache.shape[1:]) != expected_kpe_tail:
-            raise ValueError(
-                f"MLA kpe_cache shape mismatch: expected (max_pages, {page_size}, "
-                f"{q_rope.shape[-1]}), got {tuple(kpe_cache.shape)}"
             )
         # Create dummy tensors for GQA/MHA cache (not used)
         k_cache = torch.empty(0, dtype=quantize_dtype, device=q_rope.device)
@@ -1794,24 +1779,6 @@ def rope_quantize_fp8_append_paged_kv_cache(
             raise ValueError(
                 f"GQA/MHA cache must be 4D, got k={k_cache.ndim}D, v={v_cache.ndim}D"
             )
-        if kv_layout not in ("NHD", "HND"):
-            raise ValueError(
-                f"Unsupported kv_layout: {kv_layout!r}; expected 'NHD' or 'HND'"
-            )
-        num_kv_heads = k_rope.shape[1]
-        head_dim = q_rope.shape[-1] + q_nope.shape[-1]
-        expected_tail = (
-            (page_size, num_kv_heads, head_dim)
-            if kv_layout == "NHD"
-            else (num_kv_heads, page_size, head_dim)
-        )
-        for cache_name, cache in (("k_cache", k_cache), ("v_cache", v_cache)):
-            if tuple(cache.shape[1:]) != expected_tail:
-                raise ValueError(
-                    f"GQA/MHA {cache_name} shape mismatch for kv_layout={kv_layout!r}: "
-                    f"expected (max_pages, {expected_tail[0]}, {expected_tail[1]}, "
-                    f"{expected_tail[2]}), got {tuple(cache.shape)}"
-                )
         # Create dummy tensors for MLA cache (not used)
         ckv_cache = torch.empty(0, dtype=quantize_dtype, device=q_rope.device)
         kpe_cache = torch.empty(0, dtype=quantize_dtype, device=q_rope.device)
