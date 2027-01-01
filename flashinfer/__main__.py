@@ -557,7 +557,10 @@ def _tolerate_console_encoding() -> None:
     "--download-cubin",
     "download_cubin_flag",
     is_flag=True,
-    help="Download raw cubin artifacts to the local cache.",
+    help=(
+        "Download raw artifacts (cubins, headers, host cute-dsl .so kernels) "
+        "to the local cache."
+    ),
 )
 @click.pass_context
 def cli(ctx, download_cubin_flag):
@@ -739,7 +742,11 @@ def list_cubins_cmd():
 
 @cli.command("download-cubin")
 def download_cubin_cmd():
-    """Download cubin artifacts into FLASHINFER_CUBIN_DIR."""
+    """Download raw artifacts into FLASHINFER_CUBIN_DIR.
+
+    Includes the cute-dsl FMHA .so kernels for the host CPU, which the
+    flashinfer-cubin wheel installed by download-kernels does not ship.
+    """
     _download_cubin()
 
 

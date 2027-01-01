@@ -110,7 +110,10 @@ def download_file(
       download of a large artifact, bounded so a stuck holder cannot hang
       the waiter. A negative value waits indefinitely.
     - expected_sha256 (str | None): Reuse a matching cached file after acquiring
-      the lock. None preserves unconditional download/copy behavior.
+      the lock, and verify new bytes before they replace ``destination``, so a
+      concurrent reader can only see a file with this digest. A mismatching
+      download is discarded and counts as a failed attempt. None preserves
+      unconditional download/copy behavior.
 
     Returns:
     - bool: True if download or copy is successful, False otherwise.
@@ -140,10 +143,22 @@ def download_file(
 
             temp_path = f"{destination}.{uuid.uuid4().hex}.tmp"
 
+            def verified(path: str) -> bool:
+                if (
+                    expected_sha256 is None
+                    or os.getenv("FLASHINFER_CUBIN_CHECKSUM_DISABLED")
+                    or verify_cubin(path, expected_sha256)
+                ):
+                    return True
+                logger.error(f"Checksum mismatch for {source}; not publishing it")
+                return False
+
             # Handle local file copy
             if os.path.exists(source):
                 try:
                     shutil.copy(source, temp_path)
+                    if not verified(temp_path):
+                        return False
                     os.replace(temp_path, destination)  # Atomic rename
                     logger.info(f"File copied successfully: {destination}")
                     return True
@@ -163,6 +178,10 @@ def download_file(
                     with open(temp_path, "wb") as file:
                         file.write(response.content)
 
+                    if not verified(temp_path):
+                        raise requests.exceptions.RequestException(
+                            f"sha256 mismatch for {source}"
+                        )
                     # Atomic rename to prevent readers from seeing partial writes
                     os.replace(temp_path, destination)
 
