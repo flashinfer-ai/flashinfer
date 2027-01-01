@@ -845,3 +845,70 @@ def test_mm_bf16_fp4_pdl_waits_for_alpha(backend):
     actual = run()
 
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_sm100_cute_dsl_epilogue_pdl_wait_in_ptx(tmp_path):
+    """Epilogue warps must emit griddepcontrol.wait before alpha loads and C stores under PDL."""
+    import re
+    import shlex
+
+    from flashinfer.cute_dsl.availability import is_cute_dsl_available
+
+    if not is_cute_dsl_available():
+        pytest.skip("nvidia-cutlass-dsl is not available.")
+
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_fake_stream, make_ptr
+
+    from flashinfer.gemm.kernels.cute_dsl.dense_gemm_bf16_fp4_sm100 import (
+        Sm100DenseGemmBf16Fp4Kernel,
+    )
+
+    def compile_ptx(enable_pdl: bool) -> str:
+        dump_dir = tmp_path / f"pdl_{int(enable_pdl)}"
+        dump_dir.mkdir()
+        kernel = Sm100DenseGemmBf16Fp4Kernel(
+            acc_dtype=cutlass.Float32,
+            use_2cta_instrs=False,
+            mma_tiler_mnk=(128, 64, 128),
+            cluster_shape_mn=(1, 1),
+            enable_pdl=enable_pdl,
+            raster_along_m=True,
+            transform_fragment_size=32,
+        )
+        cute.compile(
+            kernel.wrapper,
+            make_ptr(cutlass.Float4E2M1FN, 0, cute.AddressSpace.gmem, assumed_align=32),
+            make_ptr(cutlass.Float8E4M3FN, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.BFloat16, 0, cute.AddressSpace.gmem, assumed_align=32),
+            make_ptr(cutlass.Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.BFloat16, 0, cute.AddressSpace.gmem, assumed_align=32),
+            128,
+            16,
+            512,
+            max_active_clusters=148,
+            stream=make_fake_stream(),
+            options=(
+                "--gpu-arch sm_100a --opt-level 2 --keep-ptx "
+                f"--dump-dir {shlex.quote(str(dump_dir))}"
+            ),
+        )
+        ptx_files = list(dump_dir.glob("*.ptx"))
+        assert len(ptx_files) == 1
+        return ptx_files[0].read_text()
+
+    ptx_pdl = compile_ptx(enable_pdl=True)
+    epilog_entry = ptx_pdl.index("setmaxnreg.inc")
+    first_epilog_gmem = re.search(
+        r"\b(?:ld\.global|st\.global|cp\.async\.bulk\.tensor\.[1-5]d\.global\.shared)",
+        ptx_pdl[epilog_entry:],
+    )
+    assert first_epilog_gmem is not None
+    assert (
+        "griddepcontrol.wait;"
+        in ptx_pdl[epilog_entry : epilog_entry + first_epilog_gmem.start()]
+    )
+
+    ptx_no_pdl = compile_ptx(enable_pdl=False)
+    assert "griddepcontrol.wait" not in ptx_no_pdl
