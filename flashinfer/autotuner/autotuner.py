@@ -693,6 +693,9 @@ class TuningConfig:
             samples. Candidates near the leader are always fully sampled.
             ``None`` disables it.
         early_stop_samples: Samples taken before the early-stop check.
+        prefer_cupti: Prefer per-invocation GPU activity spans unless the caller
+            specifies another timer or graph timing mode. Falls back to events
+            when CUPTI is unavailable.
     """
 
     dynamic_tensor_specs: tuple[DynamicTensorSpec, ...] = ()
@@ -717,6 +720,7 @@ class TuningConfig:
     profile_warmup: int | None = None
     early_stop_ratio: float | None = None
     early_stop_samples: int = 3
+    prefer_cupti: bool = False
 
     def __post_init__(self) -> None:
         if self.early_stop_ratio is not None:
@@ -730,6 +734,14 @@ class TuningConfig:
                 raise ValueError("early_stop_samples must be a positive integer")
         if self.profile_warmup is not None and self.profile_warmup < 0:
             raise ValueError("profile_warmup must be non-negative")
+
+    def requests_cupti(self, policy) -> bool:
+        if policy is not None:
+            if policy._timer != "auto" or policy.execution_mode == "eager":
+                return policy.timer == "cupti"
+            if policy.graph_timing is not None:
+                return False
+        return self.prefer_cupti
 
     @property
     def uses_cold_chain(self) -> bool:
@@ -6239,9 +6251,7 @@ class AutoTuner:
         # fallback).
         profile_exc: Optional[BaseException] = None
         try:
-            cupti_requested = (
-                measure_policy is not None and measure_policy.timer == "cupti"
-            )
+            cupti_requested = tuning_config.requests_cupti(measure_policy)
             use_cupti = False
             cupti_error = None
             if cupti_requested:
@@ -6311,14 +6321,9 @@ class AutoTuner:
                         if uses_profile_arena or not tuning_config.use_cold_l2_cache
                         else [inputs]
                     )
-                warmup = (
-                    self.warmup
-                    if tuning_config.profile_warmup is None
-                    else tuning_config.profile_warmup
-                )
                 with _profile_measurement_scope():
                     # warm up, no timing
-                    for _ in range(warmup):
+                    for _ in range(self._get_profile_warmup(tuning_config)):
                         runner(input_tensor_batches[-1], tactic=tactic, **kwargs)
 
                     if tuning_config.use_cold_l2_cache:
@@ -6468,7 +6473,7 @@ class AutoTuner:
 
             def prepare():
                 nonlocal graph, l2_flush
-                for _ in range(self.warmup):
+                for _ in range(self._get_profile_warmup(tuning_config)):
                     runner(inputs, tactic=tactic, **kwargs)
 
                 if tuning_config.use_cold_l2_cache:
@@ -6499,7 +6504,7 @@ class AutoTuner:
 
             spans_ms = _cupti_measure_spans(
                 run_iteration,
-                self.repeat,
+                self._get_profiling_repeat(tuning_config),
                 prologue=prologue,
                 check_ready=check_ready,
                 prepare=prepare,
@@ -6697,6 +6702,8 @@ class AutoTuner:
             "l2_cache_policy",
             tuning_config.l2_cache_policy,
         )
+        if tuning_config.prefer_cupti:
+            policy += ("prefer_cupti", True)
         # Preserve the existing provenance for all legacy callers. A tuning
         # request with a different timing objective must remeasure its tactics.
         if (
@@ -7459,6 +7466,11 @@ class AutoTuner:
         if profiling_repeat <= 0:
             raise ValueError("profiling_repeat must be positive")
         return profiling_repeat
+
+    def _get_profile_warmup(self, tuning_config: TuningConfig) -> int:
+        if tuning_config.profile_warmup is None:
+            return self.warmup
+        return tuning_config.profile_warmup
 
     def clear_cache(self) -> None:
         """Clear the profiling cache and user-loaded file configs."""

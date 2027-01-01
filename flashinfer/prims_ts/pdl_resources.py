@@ -15,12 +15,15 @@
 """PDL resources with explicit compiler ordering for predecessor memory."""
 
 from dataclasses import dataclass
+from typing import Any
 
+import cutlass
 import cutlass.cute as cute
 from cutlass.experimental.task_scheduling.resources import (
     PdlLaunchBarrier as _PdlLaunchBarrier,
     PdlWaitBarrier as _PdlWaitBarrier,
     StageInfo,
+    WorkAttr,
     consumer_work,
     producer_work,
 )
@@ -30,13 +33,25 @@ from cutlass.experimental.task_scheduling.resources import (
 class PdlWaitBarrier(_PdlWaitBarrier):
     """Keep predecessor-dependent loads behind the grid wait."""
 
+    waited: Any = None
+
+    @consumer_work(work_attrs=WorkAttr.AUXILIARY)
+    @cute.jit
+    def init_wait_state(self, stage_info: StageInfo) -> None:
+        self.waited[0] = cutlass.Boolean(False)
+
     @consumer_work
     @cute.jit
     def wait_griddep(self, stage_info: StageInfo) -> None:
         # The NVVM intrinsic has no memory effects. The CuTe PTX wrapper also
         # supplies a compiler memory clobber, so predecessor-dependent loads
         # cannot move ahead of predecessor completion.
-        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.waited is None):
+            cute.arch.griddepcontrol_wait()
+        else:
+            if not self.waited[0]:
+                cute.arch.griddepcontrol_wait()
+                self.waited[0] = cutlass.Boolean(True)
 
 
 @dataclass(kw_only=True)
@@ -47,3 +62,15 @@ class PdlLaunchBarrier(_PdlLaunchBarrier):
     @cute.jit
     def launch_griddep(self, stage_info: StageInfo) -> None:
         cute.arch.griddepcontrol_launch_dependents()
+
+
+@cute.jit
+def wait_for_predecessor() -> None:
+    """Acquire predecessor memory in a kernel outside a task schedule."""
+    PdlWaitBarrier(name="PdlWait").wait_griddep(None)
+
+
+@cute.jit
+def launch_dependents() -> None:
+    """Signal the successor from a kernel outside a task schedule."""
+    PdlLaunchBarrier(name="PdlLaunch").launch_griddep(None)

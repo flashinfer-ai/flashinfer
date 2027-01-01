@@ -20,7 +20,9 @@ from ....._compile_cache import disk_cached_compile
 
 
 def compile_call(kernel_type, args, *config, sms=None, **kwargs):
-    signature = tuple((t.dtype, t.ndim) for t in args)
+    signature = tuple(
+        ("f32", None) if isinstance(t, float) else (t.dtype, t.ndim) for t in args
+    )
     return _compile_call(
         args[0].device,
         kernel_type,
@@ -38,7 +40,9 @@ def _compile_call(device, kernel_type, signature, config, kwargs, sms):
     if sms is not None:
         kernel.sms = sms
     tensors = [
-        cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32(1.0)
+        if rank is None
+        else cute.runtime.make_fake_compact_tensor(
             DTYPES[dtype],
             tuple(cute.sym_int() for _ in range(rank)),
             stride_order=tuple(reversed(range(rank))),
@@ -82,7 +86,10 @@ def compile_score(
         (layout(args[0], static_rows=math_mode is None), *map(layout, args[1:])),
         layout(pointers) if pointers is not None else None,
         tuple(map(layout, request_kv)) if request_kv is not None else None,
-        tuple(map(layout, bounds)) if bounds is not None else None,
+        # A non-tensor bound is the runtime Int32 K extent.
+        tuple(layout(t) if isinstance(t, torch.Tensor) else None for t in bounds)
+        if bounds is not None
+        else None,
     )
 
 
@@ -100,7 +107,16 @@ def _compile_score(
         )
 
     with torch.cuda.device(device):
-        tail = (tuple(tensor(t, 4) for t in bounds), cutlass.Int32(1)) if bounds else ()
+        tail = (
+            (
+                tuple(
+                    tensor(t, 4) if t is not None else cutlass.Int32(0) for t in bounds
+                ),
+                cutlass.Int32(1),
+            )
+            if bounds
+            else ()
+        )
         return cute.compile(
             SparseScore(
                 sms * (3 if stage == 1 else 1),

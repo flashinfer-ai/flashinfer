@@ -29,10 +29,16 @@ _CUTE_DSL_AVAILABLE = (
 )
 
 
-def _validate_topk_device(device: torch.device) -> None:
-    """Reject devices outside the supported architectures."""
-    if get_compute_capability(device) not in ((10, 0), (10, 3)):
+def _validate_topk_device(
+    device: torch.device, *, allow_sm107: bool = False
+) -> tuple[int, int]:
+    """Reject devices outside the selected backend's supported architectures."""
+    capability = get_compute_capability(device)
+    if capability not in ((10, 0), (10, 3)) and not (
+        allow_sm107 and capability == (10, 7)
+    ):
         raise ValueError("TopK requires SM100 or SM103")
+    return capability
 
 
 if _CUTE_DSL_AVAILABLE:
@@ -61,6 +67,29 @@ def _byte_range(tensor: torch.Tensor) -> Tuple[int, int]:
 
 def _overlap(left: Tuple[int, int], right: Tuple[int, int]) -> bool:
     return left[0] < right[1] and right[0] < left[1]
+
+
+def _merge_byte_ranges(tensors: Any) -> Tuple[Tuple[int, int], ...]:
+    """Return sorted, merged byte intervals for all non-empty tensors."""
+    ranges = sorted(
+        _byte_range(t) for t in tensors if isinstance(t, torch.Tensor) and t.numel()
+    )
+    merged: list[Tuple[int, int]] = []
+    for begin, end in ranges:
+        if merged and begin <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((begin, end))
+    return tuple(merged)
+
+
+def _overlaps_ranges(
+    bounds: Tuple[int, int], ranges: Tuple[Tuple[int, int], ...]
+) -> bool:
+    from bisect import bisect_left
+
+    index = bisect_left(ranges, (bounds[1],))
+    return index > 0 and _overlap(bounds, ranges[index - 1])
 
 
 def _device_ordinal(device: torch.device) -> int:

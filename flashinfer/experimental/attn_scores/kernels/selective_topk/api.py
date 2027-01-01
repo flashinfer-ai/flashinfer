@@ -14,6 +14,8 @@
 import torch
 import cutlass
 
+from ...indexer_config import validate_uniform_query_weight
+
 DTYPES = {
     torch.float16: cutlass.Float16,
     torch.bfloat16: cutlass.BFloat16,
@@ -22,6 +24,25 @@ DTYPES = {
     torch.int32: cutlass.Int32,
     torch.int64: cutlass.Int64,
 }
+
+
+def _prefill_weights(q, weights, uniform_query_weight, math_mode):
+    weights = validate_uniform_query_weight(
+        weights, uniform_query_weight=uniform_query_weight, math_mode=math_mode
+    )
+    if uniform_query_weight:
+        return weights, torch.float32
+    if weights is None or weights.shape != q.shape[:2] or weights.dtype not in (
+        torch.float32,
+        torch.bfloat16,
+    ):
+        raise ValueError("FP32 or BF16 weights [M,H] required")
+    return weights, weights.dtype
+
+
+def _bf16_weights(qkv, signature):
+    spec = signature[4 if qkv == "mxfp4" else 3]
+    return spec not in (None, "f32") and DTYPES[spec[0]] == cutlass.BFloat16
 
 
 class ThrowawayTopK:
@@ -55,6 +76,7 @@ class ThrowawayTopK:
         pdl=True,
         math_mode="relu_strict",
         acc_dtype=torch.float32,
+        uniform_query_weight=False,
         out=None,
         _score_ends=None,
         _token_score_buffers=None,
@@ -68,6 +90,10 @@ class ThrowawayTopK:
         _request_kv=None,
         deterministic=False,
         sort=False,
+        backend="cutedsl",
+        max_partitions=None,
+        spec=None,
+        _capacity_staged=False,
     ):
         if type(sort) is not bool:
             raise TypeError("sort must be bool")
@@ -75,6 +101,8 @@ class ThrowawayTopK:
             raise TypeError("deterministic must be bool")
         self.requested_logits_dtype = logits_dtype
         self.pdl = bool(pdl)
+        if backend not in ("cutedsl", "primsts"):
+            raise ValueError("unsupported prefill backend")
         if phase != "prefill":
             raise ValueError("only prefill is supported")
         if top_k not in (512, 1024, 2048):
@@ -93,14 +121,8 @@ class ThrowawayTopK:
         if self.qkv_dtype == "mxfp4" and k.dtype not in (torch.int8, torch.uint8):
             raise ValueError("MXFP4 K must contain packed bytes")
         width = 64 if self.qkv_dtype == "mxfp4" else 128
-        if (
-            q.ndim != 3
-            or q.shape[1] not in (4, 32, 64)
-            or q.shape[2] != width
-            or k.ndim != 2
-            or k.shape[1] != width
-        ):
-            raise ValueError("requires H4/H32/H64 prefill, D128 inputs")
+        if q.ndim != 3 or q.shape[2] != width or k.ndim != 2 or k.shape[1] != width:
+            raise ValueError("unsupported prefill shape")
         max_keys = (
             2**31 - 1 if (_filter_config or {}).get("packed_windows") else 1048576
         )
@@ -110,17 +132,26 @@ class ThrowawayTopK:
                 max_keys = 2**31 - 1
         if q.shape[0] == 0 or not 0 < k.shape[0] <= max_keys:
             raise ValueError(f"requires nonempty Q and 1..{max_keys} K entries")
-        if weights.shape != q.shape[:2] or weights.dtype not in (
-            torch.float32,
-            torch.bfloat16,
-        ):
-            raise ValueError("FP32 or BF16 weights [M,H] required")
+        weights, weights_dtype = _prefill_weights(q, weights, uniform_query_weight, math_mode)
+        from ..._selective_math_policy import resolve_prefill_backend
+
+        backend = resolve_prefill_backend(
+            backend,
+            num_heads=q.shape[1],
+            head_dim=128,
+            qkv_dtype=self.qkv_dtype,
+            weights_dtype=weights_dtype,
+            logits_dtype=logits_dtype,
+            math_mode=math_mode,
+        )
         for bounds in (starts, ends):
             if bounds.shape != (q.shape[0],) or bounds.dtype != torch.int32:
                 raise ValueError("INT32 [M] bounds required")
-        tensors = [q, k, weights, starts, ends] + [
+        tensors = [q, k, starts, ends] + [
             x for x in (q_scale, k_scale) if x is not None
         ]
+        if not uniform_query_weight:
+            tensors.append(weights)
         if any(
             not x.is_cuda or x.device != q.device or not x.is_contiguous()
             for x in tensors
@@ -165,7 +196,7 @@ class ThrowawayTopK:
                 and self.qkv_dtype == "fp8"
                 and math_mode == "relu_strict"
             ):
-                interleave = weights.dtype == torch.float32
+                interleave = weights_dtype == torch.float32
                 # Here 4 * top_k wide candidates cover a quarter of the
                 # key pool in the same space as the packed candidates.
                 wide_rank = interleave or (
@@ -236,17 +267,16 @@ class ThrowawayTopK:
             ):
                 raise ValueError("GLM-5.3-Flash requires prefill H32/K512")
             if model_config == "Qwen3.8-Flash-Next":
-                if phase != "prefill" or q.shape[1] != 4 or top_k != 512:
+                if q.shape[1] != 4 or top_k != 512:
                     raise ValueError("Qwen3.8-Flash-Next requires prefill H4/K512")
-                policy = dict(_filter_config or {})
-                required = dict(qsa_weights=2, qsa_unit_scale=self.qkv_dtype == "fp8")
-                if any(
-                    key in policy and policy[key] != value
-                    for key, value in required.items()
-                ):
-                    raise ValueError("model_config conflicts with filter policy")
-                policy.update(required)
-                _filter_config = policy
+                if backend != "primsts":
+                    policy = dict(_filter_config or {})
+                    required = dict(qsa_weights=2, qsa_unit_scale=self.qkv_dtype == "fp8")
+                    for key, value in required.items():
+                        if key in policy and policy[key] != value:
+                            raise ValueError("model_config conflicts with filter policy")
+                        policy[key] = value
+                    _filter_config = policy
         if compression_ratio is None:
             from ...indexer_config import MODEL_CONFIGS
 
@@ -271,6 +301,7 @@ class ThrowawayTopK:
             pdl=self.pdl,
             math_mode=math_mode,
             acc_dtype=acc_dtype,
+            uniform_query_weight=uniform_query_weight,
             out=out,
             _score_ends=_score_ends,
             _token_score_buffers=_token_score_buffers,
@@ -284,6 +315,10 @@ class ThrowawayTopK:
             _request_kv=_request_kv,
             deterministic=deterministic,
             sort=sort,
+            backend=backend,
+            max_partitions=max_partitions,
+            spec=spec,
+            _capacity_staged=_capacity_staged,
         )
         self.__dict__.update(backend.__dict__)
         self.effective_logits_dtype = (
@@ -296,7 +331,7 @@ class ThrowawayTopK:
 
         PrefillTopK.prepare_live_bounds(self, *args)
 
-    def run(self, candidate_k_block_ids=None):
+    def run(self, candidate_k_block_ids=None, *, _lookup_only=False):
         from .prefill.api import ThrowawayTopK as PrefillTopK
 
-        return PrefillTopK.run(self, candidate_k_block_ids)
+        return PrefillTopK.run(self, candidate_k_block_ids, _lookup_only=_lookup_only)

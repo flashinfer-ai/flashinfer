@@ -145,7 +145,7 @@ from .batched_gemm_tasks import (
     create_epilogue_task_dsfp8,
 )
 from .mixed_cga_ts import CgaTask
-from .pdl_resources import PdlLaunchBarrier, PdlWaitBarrier
+from ..pdl_resources import PdlLaunchBarrier, PdlWaitBarrier
 from .compile_settings import (
     gemm_clc_exit_barrier_required,
     gemm_debug_checks_enabled,

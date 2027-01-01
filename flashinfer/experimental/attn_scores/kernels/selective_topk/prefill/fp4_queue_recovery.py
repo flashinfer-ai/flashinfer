@@ -2137,7 +2137,7 @@ class FP4PrefillMQALogitsKernel:
                                     zero4 = cute.full((4,), 0.0, dtype=cutlass.Float32)
                                 zero4 = cute.full((4,), 0.0, dtype=cutlass.Float32)
                             for i in cutlass.range_constexpr(num_epi_subtiles):
-                                # LDTM for sub-tiles 1..N-1
+                                # Load TMEM for sub-tiles 1..N-1
                                 # (sub-tile 0 handled above)
                                 if t > 0 or i > 0:
                                     cute.copy(
@@ -2154,7 +2154,7 @@ class FP4PrefillMQALogitsKernel:
                                         tTR_rAcc,
                                     )
                                     cute.arch.fence_view_async_tmem_load()
-                                # Release UMMA after last LDTM+fence
+                                # Release UMMA after last TMEM load+fence
                                 if t == block_q_val - 1 and i == num_epi_subtiles - 1:
                                     umma_pipeline_0.consumer_release(umma_cons_state_0)
                                     umma_cons_state_0.advance()
