@@ -1,5 +1,6 @@
 """Split MXFP8 FC1 against a reference with an explicit BF16 rounding point."""
 
+from contextlib import nullcontext
 from unittest.mock import MagicMock
 
 import pytest
@@ -122,9 +123,76 @@ def test_split_fc1_profiles_and_runs_the_same_mode(monkeypatch):
     monkeypatch.setattr(core.AutoTuner.get(), "choose_one", profile)
     kw = _case("cpu", 3, 128)
     call = core.trtllm_fp4_block_scale_routed_moe
-    assert len(call(**kw)) == len(call(**kw, split_gemm1_lora_delta=True)) == 3
+    workspace = torch.empty(256, dtype=torch.uint8)
+    assert len(call(**kw)) == 3
+    assert len(call(**kw, split_gemm1_lora_delta=True, workspace_buffer=workspace)) == 3
     assert keys[0] != keys[1]
     assert [c.args[-1] for c in op.call_args_list] == [False, False, True, True]
+    assert all(c.args[43] is workspace for c in op.call_args_list[-2:])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("split", [False, True])
+def test_split_fc1_workspace_query(monkeypatch, split):
+    module = MagicMock()
+    op = module.moe_op.trtllm_fp4_block_scale_moe
+    op.return_value = [torch.tensor([4096])]
+    monkeypatch.setattr(core, "get_trtllm_moe_sm100_module", lambda: module)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    impl = core._trtllm_fused_moe_workspace_size_impl
+
+    def on_cpu(*args, **kwargs):
+        kwargs["device"] = torch.device("cpu")
+        return impl(*args, **kwargs)
+
+    monkeypatch.setattr(core, "_trtllm_fused_moe_workspace_size_impl", on_cpu)
+    size = core.trtllm_fused_moe_workspace_size(
+        17,
+        256,
+        128,
+        32,
+        2,
+        quant_mode="mxfp4_mxfp8",
+        device=torch.device("cuda:0"),
+        tactic=(16, -1),
+        split_gemm1_lora_delta=split,
+    )
+    assert size == 4096
+    args = op.call_args.args
+    assert args[35] == [16, -1]
+    assert args[43:45] == (None, True)
+    assert args[-1] is split
+    if split:
+        assert args[0] == core.RoutingInputMode.PackedPrecomputed
+        assert args[1] is None
+        assert args[10].shape == (17, 2, 256)
+        assert args[10].dtype == torch.bfloat16
+        assert args[10].stride() == (0, 0, 0)
+    else:
+        assert args[0] == core.RoutingInputMode.FromLogits
+        assert args[10] is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "override",
+    [
+        dict(quant_mode="nvfp4"),
+        dict(num_fused_shared_experts=1),
+        dict(activation_type=ActivationType.Geglu.value),
+        dict(valid_hidden_size=96),
+        dict(valid_intermediate_size=96),
+        dict(hidden_size=96),
+        dict(intermediate_size=96),
+    ],
+)
+def test_split_fc1_workspace_rejects_unsupported_shapes(override):
+    kwargs = dict(quant_mode="mxfp4_mxfp8", hidden_size=128, intermediate_size=128)
+    kwargs.update(override)
+    with pytest.raises(ValueError, match="split_gemm1_lora_delta"):
+        core.trtllm_fused_moe_workspace_size(
+            17, num_experts=32, top_k=2, split_gemm1_lora_delta=True, **kwargs
+        )
 
 
 @pytest.mark.cpu_only
@@ -141,7 +209,7 @@ def test_split_fc1_profiles_and_runs_the_same_mode(monkeypatch):
         dict(valid_hidden_size=96),
         dict(intermediate_size=96),
         dict(num_fused_shared_experts=1),
-        dict(workspace_buffer=torch.empty(1)),
+        dict(fc2_input_out=(torch.empty(1),) * 3),
     ],
 )
 def test_split_fc1_rejects_unsupported_inputs(override):
@@ -183,3 +251,66 @@ def test_split_fc1_outputs(monkeypatch, tile, finalize, local_experts):
         )
         expected = rows
     torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.01)
+
+
+@pytest.mark.parametrize("finalize", [False, True])
+def test_split_fc1_workspace_reuse(monkeypatch, finalize):
+    if not torch.cuda.is_available() or get_compute_capability(
+        torch.device("cuda")
+    ) not in ((10, 0), (10, 3)):
+        pytest.skip("Requires SM100 or SM103")
+    tile = 16
+    monkeypatch.setattr(
+        core.AutoTuner.get(), "choose_one", lambda *a, **kw: (None, [tile, -1])
+    )
+    kw = _case("cuda", 517, 1024)
+    size = core.trtllm_fused_moe_workspace_size
+    query = dict(quant_mode="mxfp4_mxfp8", split_gemm1_lora_delta=True)
+    n = size(517, 1024, 1024, 32, 2, tactic=(tile, -1), **query)
+    assert 0 < n <= size(517, 1024, 1024, 32, 2, **query)
+    storage = torch.full((n + 512,), 0xA5, dtype=torch.uint8, device="cuda")
+    workspace = storage[256:-256]
+
+    def run(buffer):
+        return core.trtllm_fp4_block_scale_routed_moe(
+            **kw,
+            do_finalize=finalize,
+            split_gemm1_lora_delta=True,
+            workspace_buffer=buffer,
+        )
+
+    def allocations(buffer):
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        result = run(buffer)
+        torch.cuda.synchronize()
+        return result, torch.cuda.memory_stats()["allocation.all.allocated"] - before
+
+    run(None)  # Warm up JIT and tactics.
+    _, baseline = allocations(None)
+    result, buffered = allocations(workspace)
+    assert baseline - buffered == 3
+    assert (workspace != 0xA5).any()
+    assert (storage[:256] == 0xA5).all() and (storage[-256:] == 0xA5).all()
+    for tensor in result:
+        assert not 0 <= tensor.data_ptr() - workspace.data_ptr() < n
+    saved = [tensor.view(torch.uint8).clone() for tensor in result]
+    workspace.zero_()
+    kw["gemm1_lora_delta"].neg_()
+    reused = run(workspace)
+    for tensor, original in zip(result, saved, strict=True):
+        assert torch.equal(tensor.view(torch.uint8), original)
+
+    # Removing one byte forces just the final BF16 allocation to fall back.
+    partial, count = allocations(workspace[:-1])
+    assert count == buffered + 1
+    rows, reduced = _reference(kw)
+    for output in (reused, partial):
+        if finalize:
+            actual, expected = output[0].float(), reduced
+        else:
+            indices = output[-2].view(517, 2).long()
+            actual, expected = output[0][indices].float(), rows
+        torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.01)
+    with pytest.raises(RuntimeError, match="aligned"):
+        run(workspace[1:])

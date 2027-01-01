@@ -1334,9 +1334,13 @@ class FusedMoeLauncher {
     int64_t used() const { return used_; }
     bool measuring() const { return mode_ == Mode::kMeasure; }
 
-    Tensor alloc(tvm::ffi::Shape shape, DLDataType dtype, DLDevice device) {
-      if (mode_ == Mode::kAlloc) {
+    Tensor alloc(tvm::ffi::Shape shape, DLDataType dtype, DLDevice device, bool reusable = true) {
+      if (mode_ == Mode::kAlloc || (!reusable && !measuring())) {
         return alloc_tensor(shape, dtype, device);
+      }
+      if (!reusable) {
+        // A size query needs the tensor metadata, but separately owned storage costs no workspace.
+        return Tensor::FromNDAlloc(ViewAlloc{nullptr}, shape, dtype, device);
       }
       int64_t numel = 1;
       for (size_t i = 0; i < shape.size(); ++i) {
@@ -1420,7 +1424,9 @@ class FusedMoeLauncher {
 
   /** Allocate one internal scratch tensor; see TensorAllocator for the per-call modes. */
   Tensor _alloc_tensor(tvm::ffi::Shape shape, DLDataType dtype, DLDevice device) {
-    return scratch_.alloc(shape, dtype, device);
+    // Split FC1 returns routing and GEMM intermediates. Only its three explicit scratch
+    // allocations may alias the next call, even when the caller requests finalization.
+    return scratch_.alloc(shape, dtype, device, /*reusable=*/!args->split_gemm1_mn_bias);
   }
 
  public:
@@ -1893,8 +1899,8 @@ class FusedMoeLauncher {
       return;
     }
     // Intermediates returned to the caller would alias the next launch that shares the buffer.
-    TVM_FFI_ICHECK(args->do_finalize && !return_activation_output)
-        << "workspace_buffer requires do_finalize=True and is incompatible with "
+    TVM_FFI_ICHECK(args->split_gemm1_mn_bias || (args->do_finalize && !return_activation_output))
+        << "Outside split FC1, workspace_buffer requires do_finalize=True and is incompatible with "
            "gemm1_lora_delta, because returned intermediates cannot live in a shared workspace.";
     auto const& buffer = workspace_buffer_.value();
     TVM_FFI_ICHECK(buffer.dtype() == dl_uint8 || buffer.dtype() == dl_int8)
@@ -5711,14 +5717,14 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
     if (args->split_gemm1_mn_bias) {
       // Expert-ordered MXFP8 input, its swizzled scales (128-row padding covers both layouts), and
       // the BF16 pre-activation.
-      split_gemm1_input = _alloc_tensor({max_num_padded_tokens_gemm1, args->hidden_size}, dl_uint8,
-                                        hidden_states.device());
+      split_gemm1_input = scratch_.alloc({max_num_padded_tokens_gemm1, args->hidden_size}, dl_uint8,
+                                         hidden_states.device());
       split_gemm1_input_scale =
-          _alloc_tensor({tensorrt_llm::computeSwizzledLayoutSFSize(max_num_padded_tokens_gemm1,
-                                                                   args->hidden_size / 32)},
-                        dl_uint8, hidden_states.device());
-      activation_output = _alloc_tensor({max_num_padded_tokens_gemm1, 2 * args->intermediate_size},
-                                        dl_bfloat16, hidden_states.device());
+          scratch_.alloc({tensorrt_llm::computeSwizzledLayoutSFSize(max_num_padded_tokens_gemm1,
+                                                                    args->hidden_size / 32)},
+                         dl_uint8, hidden_states.device());
+      activation_output = scratch_.alloc({max_num_padded_tokens_gemm1, 2 * args->intermediate_size},
+                                         dl_bfloat16, hidden_states.device());
       workspace.permuted_hidden_states = split_gemm1_input.data_ptr();
       workspace.permuted_hidden_states_scale =
           static_cast<float*>(split_gemm1_input_scale.data_ptr());
@@ -6851,31 +6857,34 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
                    static_cast<ActivationType>(act_type) == ActivationType::Swiglu &&
                    !per_token_scales.has_value())
         << "Split FC1 requires an MXFP8 x MXFP4 SwiGLU MoE with gemm1_lora_delta";
-    TVM_FFI_ICHECK(
-        static_cast<RoutingInputMode>(routing_input_mode) != RoutingInputMode::FromLogits &&
-        !is_da_body_preparation && da_routing_metadata.empty() && localized_weights.empty() &&
-        nFusedShared == 0 && !workspace_buffer.has_value() && !query_workspace_size)
-        << "Split FC1 requires ordinary precomputed routing with per-call workspace";
+    TVM_FFI_ICHECK(static_cast<RoutingInputMode>(routing_input_mode) !=
+                       RoutingInputMode::FromLogits &&
+                   !is_da_body_preparation && da_routing_metadata.empty() &&
+                   localized_weights.empty() && nFusedShared == 0)
+        << "Split FC1 requires ordinary precomputed routing";
     TVM_FFI_ICHECK(!valid_hidden_size.has_value() && !valid_intermediate_size.has_value() &&
                    hidden_size > 0 && hidden_size % 128 == 0 && intermediate_size > 0 &&
                    intermediate_size % 128 == 0)
         << "Split FC1 requires unpadded hidden and intermediate sizes divisible by 128";
     check_gemm1_bias_mn(gemm1_lora_delta, gemm1_bias_type_enum, num_tokens, top_k,
                         intermediate_size);
-    auto const& delta = gemm1_lora_delta.value();
-    auto const& scales = hidden_states_scale.value();
-    TVM_FFI_ICHECK(hidden_states.IsContiguous() && scales.IsContiguous() && delta.IsContiguous() &&
-                   scales.dtype().bits == 8 && scales.dtype().lanes == 1 &&
-                   scales.numel() == static_cast<int64_t>(num_tokens) * hidden_size / 32 &&
-                   scales.device().device_type == kDLCUDA &&
-                   delta.device().device_type == kDLCUDA &&
-                   scales.device().device_id == hidden_states.device().device_id &&
-                   delta.device().device_id == hidden_states.device().device_id)
-        << "Split FC1 requires contiguous inputs, byte scales and LoRA delta on the same device";
-    TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(hidden_states.data_ptr()) % 16 == 0 &&
-                   reinterpret_cast<uintptr_t>(delta.data_ptr()) % 16 == 0 &&
-                   reinterpret_cast<uintptr_t>(scales.data_ptr()) % 4 == 0)
-        << "Split FC1 requires 16-byte aligned activations and delta, and 4-byte aligned scales";
+    // Size queries pass stride-zero descriptors and never read their storage.
+    if (!query_workspace_size) {
+      auto const& delta = gemm1_lora_delta.value();
+      auto const& scales = hidden_states_scale.value();
+      TVM_FFI_ICHECK(
+          hidden_states.IsContiguous() && scales.IsContiguous() && delta.IsContiguous() &&
+          scales.dtype().bits == 8 && scales.dtype().lanes == 1 &&
+          scales.numel() == static_cast<int64_t>(num_tokens) * hidden_size / 32 &&
+          scales.device().device_type == kDLCUDA && delta.device().device_type == kDLCUDA &&
+          scales.device().device_id == hidden_states.device().device_id &&
+          delta.device().device_id == hidden_states.device().device_id)
+          << "Split FC1 requires contiguous inputs, byte scales and LoRA delta on the same device";
+      TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(hidden_states.data_ptr()) % 16 == 0 &&
+                     reinterpret_cast<uintptr_t>(delta.data_ptr()) % 16 == 0 &&
+                     reinterpret_cast<uintptr_t>(scales.data_ptr()) % 4 == 0)
+          << "Split FC1 requires 16-byte aligned activations and delta, and 4-byte aligned scales";
+    }
   }
 
   bool const localized = !localized_weights.empty();

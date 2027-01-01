@@ -8374,7 +8374,7 @@ def trtllm_fp4_block_scale_routed_moe(
         Requires MXFP8 inputs, MXFP4 weights, a BF16 delta and unpadded
         hidden and intermediate sizes divisible by 128. The batch must be
         nonempty, with contiguous inputs, scales and delta. Uses ordinary
-        precomputed routing with per-call workspace and no shared experts.
+        precomputed routing with no shared experts.
         Defaults to ``False`` (fused FC1). Tune the two modes separately.
     hidden_states_scale_layout : Optional[flashinfer.tllm_enums.SfLayout]
         Layout of ``hidden_states_scale``.  See
@@ -8414,14 +8414,17 @@ def trtllm_fp4_block_scale_routed_moe(
         Only ``DeepSeekV3`` routing is supported when this is ``> 0``.
 
     workspace_buffer : Optional[torch.Tensor]
-        Caller-owned 1-D ``uint8`` CUDA buffer of at least
-        :func:`trtllm_fused_moe_workspace_size` bytes. When given, the launch
-        carves all of its internal scratch (routing maps, intermediate GEMM
-        outputs and batched-GEMM workspaces) from it instead of allocating
-        per call, so MoE layers that run sequentially on one stream can share
-        a single buffer. Requires ``do_finalize=True`` and no
-        ``gemm1_lora_delta``. Autotuning profiles from the same buffer;
-        scratch that does not fit (a larger token count) is allocated per call.
+        Caller-owned 1-D contiguous ``uint8`` CUDA buffer aligned to 256 bytes.
+        Size it with :func:`trtllm_fused_moe_workspace_size` using the same
+        ``split_gemm1_lora_delta`` setting. Share it only across stream-ordered
+        calls. Autotuning uses the same buffer. Tensors that do not fit are
+        allocated per call.
+
+        For split FC1, only the gathered inputs, swizzled scales and BF16
+        pre-activation use this buffer. Both values of ``do_finalize`` are
+        supported and returned tensors survive buffer reuse. Otherwise the
+        buffer covers all internal scratch and requires ``do_finalize=True``
+        and no ``gemm1_lora_delta``.
         Default ``None`` (allocate per call). On SM8x the SM80 W4A16 kernels reject it.
 
     nvfp4_4over6 : NVFP44Over6Config or None
@@ -8527,12 +8530,9 @@ def trtllm_fp4_block_scale_routed_moe(
             routing_metadata is not None
             or num_fused_shared_experts
             or localized_weights is not None
-            or workspace_buffer is not None
             or fc2_input_out is not None
         ):
-            raise ValueError(
-                "split_gemm1_lora_delta requires ordinary routed MoE with per-call workspace"
-            )
+            raise ValueError("split_gemm1_lora_delta requires ordinary routed MoE")
     # Reject an unhonorable pinned recipe before any device work.
     nvfp4_4over6_code_value = _trtllm_fp4_nvfp4_4over6_code(
         nvfp4_4over6, per_token_scale, hidden_states
@@ -9053,6 +9053,7 @@ def trtllm_fused_moe_workspace_size(
     gemm2_weights_scale: Optional[torch.Tensor] = None,
     device: Optional[torch.device] = None,
     tactic: Optional[Tuple[int, int]] = None,
+    split_gemm1_lora_delta: bool = False,
 ) -> int:
     """Return the ``workspace_buffer`` size in bytes for the trtllm-gen fused-MoE APIs.
 
@@ -9063,6 +9064,11 @@ def trtllm_fused_moe_workspace_size(
     intermediate GEMM outputs and batched-GEMM workspaces from that buffer
     instead of allocating and freeing them on every call. FP4 on SM8x (the
     SM80 W4A16 kernels) takes no workspace buffer.
+
+    With ``split_gemm1_lora_delta=True``, the buffer covers only the gathered
+    MXFP8 inputs, their swizzled scales and the BF16 pre-activation. All
+    other tensors remain separately allocated, including the returned LoRA
+    intermediates.
 
     With ``tactic=None``, the size is measured by the launcher's own allocation
     code, over every tile size at ``max_num_tokens``, so one buffer fits whichever
@@ -9141,6 +9147,9 @@ def trtllm_fused_moe_workspace_size(
         Defaults to None, which measures the maximum over supported tiles.
         Unsupported tiles raise an error. Configurations that cannot run for
         this problem return zero.
+    split_gemm1_lora_delta : bool
+        Size the split FC1 buffers for :func:`trtllm_fp4_block_scale_routed_moe`
+        with ``quant_mode="mxfp4_mxfp8"``. Defaults to False.
 
     Returns
     -------
@@ -9152,8 +9161,21 @@ def trtllm_fused_moe_workspace_size(
     Share one buffer only among launches that are stream-ordered with each
     other, such as the MoE layers of one forward pass. Overlapping
     micro-batches on separate streams each need their own buffer.
-    ``workspace_buffer`` requires ``do_finalize=True``.
+    Except for split FC1, ``workspace_buffer`` requires ``do_finalize=True``.
     """
+    if split_gemm1_lora_delta and (
+        quant_mode != "mxfp4_mxfp8"
+        or activation_type != ActivationType.Swiglu
+        or num_fused_shared_experts
+        or valid_hidden_size is not None
+        or valid_intermediate_size is not None
+        or hidden_size % 128
+        or intermediate_size % 128
+    ):
+        raise ValueError(
+            "split_gemm1_lora_delta requires mxfp4_mxfp8 SwiGLU, no shared experts "
+            "and unpadded dimensions divisible by 128"
+        )
     if tactic is not None:
         if (
             not isinstance(tactic, (tuple, list))
@@ -9250,6 +9272,7 @@ def trtllm_fused_moe_workspace_size(
             valid_intermediate_size=valid_intermediate_size,
             device=device,
             tactic=tactic,
+            split_gemm1_lora_delta=split_gemm1_lora_delta,
             **weights,
         )
 
@@ -9277,6 +9300,7 @@ def _trtllm_fused_moe_workspace_size_impl(
     gemm1_weights_scale: Optional[torch.Tensor],
     gemm2_weights: Optional[torch.Tensor],
     gemm2_weights_scale: Optional[torch.Tensor],
+    split_gemm1_lora_delta: bool = False,
 ) -> int:
     """Run the native size query of the entry point ``quant_mode`` maps to.
 
@@ -9286,7 +9310,8 @@ def _trtllm_fused_moe_workspace_size_impl(
     metadata the entry point inspects, unless the caller gave the real weights.
     Routing is given as logits with no precomputed weights, the mode in which
     the launchers also allocate the routing-weight buffer, so the result bounds
-    every routing input mode.
+    every routing input mode. Split FC1 uses precomputed routing and excludes
+    routing tensors from its workspace.
     """
 
     def stub(shape: Tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
@@ -9406,12 +9431,18 @@ def _trtllm_fused_moe_workspace_size_impl(
             torch.empty(T, total_top_k, dtype=torch.bfloat16, device=device),
         )
         fn = moe_op.trtllm_fp4_block_scale_moe
+        mode = RoutingInputMode.FromLogits
+        delta = None
+        if split_gemm1_lora_delta:
+            # The delta selects the same Mn-bias tiles as the routed launch.
+            mode = RoutingInputMode.PackedPrecomputed
+            delta = stub((T, top_k, I_gemm1), torch.bfloat16)
         args = (
-            int(RoutingInputMode.FromLogits), logits, *routing, None,
+            int(mode), None if split_gemm1_lora_delta else logits, *routing, None,
             hidden_states, hidden_scale,
             w1((E_local, I_gemm1, H // 2), torch.uint8),
             w1_scale((E_local * I_gemm1 * H // sf_vec,), fp8),
-            None, None, None, None, None,  # gemm1 bias, lora_delta, alpha, beta, clamp
+            None, delta, None, None, None,  # gemm1 bias, lora_delta, alpha, beta, clamp
             w2((E_local, H, I // 2), torch.uint8),
             w2_scale((E_local * H * I // sf_vec,), fp8),
             None, None, None, None,  # gemm2_bias, output1/output1_gate/output2 scales
@@ -9436,7 +9467,7 @@ def _trtllm_fused_moe_workspace_size_impl(
     # arguments, fc2_input_out and split_gemm1_lora_delta. The BF16 and FP8
     # block-scale entries take num_active_tokens.
     tail: Tuple[Any, ...] = (
-        (NVFP4_4OVER6_CODE_FROM_ENV, [], [], 0, [], False)
+        (NVFP4_4OVER6_CODE_FROM_ENV, [], [], 0, [], split_gemm1_lora_delta)
         if fn is moe_op.trtllm_fp4_block_scale_moe
         else (None,)
         if fn in (moe_op.trtllm_bf16_moe, moe_op.trtllm_fp8_block_scale_moe)
