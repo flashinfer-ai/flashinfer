@@ -603,6 +603,31 @@ def select_fp8_forward_geometry(
     mu = workload.mean_tokens_per_expert
     routes = workload.routed_tokens_per_rank
     h, i, ep = workload.hidden, workload.intermediate, workload.world_size
+
+    def _blockwise_inf_swapab(m: int, n: int, k: int, cga=(1, 1), *, group=264):
+        if (
+            scale_mode.replace('-', '_') == 'blockwise'
+            and not generate_c
+            and not deterministic
+            and group == 264
+        ):
+            eff_clusters = (
+                max_active_clusters
+                if max_active_clusters is not None
+                else _HOPPER_REFERENCE_SMS // cga[0]
+            )
+            group = wave_aligned_swapab_group_hint(
+                max_active_clusters=eff_clusters,
+                intermediate_gateup=2 * i,
+                tile_m=m,
+                token_tile=n,
+                cluster_m=cga[0],
+                experts_per_rank=workload.experts_per_rank,
+                mean_tokens_per_expert=mu,
+                routed_tokens_per_rank=routes,
+            )
+        return _forward_geometry(True, m, n, k, cga, group=group)
+
     if (scale_mode.replace('-', '_') == 'blockwise'
             and not generate_c and not deterministic and ep == 8
             and h == 4096 and 512 <= i <= 1024 and i % 256 == 0
@@ -616,9 +641,9 @@ def select_fp8_forward_geometry(
     if (scale_mode.replace('-', '_') == 'blockwise'
             and not generate_c and not deterministic and ep in (4, 8)
             and h >= 4096 and i <= 1024 and 16 < mu <= 32):
-        # Near 32 rows/expert, N48 suits EP4 while N64 amortizes EP8 token
-        # traffic. Keep smaller batches and training on their existing tiles.
-        return _forward_geometry(True, 256, 48 if ep == 4 else 64, 128, (2, 1))
+        # Blockwise Swap-AB N=48 holds 48+48+12=108 FP32 regs/lane (zero spill
+        # inside epi_reg_cnt=216/224), whereas N=64 needs 144 regs/lane and spills.
+        return _blockwise_inf_swapab(256, 48, 128, (2, 1))
     if (scale_mode.replace('-', '_') == 'blockwise'
             and not generate_c and not deterministic and ep in (4, 8)
             and h == 4096 and i == 1024
@@ -650,10 +675,17 @@ def select_fp8_forward_geometry(
             # Narrow blockwise rows at moderate density: native N256 without
             # the token-pair cluster.
             return _forward_geometry(False, 64, 256, 128)
+        if not per_tensor and ep in (4, 8) and h >= 4096 and 30 <= mu <= 38:
+            # Analytical Poisson-tail band around mu=32: N=32 double-reads
+            # weights once Poisson jitter exceeds 32, while Non-Swap-AB M=64
+            # wastes ~2x WGMMA compute in zero-padded rows. Swap-AB N=48 fits
+            # the vast majority of experts in one register-spill-free tile
+            # (108 FP32 regs/lane) without 2x zero-padded compute.
+            return _blockwise_inf_swapab(256, 48, 128, (2, 1))
         if not per_tensor and ep == 8 and h >= 4096 and mu >= 32:
             # Wide EP8 blockwise rows: native N256 with a 2-CTA token cluster,
             # tail-split pairs and one-wave grouping avoids swap-AB weight
-            # re-reads at mu=32 and group_hint=264 overhead at mu=64-1024.
+            # re-reads and group_hint=264 overhead at mu >= 64.
             return _forward_geometry(
                 False, 64, 256, 128, (2, 1), tail=True, group=None,
             )
@@ -694,30 +726,6 @@ def select_fp8_forward_geometry(
                 return _forward_geometry(True, 256, 16 if mu <= 16 else 32, 128,
                                          (2, 1))
             return _forward_geometry(False, 64, 256, 128)
-    def _blockwise_inf_swapab(m: int, n: int, k: int, cga=(1, 1), *, group=264):
-        if (
-            scale_mode.replace('-', '_') == 'blockwise'
-            and not generate_c
-            and not deterministic
-            and group == 264
-        ):
-            eff_clusters = (
-                max_active_clusters
-                if max_active_clusters is not None
-                else _HOPPER_REFERENCE_SMS // cga[0]
-            )
-            group = wave_aligned_swapab_group_hint(
-                max_active_clusters=eff_clusters,
-                intermediate_gateup=2 * i,
-                tile_m=m,
-                token_tile=n,
-                cluster_m=cga[0],
-                experts_per_rank=workload.experts_per_rank,
-                mean_tokens_per_expert=mu,
-                routed_tokens_per_rank=routes,
-            )
-        return _forward_geometry(True, m, n, k, cga, group=group)
-
     if mu <= 4:
         if h > 2048:
             if (generate_c and deterministic

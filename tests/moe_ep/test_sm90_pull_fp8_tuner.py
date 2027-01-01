@@ -155,9 +155,25 @@ class TestEightRankOverrides:
         )
 
         monkeypatch.delenv(TAIL_SPLIT_ENV, raising=False)
-        # Wide EP8 blockwise (DSV4-Pro): mu >= 32 (T >= 256) uses native N256
-        # with 2-CTA token cluster, tail-split pairs, and one-wave grouping.
-        for tokens in (256, 512, 1024, 2048, 4096, 8192):
+        # Wide EP8 blockwise (DSV4-Pro): mu=32 (T=256) sits in the Poisson-tail
+        # Swap-AB N48 band; mu >= 64 (T >= 512) uses native N256 with 2-CTA
+        # token cluster, tail-split pairs, and one-wave grouping.
+        cfg_256 = select_heuristic_config(
+            "blockwise",
+            256,
+            hidden=7168,
+            intermediate=6144,
+            world_size=8,
+            num_total_experts=384,
+            num_topk=6,
+            ranks_per_node=8,
+        ).config
+        assert cfg_256.swap_ab is True
+        assert tuple(cfg_256.mma_tiler_mnk) == (256, 48, 128)
+        assert tuple(cfg_256.cluster_shape_mnk) == (2, 1, 1)
+        assert cfg_256.token_back_mode == "epi_warps"
+
+        for tokens in (512, 1024, 2048, 4096, 8192):
             cfg = select_heuristic_config(
                 "blockwise",
                 tokens,
