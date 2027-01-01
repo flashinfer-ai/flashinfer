@@ -34,6 +34,10 @@ def validate_context(context: TuningContext) -> None:
         raise NotImplementedError(
             "Retained Blackwell MegaMoE does not support graph_timing overrides."
         )
+    if policy is not None and policy.rounds > 1:
+        raise NotImplementedError(
+            "Retained Blackwell MegaMoE does not support multi-round MeasurementPolicy."
+        )
 
 
 def measurement_settings(context, *, graph: bool):
