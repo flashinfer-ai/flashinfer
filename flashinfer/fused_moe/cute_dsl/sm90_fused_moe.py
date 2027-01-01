@@ -99,6 +99,45 @@ def _get_runner(**config: Any) -> CuteDslFusedMoESm90Runner:
     return CuteDslFusedMoESm90Runner(forward_impl=_moe_core_impl, **config)
 
 
+# Retain the N tiles, cluster and traversal of DEFAULT_SM90_MOE_TACTIC.
+_SMALL_BATCH_TACTIC = (64, ((64, 128), 1), ((64, 128), (1, 1), False))
+
+
+def _use_small_batch_tactic(
+    runner: CuteDslFusedMoESm90Runner,
+    inputs: list[torch.Tensor],
+    tuner: AutoTuner,
+    op: str,
+) -> bool:
+    # At most 16 useful rows per expert with distinct top-8 routes.
+    # A cached -1 can itself be a winner, so never reinterpret choose_one's
+    # return value. Leave even partially populated caches to the tuner.
+    if tuner._has_tune_data(op) or tuner._in_v2_context:
+        return False
+    x, _, _, w1, w2, out = inputs
+    hidden, intermediate = x.shape[1], w2.shape[2]
+    return (
+        runner.top_k == 8
+        and runner.num_experts in (64, 128)
+        and runner.num_local_experts == runner.num_experts
+        and runner.local_expert_offset == 0
+        and runner.activation_type == ActivationType.Swiglu.value
+        and runner.situ_beta is None
+        and runner.swiglu_alpha == DEFAULT_SWIGLU_ALPHA
+        and runner.swiglu_beta == DEFAULT_SWIGLU_BETA
+        and runner.swiglu_limit == DEFAULT_SWIGLU_LIMIT
+        and 2048 <= hidden <= 5120
+        and 768 <= intermediate <= 2560
+        and hidden % 128 == intermediate % 128 == 0
+        and x.dtype == w1.dtype == w2.dtype == out.dtype == torch.bfloat16
+        and op not in tuner._effective_skip_ops
+        and not tuner._blocklist.is_blocked(
+            op, type(runner).__name__, _SMALL_BATCH_TACTIC
+        )
+        and all(map(torch.Tensor.is_contiguous, inputs))
+    )
+
+
 def _moe_core_impl(
     x: torch.Tensor,
     token_selected_experts: torch.Tensor,
@@ -330,7 +369,9 @@ def cute_dsl_fused_moe_bf16(
     bucket (:meth:`~.sm90_tuner.CuteDslFusedMoESm90Runner.get_valid_tactics`)
     is profiled and the per-bucket winner is cached; outside it the cached
     winner (or the fixed default, :data:`~.sm90_tuner.DEFAULT_SM90_MOE_TACTIC`:
-    tile 128, 128-wide N tiles, cluster (1, 1), N-major walks) dispatches. An
+    tile 128, 128-wide N tiles, cluster (1, 1), N-major walks) dispatches.
+    Without tuning data, eligible BF16 SwiGLU top-8 batches of up to 16 rows
+    can use 64-row tiles with internal scratch and all experts local. An
     explicit ``tactic`` bypasses the tuner::
 
         with autotune(True):
@@ -424,12 +465,16 @@ def cute_dsl_fused_moe_bf16(
     ]
     if tactic is not None:
         return runner(inputs, tactic=tactic, intermediate_buffer=intermediate_buffer)
-    _, best_tactic = AutoTuner.get().choose_one(
-        _sm90_moe_autotune_op_name(runner.activation_type, situ_beta),
-        [runner],
-        runner.tuning_config,
-        inputs,
-    )
+    tuner = AutoTuner.get()
+    op = _sm90_moe_autotune_op_name(runner.activation_type, situ_beta)
+    if (
+        num_tokens <= 16
+        and intermediate_buffer is None
+        and _use_small_batch_tactic(runner, inputs, tuner, op)
+    ):
+        best_tactic = _SMALL_BATCH_TACTIC
+    else:
+        _, best_tactic = tuner.choose_one(op, [runner], runner.tuning_config, inputs)
     return runner(inputs, tactic=best_tactic, intermediate_buffer=intermediate_buffer)
 
 

@@ -1556,3 +1556,82 @@ def test_sm90_moe_non_gated_tactic_legality():
     assert is_valid_tactic(wide, intermediate_size=128, **common)
     assert is_valid_tactic(wide, intermediate_size=128, gated=False, **common)
     assert is_valid_tactic(wide, intermediate_size=256, gated=False, **common)
+
+
+@cute_dsl_available
+def test_sm90_moe_small_batch_dispatch(monkeypatch):
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.fused_moe.cute_dsl import sm90_fused_moe as sm
+
+    tuner = AutoTuner()
+    runner = sm._get_runner(num_experts=64, top_k=8, num_local_experts=64)
+    monkeypatch.setattr(AutoTuner, "get", staticmethod(lambda: tuner))
+    monkeypatch.setattr(sm, "_get_runner", lambda **kw: runner)
+    selected = []
+
+    def observe(self, inputs, tactic, **kwargs):
+        selected.append(tactic)
+        return inputs[-1]
+
+    monkeypatch.setattr(type(runner), "forward", observe)
+    monkeypatch.setattr(tuner, "_has_tune_data", lambda op: False)
+
+    def call(n=4, **kw):
+        def tensor(*shape):
+            return torch.empty(shape, dtype=torch.bfloat16, device="meta")
+
+        sm.cute_dsl_fused_moe_bf16(
+            tensor(n, 2048),
+            torch.empty((n, 8), dtype=torch.int32, device="meta"),
+            torch.empty((n, 8), dtype=torch.float32, device="meta"),
+            tensor(64, 1536, 2048),
+            tensor(64, 2048, 768),
+            64,
+            8,
+            **kw,
+        )
+        return selected[-1]
+
+    monkeypatch.setattr(tuner, "choose_one", lambda *args: (runner, -1))
+    assert call(1) == call(16) == sm._SMALL_BATCH_TACTIC
+    assert call(17) == call(tactic=-1) == -1
+    assert call(intermediate_buffer=torch.empty(1, device="meta")) == -1
+    with monkeypatch.context() as patch:
+        patch.setattr(tuner._blocklist, "is_blocked", lambda *args: True)
+        assert call() == -1
+    # Let choose_one handle any potentially populated source, even a -1 winner.
+    monkeypatch.setattr(tuner, "_has_tune_data", lambda op: True)
+    assert call() == -1
+    monkeypatch.setattr(
+        tuner, "choose_one", lambda *args: (runner, sm._SMALL_BATCH_TACTIC)
+    )
+    assert call() == sm._SMALL_BATCH_TACTIC
+
+
+@cute_dsl_available
+@sm90_required
+@pytest.mark.parametrize("fused", [False, True])
+def test_sm90_moe_small_fallback_output(monkeypatch, fused):
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.fused_moe.cute_dsl.sm90_fused_moe import cute_dsl_fused_moe_bf16
+
+    monkeypatch.setattr(AutoTuner.get(), "_has_tune_data", lambda op: False)
+    torch.manual_seed(123)
+
+    def rand(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16) * 0.03
+
+    # Already in the interleaved layout. Both paths use identical weights.
+    w1, w2 = rand(64, 1536, 2048), rand(64, 2048, 768)
+    for rows in (1, 16, 17):
+        ids, scales = make_random_topk(64, rows, 8)
+        args = (rand(rows, 2048), ids, scales, w1, w2, 64, 8)
+        default = cute_dsl_fused_moe_bf16(*args, use_fused_finalize=fused, tactic=-1)
+        out = cute_dsl_fused_moe_bf16(*args, use_fused_finalize=fused)
+        if fused:
+            # The fused atomic finalize has no fixed summation order.
+            assert (
+                out.float() - default.float()
+            ).norm() < 0.02 * default.float().norm()
+        else:
+            torch.testing.assert_close(out, default, atol=0, rtol=0)
