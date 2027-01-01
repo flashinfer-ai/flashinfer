@@ -134,8 +134,9 @@ struct BoolDiffOp {
 
 struct Float2SoftmaxReduceOp {
   __device__ __forceinline__ float2 operator()(const float2& a, const float2& b) const {
-    if (isinf(a.x)) return b;
-    if (isinf(b.x)) return a;
+    constexpr float neg_inf = -cuda::std::numeric_limits<float>::infinity();
+    if (a.x == neg_inf) return b;
+    if (b.x == neg_inf) return a;
 
     float new_max = max(a.x, b.x);
     float new_denom = a.y * __expf(a.x - new_max) + b.y * __expf(b.x - new_max);
@@ -361,7 +362,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxFu
     __syncthreads();
     block_max = temp_storage.shared_state.max_val;
     // if block_max is -inf, then this block contains all -inf values, so we can skip updating
-    if (!isinf(block_max)) {
+    if (block_max != -cuda::std::numeric_limits<float>::infinity()) {
       float threadlocal_sum = 0.0f;
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
@@ -457,14 +458,18 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxMa
 
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < slice_size) {
       logits_vec.cast_load(logits + bx * d + slice_start + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+
+#pragma unroll
+      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+        // __fmul_rn, not *: it must not be contracted into an FMA.
+        // *= inv_temp can lead to probabilities exceeding 1 at low temperatures (see PR #5088).
+        logits_vec[j] = __fmul_rn(static_cast<float>(logits_vec[j]), inv_temp);
+      }
     }
 
     float thread_max = -cuda::std::numeric_limits<float>::infinity();
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      // __fmul_rn, not *: it must not be contracted into an FMA.
-      // *= inv_temp can lead to probabilities exceeding 1 at low temperatures (see PR #5088).
-      logits_vec[j] = __fmul_rn(static_cast<float>(logits_vec[j]), inv_temp);
       thread_max = max(thread_max, logits_vec[j]);
     }
 
@@ -478,7 +483,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxMa
     block_max = temp_storage.shared_state.max_val;
 
     // if block_max is -inf, then this block contains all -inf values, so we can skip updating
-    if (!isinf(block_max)) {
+    if (block_max != -cuda::std::numeric_limits<float>::infinity()) {
       float threadlocal_sum = 0.0f;
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
