@@ -935,6 +935,11 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
 
                     for _k_tile in cutlass.range(0, prologue_mma_cnt, 1, unroll=1):
                         a_pipeline.consumer_wait(a_read_state)
+                        # A is written by cp.async (generic proxy) and read by
+                        # WGMMA (async proxy). PipelineCpAsync releases the
+                        # cp.async writes to the generic proxy only, so fence
+                        # after the acquire wait before WGMMA reads sA.
+                        cute.arch.fence_proxy("async.shared", space="cta")
                         b_pipeline.consumer_wait(b_read_state)
                         for k_block_idx in cutlass.range_constexpr(num_k_blocks):
                             k_block_coord = (
@@ -958,6 +963,9 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
                         prologue_mma_cnt, k_tile_cnt, 1, unroll=1
                     ):
                         a_pipeline.consumer_wait(a_read_state)
+                        # Order cp.async (generic proxy) writes before WGMMA
+                        # (async proxy) reads of sA.
+                        cute.arch.fence_proxy("async.shared", space="cta")
                         b_pipeline.consumer_wait(b_read_state)
                         for k_block_idx in cutlass.range_constexpr(num_k_blocks):
                             k_block_coord = (
