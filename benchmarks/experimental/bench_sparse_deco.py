@@ -91,9 +91,9 @@ def flash_baselines(q, k, v, cases):
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    # MAGI-2 Base, 63 latent frames of 45 x 80. Each independently
-    # permuted head is a batch entry. Only complete video tiles enter BSA.
-    parser.add_argument("--batch-size", type=int, default=8)
+    # One head from a MAGI-2 Base video with 63 latent frames of 45 x 80.
+    # Only complete 128-token video tiles enter BSA.
+    parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--seq-len", type=int, default=(63 * 45 * 80 // 128) * 128)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=5)

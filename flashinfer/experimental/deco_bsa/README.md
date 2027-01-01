@@ -87,16 +87,19 @@ Run `python benchmarks/experimental/bench_sparse_deco.py --flash --switches`
 to time a 10-second video shape. Its 63 latent frames of 45 by 80 tokens
 give 226,800 video tokens, of which 1,771 complete blocks (226,688 tokens)
 enter this benchmark. The 112 remaining tokens and all non-video tokens
-are outside its scope. Eight independently permuted heads are represented
-as batch entries with one head each. This is a synthetic kernel benchmark.
+are outside its scope. The primary synthetic benchmark times a single
+head with shape [1, 226688, 1, 128] in BSHD order. Use `--batch-size 8`
+to measure eight independently masked heads batched into one call.
 
 The benchmark uses precomputed nested random masks. Each query block gets
 an independent list. It rounds the requested counts to the nearest block
 and reports the actual sparsity. Use `--batch-size`, `--seq-len` (a positive
 multiple of 128) and `--heads` to test other shapes. For example, these
-commands cover a shorter video, multiple heads, and exactly divisible counts.
+commands cover the batched comparison, a shorter video, multiple heads and
+exactly divisible counts.
 
 ```bash
+python benchmarks/experimental/bench_sparse_deco.py --batch-size 8 --flash --switches
 python benchmarks/experimental/bench_sparse_deco.py --seq-len 115200
 python benchmarks/experimental/bench_sparse_deco.py --batch-size 1 --seq-len 57344 --heads 8
 python benchmarks/experimental/bench_sparse_deco.py --batch-size 1 --seq-len 40960 --heads 4
