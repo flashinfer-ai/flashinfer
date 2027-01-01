@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 import contextlib
+import contextvars
 import os
 import logging
 import functools
@@ -38,6 +39,7 @@ from .api_logging import (
 from .jit.spdlog import gen_spdlog_module
 
 logger = logging.getLogger(__name__)
+_get_current_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 
 class PosEncodingMode(Enum):
@@ -292,6 +294,7 @@ SINGLE_KERNEL_TMP_SIZE = 32 * 1024 * 1024
 
 _cache_buf: Dict[Tuple[str, torch.device], torch.Tensor] = {}
 _cache_buf_retired: List[torch.Tensor] = []
+_cache_buf_views: Dict[Tuple[str, torch.device], tuple] = {}
 
 
 def _get_cache_buf(
@@ -309,6 +312,24 @@ def _get_cache_buf(
             buf = torch.empty(num_bytes, dtype=torch.uint8, device=device)
         _cache_buf[key] = buf
     return buf
+
+
+def _get_cache_buf_view(
+    name: str, shape: Sequence[int], dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """Return the ``name`` scratch buffer viewed as a ``dtype`` tensor of ``shape``.
+
+    The view is reused while the buffer and the request are unchanged: building
+    it takes several microseconds of host time, which adds up on per-layer paths.
+    """
+    key = (name, device)
+    buf, request, view = _cache_buf_views.get(key, (None, None, None))
+    if buf is None or buf is not _cache_buf.get(key) or request != (shape, dtype):
+        num_bytes = math.prod(shape) * dtype.itemsize
+        buf = _get_cache_buf(name, num_bytes, device)
+        view = buf[:num_bytes].view(dtype).view(shape)
+        _cache_buf_views[key] = (buf, (shape, dtype), view)
+    return view
 
 
 def make_l2_flush(num_bytes: int, device) -> Callable[[], None]:
@@ -427,12 +448,12 @@ def get_compute_capability(device: torch.device) -> Tuple[int, int]:
 
 
 def _check_block_scale_quantization_support(device: torch.device, op_name: str) -> None:
-    # The CUDA quantization kernels have no implementation below SM100.
+    # The CUDA quantization kernels run on SM8x and SM100 or newer.
     if device.type == "cuda":
         major, minor = get_compute_capability(device)
-        if major < 10:
+        if major < 8 or major == 9:
             raise RuntimeError(
-                f"{op_name} requires SM100 or newer; got SM{major}{minor}"
+                f"{op_name} requires SM8x or SM100 or newer; got SM{major}{minor}"
             )
 
 
@@ -772,6 +793,32 @@ from .jit.env import (
 )
 
 
+@functools.cache
+def _configure_cudnn_compiled_cache() -> Optional[str]:
+    """Once per process, before the first cuDNN handle: keep cuDNN-FE's persistent
+    cache of compiled kernels under ``FLASHINFER_CACHE_DIR``, unless the application
+    already chose a location (``CUDNN_FRONTEND_COMPILED_CACHE`` or cuDNN-FE's
+    ``compiled_cache.set_cache_dir()``).
+
+    Returns the directory FlashInfer chose, or None when the caller's setting stands or
+    the installed frontend has no such cache.
+    """
+    if os.environ.get("CUDNN_FRONTEND_COMPILED_CACHE"):
+        return None
+    try:
+        from cudnn.frost import compiled_cache
+    except ImportError:
+        return None
+    # cuDNN-FE has no public query for a set_cache_dir() choice; this is its storage.
+    if getattr(compiled_cache, "_dir_override", None) is not None:
+        return None
+    from .jit.env import FLASHINFER_CACHE_DIR
+
+    path = FLASHINFER_CACHE_DIR / "cudnn_frontend" / "compiled_plans"
+    compiled_cache.set_cache_dir(path)
+    return str(path)
+
+
 def get_cuda_python_version() -> str:
     import cuda
 
@@ -998,6 +1045,20 @@ def device_support_pdl(device: torch.device) -> bool:
     return major >= 9
 
 
+def resolve_enable_pdl(enable_pdl: Optional[bool], device: torch.device) -> bool:
+    """Resolve an ``enable_pdl`` argument for ``device``.
+
+    ``None`` enables programmatic dependent launch (PDL) where the device
+    supports it; ``True`` and ``False`` are returned unchanged; any other value
+    raises ``TypeError``.
+    """
+    if enable_pdl is None:
+        return device_support_pdl(device)
+    if not isinstance(enable_pdl, bool):
+        raise TypeError("enable_pdl must be a bool or None")
+    return enable_pdl
+
+
 def ceil_div(x: int, y: int) -> int:
     """
     Perform ceiling division of two integers.
@@ -1020,6 +1081,78 @@ def round_up(x: int, y: int) -> int:
 @functools.cache
 def get_device_sm_count(device: torch.device) -> int:
     return get_device_properties(device).multi_processor_count
+
+
+# Two layers, so a budget reaches every thread that launches kernels:
+# - the process default (set_sm_budget) is seen by all threads, including
+#   threads started later, such as vLLM's dual-batch-overlap workers;
+# - the scoped budget (sm_budget) is per thread / per asyncio task, so one
+#   thread's block never leaks into another thread's launches.
+# The effective budget is the smaller of the two.
+_default_sm_budget: Optional[int] = None
+_scoped_sm_budget: "contextvars.ContextVar[Optional[int]]" = contextvars.ContextVar(
+    "flashinfer_sm_budget", default=None
+)
+
+
+def _check_sm_budget(num_sms: int) -> None:
+    if num_sms < 1:
+        raise ValueError(f"SM budget must be positive, got {num_sms}")
+
+
+def set_sm_budget(num_sms: Optional[int]) -> None:
+    """Set the process-wide SM budget for persistent kernels; None clears it.
+
+    Applies to every thread, including threads started later. Use it when the
+    SMs held back are reserved for the life of the process, for example for a
+    communication kernel that runs beside every GEMM. See :func:`sm_budget`.
+    """
+    global _default_sm_budget
+    if num_sms is not None:
+        _check_sm_budget(num_sms)
+    _default_sm_budget = num_sms
+
+
+@contextlib.contextmanager
+def sm_budget(num_sms: int):
+    """Cap the SMs that persistent kernels launched inside the block may use.
+
+    A static persistent kernel fixes each cluster's work at launch, so a kernel
+    on another stream that holds a few SMs delays it until those SMs free up.
+    Under a budget, kernels that honor it size their grid to ``num_sms`` SMs and
+    leave the rest free. Nested budgets keep the smaller value. The budget is
+    part of the compile and autotune cache keys, so each budget gets its own
+    kernels and tactics, and a CUDA graph keeps the budget it was captured with.
+
+    The block applies to the current thread (and asyncio task) only. Threads
+    started inside it do not inherit it; for a budget every thread should see,
+    use :func:`set_sm_budget`. The effective budget is the smaller of the two.
+
+    Honored by the CuTe-DSL ``mm_mxfp8`` and ``mm_fp4`` backends.
+    """
+    _check_sm_budget(num_sms)
+    previous = _scoped_sm_budget.get()
+    token = _scoped_sm_budget.set(
+        num_sms if previous is None else min(previous, num_sms)
+    )
+    try:
+        yield
+    finally:
+        _scoped_sm_budget.reset(token)
+
+
+def get_sm_budget() -> Optional[int]:
+    """The effective SM budget for the calling thread, or None when unset."""
+    budgets = [
+        b for b in (_default_sm_budget, _scoped_sm_budget.get()) if b is not None
+    ]
+    return min(budgets) if budgets else None
+
+
+def sm_budget_cache_key() -> tuple:
+    """Autotune cache-key extras for runners that honor :func:`sm_budget`."""
+    budget = get_sm_budget()
+    return () if budget is None else (("num_sms", budget),)
 
 
 @functools.cache
@@ -1060,6 +1193,85 @@ def _get_trtllm_gen_multi_ctas_kv_counter_buffer(
     return torch.zeros(counter_bytes, dtype=torch.uint8, device=device)
 
 
+def _get_trtllm_gen_workspace_counter_buffer(
+    workspace_buffer: torch.Tensor,
+    batch_size: int,
+    num_qo_heads: int,
+    sm_count: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Reuse zero-once counters owned by the caller's workspace tensor.
+
+    Workspace users must serialize their launches, including graph replay, as
+    they already do for the native scratch storage. Retain replaced counters
+    because older captured graphs can still reference them.
+    """
+    state_attr = "_flashinfer_trtllm_gen_multi_ctas_kv_counter_buffers"
+    owner_attr = "_flashinfer_trtllm_gen_counter_workspace_id"
+    allocation_stream_attr = "_flashinfer_trtllm_gen_counter_allocation_stream"
+    workspace_id = id(workspace_buffer)
+    counters = None
+    # A deep copy can carry the cached buffers and stream tags into new
+    # storage. Only the original workspace can use those tags.
+    if getattr(workspace_buffer, owner_attr, None) == workspace_id:
+        counters = getattr(workspace_buffer, state_attr, None)
+    required_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+        batch_size, num_qo_heads, sm_count
+    )
+    eager_bytes = required_bytes
+    if counters:
+        counter = counters[-1]
+        if counter.device == device:
+            if counter.numel() >= required_bytes:
+                stream = None
+                if (
+                    _get_current_raw_stream is not None
+                    and isinstance(device, torch.device)
+                    and device.type == "cuda"
+                    and device.index is not None
+                    and torch.cuda.is_initialized()
+                ):
+                    # Read the thread-current stream without constructing a
+                    # Stream object on the usual allocation-stream path.
+                    stream_ptr = _get_current_raw_stream(device.index)
+                else:
+                    stream = torch.cuda.current_stream(device)
+                    stream_ptr = stream.cuda_stream
+                if stream_ptr != getattr(counter, allocation_stream_attr, None):
+                    # Other streams can outlive the workspace owner. Preserve
+                    # their registration, including capture bookkeeping.
+                    if stream is None:
+                        stream = torch.cuda.current_stream(device)
+                    counter.record_stream(stream)
+                return counter
+            # Retain old graph pointers without accumulating an allocation for
+            # every small batch increase. All retained capacities sum to less
+            # than twice the newest capacity on this workspace's device.
+            eager_bytes = max(required_bytes, 2 * counter.numel())
+
+    with torch.cuda.device(device):
+        capturing = torch.cuda.is_current_stream_capturing()
+    # A capture miss is private to the graph, so spare capacity cannot be reused.
+    counter = torch.zeros(
+        required_bytes if capturing else eager_bytes, dtype=torch.uint8, device=device
+    )
+    if not capturing:
+        setattr(
+            counter,
+            allocation_stream_attr,
+            torch.cuda.current_stream(device).cuda_stream,
+        )
+        if counters is None:
+            counters = []
+            setattr(workspace_buffer, state_attr, counters)
+            setattr(workspace_buffer, owner_attr, workspace_id)
+        counters.append(counter)
+    # During capture, zeros() records initialization without executing it. Do
+    # not publish that buffer for an eager call or another graph to reuse before
+    # initialization. A warmup outside capture enables the zero-free path.
+    return counter
+
+
 def _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
     counter_buffer: Optional[torch.Tensor],
     batch_size: int,
@@ -1089,6 +1301,25 @@ def _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
             f"{counter_buffer_bytes} bytes, need {required_counter_bytes} bytes"
         )
     return counter_buffer
+
+
+def _check_trtllm_gen_fmha_io(
+    device: torch.device,
+    compact: Sequence[Tuple[str, Optional[torch.Tensor]]],
+    scales: Sequence[Tuple[str, Union[float, torch.Tensor]]],
+) -> None:
+    """Validate caller tensors that the trtllm-gen FMHA launcher passes as bare pointers.
+
+    The kernels read or write each ``compact`` tensor as a dense row-major block from
+    its data pointer, whatever its strides, and read each tensor in ``scales`` through
+    a device pointer.
+    """
+    for name, tensor in compact:
+        if isinstance(tensor, torch.Tensor) and not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+    for name, scale in scales:
+        if isinstance(scale, torch.Tensor) and scale.device != device:
+            raise ValueError(f"{name} must be on the same device as query")
 
 
 class FP4Tensor:
@@ -1436,7 +1667,8 @@ def backend_requirement(
     compute capability, and optionally validates problem size constraints. It performs
     runtime checks before executing the function and raises appropriate errors if
     requirements are not met. If checking overheads are a concern, you can pass a
-    `skip_check` keyword argument to the function to bypass the validation.
+    `skip_check` keyword argument to the function to bypass the validation (a
+    ``backend="auto"`` call still runs the backend selection).
 
     Parameters
     ----------
@@ -1497,7 +1729,15 @@ def backend_requirement(
     ---------------------------------------------
     skip_check : bool
         (Defaults to False)
-        If True, the function will not be validated. This is useful for performance-critical code paths.
+        If True, the function will not be validated. For performance-critical code
+        paths, name an explicit backend: only then is the selection cost skipped.
+        For a function with a ``heuristic_func``, a ``backend="auto"`` call that ``bypass``
+        does not claim still selects its backends, whether ``backend`` is passed by keyword,
+        by position or left at its default. The
+        selection runs the requirement checks and the heuristic on the call's arguments and
+        raises ``BackendSupportedError`` when no backend is suitable, as with
+        ``skip_check=False``. As on the checked path, the selection is one attribute per
+        function, so concurrent calls of the same function can read each other's selection.
 
     Raises
     ------
@@ -1543,7 +1783,7 @@ def backend_requirement(
     - The decorator automatically extracts compute capability from tensor arguments
       by finding the first torch.Tensor in args or kwargs.
     - A `skip_check=True` keyword argument can be passed to bypass validation for
-      performance-critical code paths.
+      performance-critical code paths; ``backend="auto"`` still runs the selection.
     - All validation is performed before the wrapped function executes.
     - Works in conjunction with the @supported_compute_capability decorator to
       provide fine-grained control over backend and architecture support.
@@ -1553,6 +1793,27 @@ def backend_requirement(
         # Get the function signature once for reuse
         sig = inspect.signature(func)
         bind_with_defaults = _make_bind_with_defaults(sig)
+
+        # Where a call passes ``backend``, read without binding the arguments:
+        # by keyword, by position, or not at all (the signature default).
+        backend_param = sig.parameters.get("backend")
+        backend_index = None
+        backend_default = None
+        if backend_param is not None:
+            if backend_param.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                backend_index = list(sig.parameters).index("backend")
+            if backend_param.default is not inspect.Parameter.empty:
+                backend_default = backend_param.default
+
+        def passed_backend(args, kwargs):
+            if "backend" in kwargs:
+                return kwargs["backend"]
+            if backend_index is not None and len(args) > backend_index:
+                return args[backend_index]
+            return backend_default
 
         # Backends whose checker carries @experimental_backend. Placement is the
         # backstop: a checker defined under flashinfer.experimental without the
@@ -1680,6 +1941,22 @@ def backend_requirement(
             wrapper.suitable_auto_backends = suitable_backends
             return True
 
+        def select_auto_backends(capability, kwargs_with_defaults):
+            if suitable_auto_backends(capability, **kwargs_with_defaults):
+                return
+            dropped = wrapper.dropped_experimental_backends
+            hint = (
+                f" (experimental backend(s) {sorted(dropped)} were "
+                f"excluded from automatic selection; set "
+                f"FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1 to "
+                f"include them, or pass backend= explicitly)"
+                if dropped
+                else ""
+            )
+            raise BackendSupportedError(
+                f"No suitable auto backends found for {func.__name__}{hint}"
+            )
+
         def _get_capability(*args, **kwargs):
             capability = None
             # Find the first tensor argument.
@@ -1725,21 +2002,7 @@ def backend_requirement(
 
                 if has_backend_choices():
                     if backend == "auto":
-                        if not suitable_auto_backends(
-                            capability, **kwargs_with_defaults
-                        ):
-                            dropped = wrapper.dropped_experimental_backends
-                            hint = (
-                                f" (experimental backend(s) {sorted(dropped)} were "
-                                f"excluded from automatic selection; set "
-                                f"FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1 to "
-                                f"include them, or pass backend= explicitly)"
-                                if dropped
-                                else ""
-                            )
-                            raise BackendSupportedError(
-                                f"No suitable auto backends found for {func.__name__}{hint}"
-                            )
+                        select_auto_backends(capability, kwargs_with_defaults)
                     else:
                         if not is_backend_supported(backend, capability):
                             extra = (
@@ -1772,12 +2035,17 @@ def backend_requirement(
                         raise ValueError(
                             f"Problem size is not supported for {func.__name__}"
                         )
-            elif skip_check:
-                backend = kwargs.get("backend")
+            elif has_backend_choices():
+                # For an explicit backend this branch runs no checker (an
+                # experimental one only warns). An "auto" call with a heuristic
+                # still selects its backends for this call, as a checked call
+                # does, and raises when none is suitable. The decorated function
+                # then reads the selection from its suitable_auto_backends
+                # attribute.
+                backend = passed_backend(args, kwargs)
                 if backend == "auto" and heuristic_func is not None:
-                    # This needs to be called for heuristic function
                     capability = _get_capability(*args, **kwargs)
-                    suitable_auto_backends(capability, *args, **kwargs)
+                    select_auto_backends(capability, bind_with_defaults(args, kwargs))
                 elif backend in experimental_backends:
                     warn_experimental_backend_once(func.__name__, backend)
 

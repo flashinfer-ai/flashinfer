@@ -435,6 +435,7 @@ def _dist_setup() -> tuple[int, int]:
     return rank, world_size
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 @pytest.mark.parametrize(
     "payload_dtype,combine_dtype,dedup_dispatch,grouped_combine,fuse_fc1_epilogue,mode",
@@ -484,6 +485,7 @@ def test_public_ep2_forward_configs(
     dist.barrier()
 
 
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=90)
 @requires_dist
 def test_public_ep2_uneven_empty_and_recovery() -> None:
     import torch.distributed as dist

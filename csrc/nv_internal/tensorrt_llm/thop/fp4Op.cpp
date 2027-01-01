@@ -209,7 +209,11 @@ void BlockScaleInterleave(TensorView blockScale, TensorView interleavedBlockScal
       << "expert_out_size should be equal to rows_padded * cols_padded.";
 
   if (is_cuda) {
-    const thread_local int smCount = tensorrt_llm::common::getMultiProcessorCount();
+    CHECK_CUDA(interleavedBlockScale);
+    CHECK_CONTIGUOUS(interleavedBlockScale);
+    CHECK_DEVICE(blockScale, interleavedBlockScale);
+    ffi::CUDADeviceGuard device_guard(blockScale.device().device_id);
+    int const smCount = getCachedMultiProcessorCount(blockScale.device().device_id);
     const cudaStream_t stream = get_stream(blockScale.device());
 
     if (blockScale.dtype() == dl_uint8) {
@@ -262,7 +266,11 @@ void BlockScaleInterleaveReverse(TensorView const& blockScale, TensorView revers
   auto expert_out_size = rows * cols;
 
   if (is_cuda) {
-    const thread_local int smCount = tensorrt_llm::common::getMultiProcessorCount();
+    CHECK_CUDA(reversedBlockScale);
+    CHECK_CONTIGUOUS(reversedBlockScale);
+    CHECK_DEVICE(blockScale, reversedBlockScale);
+    ffi::CUDADeviceGuard device_guard(blockScale.device().device_id);
+    int const smCount = getCachedMultiProcessorCount(blockScale.device().device_id);
     const cudaStream_t stream = get_stream(blockScale.device());
     tensorrt_llm::kernels::invokeBlockScaleInterleaveReverse(
         num_experts, rows, cols, static_cast<uint8_t*>(blockScale.data_ptr()),

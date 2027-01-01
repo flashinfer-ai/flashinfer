@@ -8,6 +8,7 @@ from mpi4py import MPI
 
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
+from tests.comm.test_helpers.fp8 import assert_fp8_dequant_close
 from tests.comm.test_helpers.comm import (
     _get_rank_info_from_env,
     init_torch_distributed_from_mpi,
@@ -127,8 +128,10 @@ def _reference_norm(
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute distributed residual and RMSNorm references."""
-    reduced = allreduce_in.clone()
+    # Match the kernel's FP32 accumulation and single rounding before the residual.
+    reduced = allreduce_in.to(torch.float32, copy=True)
     dist.all_reduce(reduced)
+    reduced = reduced.to(allreduce_in.dtype)
     residual_out = reduced + residual
     norm_out = torch.nn.functional.rms_norm(
         residual_out, (residual_out.shape[-1],), weight=weight, eps=eps
@@ -166,7 +169,6 @@ def _assert_dequant_close(
     packed_scales: torch.Tensor,
     reference: torch.Tensor,
     group_size: int,
-    atol: float = 0.15,
 ) -> None:
     """Compare dequantized packed-group FP8 output to an RMSNorm reference."""
     token_num, hidden_dim = reference.shape
@@ -177,15 +179,11 @@ def _assert_dequant_close(
         torch.exp2(exponents.float() - 127.0),
         torch.zeros_like(exponents, dtype=torch.float32),
     )
-    dequant = (
-        quant_out.float().reshape(token_num, groups_per_row, group_size)
-        * scales_t.unsqueeze(-1)
-    ).reshape(token_num, hidden_dim)
-    torch.testing.assert_close(
-        dequant,
-        reference.float(),
-        atol=atol,
-        rtol=0.05,
+    assert_fp8_dequant_close(
+        quant_out.reshape(token_num, groups_per_row, group_size),
+        scales_t.unsqueeze(-1),
+        reference.float().reshape(token_num, groups_per_row, group_size),
+        scales_t.unsqueeze(-1),
     )
 
 
@@ -209,6 +207,7 @@ def _assert_dequant_close(
         (True, 1, 32808, 24, "no exact CTA partition"),
     ],
 )
+@pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(1, 4))
 def test_mnnvl_allreduce_group_fp8_quant(
     use_oneshot: bool,
     token_num: int,
@@ -313,6 +312,7 @@ def test_mnnvl_allreduce_group_fp8_quant(
 
 @pytest.mark.parametrize("use_oneshot", [True, False])
 @pytest.mark.parametrize("launch_with_pdl", [False, True])
+@pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(1, 4))
 def test_mnnvl_allreduce_group_fp8_cuda_graph_replay(
     use_oneshot: bool, launch_with_pdl: bool
 ) -> None:

@@ -96,10 +96,11 @@ def default_sm100_genphase_knobs(
         cga4_tiles = active_experts * ((2 * config.intermediate + 511) // 512)
         cluster = 2 if n == 64 and (sms < 4 or cga4_tiles < sms // 4) else 4
         hint = 4 * (sms // cluster)
-    if config.quant_kind == "nvfp4":
-        n, cluster = 128, 4
-    elif config.quant_kind == "mxfp4_mxfp8":
+    admitted = config.admitted_geometries
+    if ((256, 64, config.gather_tile_k), (2, 1)) not in admitted:
         cluster = 4
+    if ((256, n, config.gather_tile_k), (cluster, 1)) not in admitted:
+        n = 128
     if sms < cluster:
         raise ValueError(
             f"{config.quant_kind} GenPhase requires at least {cluster} SMs"
@@ -250,7 +251,11 @@ def sm100_standard_candidates(config, *, allow_nondeterministic=False):
         )
         else (False,)
     )
-    for tile_n in (64, 128, 256) if config.quant_kind == "nvfp4" else (128, 256):
+    # MXFP4 weights default to N64 when the workspace capacity gives each expert
+    # few rows. Keep N64 in the sweep at any capacity: a large workspace that
+    # runs few live rows has the same sparse fill, and tuning measures live rows.
+    narrow = config.quant_kind in ("nvfp4", "mxfp4_mxfp8")
+    for tile_n in (64, 128, 256) if narrow else (128, 256):
         for cluster, fallback, schedule, work in (
             ((2, 1), None, ("grouped", None), "grid_stride"),
             ((4, 1), (2, 1), ("phase_interleave", None), "atomic_counter"),

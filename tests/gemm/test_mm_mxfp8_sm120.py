@@ -20,6 +20,18 @@ def _exact_mxfp8_operands(m, n, k):
     return aq, bq.T, sa, sb, a.float() @ b.float().T
 
 
+def _scaled_mxfp8_operands(m, n, k):
+    def operand(rows):
+        values = torch.randint(-2, 3, (rows, k), device="cuda").float()
+        exponents = torch.randint(-3, 4, (rows, k // 32), device="cuda")
+        scales = torch.pow(2.0, exponents).repeat_interleave(32, dim=1)
+        return (values * scales).to(torch.bfloat16)
+
+    a, b = operand(m), operand(n)
+    aq, bq, sa, sb = _prepare_mxfp8(a, b, swizzled=True)
+    return aq, bq.T, sa, sb, a.float() @ b.float().T
+
+
 def _skip_if_b12x_unavailable():
     _skip_if_not_sm120()
     from flashinfer.gemm.gemm_mm_mxfp8_cute_dsl import _b12x_mxfp8_dsl_supported
@@ -80,6 +92,46 @@ def test_mm_mxfp8_sm120_tail_n_tactics_and_graph(out_dtype):
         torch.testing.assert_close(out, torch.zeros_like(out), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "m,n,k,tile_m",
+    [
+        (1, 129, 768, 16),
+        (16, 1024, 2048, 16),
+        (17, 1025, 512, 32),
+        (32, 1536, 256, 32),
+        (33, 1024, 256, None),
+        (16, 1537, 256, None),
+        (16, 1024, 384, None),
+    ],
+)
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+def test_mm_mxfp8_sm120_narrow_tactic(m, n, k, tile_m, out_dtype):
+    """Exercise both 32-column tiles and check the tuning boundaries."""
+    _skip_if_b12x_unavailable()
+    from flashinfer.gemm.gemm_mm_mxfp8_cute_dsl import _b12x_gemm_mxfp8_runner
+
+    runner = _b12x_gemm_mxfp8_runner(12, 0, True, out_dtype)
+    a, b, sa, sb, reference = _scaled_mxfp8_operands(m, n, k)
+    storage = torch.full((m * n + 256,), -123, device="cuda", dtype=out_dtype)
+    out = storage[128:-128].view(m, n)
+    inputs = [a, b, sa, sb, None, out, None]
+    narrow = [t for t in runner.get_valid_tactics(inputs, None) if t[0][1] == 32]
+    if tile_m is None:
+        assert not narrow
+        return
+    (tactic,) = narrow
+    assert tactic[0] == (tile_m, 32)
+    runner.forward(inputs, tactic=tactic)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        runner.forward(inputs, tactic=tactic)
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.testing.assert_close(out, reference.to(out_dtype), rtol=0, atol=0)
+    assert torch.all(storage[:128] == -123)
+    assert torch.all(storage[-128:] == -123)
+
+
 @pytest.mark.parametrize("backend", ["b12x", "auto"])
 def test_mm_mxfp8_sm120_tail_n_autotune(backend):
     """Tuned tactics remain correct across M buckets and output alignments."""
@@ -100,17 +152,9 @@ def test_mm_mxfp8_sm120_tail_n_block_scales(m, n, out_dtype):
     _skip_if_b12x_unavailable()
     k = 384
 
-    def operand(rows):
-        values = torch.randint(-2, 3, (rows, k), device="cuda").float()
-        exponents = torch.randint(-3, 4, (rows, k // 32), device="cuda")
-        scales = torch.pow(2.0, exponents).repeat_interleave(32, dim=1)
-        return (values * scales).to(torch.bfloat16)
-
-    a, b = operand(m), operand(n)
-    aq, bq, sa, sb = _prepare_mxfp8(a, b, swizzled=True)
-    result = mm_mxfp8(aq, bq.T, sa, sb, out_dtype=out_dtype, backend="b12x")
-    reference = (a.float() @ b.float().T).to(out_dtype)
-    torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    aq, bq, sa, sb, reference = _scaled_mxfp8_operands(m, n, k)
+    result = mm_mxfp8(aq, bq, sa, sb, out_dtype=out_dtype, backend="b12x")
+    torch.testing.assert_close(result, reference.to(out_dtype), rtol=0, atol=0)
 
 
 def _is_sm120_available() -> bool:

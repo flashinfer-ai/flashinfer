@@ -192,6 +192,55 @@ struct PackedVec {
                 "Vector size should match the number of elements per thread.");
 };
 
+// Port note: cvt_sf_group_shfl_mask and cvt_sf_group_reduce_max are copied verbatim from
+// csrc/nv_internal/tensorrt_llm/kernels/quantization_utils.cuh (#10552, #10942), where they scope
+// the stock quantizer's shuffles to the scale-factor lane group. The legacy kernel below also
+// reaches cvt_warp_fp16_to_fp4 with partial warps when n % 256 != 0: for n > 4096, lanes of its
+// last column pass skip the call or have left the loop; for smaller n, blockDim.x = n / 8 is not a
+// multiple of 32.
+
+// Membermask for the __shfl_xor_sync butterfly among the NUM_THREADS_PER_SF
+// lanes that share one scale factor:
+// - Restricts synchronization to the aligned 2- or 4-lane SF group rather than
+//   the full warp (`0xffffffff`), which violates the CUDA warp-shuffle contract
+//   when a warp straddles a padding column boundary (`colIdx >= numColThreads`)
+//   or when `blockDim.x` is not a multiple of 32 (e.g. `invokeFP4Quantization`
+//   launching `n / 8` or `n / 16` threads).
+template <int NUM_THREADS_PER_SF>
+__device__ __forceinline__ uint32_t cvt_sf_group_shfl_mask() {
+  static_assert(NUM_THREADS_PER_SF == 2 || NUM_THREADS_PER_SF == 4, "Unsupported SF group size.");
+  constexpr uint32_t kGroupSize = static_cast<uint32_t>(NUM_THREADS_PER_SF);
+  constexpr uint32_t kGroupMask = (1U << kGroupSize) - 1U;
+  uint32_t laneId = 0;
+  asm("mov.u32 %0, %%laneid;" : "=r"(laneId));
+  return kGroupMask << (laneId & ~(kGroupSize - 1U));
+}
+
+// Butterfly max reduction across the NUM_THREADS_PER_SF lanes sharing one scale factor:
+// - Full warps (`__activemask() == 0xffffffffu`) use constant `0xffffffffu` so ptxas emits
+//   direct `SHFL.BFLY` instructions instead of the `WARPSYNC.COLLECTIVE` subgroup fallback
+//   triggered by a lane-varying `sfGroupMask`.
+// - Partial warps (`colIdx >= numColThreads` tail padding or `blockDim.x % 32 != 0`) fall back
+//   to `cvt_sf_group_shfl_mask<NUM_THREADS_PER_SF>()`.
+template <int NUM_THREADS_PER_SF, typename VecMaxT>
+__device__ __forceinline__ VecMaxT cvt_sf_group_reduce_max(VecMaxT localMax) {
+  if constexpr (NUM_THREADS_PER_SF >= 2) {
+    if (__activemask() == 0xffffffffu) {
+      localMax = cuda_max(__shfl_xor_sync(0xffffffffu, localMax, 1), localMax);
+      if constexpr (NUM_THREADS_PER_SF == 4) {
+        localMax = cuda_max(__shfl_xor_sync(0xffffffffu, localMax, 2), localMax);
+      }
+    } else {
+      uint32_t const sfGroupMask = cvt_sf_group_shfl_mask<NUM_THREADS_PER_SF>();
+      localMax = cuda_max(__shfl_xor_sync(sfGroupMask, localMax, 1), localMax);
+      if constexpr (NUM_THREADS_PER_SF == 4) {
+        localMax = cuda_max(__shfl_xor_sync(sfGroupMask, localMax, 2), localMax);
+      }
+    }
+  }
+  return localMax;
+}
+
 // Quantizes the provided PackedVec into the uint32_t output.
 // Port note: only the UE4M3 scale-factor path (UE8M0_SF == false) is kept; the removed
 // "if constexpr (UE8M0_SF)" branch emitted no code for the instantiation this port uses.
@@ -210,10 +259,7 @@ __device__ uint32_t cvt_warp_fp16_to_fp4(PackedVec<Type>& vec, float SFScaleVal,
 
   constexpr int CVT_NUM_THREADS_PER_SF = SF_VEC_SIZE / CVT_ELTS_PER_THREAD;
   // Get the absolute maximum among all 16 values (two threads for 16, four threads for 32).
-  localMax = cuda_max(__shfl_xor_sync(uint32_t(-1), localMax, 1), localMax);
-  if constexpr (CVT_NUM_THREADS_PER_SF == 4) {
-    localMax = cuda_max(__shfl_xor_sync(uint32_t(-1), localMax, 2), localMax);
-  }
+  localMax = cvt_sf_group_reduce_max<CVT_NUM_THREADS_PER_SF>(localMax);
   // Get the final absolute maximum values.
   float vecMax = float(cuda_max(localMax.x, localMax.y));
 

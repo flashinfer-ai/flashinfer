@@ -146,21 +146,21 @@ kernel_cake_gdp_7b036db8b65d3cd63457(__nv_bfloat16* __restrict__ q, __nv_bfloat1
     if (_barrier_vote_0 != 0) {
         fresh = 0;
     }
-    float S[64];
+    alignas(8) float S[64];
     float2 S2[32];
-    float k_regs[16];
+    alignas(8) float k_regs[16];
     float2 k2[8];
-    float v_regs[4];
-    float o4[4];
+    alignas(8) float v_regs[4];
+    alignas(8) float o4[4];
     int rd_ok = 0;
     int wr_ok = 0;
     long long rd_head = 0ll;
     long long wr_head = 0ll;
     if (fresh != 0) {
-        float r_k[4];
-        float r_q[4];
-        float r_v[2];
-        float r_s[1];
+        alignas(8) float r_k[4];
+        alignas(8) float r_q[4];
+        alignas(8) float r_v[2];
+        alignas(8) float r_s[1];
         long long step = (long long)tok * 3ll + (long long)warp_local;
         if (warp_local < 3) {
             {
@@ -956,7 +956,7 @@ kernel_cake_gdp_7b036db8b65d3cd63457(__nv_bfloat16* __restrict__ q, __nv_bfloat1
         dot_14 = dot_14 + _shfl_xor_sync_66;
         o4[3] = dot_14;
         if (u == 0) {
-            unsigned int packed[2];
+            alignas(8) unsigned int packed[2];
             #pragma unroll
             for (int _lp = 0; _lp < 1; _lp++) {
                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o4[_lp*2 + 0], o4[_lp*2+1 + 0]));
@@ -971,7 +971,7 @@ kernel_cake_gdp_7b036db8b65d3cd63457(__nv_bfloat16* __restrict__ q, __nv_bfloat1
         }
         if (wr_ok != 0) {
             long long wr_base = wr_head + (long long)row0 * output_state_stride_p2 + lane_elem;
-            float r_h[4];
+            alignas(8) float r_h[4];
             r_h[0] = S2[0].x;
             r_h[1] = S2[0].y;
             r_h[2] = S2[1].x;

@@ -11,6 +11,7 @@
 
 #include "cake_moe_alltoall_dispatch.cuh"
 #include "flashinfer/exception.h"
+#include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/common/dataType.h"
 #include "tensorrt_llm/common/envUtils.h"
 
@@ -120,7 +121,9 @@ extern "C" __global__ void kernel_flashinfer_mnnvl_moe_alltoall_sanitize_expert_
                                                                                     int, int, int,
                                                                                     int);
 
-namespace tensorrt_llm::kernels::moe_alltoall {
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::moe_alltoall {
 namespace {
 
 using tensorrt_llm::common::launchWithPdlWhenEnabled;
@@ -663,4 +666,6 @@ void moe_a2a_sanitize_expert_ids_launch(int32_t* expert_ids, int32_t const* recv
                            invalid_id, pdl);
 }
 
-}  // namespace tensorrt_llm::kernels::moe_alltoall
+}  // namespace kernels::moe_alltoall
+
+TRTLLM_NAMESPACE_END

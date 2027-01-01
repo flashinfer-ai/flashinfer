@@ -3,12 +3,14 @@ from .gemm_base import bmm_bf16 as bmm_bf16
 from .gemm_base import bmm_fp8 as bmm_fp8
 from .gemm_base import bmm_mxfp8 as bmm_mxfp8
 from .gemm_base import gemm_alpha_beta as gemm_alpha_beta
+from .gemm_base import is_mm_bf16_tactic_supported as is_mm_bf16_tactic_supported
 from .gemm_base import masked_bmm as masked_bmm
 from .gemm_base import masked_scaled_bmm as masked_scaled_bmm
 from .gemm_base import mm_bf16 as mm_bf16
 from .gemm_base import ragged_bmm as ragged_bmm
 from .gemm_base import ragged_block_scaled_bmm as ragged_block_scaled_bmm
 from .gemm_base import ragged_scaled_bmm as ragged_scaled_bmm
+from .fp4_gelu import mm_fp4_gelu_quantize as mm_fp4_gelu_quantize
 from .gemm_base import mm_fp4 as mm_fp4
 from .gemm_base import mm_fp8 as mm_fp8
 from .gemm_base import mm_mxfp8 as mm_mxfp8
@@ -123,6 +125,7 @@ _cute_dsl_kernels = []
 try:
     from flashinfer.cute_dsl.availability import (
         is_cute_dsl_available,
+        is_cute_dsl_experimental_available,
         is_rubin_cute_dsl_available,
     )
 
@@ -137,13 +140,27 @@ try:
         from .kernels.cute_dsl.low_latency_blockscaled_gemm import (
             LowLatencyBlockscaledGemmKernel as LowLatencyBlockscaledGemmKernel,
         )
+        from .kernels.dense_bf16_gemm_direct import (
+            DirectTactic as DirectTactic,
+        )
 
         _cute_dsl_kernels = [
             "grouped_gemm_nt_masked",
             "Sm100BlockScaledPersistentDenseGemmKernel",
             "create_scale_factor_tensor",
             "LowLatencyBlockscaledGemmKernel",
+            "DirectTactic",
         ]
+
+        if is_cute_dsl_experimental_available():
+            from .kernels.dense_bf16_gemm_sm100_splitk import (
+                SplitKTactic as SplitKTactic,
+            )
+            from .kernels.dense_bf16_gemm_warp_splitk import (
+                WarpSplitKTactic as WarpSplitKTactic,
+            )
+
+            _cute_dsl_kernels.extend(["SplitKTactic", "WarpSplitKTactic"])
 
         # The SM107 kernel imports cutlass.utils.rubin_helpers at module scope,
         # which only exists from CuTe DSL 4.8. Gate it separately and extend the
@@ -178,16 +195,25 @@ from ..cutile import (
     is_cuda_tile_available as is_cuda_tile_available,
 )
 
+# Do not probe/import cuTile at import time — can create a CUDA context
+# (#4889); make_bmm_bf16_tune_cache is resolved lazily below. It stays out of
+# __all__ because __getattr__ raises AttributeError when cuTile is missing,
+# which would break ``from flashinfer.gemm import *``.
 _cuda_tile_kernels = ["is_cuda_tile_available"]
-try:
-    if is_cuda_tile_available():
-        from .kernels.cutile.bmm_bf16_cutile import (
-            make_bmm_bf16_tune_cache as make_bmm_bf16_tune_cache,
-        )
 
-        _cuda_tile_kernels.append("make_bmm_bf16_tune_cache")
-except ImportError:
-    pass
+
+def __getattr__(name: str):
+    if name == "make_bmm_bf16_tune_cache":
+        try:
+            from .kernels.cutile.bmm_bf16_cutile import make_bmm_bf16_tune_cache
+        except ImportError as e:
+            raise AttributeError(
+                f"module {__name__!r} has no attribute {name!r}"
+            ) from e
+        globals()[name] = make_bmm_bf16_tune_cache
+        return make_bmm_bf16_tune_cache
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = (
     [
@@ -195,6 +221,7 @@ __all__ = (
         "bmm_bf16",
         "bmm_fp8",
         "bmm_mxfp8",
+        "is_mm_bf16_tactic_supported",
         "mm_bf16",
         "mm_fp4",
         "mm_fp8",

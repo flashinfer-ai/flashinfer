@@ -139,6 +139,18 @@ def test_routes_point_shipped_modules_at_generated_programs():
                 assert program in registry._RENDERED_MODULES, (arch, program)
                 assert arch in registry._RENDERED_MODULES[program]["arches"]
                 routed.add(program)
+    assert set(registry._RENDERED_SCAN_BODY_ROUTES) == set(registry.ARCHES)
+    for arch, modules in registry._RENDERED_SCAN_BODY_ROUTES.items():
+        for module, by_body in modules.items():
+            # A call that names no body of the module keeps its other routes.
+            assert module in registry._RENDERED_ROUTES[arch], (arch, module)
+            for body, (program, ctas_per_head) in by_body.items():
+                assert type(body) is str and body, (arch, module, body)
+                assert type(ctas_per_head) is int and ctas_per_head > 0
+                assert program != registry._RENDERED_ROUTES[arch][module]
+                assert program in registry._RENDERED_MODULES, (arch, program)
+                assert arch in registry._RENDERED_MODULES[program]["arches"]
+                routed.add(program)
     assert set(registry._RENDERED_MERGE_ROUTES) == set(registry.ARCHES)
     for arch, modules in registry._RENDERED_MERGE_ROUTES.items():
         for module, program in modules.items():
@@ -384,6 +396,11 @@ def test_generated_plans_bind_from_the_shipped_plans():
             *registry._RENDERED_M64_OWNER_HELPER_HYBRID_ROUTES[arch].items(),
             *registry._RENDERED_WORK_BIN_TURN_E128_ROUTES[arch].items(),
             *registry._RENDERED_WORK_BIN_PRELOAD_ROUTES[arch].items(),
+            *(
+                (module, program)
+                for module, by_body in registry._RENDERED_SCAN_BODY_ROUTES[arch].items()
+                for program, _ in by_body.values()
+            ),
         ]
         for module, program in routes:
             shipped = {
@@ -401,6 +418,14 @@ def test_generated_plans_bind_from_the_shipped_plans():
                 assert name in shipped, where
                 assert (kind in TENSOR_KINDS) == (shipped[name] in TENSOR_KINDS), where
                 assert (kind == "parameter") == (shipped[name] == "parameter"), where
+
+
+def test_runtime_bound_buffers_are_the_typed_state_pointers_a_launch_binds():
+    """The buffers of ``RUNTIME_BOUND_ARGS`` are the typed state pointers that
+    the fused M128 launch binds (``_typed_state_pointer_args``), so a plan that
+    names one always finds it bound."""
+    buffers = {name for kind, name in runtime.RUNTIME_BOUND_ARGS if kind == "buffer"}
+    assert set(runtime._typed_state_pointer_args(None, None, None)) == buffers
 
 
 @requires_programs
@@ -429,6 +454,63 @@ def test_factory_resolves_a_head_count_through_the_head_routes(monkeypatch, arch
             assert other.name == registry._RENDERED_ROUTES[arch][module]
             assert getattr(other, "ctas_per_head", None) is None
     assert seen == set(by_module)
+
+
+# The composite's plain split scan module (chain and plain routes) and the
+# apply route's hi/lo carry scan module, which has no scan bodies.
+PLAIN_SCAN_MODULE = "cake_kda_bf16_b38d251875e94cb4aaa6"
+APPLY_SCAN_MODULE = "cake_kda_bf16_4e7e4609dadc8f6bcdfe"
+
+
+@requires_programs
+@pytest.mark.parametrize("arch", sorted(registry.ARCHES))
+def test_factory_resolves_a_scan_body_through_the_scan_body_routes(monkeypatch, arch):
+    """A call that names a body of the module's scan-body routes takes that
+    program before the head-count routes; a call that names another body, and
+    every row of another module, resolve as without a body."""
+    monkeypatch.setattr(registry, "device_arch", lambda device=None: arch)
+    monkeypatch.setattr(
+        registry,
+        "PreparedKernel",
+        lambda name, target: SimpleNamespace(name=name, arch=target),
+    )
+    program = next(
+        name
+        for name, record in sorted(registry._RENDERED_MODULES.items())
+        if arch in record["arches"]
+    )
+    monkeypatch.setattr(
+        registry,
+        "_RENDERED_SCAN_BODY_ROUTES",
+        {arch: {PLAIN_SCAN_MODULE: {"split_k": [program, 32]}}},
+    )
+    seen = set()
+    for family, variants in registry.FACTORIES[arch].items():
+        for (args, kwargs), module in variants.items():
+            kwargs = dict(kwargs)
+            for heads in (None, 12):
+                plain = registry._factory(family, *args, route_heads=heads, **kwargs)
+                other = registry._factory(
+                    family,
+                    *args,
+                    route_heads=heads,
+                    scan_body="probe",
+                    **kwargs,
+                )
+                assert other.name == plain.name, (family, module, heads)
+                assert getattr(other, "scan_body", None) is None
+                kernel = registry._factory(
+                    family, *args, route_heads=heads, scan_body="split_k", **kwargs
+                )
+                seen.add(module)
+                if module != PLAIN_SCAN_MODULE:
+                    assert kernel.name == plain.name, (family, module, heads)
+                    assert getattr(kernel, "scan_body", None) is None
+                    continue
+                assert (kernel.name, kernel.arch) == (program, arch)
+                assert kernel.ctas_per_head == 32
+                assert kernel.scan_body == "split_k"
+    assert {PLAIN_SCAN_MODULE, APPLY_SCAN_MODULE} <= seen
 
 
 @requires_programs
@@ -765,9 +847,18 @@ def test_merging_correction_builds_reduce_into_the_composite():
 
 
 def _with_gathered_indices(plan):
-    """``plan`` with the window-index arguments before its workspace entries."""
-    body = [entry for entry in plan if entry[0] not in ("workspace", "grid")]
-    rest = [entry for entry in plan if entry[0] in ("workspace", "grid")]
+    """``plan`` with the window-index arguments before ``state_indices64`` and workspace entries."""
+    body = [
+        entry
+        for entry in plan
+        if entry[0] not in ("workspace", "grid")
+        and entry != ["buffer", "state_indices64"]
+    ]
+    rest = [
+        entry
+        for entry in plan
+        if entry[0] in ("workspace", "grid") or entry == ["buffer", "state_indices64"]
+    ]
     return [*body, *GATHERED_INDEX_ARGS, *rest]
 
 
@@ -1183,6 +1274,7 @@ def unrouted(monkeypatch):
         for table in (
             "_RENDERED_ROUTES",
             "_RENDERED_HEAD_ROUTES",
+            "_RENDERED_SCAN_BODY_ROUTES",
             "_RENDERED_MERGE_ROUTES",
             "_RENDERED_WORK_BIN_ROUTES",
             "_RENDERED_OWNER_HELPER_ROUTES",

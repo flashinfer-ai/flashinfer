@@ -71,12 +71,12 @@ import cutlass.testing
 import cutlass.torch as cutlass_torch
 from cutlass.cute.runtime import from_dlpack, make_fake_stream, make_ptr
 from cutlass.cute.nvgpu import cpasync, tcgen05
-from cutlass._mlir.dialects import llvm
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.utils.gemm.tensor_utils import decode_float4e2m1fn
 
 from flashinfer.cute_dsl.utils import mbarrier_wait_acquire_cluster
+from flashinfer.gemm.kernels.epilogue_utils import tcgen05_fence as _tcgen05_fence
 from cutlass.pipeline import (
     PipelineAsync,
     PipelineAsyncUmma,
@@ -88,20 +88,6 @@ from cutlass.pipeline import (
     make_pipeline_state,
     PipelineUserType,
 )
-
-
-def _tcgen05_fence(*, before: bool) -> None:
-    """``tcgen05.fence::{before,after}_thread_sync`` around an mbarrier hand-off of
-    tcgen05 work (PTX ISA canonical tcgen05 synchronization patterns)."""
-    llvm.inline_asm(
-        None,
-        [],
-        f"tcgen05.fence::{'before' if before else 'after'}_thread_sync;",
-        "",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )
 
 
 class WorkTileInfo(NamedTuple):
@@ -1450,6 +1436,9 @@ class LowLatencyBlockscaledGemmKernel:
 
         # Relinquish TMEM allocation lock early so that the next prefetch CTA can be launched
         cute.arch.relinquish_tmem_alloc_permit()
+        # tcgen05.alloc's smem write of the TMEM address must be ordered before the
+        # other lanes of this warp read it back.
+        cute.arch.sync_warp()
 
         # Retrieve TMEM ptr from SMEM and create the accumulator tensor view
         tmem_ptr = cute.arch.retrieve_tmem_ptr(
@@ -2119,7 +2108,7 @@ def to_cute_tensors(
 
     a_ = _gmem_ptr_from_torch(A, 16)
     b_ = _gmem_ptr_from_torch(B, 16)
-    sfa_ = _gmem_ptr_from_torch(SFA, 32)
+    sfa_ = _gmem_ptr_from_torch(SFA, 16)
     sfb_ = _gmem_ptr_from_torch(SFB, 16)
     c_ = _gmem_ptr_from_torch(C, 16)
     scale_ = _gmem_ptr_from_torch(scale, 4) if scale is not None else None

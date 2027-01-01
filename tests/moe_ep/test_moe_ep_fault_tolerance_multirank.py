@@ -3,7 +3,7 @@
 Launched via torchrun:
     torchrun --nproc_per_node=4 -m pytest \\
         tests/moe_ep/test_moe_ep_fault_tolerance_multirank.py -v \\
-        -m "nvep and gpu_4" --backend=nccl_ep      # or nixl_ep
+        -m "nvep and gpu_resources" --backend=nccl_ep      # or nixl_ep
 
 Injection method: a STALLED rank, not a killed one. NIXL's own elastic test
 kills a worker with SIGTERM, but under ``torchrun -m pytest`` that tears down
@@ -25,6 +25,10 @@ import time
 from datetime import timedelta
 
 import pytest
+
+from tests.comm.test_helpers.distributed import new_rank_tcp_store
+
+pytestmark = pytest.mark.usefixtures("require_ep_cuda13")
 
 _PG_TIMEOUT = timedelta(minutes=60)
 
@@ -66,7 +70,6 @@ def _init_dist():
 
 def _build_layer(comm_backend, rank, world_size, num_tokens, num_experts, hidden):
     import torch
-    import torch.distributed as dist
 
     from flashinfer.moe_ep import (
         BootstrapConfig,
@@ -82,14 +85,7 @@ def _build_layer(comm_backend, rank, world_size, num_tokens, num_experts, hidden
         dummy_moe_weights,
     )
 
-    tcp_store = None
-    if comm_backend == "nixl_ep":
-        tcp_store = dist.TCPStore(
-            host_name=os.environ.get("MASTER_ADDR", "127.0.0.1"),
-            port=int(os.environ.get("MASTER_PORT", "29500")) + 1,
-            world_size=world_size,
-            is_master=(rank == 0),
-        )
+    tcp_store = new_rank_tcp_store() if comm_backend == "nixl_ep" else None
 
     knobs = [FleetAlgoKnobFaultTolerance(timeout_ms=_FT_TIMEOUT_MS)]
     if comm_backend == "nixl_ep":
@@ -121,7 +117,7 @@ def _build_layer(comm_backend, rank, world_size, num_tokens, num_experts, hidden
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_fault_tolerance_detect_reconcile_degrade_readmit(comm_backend):
     """Walk the whole FT state machine with one stalled rank."""
     import torch
@@ -236,7 +232,7 @@ def test_fault_tolerance_detect_reconcile_degrade_readmit(comm_backend):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_readmit_restores_full_strength(comm_backend):
     """clear_faults(readmit=True) puts a merely-delayed rank back in service.
 

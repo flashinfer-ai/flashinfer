@@ -30,6 +30,12 @@ class RoutingMethodType(IntEnum):
     TopKSigmoid = (9,)
     # Unspecified
     Unspecified = (10,)
+    # Appended after Unspecified to preserve existing enum values.
+    # LogitBiasSigmoidRenorm: TopK(logits + bias) -> Sigmoid(logits) -> Renormalize -> Scale
+    # (routeScale=routed_scaling_factor, epsilon=1e-20)
+    LogitBiasSigmoidRenorm = (11,)
+    # LogitBiasSigmoid: TopK(logits + bias) -> Sigmoid(logits) -> Scale (no renormalization)
+    LogitBiasSigmoid = (12,)
 
     # Eval-safe repr (``RoutingMethodType.Default`` rather than IntEnum's default
     # ``<RoutingMethodType.Default: 0>``) so configs that embed this member

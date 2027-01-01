@@ -13,25 +13,35 @@ Tolerance is tighter than the big test (atol=2e-2 bf16) so a Gemma-specific
 regression that the loose 8e-1 check would miss still trips this one.
 """
 
-import multiprocessing as mp
-import socket
+import sys
+from pathlib import Path
+
+# Direct script execution puts tests/comm, rather than the checkout, on sys.path.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pytest
 import torch
 import torch.distributed as dist
 
+from tests.comm.test_helpers.distributed import (
+    file_rendezvous,
+    gpu_cases,
+    run_processes,
+)
+from tests.comm.test_helpers.rmsnorm import rms_norm_reference
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
 from flashinfer.norm import gemma_fused_add_rmsnorm
 
 
-def _run_gemma_worker(world_size, rank, distributed_init_port):
+def _run_gemma_worker(world_size, rank, init_method):
     """One rank of the Gemma-fusion correctness probe."""
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -81,15 +91,14 @@ def _run_gemma_worker(world_size, rank, distributed_init_port):
         )
         torch.cuda.synchronize()
 
-        # ---- Reference A: hand-rolled FP32 RMSNorm --------------------------
+        # ---- Reference A: PyTorch FP32 RMSNorm --------------------------
         ar_clone = input_shard.clone()
         dist.all_reduce(ar_clone, group=group)
         pre_fp32 = ar_clone.to(torch.float32) + residual_in.to(torch.float32)
-        var = pre_fp32.pow(2).mean(dim=-1, keepdim=True)
-        normed_fp32 = pre_fp32 * torch.rsqrt(var + rms_eps)
-        normed_fp32 = normed_fp32 * (weight_bias + rms_gamma.to(torch.float32))
         ref_resid = pre_fp32.to(dtype)
-        ref_norm = normed_fp32.to(dtype)
+        ref_norm = rms_norm_reference(
+            pre_fp32, rms_gamma, eps=rms_eps, weight_bias=weight_bias
+        ).to(dtype)
 
         # ---- Reference B: gemma_fused_add_rmsnorm on post-AR tensor ---------
         # AR done manually then handed to the standalone Gemma kernel:
@@ -147,40 +156,17 @@ def _run_gemma_worker(world_size, rank, distributed_init_port):
         dist.destroy_process_group(group=group)
 
 
-def _get_open_port() -> int:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            return s.getsockname()[1]
-    except OSError:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
-            s.bind(("::1", 0))
-            return s.getsockname()[1]
-
-
-@pytest.mark.parametrize("world_size", [2])
+@pytest.mark.parametrize("world_size", gpu_cases([2]))
 def test_gemma_rmsnorm_ar_fusion(world_size):
     """End-to-end Gemma RMSNorm correctness for fused AllReduce path."""
     available_gpus = torch.cuda.device_count()
     if world_size > available_gpus:
         pytest.skip(f"world_size {world_size} > available GPUs {available_gpus}")
 
-    mp.set_start_method("spawn", force=True)
-    port = _get_open_port()
-    procs = []
-    for rank in range(world_size):
-        p = mp.Process(
-            target=_run_gemma_worker,
-            args=(world_size, rank, port),
-            name=f"gemma-ar-rank-{rank}",
-        )
-        p.start()
-        procs.append(p)
-
-    for i, p in enumerate(procs):
-        p.join()
-        assert p.exitcode == 0, (
-            f"Gemma AR-fusion worker rank {i} failed (exitcode={p.exitcode})"
+    with file_rendezvous() as init_method:
+        run_processes(
+            _run_gemma_worker,
+            [(world_size, rank, init_method) for rank in range(world_size)],
         )
 
 

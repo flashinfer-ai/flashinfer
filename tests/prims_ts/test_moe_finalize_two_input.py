@@ -617,3 +617,157 @@ def test_finalize_is_batch_size_invariant(
         ), (
             f"num_tokens={num_tokens} differs from the same tokens in a batch of {big_tokens}"
         )
+
+
+def _make_misaligned_view(tensor: torch.Tensor, elem_offset: int = 1) -> torch.Tensor:
+    """Return a contiguous copy of ``tensor`` whose data_ptr() is not 16-byte aligned."""
+    numel = tensor.numel()
+    buf = torch.empty(numel + elem_offset, device=tensor.device, dtype=tensor.dtype)
+    view = buf[elem_offset:].view(tensor.shape)
+    assert view.is_contiguous()
+    assert view.data_ptr() % 16 != 0
+    view.copy_(tensor)
+    return view
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "top_k", "use_second_input", "misaligned_arg"),
+    [
+        pytest.param(4, 6, False, "output", id="small-batch-ordered-output"),
+        pytest.param(4, 6, False, "in0", id="small-batch-ordered-in0"),
+        pytest.param(4, 16, False, "output", id="small-batch-split-output"),
+        pytest.param(1200, 2, False, "output", id="warp-per-token-output"),
+        pytest.param(1200, 2, False, "in0", id="warp-per-token-in0"),
+        pytest.param(1200, 4, True, "output", id="vec-load-output"),
+        pytest.param(1200, 4, True, "in1", id="vec-load-in1"),
+        pytest.param(1200, 4, True, "expanded", id="vec-load-expanded"),
+        pytest.param(1200, 4, True, "weights", id="vec-load-weights"),
+    ],
+)
+def test_finalize_misaligned_pointers_fallback(
+    num_tokens, top_k, use_second_input, misaligned_arg
+):
+    """Vectorized finalize kernels issue 128-bit (and packed-routing) loads/stores.
+    When any participating pointer is not aligned to the required vector width,
+    finalize::run must fall back to the scalar finalizeKernel rather than faulting
+    with cudaErrorMisalignedAddress."""
+    _require_finalize_runtime()
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    hidden_size = 256
+    total_padded = num_tokens * top_k
+
+    in0 = torch.randint(
+        -4, 5, (total_padded, hidden_size), device=device, dtype=torch.int32
+    ).to(torch.bfloat16)
+    in1 = (
+        torch.randint(
+            -4, 5, (total_padded, hidden_size), device=device, dtype=torch.int32
+        ).to(torch.bfloat16)
+        if use_second_input
+        else None
+    )
+    expanded = torch.arange(total_padded, device=device, dtype=torch.int32)
+    expanded[::5] = -1
+    weights = torch.randint(
+        -2, 3, (num_tokens, top_k), device=device, dtype=torch.int32
+    ).to(torch.float32)
+    total_num_padded_tokens = torch.tensor(
+        [total_padded], device=device, dtype=torch.int32
+    )
+
+    module = _finalize_module()
+    aligned_out = torch.empty(
+        (num_tokens, hidden_size), device=device, dtype=torch.bfloat16
+    )
+    module.trtllm_moe_run_finalize(
+        in0,
+        aligned_out,
+        weights,
+        expanded,
+        total_num_padded_tokens,
+        num_tokens,
+        1,
+        top_k,
+        hidden_size,
+        False,
+        False,
+        in1,
+        True,
+    )
+
+    test_in0 = _make_misaligned_view(in0) if misaligned_arg == "in0" else in0
+    test_in1 = (
+        _make_misaligned_view(in1)
+        if (misaligned_arg == "in1" and in1 is not None)
+        else in1
+    )
+    test_expanded = (
+        _make_misaligned_view(expanded) if misaligned_arg == "expanded" else expanded
+    )
+    test_weights = (
+        _make_misaligned_view(weights) if misaligned_arg == "weights" else weights
+    )
+    test_out = (
+        _make_misaligned_view(torch.zeros_like(aligned_out))
+        if misaligned_arg == "output"
+        else torch.empty_like(aligned_out)
+    )
+
+    module.trtllm_moe_run_finalize(
+        test_in0,
+        test_out,
+        test_weights,
+        test_expanded,
+        total_num_padded_tokens,
+        num_tokens,
+        1,
+        top_k,
+        hidden_size,
+        False,
+        False,
+        test_in1,
+        True,
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(test_out, aligned_out, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("misaligned_arg", ["in0", "output"])
+def test_finalize_multi_expert_tokens_rejects_misaligned_pointers(misaligned_arg):
+    """finalizeKernelMultiExpertTokens has no scalar fallback; misaligned 128-bit
+    pointers must be rejected host-side instead of faulting on device."""
+    _require_finalize_runtime()
+
+    device = torch.device("cuda")
+    num_tokens, top_k, hidden_size = 128, 4, 256
+    total_padded = num_tokens * top_k
+    in0 = torch.zeros((total_padded, hidden_size), device=device, dtype=torch.bfloat16)
+    out = torch.zeros((num_tokens, hidden_size), device=device, dtype=torch.bfloat16)
+    weights = torch.ones((num_tokens, top_k), device=device, dtype=torch.bfloat16)
+    expanded = torch.arange(total_padded, device=device, dtype=torch.int32)
+    total_num_padded_tokens = torch.tensor(
+        [total_padded], device=device, dtype=torch.int32
+    )
+
+    if misaligned_arg == "in0":
+        in0 = _make_misaligned_view(in0)
+    else:
+        out = _make_misaligned_view(out)
+
+    with pytest.raises(RuntimeError, match="128-bit aligned"):
+        _finalize_module().trtllm_moe_run_finalize_multi_expert_tokens(
+            in0,
+            out,
+            weights,
+            expanded,
+            total_num_padded_tokens,
+            num_tokens,
+            1,
+            top_k,
+            hidden_size,
+            False,
+            True,
+        )
+    torch.cuda.synchronize()

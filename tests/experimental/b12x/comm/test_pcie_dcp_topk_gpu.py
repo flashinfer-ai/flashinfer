@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import socket
 
 import pytest
 import torch
@@ -16,6 +15,7 @@ from b12x.comm.pcie.pcie_dcp_topk import (
     PCIeDCPTopKOwnerExchange,
     owner_stage_reference,
 )
+from tests.comm.test_helpers.distributed import file_rendezvous
 
 
 pytestmark = pytest.mark.skipif(
@@ -46,12 +46,6 @@ def _cuda_graph_kernel_count(graph: torch.cuda.CUDAGraph) -> int:
     return kernel_count
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _inputs(
     step: int, global_rank: int, rows: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -80,13 +74,13 @@ def _worker(
     rank: int,
     tp_world_size: int,
     dcp_world_size: int,
-    port: int,
+    init_method: str,
 ) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=tp_world_size,
     )
@@ -312,9 +306,10 @@ def test_pcie_dcp_topk_exact_owner_exchange():
         pytest.skip("unsupported TP/DCP top-k geometry")
     if torch.cuda.device_count() < tp_world_size:
         pytest.skip(f"need {tp_world_size} CUDA devices")
-    mp.spawn(
-        _worker,
-        args=(tp_world_size, dcp_world_size, _free_port()),
-        nprocs=tp_world_size,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _worker,
+            args=(tp_world_size, dcp_world_size, init_method),
+            nprocs=tp_world_size,
+            join=True,
+        )

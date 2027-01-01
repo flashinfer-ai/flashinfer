@@ -3,7 +3,7 @@
 Launched via torchrun::
 
     torchrun --nproc_per_node=4 -m pytest \
-        tests/moe_ep/test_split_layer_cudagraph_multirank.py -v -m "nvep and gpu_4"
+        tests/moe_ep/test_split_layer_cudagraph_multirank.py -v -m "nvep and gpu_resources"
 
 ``test_moe_ep_cudagraph_multirank.py`` covers the same property one layer down,
 driving ``Fleet``/``Handle`` directly, because the split *layer* could not
@@ -29,7 +29,7 @@ import pytest
 
 pytestmark = [
     pytest.mark.nvep,
-    pytest.mark.gpu_4,
+    pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4),
     pytest.mark.usefixtures("require_split_backend"),
 ]
 
@@ -135,7 +135,6 @@ def _make_tensors(rank, seed):
 # capture differently: its recv buffer is sized statically (max_per_rank *
 # world), so no host sync sneaks into the captured region.
 @pytest.mark.nvep
-@pytest.mark.gpu_4
 @pytest.mark.parametrize(
     "backend,algo_name",
     [
@@ -247,7 +246,6 @@ def test_split_layer_forward_is_capturable(backend, algo_name):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
 @pytest.mark.parametrize("backend", ["nccl_ep", "nixl_ep"])
 def test_split_layer_forward_without_state_rejects_capture(backend):
     """The stateless forward must refuse capture rather than fault on replay.
@@ -288,7 +286,6 @@ def test_split_layer_forward_without_state_rejects_capture(backend):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
 @pytest.mark.parametrize("backend", ["nccl_ep", "nixl_ep"])
 def test_split_layer_graph_state_rejects_rebound_buffers(backend):
     """A graph binds addresses once, so a swapped-in tensor must be rejected.
@@ -333,7 +330,6 @@ def test_split_layer_graph_state_rejects_rebound_buffers(backend):
 # comm backend, so running it a second time over nixl_ep would only rebuild a
 # second transport to reach the identical raise.
 @pytest.mark.nvep
-@pytest.mark.gpu_4
 def test_split_layer_rejects_foreign_graph_state():
     """A state carries one layer's handle, so a second layer must refuse it.
 
@@ -474,7 +470,6 @@ def test_split_layer_rejects_foreign_graph_state():
 # MoEEpSplitLayer.forward, above the comm backend, so a nixl_ep copy would
 # only build a second transport to reach the identical raise.
 @pytest.mark.nvep
-@pytest.mark.gpu_4
 def test_split_layer_capture_rejects_never_forwarded_layer():
     """A capture cannot be the layer's first round trip.
 
@@ -527,7 +522,6 @@ def test_split_layer_capture_rejects_never_forwarded_layer():
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
 def test_split_layer_capture_accepts_stateless_warmup():
     """Pins the warmth guard's granularity: per layer, not per graph state.
 
@@ -601,7 +595,6 @@ def test_split_layer_capture_accepts_stateless_warmup():
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
 def test_split_layer_destroyed_rejects_reuse():
     """After destroy() the layer must refuse, not quietly rebuild.
 

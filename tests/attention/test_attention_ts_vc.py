@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 from dataclasses import dataclass, replace
 
@@ -273,6 +274,8 @@ class _VCCase:
     qk_dtype: torch.dtype = torch.bfloat16
     # V repair budget as a fraction of tokens. 0 means tile means.
     repair_budget: float = 0.0
+    # Spread of the K magnitude across the K/V tiles. 0 leaves K as drawn.
+    k_tile_gain: float = 0.0
 
 
 _CASES = (
@@ -297,6 +300,11 @@ _CASES = (
     # Q and K/V lengths differ, so the Q and K scale tables have different block counts.
     _VCCase("cross-length", 2, 2000, 2, seq_len_q=1000),
     _VCCase("qk8-cross-length", 2, 2000, 2, seq_len_q=1000, qk_dtype=_FP8),
+    # More K/V tiles than the K-scale table holds. The loop refills the table at
+    # tile 2048. The tile gains make a stale table scale the keys wrongly.
+    _VCCase(
+        "qk8-long-kv", 1, 393216, 1, seq_len_q=256, qk_dtype=_FP8, k_tile_gain=0.25
+    ),
     # INT8 Q/K, the paper's B200 recipe: INT32 scores on the float bias.
     pytest.param(
         _VCCase("qk8-int8-partial-tile", 1, 2000, 2, qk_dtype=_INT8),
@@ -421,6 +429,10 @@ def _run_case(case: _VCCase):
     q, k, v = _random_inputs(
         case.batch_size, case.seq_len, case.num_heads, seq_len_q=case.seq_len_q
     )
+    if case.k_tile_gain:
+        tile = torch.arange(case.seq_len, device=k.device) // vca.VC_K_BLOCK_SIZE
+        gain = 1 + case.k_tile_gain * (tile % 5 - 2) / 2
+        k = (k.float() * gain[None, :, None, None]).to(k.dtype)
     ops = _quantize(case, q, k, v)
     q_run = q if ops.q is None else ops.q
     sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
@@ -702,6 +714,56 @@ def test_one_shot_vc_config_requires_the_operands():
         )
 
 
+@pytest.mark.parametrize("qk8_dtype", [torch.float8_e4m3fn, torch.int8])
+@pytest.mark.parametrize("enable_pdl", [True, False])
+def test_vc_prepare_compiles_enable_pdl_into_every_pass(
+    monkeypatch, enable_pdl, qk8_dtype
+):
+    """enable_pdl is in every pass's cache key and compiled kernel object, for
+    both Q/K code types."""
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel import prepare
+
+    builds = {}
+
+    def record(name, kind, spec, options, compile_fn):
+        builds[kind] = (spec, compile_fn)
+        return compile_fn
+
+    monkeypatch.setattr(prepare, "build_and_load_attention_kernel", record)
+    monkeypatch.setattr(prepare.cute, "compile", lambda kernel, *a, **kw: kernel)
+    # QK8 with repair builds all five passes.
+    prepare.compiled.__wrapped__(
+        torch.bfloat16, qk8_dtype, False, 1, 1000, 2, 2, 500, 100, enable_pdl
+    )
+    assert set(builds) == {"p1", "p2", "select", "rows", "qk"}
+    for spec, compile_fn in builds.values():
+        assert spec[1] == str(qk8_dtype)
+        assert spec[-1] is enable_pdl
+        assert compile_fn().enable_pdl is enable_pdl
+
+
+def test_vc_quantize_entry_points_take_enable_pdl():
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel import prepare
+
+    for fn in (
+        vc_quantize,
+        vc_quantize_fp8,
+        vc_quantize_int8,
+        vc_quantize_repair,
+        vc_quantize_repair_int8,
+        VCAttentionPreprocessor.prepare,
+        prepare.vc_prepare,
+        prepare.vc_prepare_fp8,
+        prepare.vc_prepare_int8,
+        prepare.vc_prepare_repair,
+        prepare.vc_prepare_repair_int8,
+    ):
+        last = list(inspect.signature(fn).parameters.values())[-1]
+        assert last.name == "enable_pdl", fn.__qualname__
+        assert last.kind is inspect.Parameter.KEYWORD_ONLY
+        assert last.default is None
+
+
 @_REQUIRES_CONTEXT_GPU
 @pytest.mark.parametrize("batch,seq_len,heads", [(1, 2000, 2), (2, 4096, 4)])
 def test_vc_quantize_fused_matches_reference(batch, seq_len, heads):
@@ -779,6 +841,8 @@ def test_vc_quantize_repair_matches_torch_selection(batch, seq_len, heads):
             assert (match.sum(1) == 1).all()
             toks = match.float().argmax(1)
             assert toks.unique().numel() == selected
+            # The repair rows follow the token order, the same on every run.
+            assert (toks.diff() > 0).all()
             # Up to fp32 summation order, every selected token is at or above the k-th energy.
             assert (energy[b, h, toks] >= kth[b, h] * (1 - 1e-4)).all()
             # Stored code + residual reconstructs the value within the residual's E4M3 half-ulp.
@@ -791,6 +855,25 @@ def test_vc_quantize_repair_matches_torch_selection(batch, seq_len, heads):
                 + ops.v[b, whole : whole + selected, h].float()
             )
             assert ((back - x).abs() <= 0.5 + 1e-3).all()
+    # Every token but the first has the same value row, hence the same nonzero
+    # residual energy, with distinct keys. The lowest token indices at the
+    # cutoff get the repair rows.
+    tied_v = v[:, 1:2].expand_as(v).clone()
+    tied_v[:, 0] = v[:, 0] * 8
+    tied = vc_quantize_repair(k, tied_v, budget=budget)
+    tied_vs = (tied_v.float().abs().amax(dim=1) / vca.E4M3_MAX).unsqueeze(1)
+    tied_energy = (
+        ((tied_v.float() - (tied_v.float() / tied_vs).to(_FP8).float() * tied_vs) ** 2)
+        .sum(-1)
+        .permute(0, 2, 1)
+    )
+    assert (tied_energy[:, :, 1:] == tied_energy[:, :, 1:2]).all()
+    assert (tied_energy[:, :, 1] > 0).all()
+    for b in range(batch):
+        for h in range(heads):
+            toks = torch.argsort(-tied_energy[b, h], stable=True)[:selected]
+            toks = toks.sort().values
+            assert torch.equal(tied.k[b, whole : whole + selected, h], k[b, toks, h])
 
 
 @_REQUIRES_CONTEXT_GPU
@@ -822,6 +905,32 @@ def test_vc_preprocessor_step_schedule():
         torch.cat([k, k.flip(1)]), torch.cat([v, v.flip(1)]), denoise_step=(0, 40)
     )
     assert torch.equal(batched.perm[:1], perm0)
+    # A long sequence repeats the grouping too. One cluster label that flips
+    # between runs would move every tile behind it.
+    long_v = _random_inputs(1, 524288, 1)[2]
+    long_perm = vc_token_permutation(long_v)[0]
+    assert torch.equal(vc_token_permutation(long_v)[0], long_perm)
+    assert torch.equal(vc_token_permutation(long_v)[0], long_perm)
+    # The tiles of a cluster are spread over the sequence. The running sum of
+    # the tile means then stays near the largest tile mean. In cluster order it
+    # grows with the sequence and the kernel's truncating adds lose accuracy.
+    tile_means = (
+        long_v[0, long_perm[0, 0], 0]
+        .float()
+        .view(-1, vca.VC_K_BLOCK_SIZE, _HEAD_DIM)
+        .mean(1)
+    )
+    peak = tile_means.cumsum(0).abs().amax(0) / tile_means.abs().amax(0)
+    assert peak.median() < 32
+    # Under FP16 autocast the cluster sums stay in fp32. The sum of 16384 rows
+    # of 4 or 5 is past the fp16 range.
+    two_rows = torch.tensor([4.0, 5.0], device="cuda").repeat(16384)
+    two_rows = two_rows.view(1, -1, 1, 1).expand(1, -1, 1, _HEAD_DIM)
+    with torch.autocast("cuda", dtype=torch.float16):
+        centroids = vc_token_permutation(
+            two_rows.to(torch.bfloat16).contiguous(), num_clusters=2
+        )[1]
+    assert centroids.unique().tolist() == [4.0, 5.0]
     out = wrapper.run(q, step0.k, step0.v, vc=step0.params)
     assert (
         _relative_error(out.float(), vca.vc_reference(q, step0, sm_scale=sm_scale))

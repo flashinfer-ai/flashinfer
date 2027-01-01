@@ -72,6 +72,8 @@ class SwapABGatedActEpilogue(_SharedSwapABGatedActEpilogue):
             raise NotImplementedError(
                 f"Rubin local epilogue does not support gate_activation={problem_desc.get('gate_activation')!r} yet."
             )
+        if problem_desc.get("swiglu_alpha") is not None or problem_desc.get("swiglu_beta") is not None:
+            raise NotImplementedError("Rubin local epilogue does not support the SwiGLU alpha/beta constants yet.")
         self.mma_tiler_mnk = impl_desc["mma_tiler_mnk"]
         self.cluster_shape_mn = impl_desc["cluster_shape_mn"]
         self.use_2cta_instrs = impl_desc["use_2cta_instrs"]

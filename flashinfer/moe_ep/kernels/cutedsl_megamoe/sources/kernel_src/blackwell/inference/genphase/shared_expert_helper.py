@@ -56,6 +56,51 @@ def _rank3_view(tensor: cute.Tensor, rows, cols, row_stride, col_stride) -> cute
 class SharedExpertKernelMixin:
     """Shared-expert binding for a MegaMoE kernel class that declares the three ``shared_*_region`` names."""
 
+    # Epilogue class of the shared target; a kernel overrides it to opt into epilogue features of its own.
+    shared_target_epilogue_class = SwapABGatedActEpilogue
+    # A kernel that takes the live row count as a launch scalar sets this; its shared tiles then cover the live rows
+    # of the capacity-sized shared buffers instead of every row.
+    takes_shared_execution_rows = False
+
+    @property
+    def supports_shared_execution_rows(self) -> bool:
+        return bool(self.takes_shared_execution_rows and self.shared_expert)
+
+    @cute.jit
+    def _clamp_shared_execution_rows(self, shared_execution_rows: Optional[Int32]):
+        """The launch scalar limited to [0, max_tokens_per_rank]; None stays None (every row runs)."""
+        if cutlass.const_expr(shared_execution_rows is None):
+            return None
+        if cutlass.const_expr(not self.supports_shared_execution_rows):
+            raise ValueError("shared_execution_rows requires a kernel with a row-bounded shared expert.")
+        return cutlass.max(Int32(0), cutlass.min(Int32(self.max_tokens_per_rank), shared_execution_rows))
+
+    @cute.jit
+    def _bind_shared_execution_rows(self, shared_execution_rows: Optional[Int32]) -> None:
+        """Limit the scheduler's shared FC1 and FC2 tiles to the live rows. Call after the scheduler's device
+        members are assigned and before any warp claims work."""
+        if cutlass.const_expr(shared_execution_rows is not None):
+            scheduler = self.scheduler
+            scheduler._shared_execution_rows = shared_execution_rows
+            scheduler._shared_execution_blocks = ceil_div(shared_execution_rows, Int32(scheduler._shared_tile_n))
+
+    @cute.jit
+    def _bound_reduce_rows(self, output_activation: cute.Tensor, shared_execution_rows: Optional[Int32]):
+        """The reduce output limited to the live rows, and whether any row is left to reduce."""
+        run_reduce = True
+        if cutlass.const_expr(shared_execution_rows is not None):
+            output_rows = cutlass.min(Int32(output_activation.shape[0]), shared_execution_rows)
+            output_activation = cute.make_tensor(
+                output_activation.iterator,
+                cute.make_layout((output_rows, self.hidden_size), stride=output_activation.stride),
+            )
+            run_reduce = output_rows > Int32(0)
+        return output_activation, run_reduce
+
+    @cute.kernel
+    def _wait_for_fc12_tail(self):
+        cute.arch.griddepcontrol_wait()
+
     @staticmethod
     def check_shared_dims(shared: dict) -> None:
         """Raise unless the shared kind is an mxfp8 kind and the shared GEMM sizes are positive static ints in whole SF
@@ -163,6 +208,31 @@ class SharedExpertKernelMixin:
         shared_plan = make_tcgen05_tmem_plan(
             shared_instruction, self.architecture, (*self.mma_tiler_mnk[:2], shared_tile_k)
         )
+        sfa_columns = max(routed_plan.sfa_columns, shared_plan.sfa_columns)
+        sfb_columns = max(routed_plan.sfb_columns, shared_plan.sfb_columns)
+        stage_columns = routed_plan.accumulator_stage_columns
+        routed_overlaps = routed_plan.accumulator_stage_stride_columns != stage_columns
+        shared_overlaps = shared_plan.accumulator_stage_stride_columns != shared_plan.accumulator_stage_columns
+        if routed_overlaps and shared_overlaps:
+            # Overlapping stages are offset by the stage width less the scale-factor window, so the two kinds plan
+            # different strides. Both fit when the stride leaves room for the wider window of each operand.
+            for field_name in ("accumulator_stage_columns", "accumulator_stage_count", "accumulator_pipeline_stages"):
+                if getattr(routed_plan, field_name) != getattr(shared_plan, field_name):
+                    raise ValueError(
+                        f"shared_quant_kind {self.shared_quant_kind} and quant_kind {self.quant_kind} plan "
+                        f"different overlapping TMEM {field_name}."
+                    )
+            stride_columns = stage_columns - (sfa_columns + sfb_columns)
+            accumulator_columns = stage_columns + stride_columns
+            if stride_columns <= 0 or accumulator_columns + sfa_columns + sfb_columns > routed_plan.allocation_columns:
+                raise ValueError("The routed and shared scale-factor windows do not fit beside overlapping stages.")
+            return dataclasses.replace(
+                routed_plan,
+                accumulator_columns=accumulator_columns,
+                accumulator_stage_stride_columns=stride_columns,
+                sfa_columns=sfa_columns,
+                sfb_columns=sfb_columns,
+            )
         for field_name in (
             "accumulator_columns",
             "accumulator_stage_columns",
@@ -179,8 +249,8 @@ class SharedExpertKernelMixin:
         return dataclasses.replace(
             routed_plan,
             allocation_columns=max(routed_plan.allocation_columns, shared_plan.allocation_columns),
-            sfa_columns=max(routed_plan.sfa_columns, shared_plan.sfa_columns),
-            sfb_columns=max(routed_plan.sfb_columns, shared_plan.sfb_columns),
+            sfa_columns=sfa_columns,
+            sfb_columns=sfb_columns,
         )
 
     def _make_shared_epilogue(self, fc12_problem_desc: ProblemDesc, resolved_impl_desc: ImplDesc) -> None:
@@ -211,7 +281,9 @@ class SharedExpertKernelMixin:
                 "combine_ll_encoded": False,
             }
         )
-        self.shared_epilogue = SwapABGatedActEpilogue(shared_epilogue_problem_desc, shared_epilogue_impl_desc)
+        self.shared_epilogue = self.shared_target_epilogue_class(
+            shared_epilogue_problem_desc, shared_epilogue_impl_desc
+        )
         self.shared_fc2_spin_threshold = ceil_div(self.shared_intermediate_gateup_size, self.cta_tile_m)
 
     def _check_shared_tile_k(self) -> None:

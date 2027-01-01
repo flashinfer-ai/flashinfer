@@ -55,16 +55,13 @@ KV_TILE_256_K_SLOT_FOR_SEMANTIC_ATOM = (0, 2, 1, 3)
 NVFP4_ROW_PACKED_WORDS = 16
 NVFP4_ROW_PACKET_WORDS = NVFP4_ROW_PACKED_WORDS + 2
 
-# Keep the old maximum as the exponent reference while a new maximum is at
-# most eight log2 units larger. This avoids an output-correction round without
-# letting an intermediate probability exceed 2**8; the softmax identity is
-# unchanged apart from normal finite-precision rounding. As in the
-# FlashInfer/TRT-LLM policy, this assumes normal model logits rather than
-# adversarial values outside the qualified probability bound. Keeps profiles
-# apply it; see ``FmhaDecodeConfig.defers_softmax_anchor_updates``. It bounds
-# ``FmhaDecodeConfig.softmax_rescale_threshold_log2``, is its 16-bit default,
-# and is the block-sparse plans' default for every P dtype.
-SOFTMAX_RESCALE_THRESHOLD_LOG2 = 8.0
+# Default log2-unit softmax rescale threshold: 0.0 keeps exact online-softmax
+# anchor updates across all schedules. Positive values opt into deferred anchor
+# updates on eligible Keeps profiles (see ``AttentionTuning`` and
+# ``FmhaDecodeConfig.defers_softmax_anchor_updates``).
+from .....common.tuning import (  # noqa: F401
+    DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
+)
 
 # KV256 tiles run at most this many score pairs of a streamed K32 fragment as
 # FMA polynomials, below the share that KV128 tiles take on SM100: their

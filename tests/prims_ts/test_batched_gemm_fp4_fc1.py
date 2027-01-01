@@ -965,14 +965,10 @@ class TestFp4Fc1HT:
             bias_type=int(BiasType.NONE),
             has_gemm1_clamp_limit=1,
             epilogue_regs=96,
-            mma_regs=80,
-            load_regs=80,
-            load_sf_regs=80,
+            # Keep the default control budgets to match Rubin's SF relay
+            # and leave room for all 28 CTA warps.
             load_a_regs=64,
             load_sfa_regs=80,
-            copy_sf_regs=80,
-            workid_regs=80,
-            padding_regs=80,
         )
         assert result, f"batch-M tileN-256 {dtype_c.name} FC1 TMA output failed"
 
@@ -1218,14 +1214,17 @@ class TestFp4Fc1HT:
             bias_type=int(BiasType.NONE),
             has_gemm1_clamp_limit=1,
             epilogue_regs=96,
-            mma_regs=80,
-            load_regs=80,
-            load_sf_regs=80,
-            load_b_regs=64,
-            load_sfb_regs=80,
-            copy_sf_regs=80,
-            workid_regs=80,
-            padding_regs=80,
+            # Eight epilogue warps plus the SF relay need 28 CTA warps;
+            # release registers from loaders/control to fund the epilogue.
+            mma_regs=48,
+            load_regs=48,
+            load_sf_regs=48,
+            load_b_regs=48,
+            load_sfb_regs=48,
+            copy_sf_regs=48,
+            workid_regs=48,
+            padding_regs=48,
+            sync_regs=48,
         )
         assert result, "tileN-256 E2M1 FC1 output quantization failed"
 

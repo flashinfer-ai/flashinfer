@@ -22,11 +22,20 @@ import torch
 
 from ..autotuner import OptimizationProfile, TunableRunner
 from ..jit.cpp_ext import get_cuda_version
-from ..utils import get_device_sm_count, supported_compute_capability
+from ..utils import (
+    get_device_index,
+    get_device_sm_count,
+    sm_budget_cache_key,
+    supported_compute_capability,
+)
 from .gemm_mm_fp4_cute_dsl import (
+    _blockscaled_mxfp8_sm120_cache_key_files,
     _compile_block_scaled_gemm,
+    _mm_mxfp8_sm120_cache_key,
+    _mxfp8_sm120_kernel_disk_name,
     _prepare_alpha_for_launch,
 )
+from .kernels.utils import _check_sm12x_blockscaled_alignment
 
 
 @functools.cache
@@ -86,6 +95,7 @@ def _b12x_gemm_mxfp8_requirement(
             "b12x mm_mxfp8 requires nvidia-cutlass-dsl >= 4.6.0 "
             "(cute.nvgpu.warp.MmaMXF8Op)."
         )
+    _check_sm12x_blockscaled_alignment("b12x", a, b, a_descale, b_descale, out)
     return True
 
 
@@ -102,12 +112,15 @@ def _b12x_gemm_mxfp8_runner(
     """Create a b12x MXFP8 GEMM runner for SM12x.
 
     Same warp-level MMA kernel as the b12x FP4 backend, driven with MXFP8
-    operands (m16n8k32 atom, UE8M0 scales, BK128) and the MXFP8 tile regimes.
+    operands (m16n8k32 atom, UE8M0 scales, BK128 or BK256) and the MXFP8 tile regimes.
     """
     import cutlass
 
     from .kernels.dense_blockscaled_gemm_sm120_b12x import (
         Sm120B12xBlockScaledDenseGemmKernel,
+        _MXFP8_NARROW_N_MAX,
+        _default_raster_along_m,
+        _mxfp8_tile_k,
         _select_default_dense_gemm_plan,
     )
 
@@ -133,6 +146,11 @@ def _b12x_gemm_mxfp8_runner(
     class B12xMxfp8GemmRunner(TunableRunner):
         """TunableRunner for b12x block-scaled MXFP8 dense GEMM on SM12x."""
 
+        def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+            _, _, _, _, _, out, _ = inputs
+            dtype = out.dtype if out is not None else out_dtype
+            return (str(dtype), enable_pdl, *sm_budget_cache_key())
+
         def get_valid_tactics(
             self,
             inputs: List[torch.Tensor],
@@ -150,7 +168,7 @@ def _b12x_gemm_mxfp8_runner(
 
             valid_tactics = []
 
-            def _add(mma_tiler_mn, swap_ab):
+            def _add(mma_tiler_mn, swap_ab, prefetch_options=(False, True)):
                 # can_implement takes no m, so validity is M-independent.
                 if not Sm120B12xBlockScaledDenseGemmKernel.can_implement(
                     ab_dtype,
@@ -168,7 +186,7 @@ def _b12x_gemm_mxfp8_runner(
                     swap_ab=swap_ab,
                 ):
                     return
-                for use_prefetch in (False, True):
+                for use_prefetch in prefetch_options:
                     tac = (mma_tiler_mn, (1, 1), swap_ab, use_prefetch, "sm120", None)
                     if tac not in valid_tactics:
                         valid_tactics.append(tac)
@@ -188,6 +206,11 @@ def _b12x_gemm_mxfp8_runner(
             # than static.
             plan = _default_dense_plan(m, n, real_k, a.device)
             _add(plan.mma_tiler_mn, swap_ab=plan.swap_ab)
+            # Expose more CTAs for short, narrow projections. The 32-column
+            # tile uses BK256, which needs whole K tiles.
+            if m <= 32 and n <= _MXFP8_NARROW_N_MAX:
+                tile_m = 16 if m <= 16 else 32
+                _add((tile_m, 32), swap_ab=False, prefetch_options=(False,))
             return valid_tactics
 
         def forward(
@@ -239,7 +262,9 @@ def _b12x_gemm_mxfp8_runner(
             sf_n = (n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
-            cache_key = (
+            raster_along_m = _default_raster_along_m(m, n)
+
+            cache_key = _mm_mxfp8_sm120_cache_key(
                 sf_vec_size,
                 mma_tiler_mn,
                 cluster_shape_mn,
@@ -249,6 +274,7 @@ def _b12x_gemm_mxfp8_runner(
                 use_tma_store,
                 enable_pdl,
                 out_dtype,
+                raster_along_m,
             )
 
             make_kernel = lambda: Sm120B12xBlockScaledDenseGemmKernel(
@@ -256,11 +282,12 @@ def _b12x_gemm_mxfp8_runner(
                 mma_tiler_mn,
                 cluster_shape_mn,
                 mma_k=32,
-                tile_k=128,
+                tile_k=_mxfp8_tile_k(mma_tiler_mn),
                 use_prefetch=use_prefetch,
                 enable_pdl=enable_pdl,
                 swap_ab=swap_ab,
                 use_tma_store=use_tma_store,
+                raster_along_m=raster_along_m,
             )
 
             # swap_ab is applied inside the kernel, so the public C tensor
@@ -279,6 +306,12 @@ def _b12x_gemm_mxfp8_runner(
                 sf_n=sf_n,
                 sf_k=sf_k,
                 batch_size=batch_size,
+                # A source change invalidates the entire CuTe DSL module. Keep
+                # pre-raster objects available for rollback with JIT disabled.
+                cache_module_name="mm_mxfp8_sm120_raster",
+                device_index=get_device_index(a.device),
+                disk_kernel_name_fn=_mxfp8_sm120_kernel_disk_name,
+                cache_key_files_fn=_blockscaled_mxfp8_sm120_cache_key_files,
             )
 
             alpha_for_launch = _prepare_alpha_for_launch(None, a.device)
@@ -293,6 +326,11 @@ def _b12x_gemm_mxfp8_runner(
                 kernel_a_sf.data_ptr(),
                 kernel_b_sf.data_ptr(),
                 alpha_for_launch,
+                # Optional SVDQuant operands: a kernel reloaded from the disk
+                # cache has no Python defaults, so pass them explicitly.
+                None,
+                None,
+                None,
             )
             return out
 

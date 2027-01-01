@@ -21,6 +21,7 @@ from typing import cast
 import torch
 
 from ..template import Const, Scalar, Tensor, TraceTemplate, Var
+from .gdn import _prefill_head_axis
 
 
 @torch.no_grad()
@@ -160,9 +161,10 @@ _gdn2_prefill_default_trace = TraceTemplate(
         "num_q_heads": Const(description="Number of query heads.", abbrev="qk"),
         "num_k_heads": Const(description="Number of key heads.", abbrev=""),
         "num_v_heads": Const(
-            description="Number of value heads (GVA: more value heads than query heads).",
+            description="Number of value heads.",
             abbrev="v",
         ),
+        "num_o_heads": _prefill_head_axis(),
         "head_size": Const(
             description="Dimension of each attention head (K in query/key space, V in value space).",
             abbrev="d",
@@ -183,19 +185,19 @@ _gdn2_prefill_default_trace = TraceTemplate(
             description="Value tensor.",
         ),
         "g": Tensor(
-            ["total_seq_len", "num_v_heads", "head_size"],
+            ["total_seq_len", "num_o_heads", "head_size"],
             description="Channel-wise forget gate as the natural-log decay, per key channel.",
         ),
         "beta": Tensor(
-            ["total_seq_len", "num_v_heads", "head_size"],
+            ["total_seq_len", "num_o_heads", "head_size"],
             description="Channel-wise erase gate, post-sigmoid, per key channel.",
         ),
         "w": Tensor(
-            ["total_seq_len", "num_v_heads", "head_size"],
+            ["total_seq_len", "num_o_heads", "head_size"],
             description="Channel-wise write gate, per value channel.",
         ),
         "initial_state": Tensor(
-            ["num_seqs", "num_v_heads", "head_size", "head_size"],
+            ["num_seqs", "num_o_heads", "head_size", "head_size"],
             optional=True,
             description="Incoming recurrent state in k-last layout [N, H, V, K].",
         ),
@@ -211,20 +213,21 @@ _gdn2_prefill_default_trace = TraceTemplate(
     },
     outputs={
         "output": Tensor(
-            ["total_seq_len", "num_v_heads", "head_size"],
+            ["total_seq_len", "num_o_heads", "head_size"],
             dtype_from="q",
-            description="Attention output. Shape follows num_v_heads in GVA mode.",
+            description="Attention output.",
         ),
         "final_state": Tensor(
-            ["num_seqs", "num_v_heads", "head_size", "head_size"],
+            ["num_seqs", "num_o_heads", "head_size", "head_size"],
             dtype="float32",
             description="Outgoing recurrent state in k-last layout [N, H, V, K].",
         ),
     },
     constraints=[
-        "num_v_heads >= num_q_heads",
-        "num_v_heads % num_q_heads == 0",
-        "num_k_heads == num_q_heads",
+        "num_o_heads == max(num_q_heads, num_v_heads)",
+        "num_o_heads % num_q_heads == 0",
+        "num_o_heads % num_v_heads == 0",
+        "num_k_heads in (num_q_heads, num_v_heads)",
         "len_cu_seqlens == num_seqs + 1",
         "total_seq_len == cu_seqlens[-1].item()",
     ],
@@ -328,15 +331,6 @@ _gdn2_prefill_pool_trace.axes["state_pool_rows"] = Var(
 )
 cast(Const, _gdn2_prefill_pool_trace.axes["num_q_heads"]).abbrev = "q"
 cast(Const, _gdn2_prefill_pool_trace.axes["num_k_heads"]).abbrev = "k"
-_gdn2_prefill_pool_trace.axes["num_o_heads"] = Const(
-    description="max(num_q_heads, num_v_heads).", abbrev=""
-)
-# Pool traces cover both grouped-query and grouped-value head layouts.
-for _name, _spec in _gdn2_prefill_pool_trace.inputs.items():
-    if isinstance(_spec, Tensor) and _name not in ("q", "k", "v"):
-        _spec.dim_names = [
-            "num_o_heads" if d == "num_v_heads" else d for d in _spec.dim_names
-        ]
 cast(Tensor, _gdn2_prefill_pool_trace.inputs["initial_state"]).dim_names[0] = (
     "state_pool_rows"
 )
@@ -348,21 +342,12 @@ _gdn2_prefill_pool_trace.inputs.update(
     output_final_state=Scalar("int32", optional=True),
     use_qk_l2norm_in_kernel=Scalar("int32", optional=True),
 )
-cast(Tensor, _gdn2_prefill_pool_trace.outputs["output"]).dim_names[1] = "num_o_heads"
 _gdn2_prefill_pool_trace.outputs["final_state"] = Tensor(
     ["state_pool_rows", "num_o_heads", "head_size", "head_size"],
     optional=True,
     dtype_from="output_state",
     dtype="float32",
 )
-_gdn2_prefill_pool_trace.constraints = [
-    "num_o_heads == max(num_q_heads, num_v_heads)",
-    "num_o_heads % num_q_heads == 0",
-    "num_o_heads % num_v_heads == 0",
-    "num_k_heads in (num_q_heads, num_v_heads)",
-    "len_cu_seqlens == num_seqs + 1",
-    "total_seq_len == cu_seqlens[-1].item()",
-]
 
 
 def gdn2_prefill_trace(**kwargs):

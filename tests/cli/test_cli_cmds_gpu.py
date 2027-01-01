@@ -4,20 +4,19 @@ Tests the module-status and list-modules commands
 This is factored out from test_cli_cmds.py because these tests require a GPU.
 """
 
-from .cli_cmd_helpers import _assert_output_contains_all
-
 from dataclasses import dataclass
 from datetime import datetime
 
 import pytest
 import torch
 
+from .cli_cmd_helpers import _assert_output_contains_all
+
 # Skip the entire module if no CUDA GPU is available
 if not torch.cuda.is_available():
     pytest.skip("Requires CUDA GPU for CLI GPU tests.", allow_module_level=True)
 
 from .cli_cmd_helpers import _test_cmd_helper
-
 
 _MOCKED_CUDA_ARCH_LIST = "7.5 8.0 8.9 9.0a 10.0a"
 

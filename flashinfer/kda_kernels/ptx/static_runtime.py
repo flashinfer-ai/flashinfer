@@ -122,7 +122,7 @@ def _cubin(name: str) -> bytes:
 @cache
 def _image_kind() -> str:
     """Choose driver JIT when PTX ISA 9.2 is supported, otherwise ptxas."""
-    driver = ctypes.CDLL("libcuda.so.1")
+    driver = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
     version = ctypes.c_int()
     get_version = driver.cuDriverGetVersion
     get_version.argtypes = [ctypes.POINTER(ctypes.c_int)]

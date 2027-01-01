@@ -4,7 +4,6 @@
 
 from typing import Optional, Tuple, Type, Union
 
-import os
 import cutlass
 import cutlass.cute as cute
 try:
@@ -15,10 +14,7 @@ import cutlass.utils as utils
 import cutlass.pipeline as pipeline
 import cutlass.utils.hopper_helpers as sm90_utils
 
-from cutlass._mlir import ir
-from cutlass._mlir.dialects import arith as _arith
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import dsl_user_op, Int32 as _epi_Int32, Int64
+from cutlass.cutlass_dsl import Int64
 
 from ..comm.flag_batch import GpuReleaseFlagBatchTracker
 from ..comm.ptx_helpers import red_add_release_gpu_s32
@@ -902,6 +898,7 @@ class Bf16GluEpilogue:
                 metadata=metadata_u32,
                 peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
                 reduce_topk_in_kernel=False,
+                row_addresses=getattr(token_comm_args, "rank_row_addresses", None),
             )
             r_bf16_u32 = cute.recast_tensor(r_bf16, cutlass.Uint32)
             for row in cutlass.range_constexpr(2):

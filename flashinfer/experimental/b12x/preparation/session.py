@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import gc
+import weakref
 import math
 import os
 import threading
@@ -25,7 +26,12 @@ from b12x._lib.compile_plan import (
     retain_compiled_programs,
 )
 from b12x._lib.compile_pool import CompilePool, describe_compilation, compile_in_process
-from b12x._lib.program_cache import PreparationProgramCache, evict_unretained
+from b12x._lib.program_cache import (
+    PreparationProgramCache,
+    discard_added_programs,
+    evict_unretained,
+    program_cache_snapshot,
+)
 from b12x._lib.runtime_control import (
     KernelResolutionFrozenError,
     kernel_resolution_guard,
@@ -335,6 +341,22 @@ def _default_compile_workers(device):
     return int(os.environ.get("B12X_COMPILE_WORKERS", "4" if spark else "8"))
 
 
+# Every session that may own prepared plans. Reclamation keeps the programs of
+# all of them, not only of the session that reclaims.
+_LIVE_SESSIONS: "weakref.WeakSet[PreparationSession]" = weakref.WeakSet()
+
+
+def _live_plan_programs() -> frozenset:
+    # Read each plan's prepared payload once: another thread may close it.
+    return frozenset(
+        program
+        for session in tuple(_LIVE_SESSIONS)
+        for plan in tuple(getattr(session, "_plans", ()))
+        if (prepared := plan.prepared) is not None
+        for program in prepared.programs
+    )
+
+
 class PreparationSession:
     def __init__(
         self,
@@ -350,8 +372,14 @@ class PreparationSession:
         race_batch=32,
         race_budget=None,
         collective_barrier=None,
+        reclaim_programs=True,
     ):
         """Initialize planning resources and an optional collective entry barrier.
+
+        ``reclaim_programs=False`` keeps every compiled program after a
+        preparation: a first-use (lazy) preparation can run after CUDA graph
+        capture, and evicting then unloads executables that captured graphs
+        still launch.
 
         ``collective_barrier(key, ranks)`` runs in a daemon thread and must be
         safe to call there. A timeout does not cancel that callback; another
@@ -378,6 +406,8 @@ class PreparationSession:
         if type(autotune) is not bool or type(cache_only) is not bool:
             raise TypeError("autotune and cache_only must be boolean")
         self.autotune, self.cache_only = autotune, cache_only
+        self.reclaim_programs = bool(reclaim_programs)
+        _LIVE_SESSIONS.add(self)
         self.compile_workers, self.rounds, self.samples = (
             compile_workers,
             rounds,
@@ -703,14 +733,17 @@ class PreparationSession:
         finally:
             _close_all((self._reclaim_programs,))
 
+    def _discard_added(self, snapshot, owned):
+        """Drop the programs a failed job added, except those of live plans."""
+        keep = _live_plan_programs()
+        discard_added_programs(snapshot, owned, keep)
+        gc.collect()
+
     def _reclaim_programs(self):
+        if not self.reclaim_programs:
+            return
         timing = PreparationTiming("cleanup", rank=self._tuning_rank)
-        keep = frozenset(
-            program
-            for plan in self._plans
-            if plan.prepared is not None
-            for program in plan.prepared.programs
-        )
+        keep = _live_plan_programs()
         with timing.span("program_reclamation"):
             removed = evict_unretained(keep)
             gc.collect()
@@ -804,6 +837,11 @@ class PreparationJob:
         self._started = time.monotonic()
         self._timing = PreparationTiming("job", rank=session._tuning_rank)
         self._program_cache = PreparationProgramCache(self._timing)
+        # A session that keeps every program (the lazy first-use session) drops
+        # only what a failed job added: no graph can have captured those.
+        self._cache_snapshot = (
+            None if session.reclaim_programs else program_cache_snapshot()
+        )
         self._last_advance_end = None
         self._phase = "planning"
         self._active_request = None
@@ -1115,8 +1153,18 @@ class PreparationJob:
             _close_all(closers)
         finally:
             self._program_cache.clear()
+            snapshot, self._cache_snapshot = self._cache_snapshot, None
             if self._result is None:
-                _close_all((self.session._reclaim_programs,))
+                if snapshot is None:
+                    _close_all((self.session._reclaim_programs,))
+                else:
+                    _close_all(
+                        (
+                            lambda: self.session._discard_added(
+                                snapshot, self._all_programs
+                            ),
+                        )
+                    )
 
     def _choice_key(self, obligation, selections):
         request, configuration = obligation.request, obligation.configuration
@@ -1518,6 +1566,9 @@ class PreparationJob:
             except _CandidateLaunchRejected:
                 raise
             except Exception as error:
+                # What this attempt compiled belongs to the job, so a failed
+                # job can drop it (PreparationSession reclaim_programs=False).
+                self._all_programs.update(used)
                 message = (
                     f"{request.name} failed to prepare with configuration "
                     f"{selection.config!r} ({selection.source}): {error}"
@@ -1972,16 +2023,20 @@ class PreparationJob:
                                     selection.config, self.session.device
                                 )
                             expected = set(dependencies)
-                            with self._timing.span("materialize_prime"):
-                                state, call, guard, retained = self._instantiate(
-                                    item,
-                                    selection,
-                                    item.prepare_call,
-                                    expected,
-                                    compile_directly=True,
-                                )
+                            try:
+                                with self._timing.span("materialize_prime"):
+                                    state, call, guard, retained = self._instantiate(
+                                        item,
+                                        selection,
+                                        item.prepare_call,
+                                        expected,
+                                        compile_directly=True,
+                                    )
+                            finally:
+                                # Programs compiled before a failing prime call
+                                # belong to this job too (failed-job cleanup).
+                                self._all_programs.update(expected)
                             expected = frozenset(expected)
-                            self._all_programs.update(expected)
                         else:
                             expected = programs | dependencies
                             state, call, guard, retained = self._call(
@@ -2217,15 +2272,11 @@ class PreparationJob:
             self._compilations = summary.cute_compilations + summary.triton_compilations
         from b12x._lib.program_cache import evict_unretained
 
-        keep = frozenset(
-            program
-            for plan in self.session._plans
-            if plan.prepared is not None
-            for program in plan.prepared.programs
-        )
+        keep = _live_plan_programs()
         self.session._synchronize()
         self._program_cache.clear()
-        evict_unretained(keep)
+        if self.session.reclaim_programs:
+            evict_unretained(keep)
         result = PreparationResult(
             plans=self._plans_by_name,
             coverage=self._coverage,
@@ -2247,9 +2298,10 @@ class PreparationJob:
         closers, self._temporaries = self._temporaries, []
         _close_all(reversed(closers))
         del closers
-        if self._benchmarked:
+        if self._benchmarked and self.session.reclaim_programs:
             # Losing candidates were launched: their executables are now
-            # unreferenced and their local memory growth is undone.
+            # unreferenced and their local memory growth is undone. A session
+            # that keeps every program also keeps the stack limit they need.
             from b12x._lib.program_cache import reclaim_device_memory
 
             self.session._synchronize()
@@ -2304,7 +2356,10 @@ def prepare_default(request):
     if session is None or session.state == "CLOSED" or session._job is not None:
         # Compiles in this process: a first-use default is a JIT kernel, not a
         # startup pass with compiler workers.
-        session = PreparationSession(device=detected, autotune=False, compile_workers=0)
+        # No reclamation: this can run after CUDA graph capture (see __init__).
+        session = PreparationSession(
+            device=detected, autotune=False, compile_workers=0, reclaim_programs=False
+        )
         _LAZY_SESSIONS[detected.ordinal] = session
     session.prepare((request,), autotune=False)
     return plan._prepared

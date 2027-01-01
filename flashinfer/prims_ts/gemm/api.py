@@ -26,17 +26,19 @@ from flashinfer.api_logging import flashinfer_api
 from flashinfer.utils import (
     backend_requirement,
     get_compute_capability,
+    resolve_enable_pdl,
     supported_compute_capability,
 )
 
+from ..cutlass_dsl import clc_exit_cluster_barrier_required
 from ..utils import is_prims_ts_arch_available
 from .config import PrimsTsGemmConfig
 from .support import nvfp4_128x4_numel as _nvfp4_128x4_numel
 from .support import validate_dense_gemm
 from .tactics import derived_ab_stages, fallback_cluster
 
-_COMPILED: dict[tuple[PrimsTsGemmConfig, int, int, bool], object] = {}
-_KERNEL_MODULES: dict[PrimsTsGemmConfig, ModuleType] = {}
+_COMPILED: dict[tuple[PrimsTsGemmConfig, int, int, bool, bool], object] = {}
+_KERNEL_MODULES: dict[tuple[PrimsTsGemmConfig, bool], ModuleType] = {}
 _COMPILE_LOCK = threading.Lock()
 _SCALAR_CACHE: dict[tuple[str, int | None, float], torch.Tensor] = {}
 _SCALED_OUTPUT_FACTOR_CACHE: dict[tuple[str, int | None, int, float], torch.Tensor] = {}
@@ -99,11 +101,36 @@ def _output_format(out_dtype: torch.dtype) -> str:
     )
 
 
+def _indexed(device: torch.device) -> torch.device:
+    """A CUDA device without an index means the current device."""
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
+def _scalar_key(device: torch.device, value: float) -> tuple[str, int | None, float]:
+    """Return the _SCALAR_CACHE key. The device must have an index."""
+    return (device.type, device.index, float(value))
+
+
 def _scalar(device: torch.device, value: float) -> torch.Tensor:
-    """Return a cached kernel constant. Callers must not receive this tensor."""
-    key = (device.type, device.index, float(value))
+    """Return a kernel constant, cached outside CUDA graph capture.
+
+    Callers must not receive this tensor.
+    """
+    device = _indexed(device)
+    key = _scalar_key(device, value)
     result = _SCALAR_CACHE.get(key)
     if result is None:
+        capturing = False
+        if device.type == "cuda":
+            with torch.cuda.device(device):
+                capturing = torch.cuda.is_current_stream_capturing()
+        if capturing:
+            # Fill on the GPU: torch.tensor would copy host data during
+            # capture. Do not cache it. It holds its value only after the
+            # graph replays, and a later eager call could read it before that.
+            return torch.full((1,), value, device=device, dtype=torch.float32)
         result = torch.tensor([value], device=device, dtype=torch.float32)
         _SCALAR_CACHE[key] = result
     return result
@@ -112,11 +139,17 @@ def _scalar(device: torch.device, value: float) -> torch.Tensor:
 def _caller_unit_scale(device: torch.device) -> torch.Tensor:
     """Return a unit encode scale that does not alias a kernel constant.
 
-    Eager calls each get a new tensor. Graph capture cannot allocate, so it
-    returns a tensor created by an earlier eager call on the same device.
+    Eager calls each get a new tensor. A tensor made during capture holds its
+    value only after a replay. So capture returns a tensor from an earlier
+    eager call on the same device.
     """
+    device = _indexed(device)
     key = (device.type, device.index)
-    if torch.cuda.is_current_stream_capturing():
+    capturing = False
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            capturing = torch.cuda.is_current_stream_capturing()
+    if capturing:
         cached = _CAPTURE_UNIT_SCALE.get(key)
         if cached is None:
             raise RuntimeError(
@@ -132,13 +165,31 @@ def _caller_unit_scale(device: torch.device) -> torch.Tensor:
     return torch.tensor([1.0], device=device, dtype=torch.float32)
 
 
-def _scaled_output_factor(scale: torch.Tensor, factor: float) -> torch.Tensor:
-    """Return the kernel-local input-dequant times output-encode factor."""
+def _scaled_output_factor(
+    scale: torch.Tensor, factor: float, *, reuse_in_capture: bool = False
+) -> torch.Tensor:
+    """Return the kernel-local input-dequant times output-encode factor.
+
+    Every call writes the factor. During CUDA graph capture the write is only
+    recorded, so a tensor created there has no value yet.
+
+    With ``reuse_in_capture``, the cache is also used during capture. A
+    prepared projection needs this because it keeps the tensor. An eager call
+    with the same scale can then fill it before the first replay.
+    """
+    capturing = False
+    if scale.device.type == "cuda":
+        with torch.cuda.device(scale.device):
+            capturing = torch.cuda.is_current_stream_capturing()
+    # By default, capture neither reads nor fills the cache. Otherwise every
+    # replay would write a tensor that eager calls share.
+    use_cache = reuse_in_capture or not capturing
     key = (scale.device.type, scale.device.index, scale.data_ptr(), float(factor))
-    result = _SCALED_OUTPUT_FACTOR_CACHE.get(key)
+    result = _SCALED_OUTPUT_FACTOR_CACHE.get(key) if use_cache else None
     if result is None:
         result = torch.empty_like(scale)
-        _SCALED_OUTPUT_FACTOR_CACHE[key] = result
+        if use_cache:
+            _SCALED_OUTPUT_FACTOR_CACHE[key] = result
     torch.mul(scale, factor, out=result)
     return result
 
@@ -208,6 +259,29 @@ def _output(
     return out, output_quant_scale, allocated_scale
 
 
+def _resolve_pdl(
+    enable_pdl: Optional[bool],
+    device: torch.device,
+    config: Optional[PrimsTsGemmConfig] = None,
+) -> bool:
+    """Resolve a public ``enable_pdl`` argument for one call.
+
+    ``None`` enables PDL on devices that support it, and a value that is not
+    a bool raises ``TypeError``. An explicit ``config`` already carries the
+    decision: ``None`` keeps ``config.enable_pdl`` and a bool must equal it,
+    so a caller passing a config never silently gains or loses PDL.
+    """
+    if enable_pdl is None and config is not None:
+        return config.enable_pdl
+    enable_pdl = resolve_enable_pdl(enable_pdl, device)
+    if config is not None and config.enable_pdl != enable_pdl:
+        raise ValueError(
+            f"enable_pdl={enable_pdl} does not match "
+            f"config.enable_pdl={config.enable_pdl}"
+        )
+    return enable_pdl
+
+
 def _overlap_epilogue_supported(config: PrimsTsGemmConfig) -> bool:
     # The SwiGLU store is per 32-column subtile, like the linear one, so it can
     # retire the first subtile early. Packed NVFP4 output is a direct store.
@@ -224,14 +298,24 @@ def _overlap_epilogue_supported(config: PrimsTsGemmConfig) -> bool:
 
 
 def _load_kernel(config: PrimsTsGemmConfig) -> ModuleType:
-    module = _KERNEL_MODULES.get(config)
+    # Checked before the lookup: 1 == True, so a non-bool would otherwise
+    # match a cached config.
+    if not isinstance(config.enable_pdl, bool):
+        raise TypeError("PrimsTsGemmConfig.enable_pdl must be a bool")
+    # The barrier is a module-level kernel constant, so each decision needs its
+    # own module for FLASHINFER_PRIMS_TS_CLC_EXIT_BARRIER changes to apply.
+    use_clc_exit_cluster_barrier = (
+        config.scheduler == "clc_dynamic" and clc_exit_cluster_barrier_required()
+    )
+    module_key = (config, use_clc_exit_cluster_barrier)
+    module = _KERNEL_MODULES.get(module_key)
     if module is not None:
         return module
     with _COMPILE_LOCK:
-        module = _KERNEL_MODULES.get(config)
+        module = _KERNEL_MODULES.get(module_key)
         if module is not None:
             return module
-        tag = f"flashinfer.prims_ts.gemm._kernel_{abs(hash(config)):x}"
+        tag = f"flashinfer.prims_ts.gemm._kernel_{abs(hash(module_key)):x}"
         spec = importlib.util.spec_from_file_location(
             tag, Path(__file__).with_name("kernel.py")
         )
@@ -246,6 +330,8 @@ def _load_kernel(config: PrimsTsGemmConfig) -> ModuleType:
                 config.output_format
             ],
         )
+        # One flag for the launch attribute, the waits and launch_dependents.
+        module.enable_pdl = config.enable_pdl
         module.use_per_token_channel_scale = config.operand_format == "fp8_e4m3"
         module.use_gated_activation = config.epilogue == "swiglu"
         module.use_fused_qknorm_rope = config.epilogue == "qkv_qknorm_rope"
@@ -322,6 +408,7 @@ def _load_kernel(config: PrimsTsGemmConfig) -> ModuleType:
         )
         module.fallback_cluster_shape_mnk = fallback_cluster(config.cluster_shape)
         module.use_clc_dynamic_scheduler = config.scheduler == "clc_dynamic"
+        module.use_clc_exit_cluster_barrier = use_clc_exit_cluster_barrier
         module._refresh_input_dependent_config()
         module._validate_cluster_shape(
             module.cluster_shape_mnk, option_name="cluster_shape_mnk"
@@ -330,8 +417,60 @@ def _load_kernel(config: PrimsTsGemmConfig) -> ModuleType:
             module._validate_fallback_cluster_shape(
                 module.fallback_cluster_shape_mnk, module.cluster_shape_mnk
             )
-        _KERNEL_MODULES[config] = module
+        _KERNEL_MODULES[module_key] = module
         return module
+
+
+def _kernel_name(
+    config: PrimsTsGemmConfig,
+    ab_stages: int,
+    max_active_clusters: int,
+    debug_checks: bool,
+    clc_exit_cluster_barrier: bool = False,
+) -> str:
+    """Name of the on-disk compiled kernel.
+
+    The disk cache keys a kernel by this name and the source hash only, so
+    every config field that changes the program must appear here. Stages
+    appear as the count the module resolved.
+    """
+
+    def field(value: object) -> str:
+        if value is None:
+            return "x"
+        if isinstance(value, tuple):
+            return "x".join(str(item) for item in value)
+        return str(value)
+
+    name = "_".join(
+        (
+            f"sm{config.arch}",
+            config.operand_format,
+            config.output_format,
+            config.epilogue,
+            f"bias{int(config.has_bias)}",
+            f"hd{field(config.head_dim)}",
+            f"neox{field(config.is_neox)}",
+            f"tm{config.tile_m}",
+            f"tn{config.tile_n}",
+            f"tk{config.tile_k}",
+            f"f4mk{config.nvfp4_mma_k}",
+            f"epiw{field(config.epilogue_warps)}",
+            f"overlap{int(config.tmem_overlap)}",
+            f"tma{int(config.use_tma_store)}",
+            f"splitqkv{int(config.separate_qkv_output)}",
+            f"abs{ab_stages}",
+            f"cluster{field(config.cluster_shape)}",
+            config.scheduler,
+            f"bucket{field(config.shape_bucket)}",
+            f"qkvs{int(config.has_qkv_scale)}",
+            f"pdl{int(config.enable_pdl)}",
+            f"mac{max_active_clusters}",
+        )
+    )
+    if clc_exit_cluster_barrier:
+        name += "_clcexitsync"
+    return name + "_dbg" if debug_checks else name
 
 
 def _compile(
@@ -349,7 +488,13 @@ def _compile(
     # The checker runs inside compile, and a cache hit never rebuilds the
     # TaskManager. Keep a checked compile distinct from the production one.
     debug_checks = bool(module._prims_ts_debug_checks_enabled())
-    compile_key = (config, max_active_clusters, device_index, debug_checks)
+    compile_key = (
+        config,
+        max_active_clusters,
+        device_index,
+        debug_checks,
+        bool(module.use_clc_exit_cluster_barrier),
+    )
     compiled = _COMPILED.get(compile_key)
     if compiled is not None:
         return compiled
@@ -411,40 +556,13 @@ def _compile(
                 options="--opt-level 2 --enable-tvm-ffi",
             )
 
-        def field(value: object) -> str:
-            if value is None:
-                return "x"
-            if isinstance(value, tuple):
-                return "x".join(str(item) for item in value)
-            return str(value)
-
-        kernel_name = "_".join(
-            (
-                f"sm{config.arch}",
-                config.operand_format,
-                config.output_format,
-                config.epilogue,
-                f"bias{int(config.has_bias)}",
-                f"hd{field(config.head_dim)}",
-                f"neox{field(config.is_neox)}",
-                f"tm{config.tile_m}",
-                f"tn{config.tile_n}",
-                f"tk{config.tile_k}",
-                f"f4mk{config.nvfp4_mma_k}",
-                f"epiw{field(config.epilogue_warps)}",
-                f"overlap{int(config.tmem_overlap)}",
-                f"tma{int(config.use_tma_store)}",
-                f"splitqkv{int(config.separate_qkv_output)}",
-                f"abs{module.ab_stages}",
-                f"cluster{field(config.cluster_shape)}",
-                config.scheduler,
-                f"bucket{field(config.shape_bucket)}",
-                f"qkvs{int(config.has_qkv_scale)}",
-                f"mac{max_active_clusters}",
-            )
+        kernel_name = _kernel_name(
+            config,
+            module.ab_stages,
+            max_active_clusters,
+            debug_checks,
+            bool(module.use_clc_exit_cluster_barrier),
         )
-        if debug_checks:
-            kernel_name += "_dbg"
         compiled = build_and_load_cute_dsl_kernel(
             "prims_ts_dense_gemm",
             kernel_name,
@@ -453,6 +571,7 @@ def _compile(
                 __file__,
                 str(Path(__file__).with_name("config.py")),
                 str(Path(module.__file__)),
+                str(Path(__file__).parents[1] / "cutlass_dsl.py"),
             ),
         )
         _COMPILED[compile_key] = compiled
@@ -576,7 +695,13 @@ class PreparedFp4Linear:
     Static kernel configuration, weights, weight scales, optional bias, and
     Q/K normalization weights are resolved once. Steady-state calls pass Torch
     tensors directly to a cached TVM-FFI launcher on the caller's current
-    stream; DLPack adaptation is confined to compilation.
+    stream; DLPack adaptation is confined to compilation. ``enable_pdl`` is
+    part of the kernel configuration, so it is resolved once as well: ``None``
+    (default) enables PDL on devices that support it, and with an explicit
+    ``config`` ``None`` keeps ``config.enable_pdl`` while a bool must equal it.
+    Under PDL the kernel reads the prepared weights and weight scales before
+    its wait for the preceding kernel, so a kernel that may still be running
+    must not write them.
     """
 
     def __init__(
@@ -599,6 +724,7 @@ class PreparedFp4Linear:
         tile_k: int = 256,
         tmem_overlap: bool = False,
         config: Optional[PrimsTsGemmConfig] = None,
+        enable_pdl: Optional[bool] = None,
     ) -> None:
         device = _validate_cuda_tensors(
             weight_packed,
@@ -609,6 +735,7 @@ class PreparedFp4Linear:
             k_norm,
             qkv_scale,
         )
+        enable_pdl = _resolve_pdl(enable_pdl, device, config)
         if (
             weight_packed.dtype != torch.uint8
             or weight_packed.ndim != 2
@@ -650,6 +777,7 @@ class PreparedFp4Linear:
             nvfp4_mma_k=mma_k,
             tmem_overlap=tmem_overlap,
             has_qkv_scale=qkv_scale is not None,
+            enable_pdl=enable_pdl,
         )
         if (
             self.config.arch != arch
@@ -669,6 +797,24 @@ class PreparedFp4Linear:
         self.output_format = output_format
         self.alpha = float(input_global_scale) * float(weight_global_scale)
         self._out_dtype = out_dtype
+        if output_format == "nvfp4_e2m1":
+            # During CUDA graph capture, refuse two cases. The default output
+            # scale needs a host copy. An uncached alpha needs a new gate
+            # constant, which _scalar does not cache during capture. No eager
+            # call could fill it before the first replay. A new output factor
+            # is cached, so an eager call with the same scale can fill it. The
+            # check comes before the kernel load and the cluster query, which
+            # may run a query kernel.
+            gate_key = _scalar_key(device, self.alpha)
+            if output_quant_scale is None or gate_key not in _SCALAR_CACHE:
+                with torch.cuda.device(device):
+                    capturing = torch.cuda.is_current_stream_capturing()
+                if capturing:
+                    raise RuntimeError(
+                        "prepare an NVFP4-output projection outside CUDA graph "
+                        "capture, or pass output_quant_scale after one eager "
+                        "NVFP4-output call with the same global scales."
+                    )
         # Defaults stay unpinned so a later autotune pass can replace them.
         # __init__ still loads this config: callers inspect the module, and
         # an untuned launch uses the same kernel via tactic -1.
@@ -712,7 +858,7 @@ class PreparedFp4Linear:
             # This work happens once when the projection is prepared, rather
             # than launching a scale multiply before every MLP-up GEMM.
             self._scale_c_tensor = _scaled_output_factor(
-                self.output_quant_scale, self.alpha
+                self.output_quant_scale, self.alpha, reuse_in_capture=True
             )
             self._scale_gate_tensor = _scalar(device, self.alpha)
 
@@ -819,6 +965,7 @@ class PreparedFp4Linear:
                 scale_c=self._scale_c_tensor,
                 scale_gate=self._scale_gate_tensor,
                 qkv_scale=self.qkv_scale,
+                enable_pdl=self.config.enable_pdl,
             )
             if self.output_format == "nvfp4_e2m1":
                 if self._return_quant_scale:
@@ -887,6 +1034,7 @@ def prepare_fp4_linear(
     tile_k: int = 256,
     tmem_overlap: bool = False,
     config: Optional[PrimsTsGemmConfig] = None,
+    enable_pdl: Optional[bool] = None,
 ) -> PreparedFp4Linear:
     """Prepare a fixed packed-NVFP4 linear projection.
 
@@ -896,6 +1044,15 @@ def prepare_fp4_linear(
     supported devices. ``tmem_overlap=True`` uses eight epilogue warps and
     alternating accumulator windows to overlap the next tile's MMA with
     output stores. It requires ``tile_k=256`` and BF16 output and is opt-in.
+
+    ``enable_pdl`` launches every call of the prepared projection with
+    programmatic dependent launch (PDL); ``None`` (default) enables it on
+    devices that support PDL. Each call then waits in-kernel for the
+    preceding kernel before it reads the activation or writes the output,
+    but reads ``weight_packed`` and ``weight_block_scale`` before that wait,
+    so a kernel that may still be running must not write them. With
+    ``config``, ``None`` follows ``config.enable_pdl`` and a bool must equal
+    it.
     """
     return PreparedFp4Linear(
         weight_packed,
@@ -910,6 +1067,7 @@ def prepare_fp4_linear(
         tile_k=tile_k,
         tmem_overlap=tmem_overlap,
         config=config,
+        enable_pdl=enable_pdl,
     )
 
 
@@ -926,11 +1084,13 @@ def prepare_fp4_linear_swiglu(
     tile_k: int = 256,
     tmem_overlap: bool = False,
     config: Optional[PrimsTsGemmConfig] = None,
+    enable_pdl: Optional[bool] = None,
 ) -> PreparedFp4Linear:
     """Prepare a fixed packed-NVFP4 linear+SwiGLU projection.
 
     ``tmem_overlap=True`` alternates two accumulator windows so the next
     tile's MMA overlaps this tile's SwiGLU epilogue, as for the linear path.
+    ``enable_pdl`` is as for :func:`prepare_fp4_linear`.
     """
     return PreparedFp4Linear(
         weight_packed,
@@ -945,6 +1105,7 @@ def prepare_fp4_linear_swiglu(
         tile_k=tile_k,
         tmem_overlap=tmem_overlap,
         config=config,
+        enable_pdl=enable_pdl,
     )
 
 
@@ -965,11 +1126,14 @@ def prepare_fp4_qkv_qknorm_rope(
     tmem_overlap: bool = False,
     qkv_scale=None,
     config=None,
+    enable_pdl: Optional[bool] = None,
 ) -> PreparedFp4Linear:
     """Prepare a fixed packed-NVFP4 QKV+QKNorm+RoPE projection.
 
     ``tmem_overlap=True`` releases the accumulator after the QKNorm sum pass,
     so the next tile's MMA overlaps the normalize/RoPE/store pass (MMA-K=64).
+    ``enable_pdl`` is as for :func:`prepare_fp4_linear`; the Q/K norm weights,
+    ``positions`` and ``cos_sin`` are read after the wait.
     """
     if num_q_heads != num_kv_heads:
         raise ValueError("the copied QKV specialization requires equal Q/KV heads")
@@ -990,6 +1154,7 @@ def prepare_fp4_qkv_qknorm_rope(
         tile_k=tile_k,
         tmem_overlap=tmem_overlap,
         config=config,
+        enable_pdl=enable_pdl,
     )
 
 
@@ -1012,6 +1177,8 @@ def _fp8(
     qkv_scale: Optional[torch.Tensor] = None,
     config: Optional[PrimsTsGemmConfig] = None,
     op_name: str = "prims_ts_fp8_linear",
+    *,
+    enable_pdl: Optional[bool] = None,
 ):
     device = _validate_cuda_tensors(
         a,
@@ -1027,6 +1194,7 @@ def _fp8(
         output_quant_scale,
         qkv_scale,
     )
+    enable_pdl = _resolve_pdl(enable_pdl, device, config)
     if a.dtype != _FP8 or weight.dtype != _FP8 or a.ndim != 2 or weight.ndim != 2:
         raise ValueError("a and weight must be rank-2 torch.float8_e4m3fn tensors")
     m, k = a.shape
@@ -1070,6 +1238,7 @@ def _fp8(
         head_dim=head_dim,
         is_neox=is_neox,
         has_qkv_scale=qkv_scale is not None,
+        enable_pdl=enable_pdl,
     )
     scale_gate = _scalar(device, 1.0) if qscale is not None else None
     if config is not None:
@@ -1149,6 +1318,8 @@ def _fp4(
     is_neox: Optional[bool] = None,
     qkv_scale: Optional[torch.Tensor] = None,
     op_name: str = "prims_ts_fp4_linear",
+    *,
+    enable_pdl: Optional[bool] = None,
 ):
     device = _validate_cuda_tensors(
         a_packed,
@@ -1164,6 +1335,7 @@ def _fp4(
         output_quant_scale,
         qkv_scale,
     )
+    enable_pdl = _resolve_pdl(enable_pdl, device)
     if (
         a_packed.dtype != torch.uint8
         or weight_packed.dtype != torch.uint8
@@ -1226,6 +1398,7 @@ def _fp4(
         head_dim=head_dim,
         is_neox=is_neox,
         has_qkv_scale=qkv_scale is not None,
+        enable_pdl=enable_pdl,
         a=a_packed,
         weight=weight_packed,
         output=c,
@@ -1264,6 +1437,7 @@ def fp8_linear(
     out_dtype=torch.bfloat16,
     output_quant_scale=None,
     out=None,
+    enable_pdl: Optional[bool] = None,
 ):
     """FP8 ``[M, K]`` times ``[N, K]`` with per-token and per-channel scales.
 
@@ -1288,6 +1462,13 @@ def fp8_linear(
             tensor; writing it does not change later calls.
         out: Optional preallocated output. BF16 shape is ``[M, N]``. FP8
             shape is ``[M, N]``.
+        enable_pdl: Launch with programmatic dependent launch (PDL).
+            ``None`` (default) enables it on devices that support PDL.
+            The kernel then waits in-kernel for the preceding kernel
+            before it reads the other inputs or writes the output, but
+            reads ``weight`` before that wait, so a kernel that may
+            still be running must not write it. With ``config``,
+            ``None`` follows ``config.enable_pdl`` and a bool must equal it.
 
     Returns:
         The output tensor. When ``out_dtype`` is FP8 and
@@ -1306,6 +1487,7 @@ def fp8_linear(
         qkv_scale=qkv_scale,
         config=config,
         op_name="prims_ts_fp8_linear",
+        enable_pdl=enable_pdl,
     )
 
 
@@ -1322,6 +1504,7 @@ def fp8_linear_swiglu(
     out_dtype=torch.bfloat16,
     output_quant_scale=None,
     out=None,
+    enable_pdl: Optional[bool] = None,
 ):
     """FP8 fused linear and SwiGLU with per-token and per-channel scales.
 
@@ -1345,6 +1528,13 @@ def fp8_linear_swiglu(
             the kernel uses ``1`` and the returned scale is a separate
             tensor; writing it does not change later calls.
         out: Optional preallocated output of shape ``[M, N / 2]``.
+        enable_pdl: Launch with programmatic dependent launch (PDL).
+            ``None`` (default) enables it on devices that support PDL.
+            The kernel then waits in-kernel for the preceding kernel
+            before it reads the other inputs or writes the output, but
+            reads ``weight`` before that wait, so a kernel that may
+            still be running must not write it. With ``config``,
+            ``None`` follows ``config.enable_pdl`` and a bool must equal it.
 
     Returns:
         The output tensor. When ``out_dtype`` is FP8 and
@@ -1362,6 +1552,7 @@ def fp8_linear_swiglu(
         out,
         config=config,
         op_name="prims_ts_fp8_swiglu",
+        enable_pdl=enable_pdl,
     )
 
 
@@ -1386,6 +1577,7 @@ def fp8_qkv_qknorm_rope(
     out_dtype=torch.bfloat16,
     output_quant_scale=None,
     out=None,
+    enable_pdl: Optional[bool] = None,
 ):
     """FP8 QKV projection with QK RMSNorm and RoPE.
 
@@ -1423,6 +1615,13 @@ def fp8_qkv_qknorm_rope(
             the kernel uses ``1`` and the returned scale is a separate
             tensor; writing it does not change later calls.
         out: Optional preallocated output of shape ``[M, N]``.
+        enable_pdl: Launch with programmatic dependent launch (PDL).
+            ``None`` (default) enables it on devices that support PDL.
+            The kernel then waits in-kernel for the preceding kernel
+            before it reads the other inputs or writes the output, but
+            reads ``qkv_weight`` before that wait, so a kernel that may
+            still be running must not write it. With ``config``,
+            ``None`` follows ``config.enable_pdl`` and a bool must equal it.
 
     Returns:
         The output tensor. When ``out_dtype`` is FP8 and
@@ -1453,6 +1652,7 @@ def fp8_qkv_qknorm_rope(
         qkv_scale,
         config,
         op_name="prims_ts_fp8_qkv",
+        enable_pdl=enable_pdl,
     )
 
 
@@ -1470,6 +1670,7 @@ def fp4_linear(
     out_dtype=torch.bfloat16,
     output_quant_scale=None,
     out=None,
+    enable_pdl: Optional[bool] = None,
 ):
     """Packed NVFP4 ``[M, K]`` times ``[N, K]``.
 
@@ -1493,6 +1694,13 @@ def fp4_linear(
             the kernel uses ``1`` and the returned scale is a separate
             tensor; writing it does not change later calls.
         out: Optional preallocated output of shape ``[M, N]``.
+        enable_pdl: Launch with programmatic dependent launch (PDL).
+            ``None`` (default) enables it on devices that support PDL.
+            The kernel then waits in-kernel for the preceding kernel
+            before it reads the other inputs or writes the output, but
+            reads ``weight_packed`` and ``weight_block_scale`` before that
+            wait, so a kernel that may still be running must not write
+            them.
 
     Returns:
         The output tensor. When ``out_dtype`` is FP8 and
@@ -1511,6 +1719,7 @@ def fp4_linear(
         output_quant_scale,
         out,
         op_name="prims_ts_fp4_linear",
+        enable_pdl=enable_pdl,
     )
 
 
@@ -1528,6 +1737,7 @@ def fp4_linear_swiglu(
     out_dtype=torch.bfloat16,
     output_quant_scale=None,
     out=None,
+    enable_pdl: Optional[bool] = None,
 ):
     """Packed NVFP4 fused linear and SwiGLU.
 
@@ -1552,6 +1762,13 @@ def fp4_linear_swiglu(
             separate tensor; writing it does not change later calls.
         out: Optional preallocated output. BF16 and FP8 shape is
             ``[M, N / 2]``. Packed NVFP4 shape is ``[M, N / 4]``.
+        enable_pdl: Launch with programmatic dependent launch (PDL).
+            ``None`` (default) enables it on devices that support PDL.
+            The kernel then waits in-kernel for the preceding kernel
+            before it reads the other inputs or writes the output, but
+            reads ``weight_packed`` and ``weight_block_scale`` before that
+            wait, so a kernel that may still be running must not write
+            them.
 
     Returns:
         The output tensor. FP8 output with no ``output_quant_scale``
@@ -1572,6 +1789,7 @@ def fp4_linear_swiglu(
         output_quant_scale,
         out,
         op_name="prims_ts_fp4_swiglu",
+        enable_pdl=enable_pdl,
     )
 
 
@@ -1597,6 +1815,7 @@ def fp4_qkv_qknorm_rope(
     out_dtype=torch.bfloat16,
     output_quant_scale=None,
     out=None,
+    enable_pdl: Optional[bool] = None,
 ):
     """Packed NVFP4 QKV projection with QK RMSNorm and RoPE.
 
@@ -1630,6 +1849,13 @@ def fp4_qkv_qknorm_rope(
         output_quant_scale: Not used. Quantized output is not supported
             for this epilogue.
         out: Optional preallocated ``[M, N]`` bfloat16 output.
+        enable_pdl: Launch with programmatic dependent launch (PDL).
+            ``None`` (default) enables it on devices that support PDL.
+            The kernel then waits in-kernel for the preceding kernel
+            before it reads the other inputs or writes the output, but
+            reads ``qkv_weight_packed`` and ``qkv_weight_block_scale`` before that
+            wait, so a kernel that may still be running must not write
+            them.
 
     Returns:
         The ``[M, N]`` bfloat16 output tensor.
@@ -1662,4 +1888,5 @@ def fp4_qkv_qknorm_rope(
         is_neox,
         qkv_scale,
         op_name="prims_ts_fp4_qkv",
+        enable_pdl=enable_pdl,
     )

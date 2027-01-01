@@ -7,6 +7,7 @@ import tempfile
 
 import numpy as np
 import pytest
+from tests.comm.test_helpers.distributed import gpu_cases
 import torch
 import torch.distributed as dist
 
@@ -377,7 +378,7 @@ def _multi_process_batch(
         assert proc.exitcode == 0, f"Process {i} failed with exit code {proc.exitcode}"
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_allreduce_rmsnorm_group_fp8_quant(world_size, dtype):
     available_gpus = torch.cuda.device_count()

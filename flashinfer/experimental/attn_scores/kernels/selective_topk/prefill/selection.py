@@ -135,7 +135,7 @@ def read_key(
         v = candidate_score(load_spilled(source, row, i), dtype, False)
     elif cutlass.const_expr(kind == "candidate"):
         v = candidate_score(load_banked(source, row, i), dtype, packed)
-    elif cutlass.const_expr(kind == "linear"):
+    elif cutlass.const_expr(kind in ("linear", "linear_slot")):
         v = candidate_score(source[row, i], dtype, False)
     else:
         v = cutlass.Float32(source[row, i])

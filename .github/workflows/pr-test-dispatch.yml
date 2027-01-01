@@ -337,14 +337,16 @@ jobs:
             # It needs no GPU and takes about 5 minutes on a CPU runner, and
             # through fail-fast it stops the GPU lanes early when it fails.
             # The GPU lanes leave it out: the H100 lane ignores tests/cpu and
-            # the A10G/T4 shard lists name no file under it.
+            # the A10G/T4 shard lists name no file under it. It runs the
+            # cu134 image: some of its tests are gated on CUDA 13.x and would
+            # skip on a 12.x image.
             if [ "$SKIP_GPU" != "true" ]; then
               jq -nc '{
                 name: "CPU Unittest",
                 kind: "cpu",
                 gpu_name: "CPU",
                 runner: ["self-hosted", "linux", "x64", "cpu", "on-demand"],
-                cuda: "cu129",
+                cuda: "cu134",
                 script: "task_run_unit_tests.sh",
                 test_path: "tests/cpu",
                 timeout: 60

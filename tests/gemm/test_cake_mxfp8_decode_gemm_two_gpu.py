@@ -14,7 +14,10 @@ from flashinfer import mm_mxfp8
 from flashinfer.gemm import _cake_sm107a_decode as gate
 from tests.gemm.test_cake_mxfp8_decode_gemm import F16, KILL, _nan_out, _problem
 
-pytestmark = pytest.mark.node_exclusive
+pytestmark = [
+    pytest.mark.node_exclusive,
+    pytest.mark.gpu_resources(count=2, architecture=107),
+]
 
 
 def _two_serving_gpus():

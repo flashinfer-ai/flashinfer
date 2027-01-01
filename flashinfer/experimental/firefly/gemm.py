@@ -7,16 +7,17 @@ Structure:
 - warp roles and ids: the epilogue is the default partition (warps 0..D-1, D = 8 token-major,
   4 weight-major), then one warp each for MMA and TMA loads; the worker warpgroup is padded to 4 warps
   (the activation scale warps of ``x_sf_gather`` take the padding warps);
-- registers: ``.maxnreg 128`` at launch, workers ``setmaxnreg`` 32, the epilogue gets the rest
-  (176 with 8 epilogue warps, 224 with 4);
+- registers: ``.maxnreg 128`` at launch; the workers (with the gather warpgroup of ``x_gather`` / ``route_rows``)
+  ``setmaxnreg`` 32 (48: ``worker_regs``), the epilogue gets the rest up to 256 (``regs_epi``: 176 with 8 epilogue
+  warps, 224 with 4, more beside a gather warpgroup);
 - shared memory: operand rings, the epilogue scratch, scale rings, then barriers; in TMEM the accumulator(s)
   (``acc_stages``) followed by the weight then activation scale columns;
 - synchronization: raw mbarriers with explicit counts and phases, the accumulator is released by one thread
   after a barrier of the epilogue warps;
 - the load warp issues W, W_SF, A[, A_SF] per stage with one expect_tx; with PDL it prefetches
   the first ``stages`` weight tiles before ``griddepcontrol.wait``;
-- weight-major epilogue: ``tcgen05.ld.32x32b.x64``, broadcast ``ld.global.v4`` of the row scales, scalar
-  predicated ``st.global.b16`` (the down GEMM);
+- weight-major epilogue: ``tcgen05.ld.32x32b.x64``, the tile's row scales staged in shared memory before the
+  accumulator wait and read back as broadcast ``ld.shared.v4``, scalar predicated ``st.global.b16`` (the down GEMM);
 - tcgen05.cp / tcgen05.mma with explicit descriptor constants (CuTeDSL's low-level primitives);
 - a plain (non-cluster) launch, except ``two_cta``, which needs CTA pairs.
 
@@ -406,9 +407,10 @@ def relu2_bf16_pair(gs, a0, a1):
 
 
 def swiglu_wm_pair(sg, g0, g1, u0, u1):
-    """``silu_mul_scaled`` of two outputs (gate g, up u, both times sg), rounded to BF16, as FP32: the weight-major
-    epilogue's pair of a thread (TMEM lane groups j = 0, 1), with ``mul.rn.f32x2`` / ``add.rn.f32x2`` /
-    ``sub.rn.f32x2`` where the scalar sequence rounds the same and one ``cvt.rn.bf16x2.f32``: the same values."""
+    """The plain SwiGLU gate / (1 + exp(-gate)) * up of two outputs (gate g, up u, both times sg), rounded to BF16, as
+    FP32: the weight-major epilogue's pair of a thread (TMEM lane groups j = 0, 1). The scalar sequence (``sub.f32 0,
+    x``, ``mul`` by log2(e), ``ex2.approx``, ``+1``, ``div.full``, ``mul``) with ``mul.rn.f32x2`` / ``add.rn.f32x2`` /
+    ``sub.rn.f32x2`` where it rounds the same and one ``cvt.rn.bf16x2.f32``: the same values."""
     g = mul_f32x2(sg, sg, g0, g1)
     u = mul_f32x2(sg, sg, u0, u1)
     t = cute.arch.sub_packed_f32x2((Float32(0.0), Float32(0.0)), g)
@@ -493,13 +495,6 @@ def bar_sync_cta(barrier_id: int):
     nvvm.barrier_cta_sync(Int32(barrier_id).ir_value(), aligned=False)
 
 
-def silu_mul_scaled(gate, up):
-    """gate / (1 + exp(-gate)) * up on scaled values (the sequence
-    ``sub.f32 0, x``, ``mul`` by log2(e), ``ex2.approx``, ``+1``, ``div.full``, ``mul``)."""
-    e = ex2_approx((Float32(0.0) - gate) * Float32(LOG2E))
-    return up * div_full(gate, e + Float32(1.0))
-
-
 # --------------------------------------------------------------------------------------------
 # Host TMA descriptors for the direct GEMM (direct.py): UINT8, interleave none, no OOB fill, 256 B L2 promotion;
 # dims and boxes are listed innermost first.
@@ -545,13 +540,15 @@ class GroupedGemm:
         n: Weight rows per expert (2I for gate/up with SwiGLU, H for down).
         k: Reduction size.
         bm: Rows (routes) per tile; tiles are padded to bm rows of one expert.
-        bn: Weight rows per tile; 256 makes the accumulator token-major (the gate/up of long batches, bm = 128,
-            x_sf_gather 3, NVFP4 output: ``_epilogue_token_major``) unless ``token_major`` says otherwise.
+        bn: Weight rows per tile: 128, or 256 for the token-major tiles (``token_major``).
         bk: K per pipeline stage.
         stages: K stages in flight.
         act: SwiGLU of the gate/up rows interleaved per 8 (``weights.interleave_gate_up``; output N / 2 columns as
             NVFP4, see below), else BF16 [rows, N].
         launch_pdl: Prefetch weights before ``griddepcontrol.wait`` and trigger dependents.
+        trigger_early: Trigger the dependents at the kernel's start without a PDL wait of its own: the long batches'
+            gate/up (launched without PDL) before a down GEMM launched with PDL, which reads only weights and
+            ScatterChunks' row-block lists before its wait.
         evict_weights: Load an expert's weights with L2 EVICT_FIRST on its last row block (EVICT_NORMAL
             before, while other row blocks still reuse them), as FlashInfer's swap_ab MoE does.
         claim_tiles: Above 0, in a launch with at least this many tiles (``schedule.claim_tiles``), after its two
@@ -628,6 +625,7 @@ class GroupedGemm:
         *,
         launch_pdl=False,
         l2_tiles=0,
+        trigger_early=False,
         evict_weights=False,
         claim_tiles=0,
         wpair=False,
@@ -662,7 +660,7 @@ class GroupedGemm:
         # 1's). Weight tile w (NT per expert of bn rows; the weights' TMA boxes have cta_bn rows) is tile
         # locality.split_tile(w) of the split rows: every weight access remaps it (TMA coordinates, the L2 prefetch);
         # the output bits are the same.
-        # die (a locality.SmTable, with wsplit; schedule_sm107.die_schedule): each N half's tiles run on the SMs of the
+        # die (a locality.SmTable, with wsplit; schedule_die.DieRules): each N half's tiles run on the SMs of the
         # die whose memory holds it. Each CTA reads its SM's die from the table (die_mask, compile-time constants) and
         # takes a rank in it with an atomic (claims[die]; a die whose ranks are all taken: one of the other's; claims[2]
         # counts the CTAs, the last zeroes the three); a die's G CTAs (G0: the grid's share of die 0's SMs) take its
@@ -715,7 +713,7 @@ class GroupedGemm:
         # 128x4 scale blocks), a token-major one bn = 128 (the same 128 outputs per tile as the gated bn 256)
         self.gated = is_gated(self.activation) if act else True
         self.out_cols = (n // 2 if self.gated else n) if act else n
-        assert self.gated or (bn == 128 or (bn == 256 and token_major is not False)), (
+        assert self.gated or (bn == 128 or (bn == 256 and token_major)), (
             "non-gated: unit FP4 output; 128 weight rows per weight-major tile, 128 or 256 per token-major one"
         )
         self.sfo_bytes = (512 if self.gated else 1024) if act else 0
@@ -752,7 +750,12 @@ class GroupedGemm:
                 n % bn == 0
                 or (
                     n % 128 == 0
-                    and self.n_tail_ok(act, activation, bn, token_major, two_cta)
+                    # the token-major (bn 256), 1-CTA, non-gated gate/up only
+                    and act
+                    and not self.gated
+                    and bn == 256
+                    and token_major
+                    and not two_cta
                 )
             )
             and (k % bk == 0 or (k_tail and k % 128 == 0))
@@ -776,6 +779,7 @@ class GroupedGemm:
         # l2_tiles (PDL, weight-major): before its griddepcontrol.wait the load warp also L2-prefetches the weights
         # and weight scales of the CTA's tiles 1 .. l2_tiles (cp.async.bulk.prefetch.L2 holds the kernel's completion).
         self.l2_tiles = l2_tiles
+        self.trigger_early = trigger_early
         # The token-major SwiGLU computes x * sigmoid(x) as x * rcp.approx(1 + 2^(-x log2 e)) (the weight-major one:
         # div.full). The weight-major epilogues stage the tile's row scales: each lane loads 4 of them before the
         # accumulator wait, each warp puts them in its 4 * bm bytes of shared memory after it and reads them back as
@@ -1041,17 +1045,6 @@ class GroupedGemm:
             raise ValueError(
                 f"TMEM: {used} columns of accumulators and scales exceed 512"
             )
-
-    @staticmethod
-    def n_tail_ok(act, activation, bn, token_major, two_cta):
-        """n_tail: the token-major (bn 256), 1-CTA, non-gated gate/up only."""
-        return (
-            act
-            and not is_gated(as_activation(activation))
-            and bn == 256
-            and token_major
-            and not two_cta
-        )
 
     def smem_bytes(self):
         """Shared memory of the kernel's Storage (the layout of ``__call__``: members in order, each at its alignment,
@@ -1628,7 +1621,8 @@ class GroupedGemm:
                 else:
                     cute.arch.alloc_tmem(self.tmem_cols, holding)
             if cutlass.const_expr(
-                self.launch_pdl and self.act and not self.place_tiles
+                (self.launch_pdl and self.act and not self.place_tiles)
+                or self.trigger_early
             ):
                 # Dependents read only weights and routing before waiting.
                 cute.arch.griddepcontrol_launch_dependents()
@@ -2766,14 +2760,13 @@ class GroupedGemm:
         waits on every phase of its slots also with an odd stage count): once a stage's row-major box of
         activation scales has landed in its scale block (``sf_full``), rearrange it in place into the 128x4 layout
         (word q of row i at q * 512 + i % 32 * 16 + i / 32 * 4) and arrive on the stage, as its second producer. Lane l
-        takes rows l + 32 j < bm (bm 16: lanes 16-31 read rows 0-15 and do not store); every lane reads before any
-        writes (warp sync)."""
+        takes rows l + 32 j < bm (bm >= 32); every lane reads before any writes (warp sync)."""
         KT = self.k // self.bk
         bm = self.bm
         lane = cute.arch.lane_idx()
         xsf_s = st.sXSF.data_ptr().toint()
         sf_full = st.sf_full.data_ptr()
-        rows_i = [lane + 32 * j for j in range(bm // 32)] if bm >= 32 else [lane % bm]
+        rows_i = [lane + 32 * j for j in range(bm // 32)]
         tile_idx = Int32(0)
         tile = self._die_first(st, bidx, num_tiles)
         while tile < num_tiles:
@@ -4411,7 +4404,8 @@ class GroupedGemm:
                                     )
                                 else:
                                     for j in cutlass.range_constexpr(2):
-                                        o = self._act(
+                                        # (not the plain SwiGLU: that is packed_g)
+                                        o = self.activation.apply(
                                             acc[j][4 * r + tt] * sg,
                                             acc[j][4 * r + 2 + tt] * sg,
                                         )
@@ -4508,12 +4502,6 @@ class GroupedGemm:
                 st, tile, tile_idx, grid, num_tiles, self.epi_threads
             )
             tile_idx += 1
-
-    def _act(self, gate, up):
-        """The gated activation of scaled gate / up values: the plain SwiGLU's own sequence or ``activation.py``."""
-        if self.activation.plain:
-            return silu_mul_scaled(gate, up)
-        return self.activation.apply(gate, up)
 
 
 def fp4_unit_word(o, lane):
