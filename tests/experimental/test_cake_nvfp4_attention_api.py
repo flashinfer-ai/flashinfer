@@ -98,3 +98,23 @@ def test_nvfp4_attention_public_entry_takes_a_pooled_workspace_and_a_scale():
     )
     assert attention.workspace is pool
     assert attention() is out and torch.isfinite(out).all()
+
+
+def test_batch_invariant_fp4_prepare_rejects_unpaired_gated_fc1_rows():
+    """CPU-only; no GPU required. Reject an unpaired gate/up row despite matching FC2."""
+    from flashinfer.fused_moe.batch_invariant.api_fp4 import (
+        NVFP4,
+        MoEWeightsFp4,
+    )
+
+    fc1 = torch.empty((2, 65, 32), dtype=torch.bfloat16, device="cpu")
+    fc2 = torch.empty((2, 32, 32), dtype=torch.bfloat16, device="cpu")
+    assert fc2.shape == (fc1.shape[0], fc1.shape[2], fc1.shape[1] // 2)
+
+    with pytest.raises(ValueError) as error:
+        MoEWeightsFp4.prepare(NVFP4, fc1, fc2, gated=True)
+
+    assert str(error.value) == (
+        "fc2 (2, 32, 32) does not match fc1 (2, 65, 32) (gated=True)"
+    )
+
