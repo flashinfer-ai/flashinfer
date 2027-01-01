@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import itertools
+import math
 
 import pytest
 import torch
@@ -202,6 +203,40 @@ class TestSparseDeco:
         torch.testing.assert_close(lse, z, atol=5e-5, rtol=1e-5)
         again, z2 = attention(buf, ids, False, False)
         assert torch.equal(again, out) and torch.equal(lse, z2)
+
+    @pytest.mark.parametrize("offset", [-1, 0, 1])
+    def test_expcast_rounding(self, offset):
+        from flashinfer.experimental.deco_bsa import attention, prepare
+
+        # Straddle a half-integer on the I-ExpCast grid by one FP32 ULP.
+        # Head 0 exercises score landing, head 1 the anchor bias. Rounding
+        # the sum first in FP32 erases the distinction at offset +1.
+        scale = (64.5 + offset * 2**-17) / 1024
+        x = torch.zeros(1, 128, 2, 128, device="cuda", dtype=torch.bfloat16)
+        buf = prepare(x, x, x, None, False)
+        for name in ("q_sf", "k_sf"):
+            buf[name].fill_(0x38)
+        buf["q4"].zero_()[..., 0] = 0x02  # one +1 per query
+        buf["k4"].zero_()
+        buf["k4"][:, 64:, 0, 0] = 0x0A  # scores (0, -scale)
+        buf["k4"][:, :64, 1, 0] = 0x02  # scores (scale, 0)
+        buf["score_scale"].fill_(scale)
+        buf["v8_scale"].fill_(1)
+        buf["v_mean"].zero_()
+        x[:, :64] = 1
+        x[:, 64:] = -1
+        buf["v8"].copy_(x)
+        ids = torch.zeros(1, 2, 1, 1, device=x.device, dtype=torch.int32)
+        out, lse = attention(buf, ids, False, False)
+
+        # The first half has weight 16. The second lands on 15.5 (ties
+        # to 16 in E4M3), or one half-precision step below it (rounds to 15).
+        low = 15 if offset > 0 else 16
+        expected = torch.full_like(out, (16 - low) / (16 + low))
+        assert torch.equal(out, expected)
+        z = torch.full_like(lse, math.log(64 * (16 + low) / 16))
+        z[:, 1] += scale * math.log(2)
+        torch.testing.assert_close(lse, z, rtol=0, atol=2e-6)
 
     @pytest.mark.parametrize("b,n,h", [(1, 1, 1), (8, 17, 1), (3, 5, 7), (1, 16, 8)])
     def test_v_encoding(self, b, n, h):
