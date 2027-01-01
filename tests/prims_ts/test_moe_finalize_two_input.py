@@ -141,20 +141,20 @@ def test_optional_second_input_finalize(num_tokens, top_k, use_expert_weights):
 
 @pytest.mark.parametrize("use_second_input", [False, True])
 @pytest.mark.parametrize(
-    ("top_k", "hidden_size", "hidden_size_padded"),
+    ("num_tokens", "top_k", "hidden_size", "hidden_size_padded"),
     [
-        pytest.param(2, 256, 384, id="scalar"),
-        pytest.param(8, 256, 384, id="small-batch"),
-        pytest.param(64, 1000, 1024, id="small-batch-partial-block"),
+        pytest.param(4, 2, 256, 384, id="scalar"),
+        pytest.param(4, 8, 256, 384, id="small-batch"),
+        pytest.param(4, 64, 1000, 1024, id="small-batch-partial-block"),
+        pytest.param(1200, 2, 256, 384, id="warp-or-vec-load"),
     ],
 )
 def test_finalize_uses_gemm2_padded_hidden_stride(
-    use_second_input, top_k, hidden_size, hidden_size_padded
+    use_second_input, num_tokens, top_k, hidden_size, hidden_size_padded
 ):
     _require_finalize_runtime()
 
     torch.manual_seed(0)
-    num_tokens = 4
     gemm2_output, output, common = _make_finalize_case(
         num_tokens, top_k, hidden_size, hidden_size_padded
     )
@@ -191,6 +191,15 @@ def test_finalize_uses_gemm2_padded_hidden_stride(
         .to(torch.bfloat16)
     )
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+    # The FC2 pitch, visible width and output pitch are all distinct.
+    storage = output.new_full((num_tokens, hidden_size + 16), 7)
+    view = storage[:, 8:-8]
+    _finalize_module().trtllm_moe_run_finalize(
+        gemm2_output, view, *common, second, True
+    )
+    torch.testing.assert_close(view, expected, rtol=0, atol=0)
+    assert (storage[:, :8] == 7).all() and (storage[:, -8:] == 7).all()
 
 
 @pytest.mark.parametrize(
@@ -246,6 +255,15 @@ def test_finalize_uses_gemm2_padded_hidden_stride(
             ),
             "output must be contiguous",
             id="output-contiguity",
+        ),
+        pytest.param(
+            lambda inputs, output, common: (
+                inputs,
+                output.as_strided(output.shape, (output.size(1) - 8, 1)),
+                common,
+            ),
+            "output rows must not overlap",
+            id="overlapping-output",
         ),
         pytest.param(
             lambda inputs, output, common: (
@@ -734,7 +752,7 @@ def test_finalize_misaligned_pointers_fallback(
     torch.testing.assert_close(test_out, aligned_out, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("misaligned_arg", ["in0", "output"])
+@pytest.mark.parametrize("misaligned_arg", ["in0", "output", "row_stride"])
 def test_finalize_multi_expert_tokens_rejects_misaligned_pointers(misaligned_arg):
     """finalizeKernelMultiExpertTokens has no scalar fallback; misaligned 128-bit
     pointers must be rejected host-side instead of faulting on device."""
@@ -753,6 +771,8 @@ def test_finalize_multi_expert_tokens_rejects_misaligned_pointers(misaligned_arg
 
     if misaligned_arg == "in0":
         in0 = _make_misaligned_view(in0)
+    elif misaligned_arg == "row_stride":
+        out = out.new_empty((num_tokens, hidden_size + 1))[:, :hidden_size]
     else:
         out = _make_misaligned_view(out)
 

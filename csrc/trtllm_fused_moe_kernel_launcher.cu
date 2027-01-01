@@ -105,6 +105,26 @@ int32_t moe_hidden_size_output(int64_t output_hidden_width, int32_t hidden_size,
   return output_hidden_width > 0 ? static_cast<int32_t>(output_hidden_width) : hidden_size;
 }
 
+// A column slice of a wider buffer has contiguous elements within each row but may
+// leave a gap between rows. The finalize dispatcher handles vector alignment.
+int64_t finalized_output_row_stride(TensorView const& output) {
+  TVM_FFI_ICHECK_EQ(output.ndim(), 2) << "MoE output must be 2D";
+  TVM_FFI_ICHECK_EQ(output.stride(1), 1) << "MoE output must be contiguous within each row";
+  if (output.size(0) <= 1) {
+    return output.size(1);
+  }
+  TVM_FFI_ICHECK_GE(output.stride(0), output.size(1)) << "MoE output rows must not overlap";
+  return output.stride(0);
+}
+
+void set_moe_output(MoERunnerArgs& args, TensorView const& output, bool query_workspace_size) {
+  args.output = output.data_ptr();
+  // Workspace queries use stride-zero descriptors. Unfinalized calls only return FC2 rows.
+  if (args.do_finalize && !query_workspace_size) {
+    args.output_row_stride = finalized_output_row_stride(output);
+  }
+}
+
 // Validates the caller's valid_* dims and records them on `args`.
 //
 // Must run after args.hidden_size / args.intermediate_size are set. It does NOT read or write
@@ -3174,6 +3194,7 @@ void run_staged_moe_finalize(
   finalizeData.topK = static_cast<int32_t>(top_k);
   finalizeData.hiddenDim = static_cast<int32_t>(output.size(1));
   finalizeData.hiddenDimPadded = static_cast<int32_t>(gemm2_output.size(1));
+  finalizeData.outputRowStride = finalized_output_row_stride(output);
   finalizeData.totalNumPaddedTokens =
       static_cast<int32_t*>(const_cast<void*>(total_num_padded_tokens.data_ptr()));
 
@@ -3538,7 +3559,6 @@ static bool check_staged_moe_finalize_args(TensorView gemm2_output, TensorView o
   TVM_FFI_ICHECK_EQ(output.dtype(), dl_bfloat16)
       << "Staged MoE finalize (BF16): output must be bfloat16.";
   TVM_FFI_ICHECK_EQ(output.ndim(), 2) << "Staged MoE finalize: output must be 2D.";
-  TVM_FFI_ICHECK(output.IsContiguous()) << "Staged MoE finalize: output must be contiguous.";
   TVM_FFI_ICHECK_EQ(output.device().device_type, kDLCUDA)
       << "Staged MoE finalize: output must be a CUDA tensor.";
   TVM_FFI_ICHECK_EQ(output.size(0), num_tokens)
@@ -6128,7 +6148,7 @@ Array<Optional<Tensor>> trtllm_bf16_moe(
     args->local_num_experts = local_num_experts;
     args->intermediate_size = intermediate_size;
     args->do_finalize = do_finalize;
-    args->output = output.data_ptr();
+    set_moe_output(*args, output, query_workspace_size);
     args->output_scale = nullptr;
     args->num_active_tokens_ptr = num_active_tokens_ptr;
     args->mDtypeFinalizeOut = finalize_out_dtype;
@@ -6251,7 +6271,7 @@ Array<Optional<Tensor>> trtllm_fp8_per_tensor_scale_moe(
     args->intermediate_size = intermediate_size;
     args->routed_scaling_factor = routed_scaling_factor.value_or(1.0);
     args->do_finalize = do_finalize;
-    args->output = output.data_ptr();
+    set_moe_output(*args, output, query_workspace_size);
     args->output_scale = nullptr;
 
     // Create and initialize launcher for this tile size
@@ -6377,7 +6397,7 @@ Array<Optional<Tensor>> trtllm_fp8_per_tensor_scale_routed_moe(
     args->intermediate_size = intermediate_size;
     args->routed_scaling_factor = routed_scaling_factor.value_or(1.0);
     args->do_finalize = do_finalize;
-    args->output = output.data_ptr();
+    set_moe_output(*args, output, query_workspace_size);
     args->output_scale = nullptr;
 
     auto launcher = std::make_unique<Fp8PerTensorLauncher>(
@@ -6462,7 +6482,7 @@ Array<Optional<Tensor>> trtllm_fp8_per_channel_scale_moe(
     args->intermediate_size = intermediate_size;
     args->routed_scaling_factor = routed_scaling_factor.value_or(1.0);
     args->do_finalize = do_finalize;
-    args->output = output.data_ptr();
+    set_moe_output(*args, output, query_workspace_size);
 
     auto launcher = std::make_unique<Fp8PerChannelLauncher>(
         routing_logits, routing_bias, hidden_states, hidden_states_scale, gemm1_weights,
@@ -6627,7 +6647,7 @@ Array<Optional<Tensor>> trtllm_fp8_block_scale_moe(
     args->intermediate_size = intermediate_size;
     args->routed_scaling_factor = routed_scaling_factor.value_or(1.0);
     args->do_finalize = do_finalize;
-    args->output = output.data_ptr();
+    set_moe_output(*args, output, query_workspace_size);
     args->output_scale = nullptr;
     args->num_active_tokens_ptr = num_active_tokens_ptr;
     args->mDtypeFinalizeOut = finalize_out_dtype;
@@ -6862,7 +6882,7 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
     args->routed_scaling_factor = routed_scaling_factor.value_or(1.0);
     args->do_finalize = do_finalize;
     args->nvfp4_4over6_code = nvfp4_4over6_code;
-    args->output = output.data_ptr();
+    set_moe_output(*args, output, query_workspace_size);
     args->output_scale = nullptr;
     set_valid_moe_dims(*args, output.size(1), valid_hidden_size, valid_intermediate_size);
     if (!fc2_input_out.empty()) {
@@ -7064,7 +7084,7 @@ Array<Optional<Tensor>> trtllm_mxint4_block_scale_moe(
     args->intermediate_size = intermediate_size;
     args->routed_scaling_factor = routed_scaling_factor.value_or(1.0);
     args->do_finalize = do_finalize;
-    args->output = output.data_ptr();
+    set_moe_output(*args, output, query_workspace_size);
     args->output_scale = nullptr;
     set_valid_moe_dims(*args, output.size(1), valid_hidden_size, valid_intermediate_size);
 

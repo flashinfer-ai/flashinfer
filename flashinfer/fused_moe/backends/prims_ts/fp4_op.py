@@ -355,6 +355,14 @@ def _fp4_moe_setup(
             hidden_states.device,
             "output",
         )
+        if not partitioned and not output.is_contiguous():
+            if output.stride(1) != 1 or (
+                num_tokens > 1 and output.stride(0) < hidden_size
+            ):
+                raise ValueError("output must have non-overlapping, contiguous rows")
+            # The atomic FC2 epilogue requires dense output. Choose staged finalize
+            # before building the tuning key so profiling uses the same path.
+            use_fused_finalize = False
     runner = runners[partitioned](
         _get_moe_op(),
         top_k=top_k,
@@ -557,7 +565,8 @@ def prims_ts_fp4_block_scale_moe(
     per_token_scale : Optional[torch.Tensor]
         Optional per-token scales.
     output : Optional[torch.Tensor]
-        Optional in-place output tensor.
+        Optional in-place output tensor. Non-overlapping rows with contiguous
+        elements and padding between rows use staged finalization.
     tune_max_num_tokens : int
         Autotune token-bucket upper bound (default ``8192``).
     norm_topk_prob : bool
@@ -670,8 +679,6 @@ def prims_ts_fp4_block_scale_moe(
         routing_input_mode=routing_input_mode,
         num_fused_shared_experts=num_fused_shared_experts,
     )
-    if do_finalize and not moe_inputs.output.is_contiguous():
-        raise ValueError("output must be contiguous")
     if not ok:
         raise RuntimeError(reason)
 
@@ -1113,7 +1120,8 @@ def prims_ts_fp4_block_scale_routed_moe(
     per_token_scale : Optional[torch.Tensor]
         Optional per-token scales.
     output : Optional[torch.Tensor]
-        Optional in-place output tensor.
+        Optional in-place output tensor. Non-overlapping rows with contiguous
+        elements and padding between rows use staged finalization.
     tune_max_num_tokens : int
         Autotune token-bucket upper bound (default ``8192``).
 
