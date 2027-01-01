@@ -19,6 +19,8 @@ from __future__ import annotations
 import math
 import os
 import random
+import subprocess
+import sys
 from contextlib import nullcontext
 
 import torch
@@ -84,6 +86,94 @@ def _skip_if_not_sm12x():
     device = torch.device("cuda")
     if not is_sm12x_supported(device):
         pytest.skip("Requires SM12x")
+
+
+@torch.inference_mode()
+def _run_sm100_stateful_prefill(seq_lens: list[int]) -> None:
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    num_heads, head_dim = 48, 128
+    shape = (sum(seq_lens), num_heads, head_dim)
+    q, k, v = (
+        torch.randn(shape, dtype=torch.bfloat16, device=device) for _ in range(3)
+    )
+    k = torch.nn.functional.normalize(k, dim=-1)
+    g = torch.rand(shape[:2], device=device, dtype=torch.float32)
+    beta = torch.rand_like(g)
+    cu_seqlens = torch.tensor(
+        exclusive_cumsum(seq_lens), device=device, dtype=torch.int64
+    )
+    initial_state = torch.zeros(
+        (len(seq_lens), num_heads, head_dim, head_dim),
+        device=device,
+        dtype=torch.float32,
+    )
+
+    # The old kernel could complete some launches before hanging.
+    for _ in range(50):
+        output, final_state = chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=initial_state,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=True,
+            use_cp=False,
+            backend="flashinfer",
+        )
+        torch.cuda.synchronize()
+    assert output.shape == q.shape
+    assert final_state.shape == initial_state.shape
+    assert torch.isfinite(output).all() and torch.isfinite(final_state).all()
+
+
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        [1984] * 4,
+        [1024] * 7,
+        [1984] * 5,
+        [1984, 1984, 1984, 1984, 254],
+        [415] * 9 + [416] * 6,
+        [5994, 643, 642, 642, 642],
+    ],
+    ids=[
+        "misaligned-four-rows",
+        "aligned-seven-rows",
+        "misaligned-five-rows",
+        "short-tail",
+        "near-uniform",
+        "long-first-row",
+    ],
+)
+def test_sm100_stateful_prefill_completes(seq_lens: list[int]):
+    """A stateful batch with partial tiles used to wedge the SM100 kernel (#3565)."""
+    if not torch.cuda.is_available():
+        pytest.skip("Requires CUDA")
+    _skip_if_not_sm100()
+    # Include cold JIT compilation in the deadline.
+    timeout_s = 600
+    try:
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "tests.gdn.test_prefill_delta_rule",
+                *map(str, seq_lens),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(
+            f"Stateful GDN prefill for {seq_lens} timed out after {timeout_s} s\n"
+            f"{exc.stdout!r}\n{exc.stderr!r}"
+        )
+    assert child.returncode == 0, child.stdout + child.stderr
 
 
 def _test_prefill_kernel(
@@ -1533,3 +1623,7 @@ def test_sm80_v32_matches_v64(qkv_factory, monkeypatch):
     (v32_o, v32_state), (v64_o, v64_state) = runs
     assert torch.equal(v32_o, v64_o)
     assert torch.equal(v32_state, v64_state)
+
+
+if __name__ == "__main__":
+    _run_sm100_stateful_prefill([int(arg) for arg in sys.argv[1:]])
