@@ -471,9 +471,12 @@ def load_sparse_quad(
         source = routes.select_source_tile(offset, request)
         quad = source.load_quad(offset)
         if cutlass.const_expr(flag_masked):
-            # A zero-length source still binds one readable dummy index.
-            first = Int32(source.indices[0])
-            live = (source.length > Int32(0)) & (first >= Int32(0))
+            # Read the first index only inside the live prefix: an empty
+            # source's list may be uninitialized, and it keeps the sentinels.
+            first = Int32(-1)
+            if source.length > Int32(0):
+                first = Int32(source.indices[0])
+            live = first >= Int32(0)
             for j in cutlass.range_constexpr(4):
                 value = quad[j]
                 masked = (value & Int32(0x7FFFFFFF)) == Int32(0x7FFFFFFF)

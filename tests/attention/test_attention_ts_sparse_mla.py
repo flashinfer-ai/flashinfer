@@ -3026,19 +3026,20 @@ def test_sparse_d576_masked_entries_poisoned_pool(monkeypatch, profile, mode):
 
 
 @pytest.mark.parametrize(
-    "capability,sm107_target,q_dtype,expected",
+    "capability,sm107_target,q_dtype,rope_dim,expected",
     [
-        pytest.param((10, 7), True, torch.float8_e4m3fn, True, id="sm107"),
-        pytest.param((10, 0), False, torch.float8_e4m3fn, False, id="sm100"),
-        pytest.param((10, 3), False, torch.float8_e4m3fn, False, id="sm103"),
-        pytest.param((10, 7), False, torch.float8_e4m3fn, False, id="sm100f-build"),
-        pytest.param((10, 7), True, torch.bfloat16, False, id="sm107-bf16"),
+        pytest.param((10, 7), True, torch.float8_e4m3fn, 64, True, id="sm107"),
+        pytest.param((10, 0), False, torch.float8_e4m3fn, 64, False, id="sm100"),
+        pytest.param((10, 3), False, torch.float8_e4m3fn, 64, False, id="sm103"),
+        pytest.param((10, 7), False, torch.float8_e4m3fn, 64, False, id="sm100f-build"),
+        pytest.param((10, 7), True, torch.bfloat16, 64, False, id="sm107-bf16"),
+        pytest.param((10, 7), True, torch.float8_e4m3fn, 0, False, id="sm107-d512"),
     ],
 )
 def test_sparse_masked_rows_in_bounds_plan_gate(
-    monkeypatch, capability, sm107_target, q_dtype, expected
+    monkeypatch, capability, sm107_target, q_dtype, rope_dim, expected
 ):
-    """Plans enable in-bounds masked rows only for SM107 native FP8 2CTA.
+    """Plans enable in-bounds masked rows only for SM107 native FP8 D576 2CTA.
 
     Planning only (no compilation or launch); the device capability and the
     SM107 compile target are patched.
@@ -3059,7 +3060,7 @@ def test_sparse_masked_rows_in_bounds_plan_gate(
         max_topk=2048,
         q_dtype=q_dtype,
         kv_lora_rank=512,
-        qk_rope_head_dim=64,
+        qk_rope_head_dim=rope_dim,
         return_lse=True,
     )
     if q_dtype == torch.float8_e4m3fn:
@@ -3702,6 +3703,50 @@ def test_row_persistent_dispatch(row_persistent_launches):
     )
     assert row_persistent_launches == []
     assert torch.isfinite(tiny.float()).all()
+
+
+class _DeviceSpan:
+    """Device bytes under a caller-chosen shape and strides; torch does not check
+    that the memory behind the extent exists."""
+
+    def __init__(self, ptr, shape, strides):
+        self.__cuda_array_interface__ = dict(
+            shape=shape, strides=strides, typestr="|u1", data=(ptr, False), version=3
+        )
+
+
+@_REQUIRES_ROW_PERSISTENT
+def test_row_persistent_pool_past_masked_row_cap(row_persistent_launches):
+    """Row-persistent launches accept pools of 2**30 or more flattened rows; the
+    2CTA launch of the same plan stages bit-30-flagged rows and rejects them.
+
+    The plan has the default row threshold, so it also has the flagged 2CTA
+    schedule for caller-LSE launches. Page 0 of the pool is a real 4096-row
+    pool; page 1 only spans addresses (never read), so the pool has
+    2**30 + 4096 flattened rows.
+    """
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    rows, topk = sparse_policy.resolve_row_persistent_min_rows(sms, 513), 513
+    q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.2, pool=4096)
+    q = q.view(rows, 96, 576)
+    span = _DeviceSpan(kv.data_ptr(), (2, 4096, 576), (576 << 30, 576, 1))
+    pool = torch.as_tensor(span, device="cuda").view(torch.float8_e4m3fn)
+    w = _row_persistent_plan(rows, topk)
+    assert w.state["masked_rows_in_bounds"]
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    out = torch.empty(rows, 96, 512, device="cuda", dtype=torch.bfloat16)
+    kwargs = dict(qo_indptr=offsets, softmax_scale=_D576_SCALE, validate=True)
+    w.run(q, pool, indices, lengths, out=out, **kwargs)
+    torch.cuda.synchronize()
+    assert row_persistent_launches == [rows]
+    _check_row_persistent(q, kv, indices, lengths, out, 4.0, softmax_scale=_D576_SCALE)
+    lse = torch.empty(rows, 96, device="cuda", dtype=torch.float32)
+    with pytest.raises(ValueError, match=r"2\*\*30"):
+        w.run(q, pool, indices, lengths, lse=lse, **kwargs)
+    # The same 2CTA launch runs on the 4096-row pool.
+    w.run(q, kv, indices, lengths, lse=lse, **kwargs)
+    torch.cuda.synchronize()
+    assert row_persistent_launches == [rows]
 
 
 @_REQUIRES_ROW_PERSISTENT

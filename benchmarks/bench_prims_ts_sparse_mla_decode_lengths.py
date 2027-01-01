@@ -26,34 +26,71 @@ Entries past a row's length are -1 (``--past-length neg``) or random pool rows
 runs all tables back to back inside a CUDA graph; the printed time is per
 decode call.
 
-To compare two FlashInfer checkouts, run this script once per checkout on the
-same GPU with the same arguments, alternating the runs.
+To compare two FlashInfer checkouts, run this same script once per checkout
+with ``--flashinfer-src <checkout>`` on the same GPU with the same arguments,
+alternating the runs. The output names the imported FlashInfer source and its
+git revision.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
+import sys
 
 import numpy as np
 import torch
 
-from flashinfer.attention.prims_ts import BatchSparseMLADecodePagedTSWrapper
-from flashinfer.testing.utils import bench_gpu_time
-
 _D = 576
 _D_LATENT = 512
+_DEFAULT_LENGTHS = ["uniform", "band256", "band512", "band1024", "band1536", "full"]
+
+
+def _length_bounds(dist: str, topk: int) -> tuple[int, int]:
+    """Half-open range of live lengths for ``dist``; empty ranges raise."""
+    if dist == "uniform":
+        return 1, topk + 1
+    if dist == "full":
+        return topk, topk + 1
+    if dist.startswith("band") and dist[4:].isdigit():
+        center = int(dist[4:])
+        lo, hi = max(center - 64, 1), min(center + 64, topk + 1)
+        if lo >= hi:
+            raise ValueError(f"{dist} has no live lengths for top-k {topk}")
+        return lo, hi
+    raise ValueError(f"unknown length distribution {dist!r}")
 
 
 def _lengths(dist: str, rows: int, topk: int, g: torch.Generator) -> torch.Tensor:
-    if dist == "uniform":
-        return torch.randint(1, topk + 1, (rows,), device="cuda", generator=g)
-    if dist == "full":
-        return torch.full((rows,), topk, device="cuda")
-    if dist.startswith("band"):
-        center = int(dist[4:])
-        lo, hi = max(center - 64, 1), min(center + 64, topk + 1)
-        return torch.randint(lo, hi, (rows,), device="cuda", generator=g)
-    raise ValueError(f"unknown length distribution {dist!r}")
+    lo, hi = _length_bounds(dist, topk)
+    return torch.randint(lo, hi, (rows,), device="cuda", generator=g)
+
+
+def _import_flashinfer(src: str | None):
+    """Import FlashInfer, from ``src`` when given, and describe what was imported."""
+    if src is not None:
+        src = os.path.realpath(src)
+        sys.path.insert(0, src)
+    import flashinfer
+
+    path = os.path.dirname(os.path.realpath(flashinfer.__file__))
+    if src is not None and not path.startswith(src + os.sep):
+        raise RuntimeError(f"flashinfer imported from {path}, not from {src}")
+
+    def git(*cmd: str) -> str:
+        return subprocess.run(
+            ["git", "-C", path, *cmd], capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    try:
+        revision = git("rev-parse", "HEAD")
+        if git("status", "--porcelain", "--untracked-files=no"):
+            revision += "+dirty"
+    except (OSError, subprocess.CalledProcessError):
+        revision = "unknown (not a git checkout)"
+    version = getattr(flashinfer, "__version__", "unknown")
+    return path, revision, version
 
 
 def _case(args, heads: int, rows: int, dist: str, kv: torch.Tensor, g) -> float:
@@ -71,6 +108,9 @@ def _case(args, heads: int, rows: int, dist: str, kv: torch.Tensor, g) -> float:
             past = torch.arange(topk, device="cuda")[None, :] >= lens[:, None]
             idx[past] = -1
         tables.append((idx, lens))
+
+    from flashinfer.attention.prims_ts import BatchSparseMLADecodePagedTSWrapper
+    from flashinfer.testing.utils import bench_gpu_time
 
     wrapper = BatchSparseMLADecodePagedTSWrapper()
     wrapper.plan(
@@ -121,7 +161,8 @@ def main() -> None:
     parser.add_argument(
         "--lengths",
         nargs="+",
-        default=["uniform", "band256", "band512", "band1024", "band1536", "full"],
+        default=None,
+        help=f"default: {' '.join(_DEFAULT_LENGTHS)} (bands past --topk skipped)",
     )
     parser.add_argument("--past-length", choices=("neg", "live"), default="neg")
     parser.add_argument("--pool-rows", type=int, default=1 << 21)
@@ -130,8 +171,30 @@ def main() -> None:
     parser.add_argument("--warmup-ms", type=int, default=100)
     parser.add_argument("--measure-ms", type=int, default=500)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--flashinfer-src",
+        default=None,
+        help="FlashInfer source checkout to import (default: the active environment)",
+    )
     args = parser.parse_args()
 
+    if args.lengths is None:
+        args.lengths = []
+        for dist in _DEFAULT_LENGTHS:
+            try:
+                _length_bounds(dist, args.topk)
+                args.lengths.append(dist)
+            except ValueError:
+                print(f"skipping {dist}: no live lengths for top-k {args.topk}")
+    else:
+        for dist in args.lengths:
+            try:
+                _length_bounds(dist, args.topk)
+            except ValueError as error:
+                parser.error(str(error))
+
+    path, revision, version = _import_flashinfer(args.flashinfer_src)
+    print(f"flashinfer={path} revision={revision} version={version}")
     g = torch.Generator(device="cuda").manual_seed(args.seed)
     kv = torch.empty(args.pool_rows, _D, device="cuda", dtype=torch.float8_e4m3fn)
     for start in range(0, args.pool_rows, 1 << 18):
