@@ -8092,24 +8092,37 @@ def _multi_level_cascade_run_reference(q, paged_kv_cache, **_unused):
 
 
 @torch.no_grad()
-def _segment_gemm_run_reference(x, weights, **_unused):
-    """Batched matmul: per-segment weights applied to stacked rows. Assumes
-    the caller passes a seg_indptr via kwargs; falls back to broadcasting
-    the first weight if unavailable."""
-    seg_indptr = _unused.get("seg_indptr")
-    if seg_indptr is None:
-        return torch.matmul(x.to(torch.float32), weights[0].to(torch.float32)).to(
-            x.dtype
-        )
+def _segment_gemm_run_reference(
+    x,
+    weights,
+    *,
+    seg_lens=None,
+    seg_indptr=None,
+    weight_indices=None,
+    weight_column_major=False,
+    **_unused,
+):
+    """Apply the selected weight to each row segment, as in SegmentGEMMWrapper.run."""
+    if weight_column_major:
+        weights = weights.transpose(-1, -2)
+    if seg_indptr is not None:
+        offsets = seg_indptr.tolist()
+    elif seg_lens is not None:
+        offsets = [0, *seg_lens.cumsum(0).tolist()]
+    else:
+        # Older traces with just x and weights use the first weight for all rows.
+        return (x.float() @ weights[0].float()).to(x.dtype)
+
+    indices = weight_indices.tolist() if weight_indices is not None else None
     out = torch.zeros(
         (x.shape[0], weights.shape[-1]),
         dtype=torch.float32,
         device=x.device,
     )
-    for i in range(weights.shape[0]):
-        start = int(seg_indptr[i].item())
-        end = int(seg_indptr[i + 1].item())
-        out[start:end] = x[start:end].to(torch.float32) @ weights[i].to(torch.float32)
+    for i in range(len(offsets) - 1):
+        start, end = offsets[i], offsets[i + 1]
+        weight_idx = i if indices is None else indices[i]
+        out[start:end] = x[start:end].float() @ weights[weight_idx].float()
     return out.to(x.dtype)
 
 
