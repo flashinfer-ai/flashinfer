@@ -425,6 +425,49 @@ def test_fallback_knobs_nvfp4(num_tokens, hidden_size):
 # ============================================================
 
 
+@pytest.mark.parametrize("name", ["input", "out", "weight"])
+@pytest.mark.parametrize("layout", ["strided", "misaligned"])
+def test_invalid_vector_layout(name, layout):
+    import flashinfer
+
+    kwargs = {
+        "input": torch.randn(17, 160, dtype=torch.bfloat16, device="cuda"),
+        "weight": torch.ones(160, dtype=torch.bfloat16, device="cuda"),
+        "out": torch.empty(17, 160, dtype=torch.bfloat16, device="cuda"),
+    }
+    tensor = kwargs[name]
+    if layout == "strided":
+        if name == "weight":
+            kwargs[name] = tensor.repeat_interleave(2)[::2]
+        else:
+            kwargs[name] = F.pad(tensor, (0, 13))[:, :160]
+        message = f"{name} must be contiguous"
+    else:
+        kwargs[name] = F.pad(tensor.flatten(), (1, 0))[1:].view_as(tensor)
+        message = f"{name} must be aligned"
+    with pytest.raises(ValueError, match=message):
+        flashinfer.fused_rmsnorm_silu(**kwargs)
+
+
+@pytest.mark.skipif(not has_fp4_dtype, reason="torch.float4_e2m1fn_x2 not available")
+@pytest.mark.parametrize("layout", ["strided", "misaligned"])
+def test_invalid_block_scale_layout(layout):
+    import flashinfer
+
+    x = torch.randn(17, 256, dtype=torch.bfloat16, device="cuda")
+    weight = torch.ones(256, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty(17, 128, dtype=torch.float4_e2m1fn_x2, device="cuda")
+    storage = torch.empty(17, 17, dtype=torch.float8_e4m3fn, device="cuda")
+    if layout == "strided":
+        scale = storage[:, :16]
+        message = "block_scale must be contiguous"
+    else:
+        scale = storage.flatten()[1 : 1 + 17 * 16].view(17, 16)
+        message = "block_scale must be aligned"
+    with pytest.raises(ValueError, match=message):
+        flashinfer.fused_rmsnorm_silu(x, weight, out=out, block_scale=scale)
+
+
 def test_preallocated_output_bf16():
     import flashinfer
 

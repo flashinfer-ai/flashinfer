@@ -2089,6 +2089,10 @@ def fused_rmsnorm_silu(
 
     where ``SiLU(x) = x / (1 + exp(-x))``
 
+    The input, weight, output and NVFP4 block scales must be contiguous.
+    Aligning each data pointer to 16 bytes is sufficient for all kernel
+    configurations. The minimum alignment depends on the selected kernel.
+
     Optimized for SM100 (B200) for WAN VAE decoder problem sizes.
     Other shapes and architectures (SM80+) use conservative fallback heuristics.
 
