@@ -1115,6 +1115,67 @@ def test_layernorm_quant_invalid_inputs(backend, monkeypatch):
         )
 
 
+@pytest.mark.parametrize("hidden_size", [111, 1024])
+@pytest.mark.parametrize("quant_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize(
+    "input_offset,out_offset,gamma_offset,beta_offset",
+    [
+        pytest.param(1, 0, 0, 0, id="unaligned_input"),
+        pytest.param(0, 1, 0, 0, id="unaligned_output"),
+        pytest.param(0, 0, 1, 0, id="unaligned_gamma"),
+        pytest.param(0, 0, 0, 1, id="unaligned_beta"),
+        pytest.param(1, 1, 1, 1, id="all_unaligned"),
+    ],
+)
+def test_layernorm_quant_cuda_unaligned_slices(
+    hidden_size,
+    quant_dtype,
+    input_offset,
+    out_offset,
+    gamma_offset,
+    beta_offset,
+    monkeypatch,
+):
+    """Contiguous slices with odd base offsets must fall back to scalar loads/stores."""
+    monkeypatch.setattr(flashinfer.norm, "_USE_CUDA_NORM", True)
+    torch.manual_seed(0)
+    batch_size = 4
+    numel = batch_size * hidden_size
+
+    x_buf = torch.randn(numel + input_offset + 1, dtype=torch.bfloat16, device="cuda")
+    x = x_buf[input_offset : input_offset + numel].view(batch_size, hidden_size)
+    gamma_buf = torch.randn(
+        hidden_size + gamma_offset + 1, dtype=torch.float32, device="cuda"
+    )
+    gamma = gamma_buf[gamma_offset : gamma_offset + hidden_size]
+    beta_buf = torch.randn(
+        hidden_size + beta_offset + 1, dtype=torch.float32, device="cuda"
+    )
+    beta = beta_buf[beta_offset : beta_offset + hidden_size]
+    scale = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+
+    sentinel = torch.tensor(3.0, dtype=quant_dtype, device="cuda")
+    y_buf = torch.full(
+        (numel + out_offset + 1,), sentinel.item(), dtype=quant_dtype, device="cuda"
+    )
+    y = y_buf[out_offset : out_offset + numel].view(batch_size, hidden_size)
+
+    y_ref = layer_norm_quant(x, gamma, beta, scale, quant_dtype, round_to_input=True)
+    flashinfer.norm.layernorm_quant(y, x, gamma, beta, scale)
+
+    from flashinfer.trace import default_check
+
+    assert default_check([y_ref], [y], max_mismatch_pct=1.0, min_cos_sim=None)
+    if out_offset:
+        assert torch.equal(
+            y_buf[:out_offset], torch.full_like(y_buf[:out_offset], sentinel.item())
+        )
+    assert torch.equal(
+        y_buf[out_offset + numel :],
+        torch.full_like(y_buf[out_offset + numel :], sentinel.item()),
+    )
+
+
 # =============================================================================
 # Regression tests for int32 stride overflow
 # =============================================================================
