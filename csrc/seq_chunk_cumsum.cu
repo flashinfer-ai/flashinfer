@@ -32,9 +32,17 @@ void seq_chunk_cumsum(TensorView seq_idx, TensorView chunk_indices, TensorView c
   uint8_t* tile_state_ptr = nullptr;
   std::size_t tile_state_size = 0;
   if (tile_state.has_value()) {
-    CHECK_INPUT(tile_state.value());
-    tile_state_ptr = static_cast<uint8_t*>(tile_state.value().data_ptr());
-    tile_state_size = static_cast<std::size_t>(tile_state.value().shape()[0]);
+    const auto& ts = tile_state.value();
+    CHECK_INPUT_AND_TYPE(ts, dl_uint8);
+    CHECK_DIM(1, ts);
+    CHECK_DEVICE(seq_idx, ts);
+    tile_state_ptr = static_cast<uint8_t*>(ts.data_ptr());
+    tile_state_size = static_cast<std::size_t>(ts.shape()[0]);
+    const std::size_t required_tile_state_bytes =
+        SeqChunkCumsumWorkspaceSize(static_cast<int>(num_seqs));
+    TVM_FFI_ICHECK_GE(tile_state_size, required_tile_state_bytes)
+        << "tile_state buffer too small: got " << tile_state_size << " bytes, expected at least "
+        << required_tile_state_bytes << " bytes for num_seqs=" << num_seqs;
   }
 
   cudaError_t status;

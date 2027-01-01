@@ -206,20 +206,29 @@ inline cudaError_t SeqChunkCumsumLauncher(const SeqIdxT* seq_idx, const int32_t*
     using TileState = cub::ScanTileState<int32_t>;
 
     int n_tiles = (num_seqs + TILE_SIZE - 1) / TILE_SIZE;
+    std::size_t temp_bytes = 0;
+    cudaError_t err = TileState::AllocationSize(n_tiles, temp_bytes);
+    if (err != cudaSuccess) return err;
 
     // Fall back to cudaMallocAsync if no pre-allocated buffer provided
     bool allocated = false;
     if (tile_state_buf == nullptr) {
-      std::size_t temp_bytes = 0;
-      TileState::AllocationSize(n_tiles, temp_bytes);
-      cudaError_t err = cudaMallocAsync(&tile_state_buf, temp_bytes, stream);
+      err = cudaMallocAsync(&tile_state_buf, temp_bytes, stream);
       if (err != cudaSuccess) return err;
       num_tiles = temp_bytes;
       allocated = true;
+    } else if (num_tiles < temp_bytes) {
+      return cudaErrorInvalidValue;
     }
 
     TileState tile_state;
-    tile_state.Init(n_tiles, static_cast<void*>(tile_state_buf), num_tiles);
+    err = tile_state.Init(n_tiles, static_cast<void*>(tile_state_buf), num_tiles);
+    if (err != cudaSuccess) {
+      if (allocated) {
+        cudaFreeAsync(tile_state_buf, stream);
+      }
+      return err;
+    }
 
     // Initialize tile state
     int init_threads = 256;
@@ -231,9 +240,14 @@ inline cudaError_t SeqChunkCumsumLauncher(const SeqIdxT* seq_idx, const int32_t*
         seq_idx, chunk_indices, chunk_offsets, output, tile_state, chunk_size, num_logical_chunks,
         num_seqs);
 
+    cudaError_t launch_err = cudaGetLastError();
     if (allocated) {
-      cudaFreeAsync(tile_state_buf, stream);
+      cudaError_t free_err = cudaFreeAsync(tile_state_buf, stream);
+      if (launch_err == cudaSuccess) {
+        launch_err = free_err;
+      }
     }
+    return launch_err;
   }
 
   return cudaGetLastError();
