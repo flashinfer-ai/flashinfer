@@ -532,6 +532,53 @@ class TestSparseDeco:
             )
             assert torch.isfinite(z).all()
 
+    @pytest.mark.parametrize("blocks", [3071, 3072, 3073])
+    def test_long_single_head(self, blocks):
+        # Exercise the SM100 launch boundary, including the last block of
+        # every sample. One V tile per sample has a different mean.
+        keep = 513
+        q = torch.zeros(8, blocks * 128, 1, 128, device="cuda", dtype=torch.bfloat16)
+        k, v = torch.zeros_like(q), torch.zeros_like(q)
+        values = torch.arange(1, 9, device=q.device).view(8, 1, 1, 1)
+        v[:, -128:] = values
+        ids = torch.arange(keep, device=q.device, dtype=torch.int32)
+        ids[-1] = blocks - 1
+        ids = ids.repeat(8, 1, blocks, 1)
+        ids[-1, 0, -1, -1] = blocks
+        y, z = sparse_deco_attention(q, k, v, ids)
+        assert y[-1, -128:].isnan().all() and z[-1, :, -128:].isnan().all()
+        expected = (values / keep).to(q.dtype)
+        assert (y[:, :-128] == expected).all()
+        assert (y[:-1, -128:] == expected[:-1]).all()
+        torch.testing.assert_close(
+            z.flatten()[:-128],
+            torch.full_like(z.flatten()[:-128], math.log(128 * keep)),
+        )
+
+    def test_single_head_graph(self):
+        # Exercise the V stream with changing scale and tile means.
+        q = torch.zeros(2, 65536, 1, 128, device="cuda", dtype=torch.bfloat16)
+        k, v = torch.zeros_like(q), torch.ones_like(q)
+        ids = (
+            torch.arange(512, device=q.device, dtype=torch.int32)
+            .view(1, 1, -1, 1)
+            .repeat(2, 1, 1, 1)
+        )
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            sparse_deco_attention(q, k, v, ids)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                y, z = sparse_deco_attention(q, k, v, ids)
+            for size in (64, 0.125):
+                v[:, ::2].fill_(size)
+                v[:, 1::2].fill_(-size / 2)
+                graph.replay()
+                assert (y == size / 4).all()
+                torch.testing.assert_close(z, torch.full_like(z, math.log(128)))
+        torch.cuda.current_stream().wait_stream(stream)
+
     def test_raw_v(self):
         # An uncentered quantizer must retain a constant V even with no correction.
         q, k, v, ids = _inputs(3, 2)

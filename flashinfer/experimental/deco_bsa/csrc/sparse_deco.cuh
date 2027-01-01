@@ -31,8 +31,8 @@ struct alignas(1024) Tile {
   uint8_t sf[3][512];
 };
 
-// Both architectures issue K and V from separate warps. A completed
-// QK releases its K slot without waiting for PV or mean correction.
+// Separate loaders let a completed QK release K before PV. The paired
+// path on SM100 holds both operands until the corresponding PV completes.
 // Only SM103 uses different depths for the two rings.
 #ifdef FLASHINFER_DECO_SM103
 constexpr bool kSm103 = true;
@@ -41,7 +41,8 @@ constexpr bool kSm103 = false;
 #endif
 constexpr int kStages = kSm103 ? 6 : 5;
 constexpr int kKeyStages = kSm103 ? 4 : 5;
-constexpr int kThreads = 384;
+template <bool Paired>
+constexpr int kThreads = Paired ? 352 : 384;
 constexpr int kCachedIds = kSm103 ? 1024 : 512;
 // Use all 16 sum columns on SM100 to amortize mean correction.
 // SM103 is faster with two smaller corrections.
@@ -580,12 +581,13 @@ struct Params {
   CUtensorMap k_map, v_map;
 };
 
-template <bool KeysOnly, bool SkipMean, bool SkipMass>
+template <bool KeysOnly, bool SkipMean, bool SkipMass, bool Paired = false>
 __device__ __forceinline__ void load_tiles(Shared& sm, const Params& p, const int* ids, size_t tile,
                                            int head, size_t first, unsigned elected) {
   constexpr int stages = KeysOnly ? kKeyStages : kStages;
-  constexpr unsigned bytes = KeysOnly ? sizeof(Tile::data) + sizeof(Tile::sf)
-                                      : sizeof(Stage::v) + (SkipMean ? 0 : 128 * sizeof(bf16));
+  constexpr unsigned kBytes = sizeof(Tile::data) + sizeof(Tile::sf);
+  constexpr unsigned vBytes = sizeof(Stage::v) + (SkipMean ? 0 : 128 * sizeof(bf16));
+  constexpr unsigned bytes = (KeysOnly || Paired ? kBytes : 0) + (KeysOnly ? 0 : vBytes);
   auto* free = KeysOnly ? sm.key_free : sm.free_slot;
   auto* ready = KeysOnly ? sm.key_ready : sm.ready;
 #pragma unroll(KeysOnly || SkipMass ? 1 : 4)
@@ -600,11 +602,12 @@ __device__ __forceinline__ void load_tiles(Shared& sm, const Params& p, const in
       asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(addr(bar)),
                    "r"(bytes)
                    : "memory");
-      if constexpr (KeysOnly) {
+      if constexpr (KeysOnly || Paired) {
         Tile& key = sm.key(slot);
         tma_tile(key.data, &p.k_map, head, first + id * 128, bar);
         tma_linear(key.sf, p.ks + (tile + id) * 1536, 1536, bar);
-      } else {
+      }
+      if constexpr (!KeysOnly) {
         tma_tile(sm.stages[slot].v, &p.v_map, head, first + id * 128, bar);
         if constexpr (!SkipMean) {
           tma_linear(sm.vmean[(i / kMeanTiles) & 1][i % kMeanTiles], p.mean + (tile + id) * 128,
@@ -615,8 +618,10 @@ __device__ __forceinline__ void load_tiles(Shared& sm, const Params& p, const in
   }
 }
 
-template <bool SkipMass, bool SkipMean>
-__global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_constant__ Params p) {
+template <bool SkipMass, bool SkipMean, bool Paired>
+__global__ __launch_bounds__(kThreads<Paired>,
+                             1) void sparse_kernel(const __grid_constant__ Params p) {
+  static_assert(!Paired || (!kSm103 && kKeyStages == kStages));
   extern __shared__ __align__(1024) uint8_t storage[];
   Shared& sm = *reinterpret_cast<Shared*>(storage);
   const int t = threadIdx.x, r = t & 127, wg = __shfl_sync(0xffffffff, t >> 5, 0) >> 2;
@@ -642,7 +647,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
   if constexpr (kSm103 || SkipMass) {
     if (t < 8) ptx::mbarrier_init(sm.anchor_ready + t, 1);
   }
-  if (t < kKeyStages) {
+  if (!Paired && t < kKeyStages) {
     ptx::mbarrier_init(sm.key_ready + t, 1);
     ptx::mbarrier_init(sm.key_free + t, 1);
   }
@@ -668,7 +673,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
   // Validation already reads the indices. Stage short lists here to
   // keep serial global loads out of the TMA producer's inner loop.
   bool bad = false;
-  for (int j = t; j < p.keep; j += kThreads) {
+  for (int j = t; j < p.keep; j += kThreads<Paired>) {
     int x = ids[j];
     bad |= x < 0 || x >= p.blocks || (j > 0 && x <= ids[j - 1]);
     if (j < kCachedIds) sm.idx[j] = x;
@@ -677,7 +682,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
     if (!SkipMean && t < 128) {
       *reinterpret_cast<uint4*>(sm.bmean[2][t >> 3] + (t & 7) * 8) = make_uint4(0, 0, 0, 0);
     }
-    for (int j = t; j < 4 * kMeanTiles * 32; j += kThreads) {
+    for (int j = t; j < 4 * kMeanTiles * 32; j += kThreads<Paired>) {
       const int lane = j & 31, x = ((lane >> 2) ^ ((j >> 5) & 7)) + (j / 1024) * 8;
       sm.ones[j >> 5][lane] = (lane % 4 == x / 4) ? 0x38u << (8 * (x % 4)) : 0u;
     }
@@ -691,10 +696,10 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
   unsigned elected = 0;
   asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; @p mov.u32 %0, 1; }" : "+r"(elected));
   const int warp = __shfl_sync(0xffffffff, t >> 5, 0);
-  if (warp == 11) {
+  if (!Paired && warp == 11) {
     load_tiles<true, SkipMean, SkipMass>(sm, p, ids, tile, head, first, elected);
   } else if (warp == 8) {
-    load_tiles<false, SkipMean, SkipMass>(sm, p, ids, tile, head, first, elected);
+    load_tiles<false, SkipMean, SkipMass, Paired>(sm, p, ids, tile, head, first, elected);
   } else if (warp == 9) {
     if (elected) {
       copy_scales(base + kQS, sm.q);
@@ -709,7 +714,8 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
     for (int i = 0; i < p.keep; ++i) {
       // The producer owns this score slot again once all four softmax
       // warps have loaded the previous contents into registers.
-      wait_stage(sm.key_ready + i % kKeyStages, (i / kKeyStages) & 1);
+      auto* ready = Paired ? sm.ready : sm.key_ready;
+      wait_stage(ready + i % kKeyStages, (i / kKeyStages) & 1);
       // Stage K scales while the previous scores drain. Only the
       // following MMA writes the score tile.
       if (elected) copy_scales(base + kKS, sm.key(i % kKeyStages));
@@ -717,14 +723,14 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
       __syncwarp();
       if (elected) {
         issue_qk(base, sm.key(i % kKeyStages), i);
-        ptx::tcgen05_commit(ptx::cta_group_1, sm.key_free + i % kKeyStages);
+        if constexpr (!Paired) ptx::tcgen05_commit(ptx::cta_group_1, sm.key_free + i % kKeyStages);
         ptx::tcgen05_commit(ptx::cta_group_1, sm.qk_ready + (i & 1));
       }
     }
   } else if (warp == 10) {
 #pragma unroll 4
     for (int i = 0; i < p.keep; ++i) {
-      wait_stage(sm.ready + i % kStages, (i / kStages) & 1);
+      if constexpr (!Paired) wait_stage(sm.ready + i % kStages, (i / kStages) & 1);
       wait_stage(sm.p_ready + (i & 1), (i >> 1) & 1);
       // Consume the completed vote once and clear it before releasing
       // the slot. Do not reuse a cached mask across ring iterations.

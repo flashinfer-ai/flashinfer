@@ -39,10 +39,12 @@ SM103 uses the barrier in both modes.
 Q and its scales stay in tensor memory for the entire list. The
 issuer stages the next K scales before waiting for the score buffer.
 SM100 issues three K=64 QK products and SM103 issues two K=96 products
-per tile. Separate warps load K and V on both architectures. SM100
-uses five K stages and five V stages. SM103 uses four K stages and
-six V stages. QK completion releases K for the next load while PV
-and mean correction still own the V stage.
+per tile. By default separate warps load K and V. SM100 uses five K
+stages and five V stages. SM103 uses four K stages and six V stages.
+QK completion releases K while PV and mean correction still own V.
+For long single-head inputs on SM100 (B >= 8, H = 1, S >= 393216)
+with both switches off, one warp loads K and V together and releases
+each pair after PV and any pending mean correction.
 
 Each FP32 tile weight is decomposed into three BF16 components. SM100
 batches 16 tiles and issues one K=16 matrix product per component.
@@ -53,6 +55,10 @@ the entire weight using FP32 FMA. The denominator uses the unsplit
 FP32 weight. Batching changes the order of accumulation.
 For H=1 both architectures also split the V scan over more threads, preserving
 the dense token reduction order, the BF16 mean and the global V scale.
+For H=1 and 131072 <= B * S <= 2097152, centered V encoding runs on a
+side stream concurrently with Q/K preparation. Each host thread reuses
+one stream per device. It joins the caller stream before attention.
+Use a separate workspace for each concurrent call.
 SM120 gathers selected K, V, scale and mean tiles with TMA and
 reuses dense DeCo's warp-level MMAs. SM120 reduces each tile's probabilities
 in FP16 and rounds the 16-key sums for mean correction to BF16. The

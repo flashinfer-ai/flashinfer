@@ -24,11 +24,12 @@ void check_cuda(cudaError_t err) {
   TVM_FFI_ICHECK(err == cudaSuccess) << "sparse DeCo: " << cudaGetErrorString(err);
 }
 
-template <bool SkipMass, bool SkipMean>
+template <bool SkipMass, bool SkipMean, bool Paired = false>
 void launch(Params p, int bh, cudaStream_t stream) {
-  check_cuda(cudaFuncSetAttribute(sparse_kernel<SkipMass, SkipMean>,
+  check_cuda(cudaFuncSetAttribute(sparse_kernel<SkipMass, SkipMean, Paired>,
                                   cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Shared)));
-  sparse_kernel<SkipMass, SkipMean><<<dim3(p.blocks, bh), kThreads, sizeof(Shared), stream>>>(p);
+  sparse_kernel<SkipMass, SkipMean, Paired>
+      <<<dim3(p.blocks, bh), kThreads<Paired>, sizeof(Shared), stream>>>(p);
   check_cuda(cudaGetLastError());
 }
 
@@ -89,6 +90,12 @@ void run(TensorView q, TensorView k, TensorView qs, TensorView ks, TensorView v,
   encode_tile(p.v_map, v, h, b * n * 128);
   auto fn = skip_mass ? (skip_mean ? launch<true, true> : launch<true, false>)
                       : (skip_mean ? launch<false, true> : launch<false, false>);
+  // On SM100, one issuer for K and V improves sustained throughput on
+  // long, independently permuted single-head inputs. Keep both optional
+  // approximations and native multi-head layouts on their original paths.
+  if constexpr (!kSm103) {
+    if (b >= 8 && h == 1 && n >= 3072 && !skip_mass && !skip_mean) fn = launch<false, false, true>;
+  }
   fn(p, b * h, get_stream(ids.device()));
 }
 }  // namespace
