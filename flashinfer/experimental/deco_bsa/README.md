@@ -30,17 +30,21 @@ binades of headroom. The normalizer, natural-log LSE and V mean correction
 use the E4M3 probabilities of the FP8 PV product. SM100 and SM103 use
 tcgen05. Two softmax warp groups process alternating tiles of each list.
 They pass each row's anchor to the next tile and accumulate PV in list
-order. SM100 issues three K=64 QK products and SM103 issues two K=96
-products per tile. SM100 loads K and V together in five stages. SM103
+order. Q and its scales stay in tensor memory for the entire list. The
+issuer stages the next K scales before waiting for the score buffer.
+SM100 issues three K=64 QK products and SM103 issues two K=96 products
+per tile. SM100 loads K and V together in five stages. SM103
 uses separate loader warps with four K stages and six V stages. QK
 completion releases K for the next load while PV and mean correction
-still own the V stage. The mean correction batches up to eight tiles.
+still own the V stage.
 
-Each FP32 tile weight is decomposed into three BF16 components. Two K=16
-matrix products combine them with the original BF16 means, accumulating
-in FP32. If any residual remains, or a nonzero weight is below 2^-103
-after rescaling, the entire weight uses FP32 FMA instead. The denominator
-uses the unsplit FP32 weight. This changes the order of accumulation.
+Each FP32 tile weight is decomposed into three BF16 components. SM100
+batches 16 tiles and issues one K=16 matrix product per component.
+SM103 batches eight tiles and packs the three components into two K=16
+products. Both use the original BF16 means and accumulate in FP32.
+For nonzero weights below 2^-103 after rescaling, the kernel applies
+the entire weight using FP32 FMA. The denominator uses the unsplit
+FP32 weight. Batching changes the order of accumulation.
 For H=1 both architectures also split the V scan over more threads, preserving
 the dense token reduction order, the BF16 mean and the global V scale.
 SM120 gathers selected K, V, scale and mean tiles with TMA and

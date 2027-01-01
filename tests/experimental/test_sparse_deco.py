@@ -262,7 +262,7 @@ class TestSparseDeco:
                 ref[name].view(torch.uint8), got[name].view(torch.uint8)
             ), name
 
-    @pytest.mark.parametrize("keep", [7, 8, 9, 15, 16, 17, 23, 24, 25])
+    @pytest.mark.parametrize("keep", [7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33])
     @pytest.mark.parametrize("skip_mass", [False, True])
     def test_mean_batch_boundaries(self, keep, skip_mass):
         from flashinfer.experimental.deco_bsa import attention, prepare
@@ -270,7 +270,7 @@ class TestSparseDeco:
         # Exercise short and long lists, partial groups, and reuse of a
         # mean buffer. A single elevated score makes the probability
         # sum inexact in BF16. The large key moves the anchor mid-batch.
-        n = 25
+        n = max(keep, 25)
         x = torch.zeros(1, 128 * n, 2, 128, device="cuda", dtype=torch.bfloat16)
         buf = prepare(x, x, x, None, False)
         buf["q4"].fill_(0x22)
@@ -367,13 +367,13 @@ class TestSparseDeco:
         )
         torch.testing.assert_close(lse, torch.full_like(lse, keep * 128).log())
 
-    @pytest.mark.parametrize("keep", [443, 1024, 1025])
+    @pytest.mark.parametrize("keep", [443, 511, 512, 513, 1024, 1025])
     def test_invalid_final_index(self, keep):
         # Each CTA must continue validation beyond the first thread
         # sweep. An invalid tail must not poison adjacent query blocks.
         from flashinfer.experimental.deco_bsa import prepare, attention
 
-        # Validate the last index even for lists longer than 1024 entries.
+        # Straddle both architecture-specific index cache sizes.
         n = keep + 6
         v = torch.ones(1, n * 128, 1, 128, device="cuda", dtype=torch.bfloat16)
         buf = prepare(v, v, v, None, False)

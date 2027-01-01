@@ -42,7 +42,11 @@ constexpr bool kSplitKV = false;
 constexpr int kStages = kSplitKV ? 6 : 5;
 constexpr int kKeyStages = kSplitKV ? 4 : kStages;
 constexpr int kThreads = kSplitKV ? 384 : 352;
-constexpr int kCachedIds = 1024;
+constexpr int kCachedIds = kSplitKV ? 1024 : 512;
+// Reuse all 16 sum columns on SM100 to amortize mean correction. With
+// separate K and V rings SM103 is faster with two smaller corrections.
+constexpr int kMeanTiles = kSplitKV ? 8 : 16;
+constexpr int kMeanMmas = kMeanTiles == 16 ? 3 : 2;
 
 struct Stage {
 #ifndef FLASHINFER_DECO_SPLIT_KV
@@ -65,11 +69,23 @@ struct Shared {
   __device__ uint64_t* k_free() { return free_slot; }
 #endif
   Stage stages[kStages];
-  alignas(1024) uint32_t ones[32][32];
-  alignas(1024) bf16 vmean[2][8][128];
-  alignas(1024) bf16 bmean[2][16][64];
-  alignas(1024) bf16 amean[2][128][16];
-  float weights[8][128];
+  // With mass voting the warps write weights directly. Otherwise the PV
+  // uses one-hot columns to sum the rounded probabilities.
+#ifdef FLASHINFER_DECO_SPLIT_KV
+  alignas(1024) uint32_t ones[4 * kMeanTiles][32];
+#else
+  union alignas(1024) {
+    uint32_t ones[4 * kMeanTiles][32];
+    float weights[kMeanTiles][128];
+  };
+#endif
+  alignas(1024) bf16 vmean[2][kMeanTiles][128];
+  alignas(1024) bf16 bmean[3][16][64];
+  alignas(1024) bf16 amean[kMeanMmas][128][16];
+
+#ifdef FLASHINFER_DECO_SPLIT_KV
+  float weights[kMeanTiles][128];
+#endif
   unsigned mask[kStages];
   uint64_t p_free[2], drained[2], qk_ready[2], anchor_ready[8], pv_ready[1], p_ready[2],
       ready[kStages], free_slot[kStages];
@@ -107,38 +123,33 @@ __device__ inline void stage_qk(Tile& dst, const uint8_t* src, const uint8_t* sf
   if (t < 96) copy16(&dst.sf[t / 32][(t % 32) * 16], sf + t * 16);
 }
 
-// Two alternating score tiles [0,256), P tiles [256,320), Q/K scales
-// [320,344), and one running output with row sums [352,496). A group
-// overwrites its P tile only after the previous PV for that group has finished.
-constexpr int kP = 256, kQS = 320, kKS = 332, kPV = 352;
+// Two score tiles [0,256), two P tiles [256,320), stationary Q
+// [320,344), Q/K scale factors [344,368) and one PV accumulator
+// with per-tile sums [368,512). One Q copy covers the whole list.
+constexpr int kP = 256, kQT = 320, kQS = 344, kKS = 356, kPV = 368;
 constexpr int kPStride = 32;
 
-__device__ inline void issue_qk(unsigned base, const Tile& q, const Tile& k, int step) {
+__device__ __forceinline__ void copy_scales(unsigned dest, const Tile& t) {
+#pragma unroll
+  for (int u = 0; u < 3; ++u)
+    ptx::tcgen05_cp_32x128b_warpx4(ptx::cta_group_1, dest + u * 4, descriptor(t.sf[u], false));
+}
+__device__ inline void issue_qk(unsigned base, const Tile& k, int step) {
 #if __CUDA_ARCH__ == 1030
   // Two K=96 instructions cover the 192 packed channels. Each advances
   // by 48 data bytes and six UE4M3 scales. The second starts halfway
   // through a four-scale atom for both operands.
 #pragma unroll
-  for (int i = 0; i < 3; i++) {
-    if (!step) {
-      ptx::tcgen05_cp_32x128b_warpx4(ptx::cta_group_1, base + kQS + 4 * i,
-                                     descriptor(q.sf[i], false));
-    }
-    ptx::tcgen05_cp_32x128b_warpx4(ptx::cta_group_1, base + kKS + 4 * i,
-                                   descriptor(k.sf[i], false));
-  }
-#pragma unroll
   for (int i = 0; i < 2; i++) {
     unsigned desc = (8u << 24) | (16u << 17) | (1u << 7) | (1u << 10) | (1u << 31) |
                     (i ? (1u << 30) | (1u << 5) : 0);
-    uint64_t ad = descriptor(q.data), bd = descriptor(k.data);
-    ad |= ((ad & 0x3fffull) << 16);
+    uint64_t bd = descriptor(k.data);
     bd |= ((bd & 0x3fffull) << 16);
     asm volatile(
         "{ .reg .pred p; setp.ne.b32 p,%6,0; "
-        "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 [%0],%1,%2,%3,[%4],[%5],p; "
+        "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 [%0],[%1],%2,%3,[%4],[%5],p; "
         "}" ::"r"(base + (step & 1) * 128),
-        "l"(ad + i * 3), "l"(bd + i * 3), "r"(desc), "r"(base + kQS + 4 * i),
+        "r"(base + kQT + i * 12), "l"(bd + i * 3), "r"(desc), "r"(base + kQS + 4 * i),
         "r"(base + kKS + 4 * i), "r"(i)
         : "memory");
   }
@@ -147,15 +158,14 @@ __device__ inline void issue_qk(unsigned base, const Tile& q, const Tile& k, int
 #pragma unroll
   for (int i = 0; i < 3; ++i) {
     unsigned qs = base + kQS + i * 4, ks = base + kKS + i * 4;
-    if (!step) ptx::tcgen05_cp_32x128b_warpx4(ptx::cta_group_1, qs, descriptor(q.sf[i], false));
-    ptx::tcgen05_cp_32x128b_warpx4(ptx::cta_group_1, ks, descriptor(k.sf[i], false));
+
     // Three K=64 products cover 128 rotated channels and 2 x rank residuals.
     asm volatile(
         "{ .reg .pred p; setp.ne.b32 p,%6,0; "
-        "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 [%0],%1,%2,%3,[%4],[%5],p; "
+        "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 [%0],[%1],%2,%3,[%4],[%5],p; "
         "}" ::"r"(base + (step & 1) * 128),
-        "l"(descriptor(q.data) + i * 2), "l"(descriptor(k.data) + i * 2), "r"(desc), "r"(qs),
-        "r"(ks), "r"(i)
+        "r"(base + kQT + i * 8), "l"(descriptor(k.data) + i * 2), "r"(desc), "r"(qs), "r"(ks),
+        "r"(i)
         : "memory");
   }
 #endif
@@ -168,7 +178,12 @@ __device__ inline void issue_pv(unsigned base, const Stage& s, const void* ones,
                                 unsigned mask) {
   constexpr unsigned desc = (8u << 24) | ((SkipMass ? 16u : 18u) << 17) | (1u << 16) | (1u << 4);
   uint64_t vd = descriptor(s.v);
-  if constexpr (!SkipMass) vd |= uint64_t(((addr(ones) - addr(s.v)) >> 4) + (step & 7)) << 16;
+  if constexpr (!SkipMass) {
+    // Within each group of eight, address a different 16-byte chunk.
+    // The second group uses another 4 KiB block of one-hot columns.
+    unsigned group = (unsigned(step) % kMeanTiles) / 8;
+    vd |= uint64_t(((addr(ones) - addr(s.v)) >> 4) + (step & 7) + group * 256) << 16;
+  }
   unsigned accumulate = step != 0;
 #pragma unroll
   for (int i = 0; i < 4; i++) {
@@ -193,13 +208,16 @@ __device__ inline float2 muladd(float2 x, float y, float2 z) {
   return dst;
 }
 
+// Chain PV and correction MMAs with the same accumulator address and
+// shape. The third zero-padded V-mean tile preserves the 16 sum columns.
+template <bool SkipMass>
 __device__ inline void apply_mean(unsigned base, Shared& sm) {
   uint64_t b =
       uint64_t(addr(sm.bmean) >> 4) | (2ull << 61) | (1ull << 46) | (64ull << 32) | (128ull << 16);
   constexpr unsigned dsc =
-      (1u << 4) | (1u << 7) | (1u << 10) | (16u << 17) | (8u << 24) | (1u << 16);
+      (1u << 4) | (1u << 7) | (1u << 10) | ((SkipMass ? 16u : 18u) << 17) | (8u << 24) | (1u << 16);
 #pragma unroll
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < kMeanMmas; ++i) {
     uint64_t a = uint64_t(addr(sm.amean[i]) >> 4) | (6ull << 61) | (1ull << 46) | (16ull << 32) |
                  (1ull << 16);
     asm volatile(
@@ -268,18 +286,18 @@ __device__ __forceinline__ void rescale(unsigned pv, float alpha) {
   }
 }
 
-// Keep the full FP32 tile weights. The two K=16 MMAs use the original
-// BF16 means twice with (high, middle), then with (low, zero). Each
+// Use three K=16 MMAs for 16 weights (one per BF16 component). With
+// eight weights we pack (high, middle) and (low, zero) into two MMAs. Each
 // rounded subtraction extracts another eight significant bits. For
 // x >= 2^-103 even its least significant bit is a normal BF16 power.
 // The three components therefore cover all 24 significand bits. Route
 // smaller nonzero sums directly through FP32 FMA. Unused slots have zero weight.
 template <bool SkipMass, bool SkipMean>
 __device__ __forceinline__ void stage_means(Shared& sm, int r, unsigned pv, int bank, float& mass) {
-  unsigned sums[8], zero[8] = {};
+  unsigned sums[kMeanTiles], zero[kMeanTiles] = {};
   if constexpr (SkipMass) {
 #pragma unroll
-    for (int j = 0; j < 8; j++) {
+    for (int j = 0; j < kMeanTiles; j++) {
       sums[j] = __float_as_uint(sm.weights[j][r]);
       sm.weights[j][r] = 0;
     }
@@ -291,25 +309,28 @@ __device__ __forceinline__ void stage_means(Shared& sm, int r, unsigned pv, int 
     int off = (c ^ i) * 8;
     uint4 vec = *reinterpret_cast<uint4*>(sm.vmean[bank][i] + h * 64 + c * 8);
     *reinterpret_cast<uint4*>(sm.bmean[h][i] + off) = vec;
-    *reinterpret_cast<uint4*>(sm.bmean[h][i + 8] + off) = vec;
+    uint4 vec2 = vec;
+    if constexpr (kMeanTiles == 16)
+      vec2 = *reinterpret_cast<uint4*>(sm.vmean[bank][i + 8] + h * 64 + c * 8);
+    *reinterpret_cast<uint4*>(sm.bmean[h][i + 8] + off) = vec2;
   }
   if constexpr (!SkipMass) {
     ptx::tcgen05_wait_ld();
     ptx::tcgen05_st_32x32b(pv + 128, zero);
   }
-  alignas(16) bf16 hi[8], lo[8];
-  alignas(16) bf16 fine[8], zeros[8] = {};
-  float tail[8];
+  alignas(16) bf16 hi[kMeanTiles], lo[kMeanTiles];
+  alignas(16) bf16 fine[kMeanTiles];
+  float tail[kMeanTiles];
   // All weights are nonnegative. The unsigned subtraction excludes
   // zero while testing the exponent range before the BF16 conversion.
   unsigned tiny = 0u;
 #pragma unroll
-  for (int j = 0; j < 8; j++) {
+  for (int j = 0; j < kMeanTiles; j++) {
     if (sums[j] - 1u < __float_as_uint(0x1p-103f) - 1u) tiny |= 1u << j;
   }
   bool slow = __any_sync(0xffffffff, tiny != 0);
 #pragma unroll
-  for (int j = 0; j < 8; j++) {
+  for (int j = 0; j < kMeanTiles; j++) {
     float x = __uint_as_float(sums[j]);
     if constexpr (!SkipMass) mass += x;
     tail[j] = (tiny & (1u << j)) ? x : 0.f;
@@ -326,8 +347,8 @@ __device__ __forceinline__ void stage_means(Shared& sm, int r, unsigned pv, int 
         unsigned words[16];
         ptx::tcgen05_ld_32x32b(words, pv + j);
         ptx::tcgen05_wait_ld();
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
+#pragma unroll(kSplitKV ? 8 : 4)
+        for (int i = 0; i < kMeanTiles; ++i) {
           const bf16* row = sm.vmean[bank][i] + j;
           float weight = tail[i];
 #pragma unroll
@@ -345,18 +366,37 @@ __device__ __forceinline__ void stage_means(Shared& sm, int r, unsigned pv, int 
       ptx::tcgen05_wait_st();
     }
     int sw = ((r >> 2) & 1) * 8;
-    *reinterpret_cast<uint4*>(sm.amean[1][r] + sw) = *reinterpret_cast<const uint4*>(fine);
-    *reinterpret_cast<uint4*>(sm.amean[1][r] + (sw ^ 8)) = *reinterpret_cast<const uint4*>(zeros);
-    *reinterpret_cast<uint4*>(sm.amean[0][r] + sw) = *reinterpret_cast<const uint4*>(hi);
-    *reinterpret_cast<uint4*>(sm.amean[0][r] + (sw ^ 8)) = *reinterpret_cast<const uint4*>(lo);
+    if constexpr (kMeanTiles == 16) {
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        int out = sw ^ (side * 8);
+        *reinterpret_cast<uint4*>(sm.amean[0][r] + out) =
+            *reinterpret_cast<const uint4*>(hi + side * 8);
+        *reinterpret_cast<uint4*>(sm.amean[1][r] + out) =
+            *reinterpret_cast<const uint4*>(lo + side * 8);
+        *reinterpret_cast<uint4*>(sm.amean[2][r] + out) =
+            *reinterpret_cast<const uint4*>(fine + side * 8);
+      }
+    } else {
+      *reinterpret_cast<uint4*>(sm.amean[1][r] + sw) = *reinterpret_cast<const uint4*>(fine);
+      *reinterpret_cast<uint4*>(sm.amean[1][r] + (sw ^ 8)) = make_uint4(0, 0, 0, 0);
+      *reinterpret_cast<uint4*>(sm.amean[0][r] + sw) = *reinterpret_cast<const uint4*>(hi);
+      *reinterpret_cast<uint4*>(sm.amean[0][r] + (sw ^ 8)) = *reinterpret_cast<const uint4*>(lo);
+    }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   }
   if constexpr (!SkipMass) ptx::tcgen05_wait_st();
 }
 
+__device__ inline float exp_scale(float x) {
+  float value;
+  asm("mul.rn.f32 %0,%1,%2;" : "=f"(value) : "f"(x), "f"(0x1p-139f));
+  return value;
+}
+
 template <bool SkipMass, bool SkipMean>
 __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int r, float scale,
-                                        float& anchor, float& mass, int step,
+                                        float& anchor, float& mass, int step, float scale_sub,
                                         unsigned& scores_ready) {
   const unsigned start = source;
   source += 128 * wg;
@@ -387,9 +427,19 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
   float peak = peaks[0];
 #pragma unroll
   for (int i = 1; i < 4; i++) peak = fmaxf(peak, peaks[i]);
+  if (step > 0) {
+    wait_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1, anchor_ready);
+    anchor = sm.anchor[1 - wg][r];
+  }
+
 #else
 #pragma unroll
   for (int i = 0; i < 4; i++) ptx::tcgen05_ld_32x32b(scores[i], source + i * 32);
+  if (step > 0) {
+    wait_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1, anchor_ready);
+    anchor = sm.anchor[1 - wg][r];
+  }
+
   ptx::tcgen05_wait_ld();
   release_warp(sm.drained + wg);
   float peaks[8];
@@ -402,10 +452,6 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
 #pragma unroll
   for (int i = 1; i < 8; i++) peak = fmaxf(peak, peaks[i]);
 #endif
-  if (step > 0) {
-    wait_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1, anchor_ready);
-    anchor = sm.anchor[1 - wg][r];
-  }
   float next = peak * scale > anchor + 4.f ? peak * scale : anchor;
   sm.anchor[wg][r] = next;
   // Adjacent tiles share the anchor, but the next group need not wait
@@ -414,8 +460,7 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
   float weight = 0, old_mass = 0;
   unsigned vote = 0;
   if constexpr (SkipMass) old_mass = sm.mass[r] * exp2f(anchor - next);
-  float scale_sub, bias;
-  asm("mul.rn.f32 %0,%1,%2;" : "=f"(scale_sub) : "f"(scale), "f"(0x1p-139f));
+  float bias;
   asm("fma.rn.f32 %0,%1,%2,%3;" : "=f"(bias) : "f"(-next), "f"(0x1p-139f), "f"(19.f * 0x1p-139f));
 
   unsigned packed[32];
@@ -451,8 +496,8 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
   // Probe the next score tile while the current probability store drains.
   scores_ready = probe_stage(sm.qk_ready + wg, 1 ^ ((step >> 1) & 1));
   // Updating the output in place also depends on PV(step-1) on anchor
-  // changes and at the end of each group of eight tile sums.
-  if (step > 0 && (__any_sync(0xffffffff, next != anchor) || !(step & 7))) {
+  // changes and at the end of each group of tile sums.
+  if (step > 0 && (__any_sync(0xffffffff, next != anchor) || !(step % kMeanTiles))) {
     unsigned pv = start + kPV;
     wait_stage(sm.free_slot + (step - 1) % kStages, ((step - 1) / kStages) & 1);
     float alpha = next == anchor ? 1.f : exp2f(anchor - next);
@@ -460,12 +505,13 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
     if constexpr (SkipMass) {
       if constexpr (!SkipMean) {
 #pragma unroll
-        for (int j = 0; j < 8; j++) sm.weights[j][r] *= alpha;
+        for (int j = 0; j < kMeanTiles; j++) sm.weights[j][r] *= alpha;
       }
     } else {
       mass = sm.mass[r] * alpha;
     }
-    if (!(step & 7)) stage_means<SkipMass, SkipMean>(sm, r, pv, ((step - 1) >> 3) & 1, mass);
+    if (!(step % kMeanTiles))
+      stage_means<SkipMass, SkipMean>(sm, r, pv, ((step - 1) / kMeanTiles) & 1, mass);
     if constexpr (!SkipMass) sm.mass[r] = mass;
   }
   if constexpr (SkipMass) {
@@ -473,7 +519,7 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
     // normalization and the mean correction, including omitted fragments.
     vote = __reduce_or_sync(0xffffffff, vote);
     if (!(r & 31)) atomicOr(sm.mask + step % kStages, vote);
-    if constexpr (!SkipMean) sm.weights[step & 7][r] = weight;
+    if constexpr (!SkipMean) sm.weights[step % kMeanTiles][r] = weight;
     sm.mass[r] = old_mass + weight;
     release_warp(sm.anchor_ready + wg * 4 + (r / 32));
   }
@@ -539,7 +585,8 @@ __device__ __forceinline__ void load_tiles(Shared& sm, const Params& p, const in
       if constexpr (load_v) {
         tma_tile(sm.stages[slot].v, &p.v_map, head, first + id * 128, bar);
         if constexpr (!SkipMean) {
-          tma_linear(sm.vmean[(i >> 3) & 1][i & 7], p.mean + (tile + id) * 128, 256, bar);
+          tma_linear(sm.vmean[(i / kMeanTiles) & 1][i % kMeanTiles], p.mean + (tile + id) * 128,
+                     256, bar);
         }
       }
     }
@@ -585,10 +632,13 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
     sm.mass[r] = 0;
     if constexpr (SkipMass) {
 #pragma unroll
-      for (int j = 0; j < 8; j++) sm.weights[j][r] = 0;
+      for (int j = 0; j < kMeanTiles; j++) sm.weights[j][r] = 0;
     }
-    *reinterpret_cast<uint4*>(sm.vmean[0][r >> 4] + (r & 15) * 8) = make_uint4(0, 0, 0, 0);
-    *reinterpret_cast<uint4*>(sm.vmean[1][r >> 4] + (r & 15) * 8) = make_uint4(0, 0, 0, 0);
+#pragma unroll
+    for (int i = r >> 4; i < kMeanTiles; i += 8) {
+      *reinterpret_cast<uint4*>(sm.vmean[0][i] + (r & 15) * 8) = make_uint4(0, 0, 0, 0);
+      *reinterpret_cast<uint4*>(sm.vmean[1][i] + (r & 15) * 8) = make_uint4(0, 0, 0, 0);
+    }
   }
   // Validation already reads the indices. Stage short lists here to
   // keep serial global loads out of the TMA producer's inner loop.
@@ -598,9 +648,14 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
     bad |= x < 0 || x >= p.blocks || (j > 0 && x <= ids[j - 1]);
     if (j < kCachedIds) sm.idx[j] = x;
   }
-  for (int j = t; j < 32 * 32; j += kThreads) {
-    const int lane = j & 31, x = (lane >> 2) ^ ((j >> 5) & 7);
-    sm.ones[j >> 5][lane] = (lane % 4 == x / 4) ? 0x38u << (8 * (x % 4)) : 0u;
+  if constexpr (!SkipMass) {
+    if (!SkipMean && t < 128) {
+      *reinterpret_cast<uint4*>(sm.bmean[2][t >> 3] + (t & 7) * 8) = make_uint4(0, 0, 0, 0);
+    }
+    for (int j = t; j < 4 * kMeanTiles * 32; j += kThreads) {
+      const int lane = j & 31, x = ((lane >> 2) ^ ((j >> 5) & 7)) + (j / 1024) * 8;
+      sm.ones[j >> 5][lane] = (lane % 4 == x / 4) ? 0x38u << (8 * (x % 4)) : 0u;
+    }
   }
   asm volatile("cp.async.wait_all; fence.proxy.async.shared::cta;" ::: "memory");
   bool valid = !__syncthreads_or(bad);
@@ -616,15 +671,27 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
   } else if (warp == 8) {
     load_tiles<false, SkipMean, SkipMass>(sm, p, ids, tile, head, first, elected);
   } else if (warp == 9) {
+    if (elected) {
+      copy_scales(base + kQS, sm.q);
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        asm volatile("tcgen05.cp.cta_group::1.128x256b [%0],%1;" ::"r"(base + kQT + j * 8),
+                     "l"(descriptor(sm.q.data) + j * 2)
+                     : "memory");
+      }
+    }
 #pragma unroll 4
     for (int i = 0; i < p.keep; ++i) {
       // The producer owns this score slot again once all four softmax
       // warps have loaded the previous contents into registers.
       wait_stage(sm.k_ready() + i % kKeyStages, (i / kKeyStages) & 1);
+      // Stage K scales while the previous scores drain. Only the
+      // following MMA writes the score tile.
+      if (elected) copy_scales(base + kKS, sm.key(i % kKeyStages));
       if (i >= 2) wait_stage(sm.drained + (i & 1), ((i >> 1) - 1) & 1);
       __syncwarp();
       if (elected) {
-        issue_qk(base, sm.q, sm.key(i % kKeyStages), i);
+        issue_qk(base, sm.key(i % kKeyStages), i);
         if constexpr (kSplitKV) ptx::tcgen05_commit(ptx::cta_group_1, sm.k_free() + i % kKeyStages);
         ptx::tcgen05_commit(ptx::cta_group_1, sm.qk_ready + (i & 1));
       }
@@ -644,7 +711,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
         // Mean correction still writes the output but no longer reads P.
         // Release P independently of the output and the V stage.
         ptx::tcgen05_commit(ptx::cta_group_1, sm.p_free + (i & 1));
-        if (!SkipMean && i > 0 && !(i & 7)) apply_mean(base, sm);
+        if (!SkipMean && i > 0 && !(i % kMeanTiles)) apply_mean<SkipMass>(base, sm);
         ptx::tcgen05_commit(ptx::cta_group_1, sm.free_slot + i % kStages);
       }
     }
@@ -652,16 +719,25 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
       wait_stage(sm.p_ready, ((p.keep + 1) >> 1) & 1);
       __syncwarp();
       if (elected) {
-        apply_mean(base, sm);
+        apply_mean<SkipMass>(base, sm);
         ptx::tcgen05_commit(ptx::cta_group_1, sm.pv_ready);
       }
     }
   } else if (warp < 8) {
+    float scale = 0.f, scale_sub = 0.f;
+    if constexpr (!kSplitKV) {
+      scale = __ldg(p.score_scale);
+      scale_sub = exp_scale(scale);
+    }
     float anchor = -CUDART_INF_F, mass = 0;
     unsigned scores_ready = 0;
     for (int i = wg; i < p.keep; i += 2) {
       wait_stage(sm.qk_ready + wg, (i >> 1) & 1, scores_ready);
-      softmax<SkipMass, SkipMean>(row, sm, wg, r, *p.score_scale, anchor, mass, i, scores_ready);
+      if constexpr (kSplitKV) {
+        scale = *p.score_scale;
+        scale_sub = exp_scale(scale);
+      }
+      softmax<SkipMass, SkipMean>(row, sm, wg, r, scale, anchor, mass, i, scale_sub, scores_ready);
       release_warp(sm.p_ready + wg);
     }
     if (!wg) {
@@ -670,7 +746,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
       wait_stage(sm.free_slot + last % kStages, (last / kStages) & 1);
       anchor = sm.anchor[last & 1][r];
       mass = sm.mass[r];
-      stage_means<SkipMass, SkipMean>(sm, r, pv, ((p.keep - 1) >> 3) & 1, mass);
+      stage_means<SkipMass, SkipMean>(sm, r, pv, ((p.keep - 1) / kMeanTiles) & 1, mass);
       if constexpr (!SkipMean) {
         release_warp(sm.p_ready);
         wait_stage(sm.pv_ready, 0);
