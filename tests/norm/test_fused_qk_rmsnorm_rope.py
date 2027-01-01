@@ -1098,3 +1098,585 @@ def test_error_wrong_output_dtype():
             head_dim=128,
             q_out=bad_q_out,
         )
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("is_qk_norm", [True, False])
+@pytest.mark.parametrize("output_fp8", [False, True])
+def test_misaligned_contiguous_slices(head_dim, is_qk_norm, output_fp8):
+    """Contiguous slices with non-16B storage offsets must succeed without aborting."""
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    ppf, pph, ppw = 2, 2, 2
+    num_tokens = ppf * pph * ppw * 2
+    hq, hk, hv = 4, 4, 4
+    nf, nh = head_dim // 4, head_dim // 4
+    nw = head_dim - nf - nh
+    out_dtype = torch.float8_e4m3fn if output_fp8 else torch.bfloat16
+
+    qkv = torch.randn(
+        num_tokens, (hq + hk + hv) * head_dim, dtype=torch.bfloat16, device=device
+    )
+    qw = torch.randn(hq * head_dim, dtype=torch.bfloat16, device=device)
+    kw = torch.randn(hk * head_dim, dtype=torch.bfloat16, device=device)
+
+    ref_q, ref_k, ref_v = fused_qk_rmsnorm_rope(
+        qkv,
+        qw,
+        kw,
+        ppf=ppf,
+        pph=pph,
+        ppw=ppw,
+        num_frame_channels=nf,
+        num_height_channels=nh,
+        num_width_channels=nw,
+        num_heads_q=hq,
+        num_heads_k=hk,
+        num_heads_v=hv,
+        head_dim=head_dim,
+        is_qk_norm=is_qk_norm,
+        output_fp8=output_fp8,
+    )
+
+    def _slice_copy(src: torch.Tensor, offset: int) -> torch.Tensor:
+        flat = src.reshape(-1)
+        buf = torch.zeros(flat.numel() + offset + 16, dtype=src.dtype, device=device)
+        out = buf[offset : offset + flat.numel()].view(src.shape)
+        out.copy_(src)
+        return out
+
+    def _slice_empty(shape, dtype, offset: int) -> torch.Tensor:
+        numel = 1
+        for d in shape:
+            numel *= d
+        buf = torch.empty(numel + offset + 16, dtype=dtype, device=device)
+        return buf[offset : offset + numel].view(shape)
+
+    for slot in ("qkv", "q_weight", "k_weight", "q_out", "k_out", "v_out"):
+        for off in (1, 2, 4):
+            qkv_i = _slice_copy(qkv, off) if slot == "qkv" else qkv
+            qw_i = _slice_copy(qw, off) if slot == "q_weight" else qw
+            kw_i = _slice_copy(kw, off) if slot == "k_weight" else kw
+            qo_i = (
+                _slice_empty((num_tokens, hq, head_dim), out_dtype, off)
+                if slot == "q_out"
+                else None
+            )
+            ko_i = (
+                _slice_empty((num_tokens, hk, head_dim), out_dtype, off)
+                if slot == "k_out"
+                else None
+            )
+            vo_i = (
+                _slice_empty((num_tokens, hv, head_dim), out_dtype, off)
+                if slot == "v_out"
+                else None
+            )
+
+            oq, ok, ov = fused_qk_rmsnorm_rope(
+                qkv_i,
+                qw_i,
+                kw_i,
+                ppf=ppf,
+                pph=pph,
+                ppw=ppw,
+                num_frame_channels=nf,
+                num_height_channels=nh,
+                num_width_channels=nw,
+                num_heads_q=hq,
+                num_heads_k=hk,
+                num_heads_v=hv,
+                head_dim=head_dim,
+                is_qk_norm=is_qk_norm,
+                output_fp8=output_fp8,
+                q_out=qo_i,
+                k_out=ko_i,
+                v_out=vo_i,
+            )
+            if qo_i is not None:
+                assert oq.data_ptr() == qo_i.data_ptr()
+            if ko_i is not None:
+                assert ok.data_ptr() == ko_i.data_ptr()
+            if vo_i is not None:
+                assert ov.data_ptr() == vo_i.data_ptr()
+            assert torch.equal(oq.view(torch.uint8), ref_q.view(torch.uint8))
+            assert torch.equal(ok.view(torch.uint8), ref_k.view(torch.uint8))
+            assert torch.equal(ov.view(torch.uint8), ref_v.view(torch.uint8))
+
+
+def test_direct_ffi_misaligned_raises_runtime_error():
+    """Direct FFI calls reject misaligned pointers with RuntimeError (not SIGABRT),
+    ignore unused weights when is_qk_norm=False, and require 8 B for FP8 outputs."""
+    from flashinfer.norm import _get_fused_qk_rmsnorm_rope_module
+
+    device = torch.device("cuda")
+    mod = _get_fused_qk_rmsnorm_rope_module()
+    hd, hq, hk, hv, num_tokens = 64, 4, 4, 4, 8
+
+    def _offset_view(t: torch.Tensor, offset: int) -> torch.Tensor:
+        buf = torch.empty(t.numel() + offset + 16, dtype=t.dtype, device=device)
+        return buf[offset : offset + t.numel()].view_as(t)
+
+    qkv = torch.randn(
+        num_tokens, (hq + hk + hv) * hd, dtype=torch.bfloat16, device=device
+    )
+    qw = torch.randn(hq * hd, dtype=torch.bfloat16, device=device)
+    kw = torch.randn(hk * hd, dtype=torch.bfloat16, device=device)
+    qo = torch.empty(num_tokens, hq * hd, dtype=torch.bfloat16, device=device)
+    ko = torch.empty(num_tokens, hk * hd, dtype=torch.bfloat16, device=device)
+    vo = torch.empty(num_tokens, hv * hd, dtype=torch.bfloat16, device=device)
+
+    bad_qkv = _offset_view(qkv, 2)
+    bad_qw = _offset_view(qw, 2)
+    bad_kw = _offset_view(kw, 2)
+    bad_qo = _offset_view(qo, 2)
+    bad_ko = _offset_view(ko, 2)
+    bad_vo = _offset_view(vo, 2)
+
+    def _call(a_qkv, a_qw, a_kw, a_qo, a_ko, a_vo, is_qk_norm, output_fp8):
+        mod.fused_qk_rmsnorm_rope(
+            a_qkv,
+            a_qw,
+            a_kw,
+            a_qo,
+            a_ko,
+            a_vo,
+            num_tokens,
+            8,
+            2,
+            2,
+            2,
+            16,
+            16,
+            32,
+            hq,
+            hk,
+            hv,
+            hd,
+            1e-6,
+            10000.0,
+            True,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            is_qk_norm,
+            output_fp8,
+            1.0,
+            1.0,
+        )
+
+    # All 6 BF16 slots at 4 B alignment must raise RuntimeError (not SIGABRT)
+    for args in [
+        (bad_qkv, qw, kw, qo, ko, vo),
+        (qkv, bad_qw, kw, qo, ko, vo),
+        (qkv, qw, bad_kw, qo, ko, vo),
+        (qkv, qw, kw, bad_qo, ko, vo),
+        (qkv, qw, kw, qo, bad_ko, vo),
+        (qkv, qw, kw, qo, ko, bad_vo),
+    ]:
+        with pytest.raises(RuntimeError, match="aligned"):
+            _call(*args, True, False)
+
+    # Unused weights must not require alignment when is_qk_norm=False
+    _call(qkv, bad_qw, bad_kw, qo, ko, vo, False, False)
+
+    # FP8 outputs require 8 B alignment: 4 B must raise, 8 B (non-16 B) must succeed
+    qo_f8 = torch.empty(num_tokens, hq * hd, dtype=torch.float8_e4m3fn, device=device)
+    ko_f8 = torch.empty(num_tokens, hk * hd, dtype=torch.float8_e4m3fn, device=device)
+    vo_f8 = torch.empty(num_tokens, hv * hd, dtype=torch.float8_e4m3fn, device=device)
+
+    for bad_idx in range(3):
+        outs = [qo_f8, ko_f8, vo_f8]
+        outs[bad_idx] = _offset_view(outs[bad_idx], 4)
+        with pytest.raises(RuntimeError, match="aligned"):
+            _call(qkv, qw, kw, outs[0], outs[1], outs[2], True, True)
+
+    _call(
+        qkv,
+        qw,
+        kw,
+        _offset_view(qo_f8, 8),
+        _offset_view(ko_f8, 8),
+        _offset_view(vo_f8, 8),
+        True,
+        True,
+    )
+    torch.cuda.synchronize()
+
+
+# ---------------------------------------------------------------------------
+# Reference-checked coverage for multi-head-per-warp & partly filled warps:
+# head_dim in {64, 128, 256}, odd/GQA head counts, YaRN, and FP8 with NeoX.
+# ---------------------------------------------------------------------------
+
+
+def _compute_adjusted_freq_ref(
+    half_dim_val: int,
+    base: float,
+    dim_size: int,
+    factor: float,
+    low: float,
+    high: float,
+) -> float:
+    freq = base ** (-2.0 * half_dim_val / float(dim_size))
+    if factor != 1.0:
+        inv_freq_extrap = freq
+        inv_freq_interp = freq / factor
+        high_adj = high + 0.001 if abs(low - high) <= 1e-6 else high
+        linear = (float(half_dim_val) - low) / (high_adj - low)
+        ramp = min(max(linear, 0.0), 1.0)
+        extrap_factor = 1.0 - ramp
+        freq = inv_freq_interp * (1.0 - extrap_factor) + inv_freq_extrap * extrap_factor
+    return freq
+
+
+def _create_3d_rotary_embeddings_ref(
+    batch_size: int,
+    ppf: int,
+    pph: int,
+    ppw: int,
+    head_dim: int,
+    device: torch.device,
+    *,
+    base: float = 10000.0,
+    interleave: bool = True,
+    factor: float = 1.0,
+    low: float = 0.0,
+    high: float = 0.0,
+    dtype: torch.dtype = torch.bfloat16,
+):
+    """Vectorized 3D RoPE reference supporting Interleave/NeoX, head_dim 64/128/256, and YaRN."""
+    t_dim, h_dim, w_dim = compute_rope_dims(head_dim)
+    half_hd = head_dim // 2
+
+    freqs = []
+    for i in range(t_dim // 2):
+        freqs.append(_compute_adjusted_freq_ref(i, base, t_dim, factor, low, high))
+    for i in range(h_dim // 2):
+        freqs.append(_compute_adjusted_freq_ref(i, base, h_dim, factor, low, high))
+    for i in range(w_dim // 2):
+        freqs.append(_compute_adjusted_freq_ref(i, base, w_dim, factor, low, high))
+    freq_table = torch.tensor(freqs, dtype=torch.float64, device=device)
+
+    seq_len = ppf * pph * ppw
+    tok = torch.arange(seq_len, device=device, dtype=torch.long)
+    pos_t = tok // (pph * ppw)
+    pos_x = tok % (pph * ppw)
+    pos_h = pos_x // ppw
+    pos_w = pos_x % ppw
+    pos_ids = torch.stack([pos_t, pos_h, pos_w], dim=-1).to(torch.float64)  # [S, 3]
+
+    height_start = t_dim
+    width_start = t_dim + h_dim
+    half_idx = torch.arange(half_hd, device=device, dtype=torch.long)
+    dim_idx = half_idx * 2
+    spatial_dim = torch.where(
+        dim_idx >= width_start,
+        2,
+        torch.where(dim_idx >= height_start, 1, 0),
+    )
+
+    pos_for_freq = pos_ids[:, spatial_dim]  # [S, half_hd]
+    theta = pos_for_freq * freq_table.unsqueeze(0)  # [S, half_hd]
+    cos_half = torch.cos(theta)
+    sin_half = torch.sin(theta)
+
+    if interleave:
+        cos_full = cos_half.repeat_interleave(2, dim=-1)
+        sin_full = sin_half.repeat_interleave(2, dim=-1)
+    else:
+        cos_full = torch.cat([cos_half, cos_half], dim=-1)
+        sin_full = torch.cat([sin_half, sin_half], dim=-1)
+
+    cos_out = (
+        cos_full.view(1, seq_len, 1, head_dim)
+        .expand(batch_size, seq_len, 1, head_dim)
+        .to(dtype)
+    )
+    sin_out = (
+        sin_full.view(1, seq_len, 1, head_dim)
+        .expand(batch_size, seq_len, 1, head_dim)
+        .to(dtype)
+    )
+    return cos_out, sin_out
+
+
+def _reference_qk_norm_rope_gqa(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    norm_q: nn.RMSNorm,
+    norm_k: nn.RMSNorm,
+    num_heads_q: int,
+    num_heads_k: int,
+    num_heads_v: int,
+    freqs_cos: torch.Tensor,
+    freqs_sin: torch.Tensor,
+    *,
+    interleave: bool = True,
+    attention_factor: float = 1.0,
+):
+    query = norm_q(query).unflatten(2, (num_heads_q, -1))
+    key = norm_k(key).unflatten(2, (num_heads_k, -1))
+    value = value.unflatten(2, (num_heads_v, -1))
+
+    apply_fn = apply_rotary_emb_interleaved if interleave else apply_rotary_emb_neox
+    query = apply_fn(query, freqs_cos, freqs_sin)
+    key = apply_fn(key, freqs_cos, freqs_sin)
+    if attention_factor != 1.0:
+        query = (query.float() * attention_factor).to(query.dtype)
+        key = (key.float() * attention_factor).to(key.dtype)
+    return query, key, value
+
+
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("interleave", [True, False])
+@pytest.mark.parametrize("head_counts", [(1, 1, 1), (15, 5, 5), (24, 8, 8)])
+def test_head_dim_and_head_counts_correctness(head_dim, interleave, head_counts):
+    """Reference-checked correctness across head_dim 64/128/256 and odd/GQA head counts."""
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    hq, hk, hv = head_counts
+    eps = 1e-6
+    base = 10000.0
+    t_dim, h_dim, w_dim = compute_rope_dims(head_dim)
+    batch_size, ppf, pph, ppw = 2, 2, 3, 4
+    seq_len = ppf * pph * ppw
+
+    torch.manual_seed(7)
+    query = torch.randn(batch_size, seq_len, hq * head_dim, device=device, dtype=dtype)
+    key = torch.randn(batch_size, seq_len, hk * head_dim, device=device, dtype=dtype)
+    value = torch.randn(batch_size, seq_len, hv * head_dim, device=device, dtype=dtype)
+
+    norm_q = nn.RMSNorm(hq * head_dim, eps=eps).to(device).to(dtype)
+    norm_k = nn.RMSNorm(hk * head_dim, eps=eps).to(device).to(dtype)
+    with torch.no_grad():
+        norm_q.weight.copy_(1.0 + 0.1 * torch.randn(hq * head_dim, device=device))
+        norm_k.weight.copy_(1.0 + 0.1 * torch.randn(hk * head_dim, device=device))
+
+    freqs_cos, freqs_sin = _create_3d_rotary_embeddings_ref(
+        batch_size,
+        ppf,
+        pph,
+        ppw,
+        head_dim,
+        device,
+        base=base,
+        interleave=interleave,
+        dtype=dtype,
+    )
+    q_ref, k_ref, v_ref = _reference_qk_norm_rope_gqa(
+        query.clone(),
+        key.clone(),
+        value.clone(),
+        norm_q,
+        norm_k,
+        hq,
+        hk,
+        hv,
+        freqs_cos,
+        freqs_sin,
+        interleave=interleave,
+    )
+
+    qkv = torch.cat([query, key, value], dim=-1).contiguous()
+    q_fused, k_fused, v_fused = fused_qk_rmsnorm_rope(
+        qkv,
+        norm_q.weight.contiguous(),
+        norm_k.weight.contiguous(),
+        ppf=ppf,
+        pph=pph,
+        ppw=ppw,
+        num_frame_channels=t_dim,
+        num_height_channels=h_dim,
+        num_width_channels=w_dim,
+        num_heads_q=hq,
+        num_heads_k=hk,
+        num_heads_v=hv,
+        head_dim=head_dim,
+        eps=eps,
+        base=base,
+        interleave=interleave,
+        is_qk_norm=True,
+    )
+
+    q_max_diff = (q_fused.float() - q_ref.float()).abs().max().item()
+    k_max_diff = (k_fused.float() - k_ref.float()).abs().max().item()
+    assert q_max_diff < 0.1, f"Q max diff {q_max_diff} >= 0.1"
+    assert k_max_diff < 0.1, f"K max diff {k_max_diff} >= 0.1"
+    assert torch.equal(v_fused, v_ref), "V output should be an exact BF16 copy"
+
+
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("interleave", [True, False])
+def test_yarn_correctness(head_dim, interleave):
+    """Reference-checked YaRN (factor != 1.0) correctness across head_dim and RoPE modes."""
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    hq, hk, hv = 15, 5, 5
+    eps = 1e-6
+    base = 10000.0
+    factor, low, high, attention_factor = 2.0, 1.0, 4.0, 1.15
+    t_dim, h_dim, w_dim = compute_rope_dims(head_dim)
+    batch_size, ppf, pph, ppw = 1, 2, 3, 4
+    seq_len = ppf * pph * ppw
+
+    torch.manual_seed(17)
+    query = torch.randn(batch_size, seq_len, hq * head_dim, device=device, dtype=dtype)
+    key = torch.randn(batch_size, seq_len, hk * head_dim, device=device, dtype=dtype)
+    value = torch.randn(batch_size, seq_len, hv * head_dim, device=device, dtype=dtype)
+
+    norm_q = nn.RMSNorm(hq * head_dim, eps=eps).to(device).to(dtype)
+    norm_k = nn.RMSNorm(hk * head_dim, eps=eps).to(device).to(dtype)
+    with torch.no_grad():
+        norm_q.weight.copy_(1.0 + 0.1 * torch.randn(hq * head_dim, device=device))
+        norm_k.weight.copy_(1.0 + 0.1 * torch.randn(hk * head_dim, device=device))
+
+    freqs_cos, freqs_sin = _create_3d_rotary_embeddings_ref(
+        batch_size,
+        ppf,
+        pph,
+        ppw,
+        head_dim,
+        device,
+        base=base,
+        interleave=interleave,
+        factor=factor,
+        low=low,
+        high=high,
+        dtype=dtype,
+    )
+    q_ref, k_ref, v_ref = _reference_qk_norm_rope_gqa(
+        query.clone(),
+        key.clone(),
+        value.clone(),
+        norm_q,
+        norm_k,
+        hq,
+        hk,
+        hv,
+        freqs_cos,
+        freqs_sin,
+        interleave=interleave,
+        attention_factor=attention_factor,
+    )
+
+    qkv = torch.cat([query, key, value], dim=-1).contiguous()
+    q_fused, k_fused, v_fused = fused_qk_rmsnorm_rope(
+        qkv,
+        norm_q.weight.contiguous(),
+        norm_k.weight.contiguous(),
+        ppf=ppf,
+        pph=pph,
+        ppw=ppw,
+        num_frame_channels=t_dim,
+        num_height_channels=h_dim,
+        num_width_channels=w_dim,
+        num_heads_q=hq,
+        num_heads_k=hk,
+        num_heads_v=hv,
+        head_dim=head_dim,
+        eps=eps,
+        base=base,
+        interleave=interleave,
+        factor=factor,
+        low=low,
+        high=high,
+        attention_factor=attention_factor,
+        is_qk_norm=True,
+    )
+
+    q_max_diff = (q_fused.float() - q_ref.float()).abs().max().item()
+    k_max_diff = (k_fused.float() - k_ref.float()).abs().max().item()
+    assert q_max_diff < 0.15, f"YaRN Q max diff {q_max_diff} >= 0.15"
+    assert k_max_diff < 0.15, f"YaRN K max diff {k_max_diff} >= 0.15"
+    assert torch.equal(v_fused, v_ref)
+
+
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("head_counts", [(15, 5, 5), (24, 8, 8)])
+@pytest.mark.parametrize("output_scale", [1.0, 0.5])
+def test_fp8_neox_correctness(head_dim, head_counts, output_scale):
+    """Reference-checked FP8 E4M3 output with NeoX RoPE across head_dim and odd/GQA heads."""
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    hq, hk, hv = head_counts
+    eps = 1e-6
+    base = 10000.0
+    t_dim, h_dim, w_dim = compute_rope_dims(head_dim)
+    batch_size, ppf, pph, ppw = 1, 2, 3, 4
+    seq_len = ppf * pph * ppw
+
+    torch.manual_seed(29)
+    query = torch.randn(batch_size, seq_len, hq * head_dim, device=device, dtype=dtype)
+    key = torch.randn(batch_size, seq_len, hk * head_dim, device=device, dtype=dtype)
+    value = torch.randn(batch_size, seq_len, hv * head_dim, device=device, dtype=dtype)
+
+    norm_q = nn.RMSNorm(hq * head_dim, eps=eps).to(device).to(dtype)
+    norm_k = nn.RMSNorm(hk * head_dim, eps=eps).to(device).to(dtype)
+    with torch.no_grad():
+        norm_q.weight.copy_(1.0 + 0.1 * torch.randn(hq * head_dim, device=device))
+        norm_k.weight.copy_(1.0 + 0.1 * torch.randn(hk * head_dim, device=device))
+
+    freqs_cos, freqs_sin = _create_3d_rotary_embeddings_ref(
+        batch_size,
+        ppf,
+        pph,
+        ppw,
+        head_dim,
+        device,
+        base=base,
+        interleave=False,
+        dtype=dtype,
+    )
+    q_ref, k_ref, v_ref = _reference_qk_norm_rope_gqa(
+        query.clone(),
+        key.clone(),
+        value.clone(),
+        norm_q,
+        norm_k,
+        hq,
+        hk,
+        hv,
+        freqs_cos,
+        freqs_sin,
+        interleave=False,
+    )
+
+    qkv = torch.cat([query, key, value], dim=-1).contiguous()
+    q_fp8, k_fp8, v_fp8 = fused_qk_rmsnorm_rope(
+        qkv,
+        norm_q.weight.contiguous(),
+        norm_k.weight.contiguous(),
+        ppf=ppf,
+        pph=pph,
+        ppw=ppw,
+        num_frame_channels=t_dim,
+        num_height_channels=h_dim,
+        num_width_channels=w_dim,
+        num_heads_q=hq,
+        num_heads_k=hk,
+        num_heads_v=hv,
+        head_dim=head_dim,
+        eps=eps,
+        base=base,
+        interleave=False,
+        is_qk_norm=True,
+        output_fp8=True,
+        output_quant_scale=output_scale,
+        v_quant_scale=output_scale,
+    )
+
+    q_ref_fp8 = (q_ref.float() * output_scale).to(torch.float8_e4m3fn)
+    k_ref_fp8 = (k_ref.float() * output_scale).to(torch.float8_e4m3fn)
+    v_ref_fp8 = (v_ref.float() * output_scale).to(torch.float8_e4m3fn)
+
+    q_diff = (q_fp8.float() - q_ref_fp8.float()).abs().max().item()
+    k_diff = (k_fp8.float() - k_ref_fp8.float()).abs().max().item()
+    v_diff = (v_fp8.float() - v_ref_fp8.float()).abs().max().item()
+
+    max_allowed = max(0.75 * output_scale, 0.375)
+    assert q_diff < max_allowed, f"FP8 NeoX Q diff {q_diff} >= {max_allowed}"
+    assert k_diff < max_allowed, f"FP8 NeoX K diff {k_diff} >= {max_allowed}"
+    assert v_diff == 0.0, f"FP8 NeoX V diff {v_diff} != 0.0"

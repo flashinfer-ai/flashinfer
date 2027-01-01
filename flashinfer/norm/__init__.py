@@ -3167,13 +3167,40 @@ def fused_qk_rmsnorm_rope(
     k_out_flat = k_out.view(num_tokens, -1)
     v_out_flat = v_out.view(num_tokens, -1)
 
+    # 128-bit vectorized kernel requires 16 B alignment for BF16 tensors
+    # (8 B for FP8 outputs). Route unaligned contiguous slices through
+    # aligned temporaries; aligned tensors take zero copies.
+    out_align = 8 if output_fp8 else 16
+    qkv_arg = qkv_flat if qkv_flat.data_ptr() % 16 == 0 else qkv_flat.clone()
+    if is_qk_norm:
+        q_weight_arg = q_weight if q_weight.data_ptr() % 16 == 0 else q_weight.clone()
+        k_weight_arg = k_weight if k_weight.data_ptr() % 16 == 0 else k_weight.clone()
+    else:
+        q_weight_arg = q_weight
+        k_weight_arg = k_weight
+    q_out_arg = (
+        q_out_flat
+        if q_out_flat.data_ptr() % out_align == 0
+        else torch.empty_like(q_out_flat)
+    )
+    k_out_arg = (
+        k_out_flat
+        if k_out_flat.data_ptr() % out_align == 0
+        else torch.empty_like(k_out_flat)
+    )
+    v_out_arg = (
+        v_out_flat
+        if v_out_flat.data_ptr() % out_align == 0
+        else torch.empty_like(v_out_flat)
+    )
+
     _get_fused_qk_rmsnorm_rope_module().fused_qk_rmsnorm_rope(
-        qkv_flat,
-        q_weight,
-        k_weight,
-        q_out_flat,
-        k_out_flat,
-        v_out_flat,
+        qkv_arg,
+        q_weight_arg,
+        k_weight_arg,
+        q_out_arg,
+        k_out_arg,
+        v_out_arg,
         num_tokens,
         seq_len,
         ppf,
@@ -3198,6 +3225,13 @@ def fused_qk_rmsnorm_rope(
         float(output_quant_scale),
         float(v_quant_scale),
     )
+
+    if q_out_arg is not q_out_flat:
+        q_out_flat.copy_(q_out_arg)
+    if k_out_arg is not k_out_flat:
+        k_out_flat.copy_(k_out_arg)
+    if v_out_arg is not v_out_flat:
+        v_out_flat.copy_(v_out_arg)
 
     return q_out, k_out, v_out
 
