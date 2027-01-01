@@ -2411,6 +2411,52 @@ def test_top_k_renorm_probs_multi_cta_trivial_row_after_ordinary_row(determinist
         torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-7)
 
 
+def test_top_k_mask_logits_and_renorm_probs_int64_row_offsets():
+    """Row offsets past 2^32 elements must use 64-bit indexing in multi-CTA radix kernels."""
+    _race_num_sms()
+    rows, vocab = 65537, 65536
+    needed_bytes = rows * vocab * 2 * 2 + (1 << 30)  # input + output fp16 + headroom
+    if torch.cuda.mem_get_info()[0] < needed_bytes:
+        pytest.skip(f"needs ~{needed_bytes / (1 << 30):.1f} GiB free VRAM")
+
+    device = "cuda"
+    # Mask logits (k=1 and trivial k=vocab_size)
+    logits = torch.zeros((rows, vocab), dtype=torch.float16, device=device)
+    logits[0, 3] = 1.0
+    logits[-1, 7] = 2.0
+    k_arr = torch.ones(rows, dtype=torch.int32, device=device)
+    k_arr[1] = vocab
+    k_arr[-2] = vocab
+
+    # Poison allocator cache so an unwritten row -1 surfaces as NaN.
+    _poison = torch.full_like(logits, float("nan"))
+    del _poison
+    out = flashinfer.sampling.top_k_mask_logits(logits, k_arr)
+    assert int(out[-1].isnan().sum().item()) == 0
+    assert out[0, 3].item() == 1.0 and out[0, 7].item() == float("-inf")
+    assert out[-1, 7].item() == 2.0 and out[-1, 3].item() == float("-inf")
+    assert bool((out[1] == 0.0).all()) and bool((out[-2] == 0.0).all())
+    del out, logits
+
+    # Renorm probs (k=1 and trivial k=vocab_size)
+    probs = torch.zeros((rows, vocab), dtype=torch.float16, device=device)
+    probs[0, 5] = 0.5
+    probs[1, 9] = 0.5
+    probs[-2, 11] = 0.5
+    probs[-1, 13] = 0.5
+
+    _poison = torch.full_like(probs, float("nan"))
+    del _poison
+    renorm = flashinfer.sampling.top_k_renorm_probs(probs, k_arr)
+    assert int(renorm[-1].isnan().sum().item()) == 0
+    assert abs(renorm[0, 5].item() - 1.0) < 1e-2 and renorm[0, 13].item() == 0.0
+    assert abs(renorm[-1, 13].item() - 1.0) < 1e-2 and renorm[-1, 5].item() == 0.0
+    assert (
+        abs(renorm[1, 9].item() - 1.0) < 1e-2
+        and abs(renorm[-2, 11].item() - 1.0) < 1e-2
+    )
+
+
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_top_k_page_table_transform_multi_cta_publishes_all_indices(
     deterministic, set_topk_algo

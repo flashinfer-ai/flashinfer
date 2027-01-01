@@ -1063,7 +1063,8 @@ struct ConfigurablePageTableKernelPolicy {
   }
 
   __device__ __forceinline__ IdType* get_row_raw_output(uint32_t row_idx, uint32_t top_k) const {
-    return output_raw_indices != nullptr ? output_raw_indices + row_idx * top_k : nullptr;
+    return output_raw_indices != nullptr ? output_raw_indices + static_cast<size_t>(row_idx) * top_k
+                                         : nullptr;
   }
 
   __device__ __forceinline__ IdType transform_index(const IdType* src_page_entry,
@@ -1196,7 +1197,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKKernel_Unified(
     }
 
     // Mode-specific: output pointers and auxiliary data
-    IdType* row_output = output_indices + row_idx * top_k_val;
+    IdType* row_output = output_indices + static_cast<size_t>(row_idx) * top_k_val;
     IdType* row_raw_output = nullptr;
     if constexpr (!IsDirectPageTableKernelPolicy<PageTablePolicy, IdType>) {
       row_raw_output = page_table_policy.get_row_raw_output(row_idx, top_k_val);
@@ -1214,7 +1215,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKKernel_Unified(
           if (chunk_start + i < k) {
             row_output[chunk_start + i] = static_cast<IdType>(chunk_start + i);
             if (output_values != nullptr) {
-              output_values[row_idx * top_k_val + chunk_start + i] =
+              output_values[static_cast<size_t>(row_idx) * top_k_val + chunk_start + i] =
                   input[static_cast<size_t>(row_idx) * row_stride + chunk_start + i];
             }
           }
@@ -1317,8 +1318,9 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKKernel_Unified(
       // doubling the deterministic collect's static shared memory and overflowing the
       // per-block opt-in cap on GPUs with a smaller limit (Ada/sm_89: ~99KB), which
       // fails the launch with cudaErrorInvalidValue.
-      DType* row_output_values =
-          (output_values != nullptr) ? output_values + row_idx * top_k_val : nullptr;
+      DType* row_output_values = (output_values != nullptr)
+                                     ? output_values + static_cast<size_t>(row_idx) * top_k_val
+                                     : nullptr;
       collect_indices([&](uint32_t original_idx, OrderedType ordered_val, int pos) {
         row_output[pos] = static_cast<IdType>(original_idx);
         if (row_output_values != nullptr) {
@@ -1446,6 +1448,10 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKMaskLogitsKernel_Multi
 
     if (row_idx >= batch_size) break;
 
+    const size_t row_offset = static_cast<size_t>(row_idx) * vocab_size;
+    DType* row_logits = logits + row_offset;
+    DType* row_masked_logits = masked_logits + row_offset;
+
     const uint32_t chunk_start = cta_in_group * chunk_size;
     const uint32_t chunk_end = min(chunk_start + chunk_size, vocab_size);
     const uint32_t actual_chunk_size = chunk_end - chunk_start;
@@ -1460,13 +1466,12 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKMaskLogitsKernel_Multi
       const uint32_t aligned_size = (actual_chunk_size / VEC_SIZE) * VEC_SIZE;
 #pragma unroll 2
       for (uint32_t i = tx * VEC_SIZE; i < aligned_size; i += BLOCK_THREADS * VEC_SIZE) {
-        logits_vec_copy.cast_load(logits + row_idx * vocab_size + chunk_start + i);
-        logits_vec_copy.store(masked_logits + row_idx * vocab_size + chunk_start + i);
+        logits_vec_copy.cast_load(row_logits + chunk_start + i);
+        logits_vec_copy.store(row_masked_logits + chunk_start + i);
       }
       // Handle tail
       for (uint32_t i = aligned_size + tx; i < actual_chunk_size; i += BLOCK_THREADS) {
-        masked_logits[row_idx * vocab_size + chunk_start + i] =
-            logits[row_idx * vocab_size + chunk_start + i];
+        row_masked_logits[chunk_start + i] = row_logits[chunk_start + i];
       }
 
       // Clear histogram for next iteration (in case it's k < vocab_size)
@@ -1493,9 +1498,9 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKMaskLogitsKernel_Multi
     uint32_t local_eq_count = 0;  // Not used in this kernel
     OrderedType ordered_pivot =
         RadixSelectFindPivot<BLOCK_THREADS, VEC_SIZE, SINGLE_CTA, false, DType>(
-            logits + row_idx * vocab_size, shared_ordered, local_histogram, suffix_sum,
-            shared_scalars, state, chunk_start, actual_chunk_size, k, barrier_phase, ctas_per_group,
-            cta_in_group, tx, iter, local_gt_count, local_eq_count);
+            row_logits, shared_ordered, local_histogram, suffix_sum, shared_scalars, state,
+            chunk_start, actual_chunk_size, k, barrier_phase, ctas_per_group, cta_in_group, tx,
+            iter, local_gt_count, local_eq_count);
 
     pivot = Traits::FromOrdered(ordered_pivot);
 
@@ -1506,18 +1511,18 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKMaskLogitsKernel_Multi
 
 #pragma unroll 2
     for (uint32_t i = tx * VEC_SIZE; i < aligned_size; i += BLOCK_THREADS * VEC_SIZE) {
-      logits_vec.cast_load(logits + row_idx * vocab_size + chunk_start + i);
+      logits_vec.cast_load(row_logits + chunk_start + i);
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
         logits_vec[j] = (logits_vec[j] >= pivot) ? logits_vec[j] : neg_inf;
       }
-      logits_vec.store(masked_logits + row_idx * vocab_size + chunk_start + i);
+      logits_vec.store(row_masked_logits + chunk_start + i);
     }
 
     // Handle tail
     for (uint32_t i = aligned_size + tx; i < actual_chunk_size; i += BLOCK_THREADS) {
-      DType val = logits[row_idx * vocab_size + chunk_start + i];
-      masked_logits[row_idx * vocab_size + chunk_start + i] = (val >= pivot) ? val : neg_inf;
+      DType val = row_logits[chunk_start + i];
+      row_masked_logits[chunk_start + i] = (val >= pivot) ? val : neg_inf;
     }
   }
 
@@ -1659,6 +1664,10 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
 
     if (row_idx >= batch_size) break;
 
+    const size_t row_offset = static_cast<size_t>(row_idx) * vocab_size;
+    DType* row_probs = probs + row_offset;
+    DType* row_renormed_prob = renormed_prob + row_offset;
+
     const uint32_t chunk_start = cta_in_group * chunk_size;
     const uint32_t chunk_end = min(chunk_start + chunk_size, vocab_size);
     const uint32_t actual_chunk_size = chunk_end - chunk_start;
@@ -1678,7 +1687,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
 
 #pragma unroll 2
       for (uint32_t i = tx * VEC_SIZE; i < aligned_size; i += BLOCK_THREADS * VEC_SIZE) {
-        data_vec.cast_load(probs + row_idx * vocab_size + chunk_start + i);
+        data_vec.cast_load(row_probs + chunk_start + i);
 #pragma unroll
         for (uint32_t j = 0; j < VEC_SIZE; ++j) {
           thread_sum += float(data_vec[j]);
@@ -1686,7 +1695,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
       }
       // Handle tail
       for (uint32_t i = aligned_size + tx; i < actual_chunk_size; i += BLOCK_THREADS) {
-        thread_sum += float(probs[row_idx * vocab_size + chunk_start + i]);
+        thread_sum += float(row_probs[chunk_start + i]);
       }
 
       // Block reduction for sum
@@ -1746,16 +1755,15 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
       // Normalize and store
 #pragma unroll 2
       for (uint32_t i = tx * VEC_SIZE; i < aligned_size; i += BLOCK_THREADS * VEC_SIZE) {
-        data_vec.cast_load(probs + row_idx * vocab_size + chunk_start + i);
+        data_vec.cast_load(row_probs + chunk_start + i);
 #pragma unroll
         for (uint32_t j = 0; j < VEC_SIZE; ++j) {
           data_vec[j] = DType(float(data_vec[j]) * normalizer);
         }
-        data_vec.store(renormed_prob + row_idx * vocab_size + chunk_start + i);
+        data_vec.store(row_renormed_prob + chunk_start + i);
       }
       for (uint32_t i = aligned_size + tx; i < actual_chunk_size; i += BLOCK_THREADS) {
-        renormed_prob[row_idx * vocab_size + chunk_start + i] =
-            DType(float(probs[row_idx * vocab_size + chunk_start + i]) * normalizer);
+        row_renormed_prob[chunk_start + i] = DType(float(row_probs[chunk_start + i]) * normalizer);
       }
 
       // Clear histogram for next iteration (in case it's k < vocab_size)
@@ -1778,9 +1786,9 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
     uint32_t local_gt_count = 0;  // Not used in this kernel
     uint32_t local_eq_count = 0;  // Not used in this kernel
     auto ordered_pivot = RadixSelectFindPivot<BLOCK_THREADS, VEC_SIZE, SINGLE_CTA, false, DType>(
-        probs + row_idx * vocab_size, shared_ordered, local_histogram, suffix_sum, shared_scalars,
-        state, chunk_start, actual_chunk_size, k, barrier_phase, ctas_per_group, cta_in_group, tx,
-        iter, local_gt_count, local_eq_count);
+        row_probs, shared_ordered, local_histogram, suffix_sum, shared_scalars, state, chunk_start,
+        actual_chunk_size, k, barrier_phase, ctas_per_group, cta_in_group, tx, iter, local_gt_count,
+        local_eq_count);
     pivot = Traits::FromOrdered(ordered_pivot);
 
     // ========== Stage 2: Compute sum of elements >= pivot ==========
@@ -1790,7 +1798,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
 
 #pragma unroll 2
     for (uint32_t i = tx * VEC_SIZE; i < aligned_size; i += BLOCK_THREADS * VEC_SIZE) {
-      data_vec.cast_load(probs + row_idx * vocab_size + chunk_start + i);
+      data_vec.cast_load(row_probs + chunk_start + i);
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
         if (data_vec[j] >= pivot) {
@@ -1800,7 +1808,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
     }
     // Handle tail
     for (uint32_t i = aligned_size + tx; i < actual_chunk_size; i += BLOCK_THREADS) {
-      DType val = probs[row_idx * vocab_size + chunk_start + i];
+      DType val = row_probs[chunk_start + i];
       if (val >= pivot) {
         thread_sum += float(val);
       }
@@ -1858,17 +1866,17 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
     // ========== Stage 3: Normalize elements >= pivot, set others to 0 ==========
 #pragma unroll 2
     for (uint32_t i = tx * VEC_SIZE; i < aligned_size; i += BLOCK_THREADS * VEC_SIZE) {
-      data_vec.cast_load(probs + row_idx * vocab_size + chunk_start + i);
+      data_vec.cast_load(row_probs + chunk_start + i);
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
         data_vec[j] = (data_vec[j] >= pivot) ? DType(float(data_vec[j]) * normalizer) : DType(0);
       }
-      data_vec.store(renormed_prob + row_idx * vocab_size + chunk_start + i);
+      data_vec.store(row_renormed_prob + chunk_start + i);
     }
     // Handle tail
     for (uint32_t i = aligned_size + tx; i < actual_chunk_size; i += BLOCK_THREADS) {
-      DType val = probs[row_idx * vocab_size + chunk_start + i];
-      renormed_prob[row_idx * vocab_size + chunk_start + i] =
+      DType val = row_probs[chunk_start + i];
+      row_renormed_prob[chunk_start + i] =
           (val >= pivot) ? DType(float(val) * normalizer) : DType(0);
     }
   }
