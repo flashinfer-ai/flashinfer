@@ -77,6 +77,12 @@ CUTLASS_DEVICE void mma_fp8(const Params& mainloop_params, AttentionVariant& var
   WarpScheduler::barrier_arrive();
 
   if (work_idx != 0) {
+    if constexpr (!WarpScheduler::USE_SCHEDULER_BARRIER) {
+      // Order all consumer warps' reads of smem_o (unioned with smem_vt) in the previous
+      // tile's epilogue before warp NUM_WARPS - 1 signals barrier_O to refill smem_vt.
+      cutlass::arch::NamedBarrier::sync(NUM_MMA_THREADS,
+                                        cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+    }
     int lane_predicate = cute::elect_one_sync();
     if (cutlass::canonical_warp_idx_sync() == Ktraits::NUM_WARPS - 1 && lane_predicate) {
 #pragma unroll

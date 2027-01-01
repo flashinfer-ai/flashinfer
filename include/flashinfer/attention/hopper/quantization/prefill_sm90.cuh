@@ -127,6 +127,8 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
 
   // Init pipeline_vt for transpose and consumed by mma
   PipelineParamsVt pipeline_params_vt;
+  pipeline_params_vt.role = warp_group_idx == 0 ? MainloopPipelineVt::ThreadCategory::Producer
+                                                : MainloopPipelineVt::ThreadCategory::Consumer;
   pipeline_params_vt.producer_arv_count = NUM_COPY_THREADS;
   pipeline_params_vt.consumer_arv_count = NUM_MMA_THREADS;
   MainloopPipelineVt pipeline_vt(shared_storage.pipeline_vt, pipeline_params_vt);

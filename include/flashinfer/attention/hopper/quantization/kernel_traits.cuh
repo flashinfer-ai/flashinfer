@@ -157,6 +157,8 @@ struct SmemTransposeFP8_64x64 {
         this->_tranpose(flatten(s_in(_, i, j, stage_idx)), flatten(s_out(_, i, j, stage_idx)));
       }
     }
+    // Order generic-proxy STSM writes to smem_vt before async-proxy WGMMA reads.
+    cutlass::arch::fence_view_async_shared();
     // For FP8 kernel, all WG threads will arrive for issuing ldmatrix
     cutlass::arch::NamedBarrier::sync(Ktraits::NUM_PRODUCER_THREADS,
                                       static_cast<int>(NamedBarriers::kProducerWG) /*id*/);
