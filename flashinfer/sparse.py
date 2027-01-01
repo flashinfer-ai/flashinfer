@@ -2958,6 +2958,16 @@ def qsa_sparse_paged_attention(
         :mod:`flashinfer.experimental.cake_qsa_nvfp4` (NVFP4 only, on the capabilities that
         package exports a library for: 12.0 on the ``mma.sync`` programs; 10.0, 10.3 and 10.7
         on the tcgen05 programs) and emits an ``ExperimentalWarning`` once.
+        ``"paired_sm80"`` selects experimental gated BF16 prefill for one
+        request (all request IDs zero) with contiguous NHD 16-token pages.
+        Provide an even number of rows, 16 query heads, 2 KV heads, D=256,
+        and 128 to 1024 page table entries. Each row must begin with 512
+        unique complete aligned four-token blocks in token order within
+        each block, then up to three causal tokens, then padding and a
+        valid count of 2048 to 2051. Use -1 padding and map every selected
+        page. The tail starts at the open four-token block. Eager calls
+        synchronize to reject malformed selections. During CUDA graph
+        replay, invalid pairs produce zero output for both rows.
         ``"specialized"`` runs the agent-generated SM107 Triton kernel for FP8
         caches at the Qwen QSA TP4 geometry (see Notes); it is never silently swapped and
         never falls back: a call it cannot serve
@@ -3010,6 +3020,24 @@ def qsa_sparse_paged_attention(
     torch.Tensor
         ``out`` when given, otherwise a new tensor.
     """
+    if backend == "paired_sm80":
+        warn_experimental_backend_once("qsa_sparse_paged_attention", backend)
+        from .experimental.qsa_paired_sm80 import paired_prefill
+
+        if not use_prefill_config or sm_scale not in (None, 1 / 16):
+            raise ValueError("Paired QSA requires prefill with default scaling")
+        if k_sf is not None or v_sf is not None or kv_row_scales is not None:
+            raise ValueError("Paired QSA only accepts BF16 caches without scales")
+        return paired_prefill(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            output_gate,
+            torch.empty_like(q) if out is None else out,
+        )
     automatic = backend == "auto"
     if automatic:
         reason = _qsa_specialized_unservable_reason(
