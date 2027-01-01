@@ -3744,6 +3744,13 @@ class FrostLowLatencyConfig:
     intermediate and ordered combine contract;
     FMA remains the untuned default and a tuning candidate.
 
+    BF16/FP16 gated weight views may set ``gated_weight_group_size`` G to
+    store FC1 rows as alternating [up G | gate G] blocks instead of
+    contiguous halves; G is a multiple of 8 dividing the padded I. With
+    I divisible by 128, SM90 CuTe DSL weights (G=32) can share one copy with
+    this backend. Grouped views use FMA tactics only and produce the same
+    bits as canonical weights.
+
     Ordinary per-tensor E4M3 FP8 uses static calibration multipliers, with
     BF16 FC1 preactivation rounding as in the CUTLASS per-tensor backbone.
     Activation and intermediate quantization remain fused into FC1; FC2
@@ -3816,21 +3823,33 @@ class FrostLowLatencyConfig:
         )
 
     @staticmethod
-    def prepare_bf16_weights(w1, w2, *, activation=None):
-        """Prepare BF16 [up, gate] or non-gated weights, padding I to 128."""
+    def prepare_bf16_weights(w1, w2, *, activation=None, gated_weight_group_size=None):
+        """Prepare BF16 [up, gate] or non-gated weights, padding I to 128.
+
+        ``gated_weight_group_size`` stores gated rows as [up G | gate G] blocks.
+        """
         from .backends.frost_low_latency.prepare import prepare_bf16_weights
 
         return prepare_bf16_weights(
-            w1, w2, SwiGLU() if activation is None else activation
+            w1,
+            w2,
+            SwiGLU() if activation is None else activation,
+            gated_weight_group_size,
         )
 
     @staticmethod
-    def prepare_fp16_weights(w1, w2, *, activation=None):
-        """Prepare FP16 [up, gate] or non-gated weights, padding I to 128."""
+    def prepare_fp16_weights(w1, w2, *, activation=None, gated_weight_group_size=None):
+        """Prepare FP16 [up, gate] or non-gated weights, padding I to 128.
+
+        ``gated_weight_group_size`` stores gated rows as [up G | gate G] blocks.
+        """
         from .backends.frost_low_latency.prepare import prepare_fp16_weights
 
         return prepare_fp16_weights(
-            w1, w2, SwiGLU() if activation is None else activation
+            w1,
+            w2,
+            SwiGLU() if activation is None else activation,
+            gated_weight_group_size,
         )
 
     @staticmethod

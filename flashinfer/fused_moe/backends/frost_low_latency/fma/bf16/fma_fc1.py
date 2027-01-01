@@ -89,6 +89,7 @@ def _single_route_body(
     scale_block_size: cutlass.Constexpr = 16,
     integer_weights: cutlass.Constexpr = False,
     values_per_lane: cutlass.Constexpr = 4,
+    gate_group: cutlass.Constexpr = 0,
 ):
     bid, _, _ = cute.arch.block_idx()
     lane = cute.arch.lane_idx()
@@ -99,6 +100,13 @@ def _single_route_body(
     tiles = i // (8 * outputs)
     route = bid // tiles
     row = (bid % tiles) * 8 * outputs + warp * outputs
+    # Canonical rows are [up; gate]. A nonzero gate_group G reads alternating
+    # [up G | gate G] blocks; outputs divides G, so a warp stays in one block.
+    up_row = row
+    gate_rows = i
+    if cutlass.const_expr(gate_group):
+        up_row = row + row // gate_group * gate_group
+        gate_rows = gate_group
     # Widen before forming the expert stride in 64-bit weight words.
     expert = ids[route // k, route % k].to(cutlass.Int64)
     up = cute.make_rmem_tensor((values_per_lane, outputs), cutlass.Float32)
@@ -133,7 +141,7 @@ def _single_route_body(
                     values_per_lane,
                 )
                 for o in cutlass.range_constexpr(outputs):
-                    offset = (expert * branches * i + row + o) * (
+                    offset = (expert * branches * i + up_row + o) * (
                         h // values_per_lane
                     ) + col
                     if cutlass.const_expr(weights.element_type == cutlass.Uint8):
@@ -176,7 +184,7 @@ def _single_route_body(
                         uv = _quad(wp[offset], weights.element_type)
                         if cutlass.const_expr(gated):
                             gv = _quad(
-                                wp[offset + i * (h // values_per_lane)],
+                                wp[offset + gate_rows * (h // values_per_lane)],
                                 weights.element_type,
                             )
                     for c in cutlass.range_constexpr(values_per_lane):
@@ -239,6 +247,7 @@ def _kernel(
     scale_block_size: cutlass.Constexpr = 16,
     integer_weights: cutlass.Constexpr = False,
     values_per_lane: cutlass.Constexpr = 4,
+    gate_group: cutlass.Constexpr = 0,
 ):
     _single_route_body(
         x,
@@ -256,6 +265,7 @@ def _kernel(
         scale_block_size,
         integer_weights,
         values_per_lane,
+        gate_group,
     )
 
 

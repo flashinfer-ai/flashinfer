@@ -91,19 +91,50 @@ def prepare_weights(w1, w1_scale, w2, w2_scale, *, activation):
     )
 
 
-def prepare_bf16_weights(w1, w2, activation):
-    return _prepare_float16_weights(w1, w2, activation, torch.bfloat16)
+def gated_weight_group_size(group, branches, rows):
+    """Validate a 16-bit FC1 row interleave; return 0 for canonical halves.
+
+    ``None`` means contiguous [up; gate] halves. A group size G alternates
+    [up G | gate G] rows, as in the SM90 CuTe DSL layout (G=32). Every FMA
+    output width (1, 2, 4 or 8 rows) must stay within one block.
+    """
+    if group is None:
+        return 0
+    if (
+        branches != 2
+        or isinstance(group, bool)
+        or not isinstance(group, int)
+        or group <= 0
+        or group % 8
+        or rows % group
+    ):
+        raise ValueError(
+            f"gated_weight_group_size={group!r} requires gated weights and a "
+            f"positive multiple of 8 dividing the padded intermediate size {rows}"
+        )
+    # One block per half is the canonical layout.
+    return 0 if group == rows else group
 
 
-def prepare_fp16_weights(w1, w2, activation):
-    return _prepare_float16_weights(w1, w2, activation, torch.float16)
+def prepare_bf16_weights(w1, w2, activation, gated_weight_group_size=None):
+    return _prepare_float16_weights(
+        w1, w2, activation, torch.bfloat16, gated_weight_group_size
+    )
 
 
-def _prepare_float16_weights(w1, w2, activation, dtype):
+def prepare_fp16_weights(w1, w2, activation, gated_weight_group_size=None):
+    return _prepare_float16_weights(
+        w1, w2, activation, torch.float16, gated_weight_group_size
+    )
+
+
+def _prepare_float16_weights(w1, w2, activation, dtype, group=None):
     """Prepare canonical 16-bit [up, gate] or non-gated weights without rounding.
 
-    Logical I is padded to 128 for the shared FC2 reduction. Weight preparation
-    is outside execution/capture; no activation values or pointers are cached.
+    Logical I is padded to 128 for the shared FC2 reduction. With ``group``,
+    the padded gated rows are stored as alternating [up G | gate G] blocks.
+    Weight preparation is outside execution/capture; no activation values or
+    pointers are cached.
     """
     from .fma.activation_config import lower_activation
 
@@ -121,11 +152,20 @@ def _prepare_float16_weights(w1, w2, activation, dtype):
     if not w1.is_cuda or w2.device != w1.device:
         raise ValueError("weights must be CUDA tensors on the same device")
     physical = (i + 127) // 128 * 128
+    gated_weight_group_size(group, branches, physical)
     first = torch.zeros((e, branches, physical, h), dtype=w1.dtype, device=w1.device)
     first[:, :, :i].copy_(w1.reshape(e, branches, i, h))
     second = torch.zeros((e, h, physical), dtype=w2.dtype, device=w2.device)
     second[:, :, :i].copy_(w2)
-    return dict(w1_weight=first.view(e, branches * physical, h), w2_weight=second)
+    if group is None:
+        return dict(w1_weight=first.view(e, branches * physical, h), w2_weight=second)
+    first = (
+        first.view(e, 2, physical // group, group, h)
+        .transpose(1, 2)
+        .contiguous()
+        .view(e, 2 * physical, h)
+    )
+    return dict(w1_weight=first, w2_weight=second, gated_weight_group_size=group)
 
 
 def prepare_fp8_per_tensor_weights(w1_bf16, w2_bf16, **kwargs):
