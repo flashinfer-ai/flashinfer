@@ -1091,6 +1091,10 @@ def prepare_fp4_linear_swiglu(
     ``tmem_overlap=True`` alternates two accumulator windows so the next
     tile's MMA overlaps this tile's SwiGLU epilogue, as for the linear path.
     ``enable_pdl`` is as for :func:`prepare_fp4_linear`.
+
+    Preparing an NVFP4-output projection during CUDA graph capture can leave
+    an internal scale factor unset until replay. An eager call
+    before then can read uninitialized memory.
     """
     return PreparedFp4Linear(
         weight_packed,
@@ -1458,8 +1462,15 @@ def fp8_linear(
             to bfloat16.
         output_quant_scale: Optional ``[1]`` float32 encode scale for FP8
             output. A supplied tensor is read on every call. When omitted,
-            the kernel uses ``1`` and the returned scale is a separate
-            tensor; writing it does not change later calls.
+            the kernel uses ``1``. Writing the returned scale does not
+            change the output of later calls. Eager calls each return a new
+            scale tensor. Calls captured in a CUDA graph on the same device
+            all return one shared tensor, so clone it before writing to it.
+            It is created by the first eager ``fp8_*`` or ``fp4_*`` call on
+            that device with FP8 or NVFP4 output and no
+            ``output_quant_scale``. Without it, capturing such a call
+            raises ``RuntimeError``. Prepared projections neither create
+            nor use it.
         out: Optional preallocated output. BF16 shape is ``[M, N]``. FP8
             shape is ``[M, N]``.
         enable_pdl: Launch with programmatic dependent launch (PDL).
@@ -1525,8 +1536,8 @@ def fp8_linear_swiglu(
             to bfloat16.
         output_quant_scale: Optional ``[1]`` float32 encode scale for FP8
             output. A supplied tensor is read on every call. When omitted,
-            the kernel uses ``1`` and the returned scale is a separate
-            tensor; writing it does not change later calls.
+            the kernel uses ``1``. Eager calls each return a new scale
+            tensor, and captured calls share one. See :func:`fp8_linear`.
         out: Optional preallocated output of shape ``[M, N / 2]``.
         enable_pdl: Launch with programmatic dependent launch (PDL).
             ``None`` (default) enables it on devices that support PDL.
@@ -1612,8 +1623,8 @@ def fp8_qkv_qknorm_rope(
             to bfloat16.
         output_quant_scale: Optional ``[1]`` float32 encode scale for FP8
             output. A supplied tensor is read on every call. When omitted,
-            the kernel uses ``1`` and the returned scale is a separate
-            tensor; writing it does not change later calls.
+            the kernel uses ``1``. Eager calls each return a new scale
+            tensor, and captured calls share one. See :func:`fp8_linear`.
         out: Optional preallocated output of shape ``[M, N]``.
         enable_pdl: Launch with programmatic dependent launch (PDL).
             ``None`` (default) enables it on devices that support PDL.
@@ -1691,8 +1702,8 @@ def fp4_linear(
             :func:`fp4_linear_swiglu`.
         output_quant_scale: Optional ``[1]`` float32 encode scale for FP8
             output. A supplied tensor is read on every call. When omitted,
-            the kernel uses ``1`` and the returned scale is a separate
-            tensor; writing it does not change later calls.
+            the kernel uses ``1``. Eager calls each return a new scale
+            tensor, and captured calls share one. See :func:`fp8_linear`.
         out: Optional preallocated output of shape ``[M, N]``.
         enable_pdl: Launch with programmatic dependent launch (PDL).
             ``None`` (default) enables it on devices that support PDL.
@@ -1758,8 +1769,9 @@ def fp4_linear_swiglu(
             NVFP4 output requires logical ``N / 2`` to be a multiple of 16.
         output_quant_scale: Optional ``[1]`` float32 encode scale for FP8
             or NVFP4 output. A supplied tensor is read on every call. When
-            omitted, the kernel uses ``1`` and the returned scale is a
-            separate tensor; writing it does not change later calls.
+            omitted, the kernel uses ``1``. Eager calls each return a new
+            scale tensor, and captured calls share one. See
+            :func:`fp8_linear`.
         out: Optional preallocated output. BF16 and FP8 shape is
             ``[M, N / 2]``. Packed NVFP4 shape is ``[M, N / 4]``.
         enable_pdl: Launch with programmatic dependent launch (PDL).
