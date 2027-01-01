@@ -653,6 +653,12 @@ def test_fused_kda_decode_cache_key_distinguishes_state_and_gate(monkeypatch):
         pytest.param(16, 4, 3, id="h16-n4-t3"),
         pytest.param(64, 2, 2, id="h64-n2-t2"),
         pytest.param(12, 32, 5, id="h12-n32-t5-wide"),
+        # One-wave grids on SM100 (148 or 152 SMs): sm_count < N * H < 2 * sm_count.
+        pytest.param(24, 8, 2, id="h24-n8-t2-one-wave"),
+        pytest.param(12, 16, 3, id="h12-n16-t3-one-wave"),
+        pytest.param(24, 12, 4, id="h24-n12-t4-one-wave"),
+        pytest.param(48, 4, 6, id="h48-n4-t6-one-wave"),
+        pytest.param(24, 8, 7, id="h24-n8-t7-one-wave"),
     ],
 )
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
