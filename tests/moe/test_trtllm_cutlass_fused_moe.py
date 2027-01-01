@@ -6060,6 +6060,87 @@ def test_moe_num_active_tokens(num_rows, num_active, dtype, enable_alltoall, bia
     assert torch.equal(out_fp32[:num_active].to(dtype), out_half[:num_active])
 
 
+@pytest.mark.parametrize(
+    "dtype,output_dtype,alpha,live",
+    [
+        (torch.bfloat16, torch.bfloat16, 1.0, 128),
+        (torch.float16, torch.float16, -0.5, 50),
+        (torch.bfloat16, torch.bfloat16, 0.7, 50),
+        (torch.bfloat16, torch.float32, 1.25, 50),
+        (torch.float16, torch.float32, 0.0, 50),
+        (torch.bfloat16, torch.bfloat16, 1.0, 0),
+    ],
+)
+@_CUTLASS_MOE_ARCH_SKIP
+def test_cutlass_finalize_residual(dtype, output_dtype, alpha, live):
+    """Compare with a standalone reduction rounded before the FP32 multiply-add."""
+    case = _num_active_tokens_case(128, max(live, 1), bias=True, dtype=dtype)
+    kwargs = dict(profile_ids=[-1, -1])
+    if live < 128:
+        case["count"].fill_(live)
+        kwargs["num_active_tokens"] = case["count"]
+    residual = torch.randn_like(case["x"], dtype=output_dtype)
+    out = torch.full_like(residual, _NAT_FILL)
+    moe = _nat_call(case, output_dtype, out.clone(), use_fused_finalize=False, **kwargs)
+    expected = out.clone()
+    expected[:live] = torch.add(
+        residual[:live].float(), moe[:live].float(), alpha=alpha
+    ).to(output_dtype)
+    if alpha != 1.0:
+        kwargs["output_alpha"] = alpha
+    _nat_call(case, output_dtype, out, residual=residual, **kwargs)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    if alpha in (1.0, -0.5, 0.0):
+        direct = torch.add(residual[:live], moe[:live], alpha=alpha)
+        torch.testing.assert_close(out[:live], direct, atol=0, rtol=0)
+    if live:
+        # A live token with only remote experts still receives its residual.
+        assert torch.equal(out[live - 1], residual[live - 1])
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+def test_cutlass_finalize_residual_rejections():
+    case = _num_active_tokens_case(128, 50)
+    out = torch.empty_like(case["x"])
+    residual = torch.empty_like(out)
+
+    def call(**overrides):
+        return _nat_call(case, out.dtype, out, **overrides)
+
+    for kwargs in (
+        dict(backend="cake"),
+        dict(min_latency_mode=True),
+        dict(enable_alltoall=True),
+    ):
+        with pytest.raises(ValueError, match="residual"):
+            call(residual=residual, **kwargs)
+    with pytest.raises(ValueError, match="use_fused_finalize=True"):
+        call(residual=residual, use_fused_finalize=True)
+    with pytest.raises(ValueError, match="output_alpha requires residual"):
+        call(output_alpha=0.5)
+    for invalid in (
+        residual[:-1],
+        residual.float(),
+        residual.cpu(),
+        residual.T.contiguous().T,
+    ):
+        with pytest.raises(ValueError, match="residual"):
+            call(residual=invalid)
+    with pytest.raises(RuntimeError, match="must not overlap"):
+        call(residual=out, profile_ids=[-1, -1])
+    storage = out.new_empty(out.numel() + 2)
+    with pytest.raises(RuntimeError, match="must not overlap"):
+        _nat_call(
+            case,
+            out.dtype,
+            storage[:-2].view_as(out),
+            residual=storage[2:].view_as(out),
+            profile_ids=[-1, -1],
+        )
+    with pytest.raises(RuntimeError, match="4-byte aligned"):
+        call(residual=storage[1:-1].view_as(out), profile_ids=[-1, -1])
+
+
 @_CUTLASS_MOE_ARCH_SKIP
 def test_moe_num_active_tokens_cuda_graph_replay():
     """One captured graph replayed at two counts over rewritten inputs: each replay equals the

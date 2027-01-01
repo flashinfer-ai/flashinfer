@@ -379,7 +379,8 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
               bool min_latency_mode, Optional<Array<int64_t>> profile_ids, bool enable_pdl,
               ActivationType base_activation_type = ActivationType::Swiglu,
               Optional<TensorView> workspace_buffer = Optional<TensorView>{},
-              int64_t nvfp4_4over6_code = tensorrt_llm::kernels::kNVFP44Over6FromEnv) {
+              int64_t nvfp4_4over6_code = tensorrt_llm::kernels::kNVFP44Over6FromEnv,
+              Optional<TensorView> residual = Optional<TensorView>{}, double output_alpha = 1.0) {
     std::lock_guard<std::mutex> lock(mMutex);
     ffi::CUDADeviceGuard device_guard(input.device().device_id);
 
@@ -475,6 +476,28 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
     int64_t hidden_size = fc2_expert_weights.size(1);
     int64_t inter_size = fc2_expert_weights.size(2) * mInnerDimMultiplier;
 
+    if (residual.has_value()) {
+      TVM_FFI_ICHECK(!mUseFusedFinalize && !min_latency_mode && !enable_alltoall)
+          << "residual requires the unfused finalize without min latency or all-to-all";
+      auto const& r = residual.value();
+      CHECK_INPUT_TYPE(r, mOutputDtype);
+      CHECK_CONTIGUOUS(r);
+      CHECK_DIM(2, r);
+      TVM_FFI_ICHECK(r.device().device_type == kDLCUDA &&
+                     r.device().device_id == input.device().device_id)
+          << "residual must live on the input's CUDA device";
+      TVM_FFI_ICHECK(r.size(0) == num_rows && r.size(1) == hidden_size)
+          << "residual must have the output shape";
+      auto const src = reinterpret_cast<uintptr_t>(r.data_ptr());
+      auto const dst = reinterpret_cast<uintptr_t>(output.data_ptr());
+      // CUTLASS packs the FP16 and BF16 vectors into 32-bit storage.
+      TVM_FFI_ICHECK(src % alignof(uint32_t) == 0 && dst % alignof(uint32_t) == 0)
+          << "residual and output must be 4-byte aligned";
+      auto const bytes = static_cast<size_t>(r.numel()) * mOutputDtype.bits / 8;
+      TVM_FFI_ICHECK((src > dst ? src - dst : dst - src) >= bytes)
+          << "residual and output must not overlap";
+    }
+
     if (isWMxfp4AMxfp8Quant() || isWMxfp4AFp8Quant() || isWMxfp4AFp8HummingQuant()) {
       // MXFP4 weights are required to bealigned to 128 bytes
       TVM_FFI_ICHECK_EQ(hidden_size % 128, 0)
@@ -539,8 +562,11 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
         static_cast<int>(experts_per_token), static_cast<char*>(workspace_info.workspace_ptr),
         output.data_ptr(), static_cast<int*>(workspace_info.src_to_dest_map), parallelism_config,
         enable_alltoall, use_lora, lora_params, mUseDeepSeekFP8BlockScaling, mUseMxfp8ActScaling,
-        min_latency_mode, min_latency_params, enable_pdl, stream, num_active_tokens_ptr);
+        min_latency_mode, min_latency_params, enable_pdl, stream, num_active_tokens_ptr,
+        residual.has_value() ? residual.value().data_ptr() : nullptr,
+        static_cast<float>(output_alpha));
 #else
+    TVM_FFI_ICHECK(!residual.has_value()) << "residual needs the OSS CUTLASS MoE GEMM";
     TVM_FFI_ICHECK(num_active_tokens_ptr == nullptr)
         << "num_active_tokens needs the OSS CUTLASS MoE GEMM";
     mKernelRunner->runMoe(
@@ -910,7 +936,7 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
                  int64_t ep_rank, int64_t cluster_size, int64_t cluster_rank, bool enable_alltoall,
                  bool min_latency_mode, Optional<Array<int64_t>> profile_ids, bool enable_pdl,
                  int64_t base_activation_type, Optional<TensorView> workspace_buffer,
-                 int64_t nvfp4_4over6_code) {
+                 int64_t nvfp4_4over6_code, Optional<TensorView> residual, double output_alpha) {
             runMoe(output, input, token_selected_experts, token_final_scales, num_active_tokens,
                    fc1_expert_weights, fc1_expert_biases, fc2_expert_weights, fc2_expert_biases,
                    quant_scales, input_sf, swiglu_alpha, swiglu_beta, swiglu_limit,
@@ -918,7 +944,7 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
                    tp_rank, ep_size, ep_rank, cluster_size, cluster_rank, enable_alltoall,
                    min_latency_mode, profile_ids, enable_pdl,
                    static_cast<ActivationType>(base_activation_type), workspace_buffer,
-                   nvfp4_4over6_code);
+                   nvfp4_4over6_code, residual, output_alpha);
           });
     } else if (name == "run_moe_min_latency") {
       return Function::FromTyped(

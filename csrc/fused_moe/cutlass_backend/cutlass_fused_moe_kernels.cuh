@@ -2422,13 +2422,15 @@ constexpr static int FINALIZE_THREADS_PER_BLOCK = 256;
 // Final kernel to unpermute and scale
 // This kernel unpermutes the original data, does the k-way reduction and performs the final skip
 // connection.
-template <typename OutputType, class GemmOutputType, class ScaleBiasType, ScaleMode SCALE_MODE>
+template <typename OutputType, class GemmOutputType, class ScaleBiasType, ScaleMode SCALE_MODE,
+          bool ADD_RESIDUAL>
 __global__ void finalizeMoeRoutingKernel(
     GemmOutputType const* expanded_permuted_rows, OutputType* reduced_unpermuted_output,
     ScaleBiasType const* bias, float const* scales, int const* unpermuted_row_to_permuted_row,
     int const* token_selected_experts, int64_t const num_rows, int const* num_active_tokens_ptr,
     int64_t const padded_cols, int64_t const unpadded_cols, int64_t const experts_per_token,
-    int const num_experts_per_node, int const start_expert_id) {
+    int const num_experts_per_node, int const start_expert_id, OutputType const* residual,
+    float output_alpha) {
   assert(padded_cols % 4 == 0);
   assert(unpadded_cols % 4 == 0);
   assert(unpadded_cols <= padded_cols);
@@ -2501,6 +2503,18 @@ __global__ void finalizeMoeRoutingKernel(
       }
 
       OutputElem output_elem = arrayConvert<ComputeElem, OutputElem>(thread_output);
+      if constexpr (ADD_RESIDUAL) {
+        // Round the MoE result as in a standalone store before scaling it in FP32.
+        auto const* residual_row =
+            reinterpret_cast<OutputElem const*>(residual + original_row * unpadded_cols);
+        ComputeElem const rounded = arrayConvert<OutputElem, ComputeElem>(output_elem);
+        ComputeElem sum = arrayConvert<OutputElem, ComputeElem>(residual_row[elem_index]);
+#pragma unroll
+        for (int i = 0; i < FINALIZE_ELEM_PER_THREAD; ++i) {
+          sum[i] = fmaf(output_alpha, rounded[i], sum[i]);
+        }
+        output_elem = arrayConvert<ComputeElem, OutputElem>(sum);
+      }
       reduced_row_ptr_v[elem_index] = output_elem;
     }
   }
@@ -2621,7 +2635,7 @@ void finalizeMoeRoutingKernelLauncher(
     int const* num_active_tokens_ptr, int64_t const padded_cols, int64_t const unpadded_cols,
     int64_t const experts_per_token, int64_t const num_experts_per_node,
     MOEParallelismConfig parallelism_config, bool const enable_alltoall, bool enable_pdl,
-    cudaStream_t stream) {
+    cudaStream_t stream, void const* residual, float output_alpha) {
   // Only add bias on rank 0 for tensor parallelism
   bool const is_rank_0 = parallelism_config.tp_rank == 0;
   ScaleBiasType const* bias_ptr = is_rank_0 ? bias : nullptr;
@@ -2637,6 +2651,7 @@ void finalizeMoeRoutingKernelLauncher(
   config.attrs = attrs;
 
   if (parallelism_config.ep_size > 1 && enable_alltoall) {
+    TLLM_CHECK(residual == nullptr);
     // If all-to-all comm is enabled, finalizeMoeRouting doesn't need to fill the invalid output
     // tokens with zeros.
     static int const smCount = tensorrt_llm::common::getMultiProcessorCount();
@@ -2665,27 +2680,33 @@ void finalizeMoeRoutingKernelLauncher(
     int64_t const threads = FINALIZE_THREADS_PER_BLOCK;
     config.gridDim = blocks;
     config.blockDim = threads;
-    auto func = final_scales ? &finalizeMoeRoutingKernel<OutputType, GemmOutputType, ScaleBiasType,
-                                                         ScaleMode::DEFAULT>
-                             : &finalizeMoeRoutingKernel<OutputType, GemmOutputType, ScaleBiasType,
-                                                         ScaleMode::NO_SCALE>;
+    auto select_kernel = [final_scales](auto add_residual) {
+      constexpr bool add = decltype(add_residual)::value;
+      return final_scales ? &finalizeMoeRoutingKernel<OutputType, GemmOutputType, ScaleBiasType,
+                                                      ScaleMode::DEFAULT, add>
+                          : &finalizeMoeRoutingKernel<OutputType, GemmOutputType, ScaleBiasType,
+                                                      ScaleMode::NO_SCALE, add>;
+    };
+    auto func = residual ? select_kernel(std::true_type{}) : select_kernel(std::false_type{});
     cudaLaunchKernelEx(&config, func, expanded_permuted_rows, reduced_unpermuted_output, bias_ptr,
                        final_scales, unpermuted_row_to_permuted_row, token_selected_experts,
                        num_rows, num_active_tokens_ptr, padded_cols, unpadded_cols,
-                       experts_per_token, num_experts_per_node, start_expert_id);
+                       experts_per_token, num_experts_per_node, start_expert_id,
+                       static_cast<OutputType const*>(residual), output_alpha);
   }
 }
 
-#define INSTANTIATE_FINALIZE_MOE_ROUTING(OutputT, GemmOutputT, ScaleBiasT)                  \
-  template void finalizeMoeRoutingKernelLauncher<OutputT, GemmOutputT, ScaleBiasT>(         \
-      GemmOutputT const* expanded_permuted_rows, OutputT* reduced_unpermuted_output,        \
-      ScaleBiasT const* bias, float const* final_scales,                                    \
-      int const* unpermuted_row_to_permuted_row, int const* permuted_row_to_unpermuted_row, \
-      int const* expert_for_source_row, int64_t const* expert_first_token_offset,           \
-      int64_t const num_rows, int const* num_active_tokens_ptr, int64_t const padded_cols,  \
-      int64_t const actual_cols, int64_t const experts_per_token,                           \
-      int64_t const num_experts_per_node, MOEParallelismConfig parallelism_config,          \
-      bool const enable_alltoall, bool enable_pdl, cudaStream_t stream);
+#define INSTANTIATE_FINALIZE_MOE_ROUTING(OutputT, GemmOutputT, ScaleBiasT)                    \
+  template void finalizeMoeRoutingKernelLauncher<OutputT, GemmOutputT, ScaleBiasT>(           \
+      GemmOutputT const* expanded_permuted_rows, OutputT* reduced_unpermuted_output,          \
+      ScaleBiasT const* bias, float const* final_scales,                                      \
+      int const* unpermuted_row_to_permuted_row, int const* permuted_row_to_unpermuted_row,   \
+      int const* expert_for_source_row, int64_t const* expert_first_token_offset,             \
+      int64_t const num_rows, int const* num_active_tokens_ptr, int64_t const padded_cols,    \
+      int64_t const actual_cols, int64_t const experts_per_token,                             \
+      int64_t const num_experts_per_node, MOEParallelismConfig parallelism_config,            \
+      bool const enable_alltoall, bool enable_pdl, cudaStream_t stream, void const* residual, \
+      float output_alpha);
 
 // // Instantiate the data types that are used by the external pytorch op
 // INSTANTIATE_FINALIZE_MOE_ROUTING(half, half, half);
@@ -4005,7 +4026,8 @@ void CutlassMoeFCRunner<
                            int64_t const num_experts_per_node, int64_t const k,
                            MOEParallelismConfig parallelism_config, bool const enable_alltoall,
                            QuantParams& quant_params, bool enable_pdl, cudaStream_t stream,
-                           int const* num_active_tokens_ptr, bool fp32_final_output) {
+                           int const* num_active_tokens_ptr, bool fp32_final_output,
+                           void const* residual, float output_alpha) {
   int shape_n = hidden_size;
   int shape_k = inter_size;
 
@@ -4025,14 +4047,14 @@ void CutlassMoeFCRunner<
         unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row, token_selected_experts,
         expert_first_token_offset, num_rows, num_active_tokens_ptr, hidden_size,
         unpadded_hidden_size, k, num_experts_per_node, parallelism_config, enable_alltoall,
-        enable_pdl, stream);
+        enable_pdl, stream, residual, output_alpha);
   } else {
     finalizeMoeRoutingKernelLauncher<OutputType, UnfusedGemmOutputType>(
         static_cast<UnfusedGemmOutputType const*>(gemm_output), final_output, fc2_expert_biases,
         unpermuted_final_scales, unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row,
         token_selected_experts, expert_first_token_offset, num_rows, num_active_tokens_ptr,
         hidden_size, unpadded_hidden_size, k, num_experts_per_node, parallelism_config,
-        enable_alltoall, enable_pdl, stream);
+        enable_alltoall, enable_pdl, stream, residual, output_alpha);
   }
 }
 
@@ -4352,7 +4374,8 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
           MOEParallelismConfig parallelism_config, bool const enable_alltoall,
           cutlass_extensions::CutlassGemmConfig config, bool min_latency_mode,
           int* num_active_experts_per, int* active_expert_global_ids, bool enable_pdl,
-          int const* num_active_tokens_ptr, bool fp32_final_output) {
+          int const* num_active_tokens_ptr, bool fp32_final_output, void const* residual,
+          float output_alpha) {
   int64_t const* total_tokens_including_expert = expert_first_token_offset + 1;
 
   bool const using_tma_ws_gemm2 = gemm_runner.isTmaWarpSpecialized(config);
@@ -4370,7 +4393,7 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
         unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row, token_selected_experts,
         num_valid_tokens_ptr, num_rows, expanded_num_rows, hidden_size, unpadded_hidden_size,
         inter_size, num_experts_per_node, k, parallelism_config, enable_alltoall, quant_params,
-        enable_pdl, stream, num_active_tokens_ptr, fp32_final_output);
+        enable_pdl, stream, num_active_tokens_ptr, fp32_final_output, residual, output_alpha);
     return;
   }
 
@@ -4379,10 +4402,11 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
     tma_ws_input = tma_ws_input_template;
     if (tma_ws_input.fusion == TmaWarpSpecializedGroupedGemmInput::EpilogueFusion::FINALIZE) {
       // The fused epilogue zero-fills every buffer row and stores OutputType, so it can honor
-      // neither a device token count nor an fp32 output; both select the unfused finalize.
-      TLLM_CHECK_WITH_INFO(num_active_tokens_ptr == nullptr && !fp32_final_output,
-                           "GEMM2 finalize fusion is incompatible with num_active_tokens and "
-                           "fp32 output");
+      // neither a live token count nor an FP32 output. Residual addition also needs a separate
+      // store.
+      TLLM_CHECK_WITH_INFO(num_active_tokens_ptr == nullptr && !fp32_final_output && !residual,
+                           "GEMM2 finalize fusion is incompatible with num_active_tokens, "
+                           "fp32 output or residual addition");
       // TODO For some reason this has to be done here, it should not overlap with anything else,
       // but doing it in setupTmaWarpSpecializedInputs gives a different result. Ideally, we want
       // this to run on a second stream and overlap with everything else
@@ -4463,14 +4487,14 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
           unpermuted_final_scales, unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row,
           token_selected_experts, expert_first_token_offset, num_rows, num_active_tokens_ptr,
           hidden_size, unpadded_hidden_size, k, num_experts_per_node, parallelism_config,
-          enable_alltoall, enable_pdl, stream);
+          enable_alltoall, enable_pdl, stream, residual, output_alpha);
     } else {
       finalizeMoeRoutingKernelLauncher<OutputType, GemmRows>(
           gemm_rows, final_output, fc2_expert_biases, unpermuted_final_scales,
           unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row, token_selected_experts,
           expert_first_token_offset, num_rows, num_active_tokens_ptr, hidden_size,
           unpadded_hidden_size, k, num_experts_per_node, parallelism_config, enable_alltoall,
-          enable_pdl, stream);
+          enable_pdl, stream, residual, output_alpha);
     }
   };
   if (has_different_output_type_ampere || has_different_output_type_tma_ws) {
@@ -4729,7 +4753,9 @@ void CutlassMoeFCRunner<
                     bool use_lora, LoraParams& lora_params, bool use_deepseek_fp8_block_scale,
                     bool use_mxfp8_act_scaling, bool min_latency_mode,
                     MoeMinLatencyParams& min_latency_params, bool enable_pdl, cudaStream_t stream,
-                    int const* num_active_tokens_ptr) {
+                    int const* num_active_tokens_ptr, void const* residual, float output_alpha) {
+  TLLM_CHECK_WITH_INFO(!residual || (!min_latency_mode && !enable_alltoall && !use_fused_finalize_),
+                       "residual requires the unfused finalize without min latency or all-to-all");
   static constexpr bool int_scales_required = std::is_same<WeightType, uint8_t>::value ||
                                               std::is_same<WeightType, cutlass::uint4b_t>::value ||
                                               use_wfp4a16;
@@ -5148,16 +5174,16 @@ void CutlassMoeFCRunner<
                            num_valid_tokens_ptr, expanded_num_rows, inter_size, use_awq, stream);
     sync_check_cuda_error(stream);
     void* const fc2_gemm_output = use_fused_block_scale_quant ? glu_inter_result_ : gemm2_result;
-    Self::gemm2(moe_gemm_runner_, blockscale_gemm_runner, gemm2_input, fc2_gemm_output,
-                final_output, gemm_expert_first_token_offset, gemm2_tma_ws_input,
-                fc2_expert_weights, fc2_expert_biases, fc2_int_scales, fc2_fp8_dequant,
-                fc2_fp4_act_scale_, quant_params, token_topk_unpermuted_scales,
-                permuted_token_final_scales_, unpermuted_row_to_permuted_row,
-                permuted_row_to_unpermuted_row_, token_selected_experts, num_valid_tokens_ptr,
-                num_rows, expanded_num_rows, hidden_size, unpadded_hidden_size, inter_size,
-                num_experts_per_node, experts_per_token, alpha_scale_ptr_array_fc2_, use_lora,
-                lora_fc2_result_, stream, parallelism_config, enable_alltoall, *gemm2_config_,
-                false, nullptr, nullptr, enable_pdl, num_active_tokens_ptr, fp32_final_output_);
+    Self::gemm2(
+        moe_gemm_runner_, blockscale_gemm_runner, gemm2_input, fc2_gemm_output, final_output,
+        gemm_expert_first_token_offset, gemm2_tma_ws_input, fc2_expert_weights, fc2_expert_biases,
+        fc2_int_scales, fc2_fp8_dequant, fc2_fp4_act_scale_, quant_params,
+        token_topk_unpermuted_scales, permuted_token_final_scales_, unpermuted_row_to_permuted_row,
+        permuted_row_to_unpermuted_row_, token_selected_experts, num_valid_tokens_ptr, num_rows,
+        expanded_num_rows, hidden_size, unpadded_hidden_size, inter_size, num_experts_per_node,
+        experts_per_token, alpha_scale_ptr_array_fc2_, use_lora, lora_fc2_result_, stream,
+        parallelism_config, enable_alltoall, *gemm2_config_, false, nullptr, nullptr, enable_pdl,
+        num_active_tokens_ptr, fp32_final_output_, residual, output_alpha);
     sync_check_cuda_error(stream);
   }
 }

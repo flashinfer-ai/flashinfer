@@ -2111,6 +2111,36 @@ def test_cutlass_fused_moe_fi_trace_output_dtype():
             assert defn["outputs"]["output"]["dtype"] == name
 
 
+def test_cutlass_fused_moe_trace_residual():
+    from flashinfer.trace.templates.moe import cutlass_fused_moe_trace
+
+    rng = torch.Generator().manual_seed(7)
+    inputs = dict(
+        input=torch.randn(4, 16, generator=rng, dtype=torch.bfloat16),
+        token_selected_experts=torch.tensor([[0], [1], [1], [0]], dtype=torch.int32),
+        token_final_scales=torch.ones(4, 1),
+        fc1_expert_weights=torch.randn(2, 64, 16, generator=rng, dtype=torch.bfloat16),
+        fc2_expert_weights=torch.randn(2, 16, 32, generator=rng, dtype=torch.bfloat16),
+    )
+    residual = torch.randn(4, 16, generator=rng, dtype=torch.bfloat16)
+    trace = flashinfer.fused_moe.cutlass_fused_moe.fi_trace(
+        **inputs,
+        quant_scales=[],
+        output_dtype=residual.dtype,
+        residual=residual,
+        output_alpha=0.7,
+    )
+    assert trace["inputs"]["residual"]["dtype"] == "bfloat16"
+    assert trace["inputs"]["output_alpha"]["dtype"] == "float32"
+    reference = cutlass_fused_moe_trace.reference
+    rounded = reference(**inputs)
+    actual = reference(**inputs, residual=residual, output_alpha=0.7)
+    expected = torch.add(residual.float(), rounded.float(), alpha=0.7).to(
+        residual.dtype
+    )
+    assert torch.equal(actual, expected)
+
+
 def test_fi_trace_filename_matches_definition_name(tmp_path):
     """The written filename is exactly '<definition_name>.json'."""
     from flashinfer.decode import BatchDecodeWithPagedKVCacheWrapper

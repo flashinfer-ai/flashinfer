@@ -81,7 +81,7 @@ void finalizeMoeRoutingKernelLauncher(
     int const* num_active_tokens_ptr, int64_t const padded_cols, int64_t const unpadded_cols,
     int64_t const experts_per_token, int64_t const num_experts_per_node,
     MOEParallelismConfig parallelism_config, bool const enable_alltoall, bool enable_pdl,
-    cudaStream_t stream);
+    cudaStream_t stream, void const* residual = nullptr, float output_alpha = 1.f);
 
 }  // namespace cutlass_kernels
 }  // namespace kernels
