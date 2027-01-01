@@ -54,14 +54,24 @@ def test_logits_sampling_masked_tile_boundaries(
     assert samples.dtype == (indices_dtype or torch.int32)
 
 
+def test_logits_sampling_common_offset():
+    # Competing tokens across threads and tiles. All differences survive the
+    # translation exactly in float32, so the same draws should pick the same IDs.
+    logits = torch.full((256, 4100), -64.0, device="cuda", dtype=torch.float32)
+    logits[:, [0, 4, 4096, 4097]] = torch.arange(4, device="cuda", dtype=torch.float32)
+    expected = flashinfer.sampling_from_logits(logits, seed=17, offset=0)
+    actual = flashinfer.sampling_from_logits(logits + 2**23, seed=17, offset=0)
+    assert torch.equal(actual, expected)
+
+
 @pytest.mark.parametrize("vocab_size", [4097, 4098, 8196, 151936])
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_logits_sampling_ties_across_tiles(vocab_size, deterministic):
-    # At this magnitude, adding Gumbel noise rounds back to the same FP32 value, and
-    # equal maxima resolve to the larger position.
+    # Only true ties after adding Gumbel noise should prefer the larger position.
+    # Equal finite logits still compete, whereas +inf stays tied.
     logits = torch.full((8, vocab_size), -torch.inf, device="cuda")
-    logits[:4, [0, vocab_size - 1]] = 1e30
-    logits[4:, ::7] = 1e30
+    logits[:4, [0, vocab_size - 1]] = torch.inf
+    logits[4:, ::7] = torch.inf
     expected = [vocab_size - 1] * 4 + [(vocab_size - 1) // 7 * 7] * 4
     samples = flashinfer.sampling_from_logits(
         logits, deterministic=deterministic, seed=12345, offset=17
@@ -77,7 +87,7 @@ def test_logits_sampling_ties_within_tile(vocab_size, positions, deterministic):
     # so these ties are settled inside one block reduction: between the lanes of one
     # thread, the threads of one warp, or the warps of one block.
     logits = torch.full((8, vocab_size), -torch.inf, device="cuda")
-    logits[:, list(positions)] = 1e30
+    logits[:, list(positions)] = torch.inf
     samples = flashinfer.sampling_from_logits(
         logits, deterministic=deterministic, seed=12345, offset=17
     )

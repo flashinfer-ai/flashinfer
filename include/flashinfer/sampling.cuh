@@ -733,27 +733,6 @@ __device__ __forceinline__ vec_t<DType, VEC_SIZE> GenerateGumbelNoise(uint64_t p
   }
 }
 
-// Strict total order on (value, position): NaN above every number, ties to the larger position.
-struct LogitsArgMaxOp {
-  template <typename T>
-  __device__ __forceinline__ T operator()(const T& a, const T& b) const {
-    const bool a_nan = a.data != a.data;
-    const bool b_nan = b.data != b.data;
-    if (a_nan || b_nan) {
-      return (a_nan == b_nan) ? (a.index > b.index ? a : b) : (a_nan ? a : b);
-    }
-    return (a.data > b.data || (a.data == b.data && a.index > b.index)) ? a : b;
-  }
-};
-
-// The same order for blocks with no NaN: larger value wins, ties to the larger position.
-struct LogitsArgMaxFiniteOp {
-  template <typename T>
-  __device__ __forceinline__ T operator()(const T& a, const T& b) const {
-    return (a.data > b.data || (a.data == b.data && a.index > b.index)) ? a : b;
-  }
-};
-
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
           typename DType, typename IdType, bool ALIGNED_OFFSET = false>
@@ -777,14 +756,16 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
   const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
   // Positions are 32-bit whatever IdType is. Slots past d keep their position, so a row
   // that is -inf everywhere still resolves to the last slot; the output maps a padded slot to 0.
-  using Candidate = DataAndIndex<DType, uint32_t>;
-  using SharedMem = typename BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>::TempStorage;
+  using ArgMax = BlockReduce<uint64_t, BLOCK_THREADS, REDUCE_ALGORITHM>;
+  using SharedMem = typename ArgMax::TempStorage;
   extern __shared__ __align__(alignof(SharedMem)) uint8_t smem_sampling_logit[];
   auto& temp_storage = reinterpret_cast<SharedMem&>(smem_sampling_logit);
 
   vec_t<DType, VEC_SIZE> logits_vec;
-  Candidate max_data = {-cuda::std::numeric_limits<DType>::infinity(), 0};
-  Candidate nan_data = max_data;
+  DType best_logit = -cuda::std::numeric_limits<DType>::infinity();
+  uint32_t best_idx = 0;
+  DType best_noise = 0.f;
+  uint32_t nan_idx = UINT32_MAX;
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
@@ -797,24 +778,35 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
       const uint32_t token_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE + j;
-      const DType value = token_idx < d ? logits_vec[j] + gumbel_noise[j]
-                                        : -cuda::std::numeric_limits<DType>::infinity();
-      max_data = max_data.data > value ? max_data : Candidate{value, token_idx};
-      nan_data = value != value ? Candidate{value, token_idx} : nan_data;
+      // Compare differences so a common logit offset cannot swallow the noise.
+      // Later slots win ties, including equal infinities (inf - inf is NaN).
+      const DType value = logits_vec[j];
+      const bool keep = best_logit - value > gumbel_noise[j] - best_noise;
+      best_noise = keep ? best_noise : gumbel_noise[j];
+      best_logit = keep ? best_logit : value;
+      best_idx = keep ? best_idx : token_idx;
+      nan_idx = value != value ? token_idx : nan_idx;
     }
   }
-  const bool thread_has_nan = nan_data.data != nan_data.data;
-  if (thread_has_nan) max_data = nan_data;
-  // The flag is block-uniform, so exactly one of the two reductions runs on temp_storage.
-  if (__syncthreads_or(thread_has_nan)) {
-    max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
-                   .Reduce(max_data, LogitsArgMaxOp());
-  } else {
-    max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
-                   .Reduce(max_data, LogitsArgMaxFiniteOp());
-  }
+  // The global winner is among the thread winners. Their largest raw logit gives
+  // a common origin near the winning score without rereading the vocabulary.
+  using MaxReduce = BlockReduce<DType, BLOCK_THREADS, REDUCE_ALGORITHM>;
+  __shared__ typename MaxReduce::TempStorage max_storage;
+  __shared__ DType shift;
+  DType winner_max = MaxReduce(max_storage).Reduce(best_logit, MaxReduceOp{});
+  if (tx == 0) shift = isfinite(winner_max) ? winner_max : 0.f;
+  __syncthreads();
+
+  // The high word orders scores (including tied signed zeros), the low word breaks
+  // ties by position. NaNs rank above +inf and the last NaN wins.
+  const float score = (best_logit - shift) + best_noise;
+  const uint32_t key =
+      nan_idx != UINT32_MAX ? UINT32_MAX : FilteredTopKTraits<float, true>::ToOrdered(score);
+  const uint32_t index = nan_idx != UINT32_MAX ? nan_idx : best_idx;
+  const uint64_t packed = (static_cast<uint64_t>(key) << 32) | index;
+  const uint32_t winner = static_cast<uint32_t>(ArgMax(temp_storage).Reduce(packed, MaxReduceOp{}));
   if (tx == 0) {
-    output[bx] = max_data.index < d ? max_data.index : 0;
+    output[bx] = winner < d ? winner : 0;
   }
 }
 
@@ -1930,8 +1922,8 @@ cudaError_t SamplingFromLogits(T* logits, IdType* output, IdType* indices, uint3
     dim3 nthrs(BLOCK_THREADS);
     void* args[] = {&logits,   &output,     &indices,    &d,           &seed_arr,
                     &seed_val, &offset_arr, &offset_val, &seed_stride, &offset_stride};
-    const uint32_t smem_size = sizeof(
-        typename BlockReduce<DataAndIndex<T, uint32_t>, BLOCK_THREADS, REDUCE_ALGO>::TempStorage);
+    const uint32_t smem_size =
+        sizeof(typename BlockReduce<uint64_t, BLOCK_THREADS, REDUCE_ALGO>::TempStorage);
 
     DISPATCH_ALIGNED_VEC_SIZE(
         vec_size, VEC_SIZE, {DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, {
