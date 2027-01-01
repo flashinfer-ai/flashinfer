@@ -102,7 +102,8 @@ def msa_sparse_attention(
     q2k_indices : torch.Tensor
         Int32 tensor of shape ``(num_kv_heads, total_q, topk)`` containing the
         selected KV block indices for each query, sorted ascending and padded
-        with ``-1``.
+        with ``-1``. On compute capability 10.0/10.3, ``q2k_indices`` must be
+        16-byte aligned.
     cu_seqlens_q : torch.Tensor
         Int32 cumulative query sequence lengths of shape ``(batch_size + 1,)``.
     cu_seqlens_k : Optional[torch.Tensor], default=None

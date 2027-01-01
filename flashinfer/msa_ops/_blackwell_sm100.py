@@ -1400,6 +1400,8 @@ def _validate_attention_tensors(
         )
     if int(q2k_indices.shape[2]) != _TOPK:
         raise ValueError("Blackwell MSA sparse attention requires topk=16")
+    if q2k_indices.data_ptr() % 16 != 0:
+        raise ValueError("q2k_indices must be 16-byte aligned")
     return total_q, num_q_heads, num_kv_heads, group_size
 
 
