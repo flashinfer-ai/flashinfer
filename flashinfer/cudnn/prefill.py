@@ -2299,6 +2299,7 @@ def cudnn_batch_prefill_with_kv_cache(
     ----------
     q : torch.Tensor
         Packed query tensor with shape ``(total_qo_tokens, num_heads_qo, head_dim_qk)``.
+        The cubin backend makes a contiguous copy of noncontiguous queries.
     k_cache : torch.Tensor
         Key cache.  If paged:
         ``(total_num_pages, num_heads_kv, page_size, head_dim_qk)``; otherwise
@@ -2353,8 +2354,9 @@ def cudnn_batch_prefill_with_kv_cache(
         ``batch_offsets_units`` (element offsets count elements of ``q``'s own
         storage: ``token_offset * q.stride(0)``, which is
         ``token_offset * num_heads_qo * head_dim_qk`` for a contiguous ``q``).
-        Required when ``batch_size > 1`` on the cuDNN graph path; may be
-        omitted only for ``batch_size == 1``.
+        Required when ``batch_size > 1`` on the cuDNN graph path. On the cubin
+        path, omit both Q and O offsets unless they match the packed prefix
+        sums of ``actual_seq_lens_q``. Gaps require the graph backend.
     batch_offsets_o : Optional[torch.Tensor]
         Cumulative per-request start offsets into the packed output tensor,
         shape ``(batch_size + 1,)``, int32, on GPU, in the units given by
@@ -2540,7 +2542,7 @@ def cudnn_batch_prefill_with_kv_cache(
         if out.device != q.device:
             raise ValueError(f"out must be on {q.device}, got {out.device}")
 
-    if batch_offsets_units == "tokens":
+    if use_cudnn_graph and batch_offsets_units == "tokens":
         # Convenience feature to allow user to set just batch_offsets_{q,k} if desired.
         if batch_offsets_o is None:
             batch_offsets_o = batch_offsets_q
@@ -2686,12 +2688,42 @@ def cudnn_batch_prefill_with_kv_cache(
             raise NotImplementedError(
                 "the cubin cuDNN prefill path only returns base-2 LSE"
             )
+        # Both cubin descriptor builders advance Q and O by the actual query
+        # lengths. Check offsets in the original storage before packing Q.
+        if batch_offsets_q is not None or batch_offsets_o is not None:
+            lengths = actual_seq_lens_q_gpu.reshape(-1)
+            starts = torch.cat((lengths.new_zeros(1), lengths)).cumsum(0)
+            for name, offsets, tensor in (
+                ("batch_offsets_q", batch_offsets_q, q),
+                ("batch_offsets_o", batch_offsets_o, out),
+            ):
+                if offsets is None:
+                    continue
+                if (
+                    offsets.device != q.device
+                    or offsets.dtype not in (torch.int32, torch.int64)
+                    or offsets.shape != starts.shape
+                ):
+                    raise ValueError(
+                        f"{name} must be an int32 or int64 tensor of shape "
+                        f"({num_sequences + 1},) on {q.device}"
+                    )
+                expected = (
+                    starts
+                    if batch_offsets_units == "tokens"
+                    else starts * tensor.stride(0)
+                )
+                torch._assert_async(
+                    (offsets == expected).all(),
+                    f"{name}: the cubin backend requires packed offsets matching "
+                    "actual_seq_lens_q; use the cuDNN graph backend for gaps",
+                )
         run_func = get_cudnn_fmha_gen_module().prefill
         run_func(
             num_sequences,
             max_token_per_sequence,  # max_s_qo
             max_sequence_kv,  # max_s_kv
-            q,
+            q.contiguous(),
             k_cache,
             v_cache,
             scale,

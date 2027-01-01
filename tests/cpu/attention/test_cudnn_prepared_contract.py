@@ -542,6 +542,66 @@ def test_decode_cubin_preserves_offsets(monkeypatch, decode_inputs):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("backend", ["cubin", None])
+@pytest.mark.parametrize("units", ["tokens", "elements"])
+@pytest.mark.parametrize("layout", ["strided_q", "batch_offsets_q", "batch_offsets_o"])
+def test_prefill_cubin_packed_layout(monkeypatch, backend, units, layout):
+    # Cover both explicit cubin selection and fallback without the frontend.
+    monkeypatch.setattr(prefill, "CUDNN_AVAILABLE", backend is not None)
+    calls = []
+    monkeypatch.setattr(
+        prefill,
+        "get_cudnn_fmha_gen_module",
+        lambda: SimpleNamespace(prefill=lambda *args: calls.append(args)),
+    )
+    q = torch.randn(6, 12, 128, dtype=torch.bfloat16)[:, :8]
+    kv = torch.empty(2, 2, 16, 128, dtype=q.dtype)
+    lengths = torch.tensor([2, 3], dtype=torch.int32).view(2, 1, 1, 1)
+
+    def run(query, **offsets):
+        prefill.cudnn_batch_prefill_with_kv_cache(
+            query,
+            kv,
+            kv,
+            128**-0.5,
+            torch.empty(0),
+            max_token_per_sequence=3,
+            max_sequence_kv=16,
+            actual_seq_lens_q=lengths,
+            actual_seq_lens_kv=lengths,
+            block_tables=torch.arange(2, dtype=torch.int32).view(2, 1),
+            causal=True,
+            return_lse=True,
+            backend=backend,
+            batch_offsets_units=units,
+            **offsets,
+        )
+
+    if layout != "strided_q":
+        packed = q.contiguous()
+        gap = torch.tensor([0, 3, 6], dtype=torch.int32)
+        if units == "elements":
+            gap *= packed.stride(0)
+        with pytest.raises(RuntimeError, match=layout):
+            run(packed, **{layout: gap})
+        assert not calls
+        return
+
+    packed = q[:5].contiguous()
+    run(packed)
+    assert calls.pop()[3] is packed
+    dense = torch.tensor([0, 2, 5], dtype=torch.int32)
+    run(
+        q[:5],
+        batch_offsets_q=dense if units == "tokens" else dense * q.stride(0),
+        batch_offsets_o=dense if units == "tokens" else dense * packed.stride(0),
+    )
+    launched_q = calls.pop()[3]
+    assert launched_q.is_contiguous()
+    torch.testing.assert_close(launched_q, packed)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("ordered", [False, True])
 def test_decode_binding_is_per_call_and_lse_is_base2(
     monkeypatch, decode_inputs, ordered
