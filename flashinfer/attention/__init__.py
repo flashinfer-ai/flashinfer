@@ -20,6 +20,7 @@ from ._core import (
     BatchAttentionWithAttentionSinkWrapper,
     BatchDecodeWithAttentionSinkWrapper,
     BatchPrefillWithCausalBidirectionalRangesWrapper,
+    BatchPrefillWithRelativeBiasWrapper,
 )
 
 __all__ = [
@@ -27,4 +28,5 @@ __all__ = [
     "BatchAttentionWithAttentionSinkWrapper",
     "BatchDecodeWithAttentionSinkWrapper",
     "BatchPrefillWithCausalBidirectionalRangesWrapper",
+    "BatchPrefillWithRelativeBiasWrapper",
 ]
