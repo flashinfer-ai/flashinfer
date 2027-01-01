@@ -176,6 +176,42 @@ def _block_mask_to_vsa_index(
     )
 
 
+def _check_bsr_layout(
+    indptr: torch.Tensor,
+    indices: torch.Tensor,
+    M: int,
+    N: int,
+    R: int,
+    C: int,
+) -> None:
+    """Validate a BSR pattern for the paged-KV (FA2/FA3) block-sparse path.
+
+    That path views K/V as ``N // C`` pages of ``C`` rows and passes ``indices``
+    straight through as page indices, and it derives one query segment of ``R``
+    rows per ``indptr`` row. An index outside ``[0, N // C)`` makes the kernel
+    read a page past either end of K/V, and an ``indptr`` with the wrong number
+    of rows makes the query segments overrun or skip rows of ``q``.
+    """
+    if N % C != 0:
+        raise ValueError(f"N must be divisible by C, got N={N}, C={C}.")
+    num_blocks_row = len(indptr) - 1
+    expected_blocks_row = (M + R - 1) // R
+    if num_blocks_row != expected_blocks_row:
+        raise ValueError(
+            f"indptr must have ceil_div(M, R) + 1 = {expected_blocks_row + 1} "
+            f"entries for M={M}, R={R}, got {len(indptr)}."
+        )
+    num_blocks_col = N // C
+    if indices.numel() > 0:
+        idx_min = int(indices.min().item())
+        idx_max = int(indices.max().item())
+        if idx_min < 0 or idx_max >= num_blocks_col:
+            raise ValueError(
+                f"indices out of bound: every block index must be in "
+                f"[0, N // C) = [0, {num_blocks_col}), got [{idx_min}, {idx_max}]."
+            )
+
+
 def convert_bsr_mask_layout(mask: torch.Tensor, indptr: torch.Tensor) -> torch.Tensor:
     r"""Convert mask from BSR data layout to flashinfer's flattened mask layout.
 
@@ -1168,12 +1204,11 @@ class BlockSparseAttentionWrapper:
         if logits_soft_cap is None:
             logits_soft_cap = 0.0
 
+        _check_bsr_layout(indptr, indices, M, N, R, C)
         num_blocks_row = len(indptr) - 1
         qo_indptr_host = R * torch.arange(num_blocks_row + 1, dtype=torch.int32)
         qo_indptr_host[-1] = M
         qo_indptr = qo_indptr_host.to(indptr.device, non_blocking=non_blocking)
-        if indices.numel() > 0 and indices.max().item() * C > N:
-            raise ValueError("indices out of bound")
         last_block_len = torch.full(
             (num_blocks_row,), C, dtype=torch.int32, device=indptr.device
         )
