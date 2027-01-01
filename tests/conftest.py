@@ -44,6 +44,7 @@ from flashinfer.jit import JitSpec, JitSpecNvcc, MissingJITCacheError
 pytest_plugins = [
     "tests.infra.test_helpers.parametrize",
     "tests.infra.test_helpers.cuda_matmul",
+    "tests.infra.test_helpers.gpu_ci",
 ]
 
 # Global tracking for JIT cache coverage
