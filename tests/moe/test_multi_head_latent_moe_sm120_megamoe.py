@@ -111,3 +111,33 @@ def test_sm120_megamoe_empty_input(backend: str):
         top_k=6,
     )
     assert out.shape == (0, H, D)
+
+
+@pytest.mark.skipif(not _is_sm120(), reason="Requires SM120 Blackwell GPU")
+def test_sm120_nvfp4_small_amplitude_accuracy():
+    """Verify NVFP4 preserves accuracy when SwiGLU7 hidden blocks have small amplitudes."""
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    T, H, E, D, I, top_k = 256, 2, 16, 512, 2048, 8
+    G = H * E
+    x = torch.randn((T, H, D), dtype=torch.bfloat16, device=device) * 0.02
+    w_gate = torch.randn((G, D, I), dtype=torch.bfloat16, device=device) * 0.03
+    w_up = torch.randn((G, D, I), dtype=torch.bfloat16, device=device) * 0.03
+    w_down = torch.randn((G, I, D), dtype=torch.bfloat16, device=device) * 0.03
+    router_weight = torch.randn((H, E, D), dtype=torch.bfloat16, device=device) * 0.08
+    expert_bias = torch.zeros((H, E), dtype=torch.float32, device=device)
+
+    ref = _reference_multi_head_latent_moe(
+        x, w_gate, w_up, w_down, router_weight, expert_bias, top_k=top_k
+    )
+    prepared = prepare_weights(
+        w_gate, w_up, w_down, router_weight, backend="sm120_nvfp4"
+    )
+    cand = multi_head_latent_moe(x, prepared, expert_bias, top_k=top_k)
+
+    assert torch.isfinite(cand).all()
+    a, b = ref.float().reshape(-1), cand.float().reshape(-1)
+    cos = torch.nn.functional.cosine_similarity(a, b, dim=0).item()
+    rel_l2 = (a - b).norm().item() / max(a.norm().item(), 1e-12)
+    assert cos >= 0.98, f"sm120_nvfp4 small_amp: cos={cos:.6f} < 0.98"
+    assert rel_l2 <= 0.21, f"sm120_nvfp4 small_amp: rel_l2={rel_l2:.6f} > 0.21"

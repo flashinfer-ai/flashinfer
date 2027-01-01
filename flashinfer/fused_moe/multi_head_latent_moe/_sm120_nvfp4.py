@@ -142,7 +142,7 @@ __device__ __forceinline__ void quantize_block16_nvfp4(
         s[i] = x;
         amax = fmaxf(amax, fabsf(x));
     }
-    sf_u8 = cvt_e4m3_u8(fmaxf(amax * (1.0f / 6.0f), 1.0f / 64.0f));
+    sf_u8 = cvt_e4m3_u8(fmaxf(amax * (1.0f / 6.0f), 1.0f / 512.0f));
     float inv_sf = rcp_approx(e4m3_u8_to_f32(sf_u8));
     #pragma unroll
     for (int i = 0; i < 16; ++i) s[i] *= inv_sf;
@@ -388,7 +388,7 @@ __device__ __forceinline__ float swiglu7_pair(float gate, float up, float alpha_
 __device__ __forceinline__ void fc1_epilogue_reg_nvfp4(
     const float* __restrict__ a_alpha_smem, float acc[2][8][4], float w13_alpha_e,
     uint8_t* __restrict__ hidden_fp4, uint8_t* __restrict__ hidden_sf,
-    int group, int panel, int h_k_tiles, float swiglu_alpha, float swiglu_limit) {
+    int group, int panel, int h_k_tiles, float swiglu_alpha, float swiglu_limit, float h_gain) {
     int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int warp_m = wid >> 1, warp_n = wid & 1;
     int r_in_8 = lane >> 2, c_pair = lane & 3, base_lane = lane & (~3);
@@ -407,25 +407,25 @@ __device__ __forceinline__ void fc1_epilogue_reg_nvfp4(
             float sc = a_alpha_smem[row] * w13_alpha_e;
             int o0 = rh * 2, o1 = o0 + 1;
 
-            float v0 = swiglu7_pair(acc[im][0][o0]*sc, acc[im][0][o1]*sc, swiglu_alpha, swiglu_limit);
-            float v1 = swiglu7_pair(acc[im][1][o0]*sc, acc[im][1][o1]*sc, swiglu_alpha, swiglu_limit);
-            float v2 = swiglu7_pair(acc[im][2][o0]*sc, acc[im][2][o1]*sc, swiglu_alpha, swiglu_limit);
-            float v3 = swiglu7_pair(acc[im][3][o0]*sc, acc[im][3][o1]*sc, swiglu_alpha, swiglu_limit);
+            float v0 = swiglu7_pair(acc[im][0][o0]*sc, acc[im][0][o1]*sc, swiglu_alpha, swiglu_limit) * h_gain;
+            float v1 = swiglu7_pair(acc[im][1][o0]*sc, acc[im][1][o1]*sc, swiglu_alpha, swiglu_limit) * h_gain;
+            float v2 = swiglu7_pair(acc[im][2][o0]*sc, acc[im][2][o1]*sc, swiglu_alpha, swiglu_limit) * h_gain;
+            float v3 = swiglu7_pair(acc[im][3][o0]*sc, acc[im][3][o1]*sc, swiglu_alpha, swiglu_limit) * h_gain;
             float amax0 = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
             amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 1));
             amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 2));
-            uint8_t sf0 = cvt_e4m3_u8(fmaxf(amax0 * (1.0f / 6.0f), 1.0f / 64.0f));
+            uint8_t sf0 = cvt_e4m3_u8(fmaxf(amax0 * (1.0f / 6.0f), 1.0f / 512.0f));
             float inv0 = rcp_approx(e4m3_u8_to_f32(sf0));
             uint32_t m0 = cvt_e2m1x4_u16(v0*inv0, v1*inv0, v2*inv0, v3*inv0);
 
-            float v4 = swiglu7_pair(acc[im][4][o0]*sc, acc[im][4][o1]*sc, swiglu_alpha, swiglu_limit);
-            float v5 = swiglu7_pair(acc[im][5][o0]*sc, acc[im][5][o1]*sc, swiglu_alpha, swiglu_limit);
-            float v6 = swiglu7_pair(acc[im][6][o0]*sc, acc[im][6][o1]*sc, swiglu_alpha, swiglu_limit);
-            float v7 = swiglu7_pair(acc[im][7][o0]*sc, acc[im][7][o1]*sc, swiglu_alpha, swiglu_limit);
+            float v4 = swiglu7_pair(acc[im][4][o0]*sc, acc[im][4][o1]*sc, swiglu_alpha, swiglu_limit) * h_gain;
+            float v5 = swiglu7_pair(acc[im][5][o0]*sc, acc[im][5][o1]*sc, swiglu_alpha, swiglu_limit) * h_gain;
+            float v6 = swiglu7_pair(acc[im][6][o0]*sc, acc[im][6][o1]*sc, swiglu_alpha, swiglu_limit) * h_gain;
+            float v7 = swiglu7_pair(acc[im][7][o0]*sc, acc[im][7][o1]*sc, swiglu_alpha, swiglu_limit) * h_gain;
             float amax1 = fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7)));
             amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, 1));
             amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, 2));
-            uint8_t sf1 = cvt_e4m3_u8(fmaxf(amax1 * (1.0f / 6.0f), 1.0f / 64.0f));
+            uint8_t sf1 = cvt_e4m3_u8(fmaxf(amax1 * (1.0f / 6.0f), 1.0f / 512.0f));
             float inv1 = rcp_approx(e4m3_u8_to_f32(sf1));
             uint32_t m1 = cvt_e2m1x4_u16(v4*inv1, v5*inv1, v6*inv1, v7*inv1);
 
@@ -471,6 +471,12 @@ void fused_experts_nvfp4_kernel(
     int fc1_per_cta = fc1_panels >> 2; // e.g., 5 for I=1280
     int fc2_panels = dim >> 7;       // e.g., 2 for D=256
     int total_tiles = *nvb_ptr;
+    // Scale SwiGLU7 hidden activations into the upper E4M3 dynamic range
+    // (|v| <= limit * (limit + 1), max E4M3 = 448) so small-amplitude blocks
+    // retain full NVFP4 resolution without overflowing E4M3.
+    float h_max_scale = fmaxf(swiglu_limit * (swiglu_limit + 1.0f) * (1.0f / 6.0f), 1.0f);
+    float h_gain = fminf(384.0f / h_max_scale, 64.0f);
+    float inv_h_gain = 1.0f / h_gain;
 
     int* group_up = up + group * 128;
     int* group_done = done + group * 128;
@@ -575,7 +581,7 @@ void fused_experts_nvfp4_kernel(
                                     w13_fp4 + (bn + nkt) * 8192, w13_sf + (bn + nkt) * 1024);
                 }
             }
-            fc1_epilogue_reg_nvfp4(smem.a_alpha, acc, w13_a, hidden_fp4, hidden_sf, group, panel, h_k_tiles, swiglu_alpha, swiglu_limit);
+            fc1_epilogue_reg_nvfp4(smem.a_alpha, acc, w13_a, hidden_fp4, hidden_sf, group, panel, h_k_tiles, swiglu_alpha, swiglu_limit, h_gain);
         }
 
         __syncthreads();
@@ -614,7 +620,7 @@ void fused_experts_nvfp4_kernel(
             // Coalesced 256B/row SMEM-staged BF16 FC2 epilogue
             constexpr int F2_STRIDE = 136;
             __nv_bfloat16* epi = reinterpret_cast<__nv_bfloat16*>(&smem.A[0][0][0]);
-            float w2_a = w2_alpha[expert];
+            float w2_a = w2_alpha[expert] * inv_h_gain;
             int r_in_8 = lane >> 2, c_pair = lane & 3;
             __syncthreads();
             #pragma unroll
