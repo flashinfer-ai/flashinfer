@@ -34,11 +34,12 @@ __global__ void BsrPackBits(const uint8_t* mask, const int32_t* ptr, uint8_t* ou
   const int br = blockIdx.x;
   const int start = ptr[br], end = ptr[br + 1];
   const int bytes = BlockBytes ? BlockBytes : cols / 8;
+  if (start < 0 || end > nnz || start > end) return;
   if (threadIdx.x == 0 && blockIdx.y == 0) {
     offsets[br] = start * rows * bytes;
     if (br == gridDim.x - 1) offsets[br + 1] = end * rows * bytes;
   }
-  if (start < 0 || end > nnz || start >= end) return;
+  if (start == end) return;
   const int r = blockIdx.y * 8 + threadIdx.x / 32;
   if (r >= rows) return;
   const int width = (end - start) * bytes;
