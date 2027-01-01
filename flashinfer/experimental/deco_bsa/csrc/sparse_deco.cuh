@@ -91,7 +91,13 @@ struct Shared {
       ready[kStages], free_slot[kStages];
   unsigned base;
   int idx[kCachedIds];
-  float anchor[2][128], mass[128];
+  // SM103 and mass voting exchange the row sum or anchor through the
+  // per-warp barrier. SM100's default path carries the step in-band.
+  union {
+    float anchor[2][128];
+    unsigned long long tagged_anchor[128];
+  };
+  float mass[128];
 };
 
 __device__ inline unsigned addr(const void* ptr) { return __cvta_generic_to_shared(ptr); }
@@ -401,8 +407,11 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
   const unsigned start = source;
   source += 128 * wg;
   // The previous group can publish its anchor while we load scores.
-  unsigned anchor_ready =
-      step >= 1 ? probe_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1) : 0;
+  unsigned anchor_ready = 0;
+  if constexpr (kSplitKV || SkipMass) {
+    if (step > 0)
+      anchor_ready = probe_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1);
+  }
   unsigned scores[4][32];
 #if __CUDA_ARCH__ == 1030
   // Use one reduction per 32 scores and drain each TMEM tile in four loads.
@@ -435,7 +444,20 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
 #else
 #pragma unroll
   for (int i = 0; i < 4; i++) ptx::tcgen05_ld_32x32b(scores[i], source + i * 32);
-  if (step > 0) {
+  if constexpr (!kSplitKV && !SkipMass) {
+    // A producer cannot overwrite a row until the other group
+    // consumes it and publishes the next step. The aligned 64-bit word
+    // contains the step and the unmodified FP32 anchor. Relaxed
+    // accesses suffice because no other payload is published here.
+    unsigned long long tagged;
+    do {
+      asm volatile("ld.relaxed.cta.shared::cta.u64 %0, [%1];"
+                   : "=l"(tagged)
+                   : "r"(addr(sm.tagged_anchor + r))
+                   : "memory");
+    } while (!__all_sync(0xffffffff, (tagged >> 32) == unsigned(step)));
+    anchor = __uint_as_float(unsigned(tagged));
+  } else if (step > 0) {
     wait_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1, anchor_ready);
     anchor = sm.anchor[1 - wg][r];
   }
@@ -453,10 +475,17 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
   for (int i = 1; i < 8; i++) peak = fmaxf(peak, peaks[i]);
 #endif
   float next = peak * scale > anchor + 4.f ? peak * scale : anchor;
-  sm.anchor[wg][r] = next;
-  // Adjacent tiles share the anchor, but the next group need not wait
-  // for probability packing. With mass voting it also needs the row sum.
-  if constexpr (!SkipMass) release_warp(sm.anchor_ready + wg * 4 + (r / 32));
+  if constexpr (!kSplitKV && !SkipMass) {
+    auto tagged = (static_cast<unsigned long long>(step + 1) << 32) | __float_as_uint(next);
+    asm volatile("st.relaxed.cta.shared::cta.u64 [%0], %1;"
+                 :
+                 : "r"(addr(sm.tagged_anchor + r)), "l"(tagged)
+                 : "memory");
+  } else {
+    sm.anchor[wg][r] = next;
+    // Voting also shares a row sum, so it publishes only after the update.
+    if constexpr (!SkipMass) release_warp(sm.anchor_ready + wg * 4 + (r / 32));
+  }
   float weight = 0, old_mass = 0;
   unsigned vote = 0;
   if constexpr (SkipMass) old_mass = sm.mass[r] * exp2f(anchor - next);
@@ -617,7 +646,9 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
     ptx::mbarrier_init(sm.p_ready + t, 4);
     if (!t) ptx::mbarrier_init(sm.pv_ready, 1);
   }
-  if (t < 8) ptx::mbarrier_init(sm.anchor_ready + t, 1);
+  if constexpr (kSplitKV || SkipMass) {
+    if (t < 8) ptx::mbarrier_init(sm.anchor_ready + t, 1);
+  }
   if (kSplitKV && t < kKeyStages) {
     ptx::mbarrier_init(sm.k_ready() + t, 1);
     ptx::mbarrier_init(sm.k_free() + t, 1);
@@ -630,6 +661,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
   if (t < 128) {
     stage_qk(sm.q, p.q + start + qb * stride, p.qs + (tile + qb) * 1536, p.heads);
     sm.mass[r] = 0;
+    if constexpr (!kSplitKV && !SkipMass) sm.tagged_anchor[r] = __float_as_uint(-CUDART_INF_F);
     if constexpr (SkipMass) {
 #pragma unroll
       for (int j = 0; j < kMeanTiles; j++) sm.weights[j][r] = 0;
@@ -744,7 +776,11 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
       unsigned pv = row + kPV;
       int last = p.keep - 1;
       wait_stage(sm.free_slot + last % kStages, (last / kStages) & 1);
-      anchor = sm.anchor[last & 1][r];
+      if constexpr (!kSplitKV && !SkipMass) {
+        anchor = __uint_as_float(unsigned(sm.tagged_anchor[r]));
+      } else {
+        anchor = sm.anchor[last & 1][r];
+      }
       mass = sm.mass[r];
       stage_means<SkipMass, SkipMean>(sm, r, pv, ((p.keep - 1) / kMeanTiles) & 1, mass);
       if constexpr (!SkipMean) {

@@ -262,6 +262,40 @@ class TestSparseDeco:
                 ref[name].view(torch.uint8), got[name].view(torch.uint8)
             ), name
 
+    @pytest.mark.parametrize("keep", [31, 32])
+    def test_alternating_row_anchors(self, keep):
+        from flashinfer.experimental.deco_bsa import attention, prepare
+
+        # The packed dot products rise by six, three, zero or minus six
+        # per tile on adjacent rows. Their anchors move every tile, every
+        # other tile, or only on the first tile. Exercise both final writers.
+        n = 32
+        x = torch.zeros(1, n * 128, 1, 128, device="cuda", dtype=torch.bfloat16)
+        buf = prepare(x, x, x, None, False)
+        for row, code in enumerate((0x22, 0x11, 0x00, 0xAA)):
+            buf["q4"][:, row::4].fill_(code)
+        buf["k4"].zero_()
+        for tile in range(n):
+            buf["k4"][:, tile * 128 : (tile + 1) * 128, :, : 3 * (tile + 1)].fill_(0x22)
+        buf["q_sf"].fill_(0x38)
+        buf["k_sf"].fill_(0x38)
+        buf["score_scale"].fill_(1)
+        buf["v8"].zero_()
+        buf["v8_scale"].fill_(1)
+        means = torch.arange(n, device=x.device, dtype=x.dtype) + 1
+        if "v_flags" in buf:
+            means = means.repeat_interleave(8)
+        buf["v_mean"].copy_(means[:, None])
+        ids = (
+            torch.arange(keep, dtype=torch.int32, device=x.device)
+            .expand(1, 1, n, keep)
+            .contiguous()
+        )
+        expected, z = _reference(buf, ids, False, False)
+        out, lse = attention(buf, ids, False, False)
+        torch.testing.assert_close(out.float(), expected, atol=1e-3, rtol=5e-3)
+        torch.testing.assert_close(lse, z, atol=5e-5, rtol=1e-5)
+
     @pytest.mark.parametrize("keep", [7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33])
     @pytest.mark.parametrize("skip_mass", [False, True])
     def test_mean_batch_boundaries(self, keep, skip_mass):

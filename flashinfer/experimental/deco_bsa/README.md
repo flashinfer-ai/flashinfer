@@ -30,7 +30,13 @@ binades of headroom. The normalizer, natural-log LSE and V mean correction
 use the E4M3 probabilities of the FP8 PV product. SM100 and SM103 use
 tcgen05. Two softmax warp groups process alternating tiles of each list.
 They pass each row's anchor to the next tile and accumulate PV in list
-order. Q and its scales stay in tensor memory for the entire list. The
+order. With mass voting off, SM100 transfers each FP32 anchor and the
+step number together in a single 64-bit shared memory word. Each warp
+group reads the previous step before it can publish its own. With voting
+on, the groups use a barrier to share both the anchor and the row sum.
+SM103 uses the barrier in both modes.
+
+Q and its scales stay in tensor memory for the entire list. The
 issuer stages the next K scales before waiting for the score buffer.
 SM100 issues three K=64 QK products and SM103 issues two K=96 products
 per tile. SM100 loads K and V together in five stages. SM103
