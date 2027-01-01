@@ -76,6 +76,10 @@ class SparseSchedule:
       (applied by the FP8 split schedule's fused quantized epilogue only).
     - ``uniform_pages`` / ``balanced_registers``: the multi-warp BF16 uniform
       page cache and the sparse FP8 register split.
+    - ``masked_rows_in_bounds``: native FP8 page-size-1 sparse index rings
+      stage masked entries as a live row of the same source with bit 30 set
+      (``load_sparse_quad``), so tail gathers stay in bounds; pools need
+      fewer than 2**30 rows.
     """
 
     gather_warps: int = 1
@@ -86,6 +90,7 @@ class SparseSchedule:
     fold_output_norm: bool = False
     uniform_pages: bool = False
     balanced_registers: bool = False
+    masked_rows_in_bounds: bool = False
 
 
 @dataclass
@@ -245,6 +250,7 @@ class MlaDecodeConfig(Nvfp4KVConfig):
     # the useful split prefix. Grid and workspace geometry retain the maximum.
     is_var_split_kv: bool = False
     cache_uniform_sparse_pages: bool = False
+    sparse_masked_rows_in_bounds: bool = False
     # Storage pairs: native/native; D512 nvfp4/nvfp4 or fp8/nvfp4;
     # D576 nvfp4.fp8rope/nvfp4.fp8rope. NVFP4 paths require E4M3 Q/MMA.
     # The FP8 primary has a separate tensor scale; NVFP4 uses embedded block
@@ -642,6 +648,11 @@ def make_mla_decode_config(
         cfg.softmax_reg_num = 128
         cfg.correction_reg_num = 160 if sparse_gather_warps == 8 else 192
         cfg.other_reg_num = 64 if sparse_gather_warps == 8 else 96
+
+    if sparse_schedule.masked_rows_in_bounds:
+        if page_size != 1 or qkv_dtype != "e4m3" or has_nvfp4_kv:
+            raise ValueError("in-bounds masked rows require native sparse FP8 KV")
+        cfg.sparse_masked_rows_in_bounds = True
 
     if sparse_schedule.balanced_registers:
         if page_size != 1 or qkv_dtype != "e4m3":

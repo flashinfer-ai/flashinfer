@@ -58,6 +58,10 @@ class SparseMlaProfile:
     # Native FP8 2CTA fused quantized output: fold the row normalization into
     # the quantization multiplier (one multiply per value instead of two).
     fold_output_norm: bool = False
+    # Native FP8 2CTA page-size-1 sparse: stage masked entries as a live row of
+    # the same source, flagged in bit 30, so tail gathers stay in bounds
+    # (``SparseSchedule.masked_rows_in_bounds``).
+    masked_rows_in_bounds: bool = False
     kv_tile_size: int = 128
     page_pipeline_stages: int = 0
     whole_kv_tile: bool = False

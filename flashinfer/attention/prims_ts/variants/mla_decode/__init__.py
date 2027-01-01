@@ -562,6 +562,12 @@ class BatchSparseMLADecodePagedTSWrapper:
                 kernel.extra_kv_cache_format, qk_rope_head_dim
             ),
             cache_dtype=torch.uint8 if kernel.has_nvfp4_kv else q_dtype,
+            # Bit 30 of staged FP8 rows flags masked entries (2CTA schedules).
+            masked_rows_in_bounds=getattr(
+                getattr(kernel, "sparse_schedule", None),
+                "masked_rows_in_bounds",
+                False,
+            ),
             kv_cache_format=kernel.kv_cache_format,
             extra_kv_cache_format=kernel.extra_kv_cache_format,
             max_topk=max_topk,
@@ -743,7 +749,9 @@ class BatchSparseMLADecodePagedTSWrapper:
         T equal to the query token count and K equal to the corresponding
         planned max_topk/max_extra_topk. The last dimension is contiguous;
         row strides may include padding. Each index addresses its own pool's
-        flattened storage, including physical page strides. The caller performs
+        flattened storage, including physical page strides. On SM107, D576 FP8
+        (E4M3) native pools must have fewer than 2**30 flattened rows unless the
+        call uses the row-persistent schedule. The caller performs
         logical-token/page-table conversion and applies causality upstream.
         ``lengths`` and ``extra_lengths`` are contiguous CUDA INT32 [T]. Only
         entries before each length are considered; -1 entries are masked holes.
@@ -977,6 +985,12 @@ class BatchSparseMLADecodePagedTSWrapper:
                     rows=rows,
                 )
             return out
+        if state["masked_rows_in_bounds"] and max(primary.shape[0], extra.shape[0]) >= (
+            1 << 30
+        ):
+            # The 2CTA schedule's staged FP8 rows keep bit 30 for the masked-entry
+            # flag; the row-persistent launch above does not stage rows.
+            raise ValueError("KV pools must have fewer than 2**30 rows on this plan")
         plan_lse = lse is None and not state["return_lse"] and views is not None
         if plan_lse:
             views["lse"].clear()

@@ -103,6 +103,15 @@ CP_ASYNC_CACHE_CA = "ca"
 # independent of the number of issuing warps or the KV tile size.
 TMA_GATHER_ROWS = 4
 
+# FP8 sparse 2CTA offset rings stage one Int32 per KV token: bit 31 selects
+# the source and the low bits hold the TMA row. With in-bounds masked rows
+# (``SparseSchedule.masked_rows_in_bounds``), bit 30 marks a masked entry that
+# was redirected to a live row of the same source (``load_sparse_quad`` with
+# ``flag_masked``), so rows take bits 0..29 and pools need fewer than 2**30
+# rows. The invalid sentinel (all-one low 31 bits) also has bit 30 set.
+SPARSE_MASKED_ROW_FLAG = 0x40000000
+SPARSE_STAGED_ROW_MASK = 0x3FFFFFFF
+
 # Sparse 2CTA offset caches derive their sizes from cfg token geometry:
 # K owns 128/2=64 rows per CTA; V needs all 128 rows. Lane-distributed
 # caches therefore hold 64/32=2 K and 128/32=4 V words per lane. A uniform

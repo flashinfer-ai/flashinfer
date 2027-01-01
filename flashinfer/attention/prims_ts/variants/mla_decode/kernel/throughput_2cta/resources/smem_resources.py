@@ -27,7 +27,11 @@ from cutlass.experimental.task_scheduling.resources import (
 )
 from dataclasses import dataclass, field
 from ......device.tensor_map import transform_ragged_coords
-from ...device.constants import TMA_GATHER_ROWS, WARP_LANES
+from ...device.constants import (
+    SPARSE_MASKED_ROW_FLAG,
+    TMA_GATHER_ROWS,
+    WARP_LANES,
+)
 from ...device.gather import (
     gather4_cached,
     gather4_tagged_quad_slices,
@@ -349,7 +353,12 @@ class PageOffsetWindowResource(HighThroughputMlaResource):
                 cute.arch.block_idx_in_cluster()
             )
         if active:
-            quad = load_sparse_quad(routes, row, token)
+            quad = load_sparse_quad(
+                routes,
+                row,
+                token,
+                flag_masked=self.cfg.sparse_masked_rows_in_bounds,
+            )
             if cutlass.const_expr(self.cfg.has_nvfp4_kv):
                 cta = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
                 if lane // Int32(16) == cta:
@@ -642,16 +651,20 @@ class PageOffsetWindowResource(HighThroughputMlaResource):
         length = Int32(stage_info.work_tile.k_len)
         low = self.smem_sparse_offsets[base + lane]
         high = self.smem_sparse_offsets[base + lane + 32]
-        low_bits = Int32(
-            cute.arch.vote_ballot_sync(
-                ((low & Int32(0x7FFFFFFF)) == Int32(0x7FFFFFFF)) | (token >= length)
-            )
-        )
+        if cutlass.const_expr(
+            isinstance(self.page_offsets, SparseKVIndices)
+            and self.cfg.sparse_masked_rows_in_bounds
+        ):
+            # Bit 30 marks redirected masked rows and the invalid sentinel.
+            flag = Int32(SPARSE_MASKED_ROW_FLAG)
+            low_masked = (low & flag) != Int32(0)
+            high_masked = (high & flag) != Int32(0)
+        else:
+            low_masked = (low & Int32(0x7FFFFFFF)) == Int32(0x7FFFFFFF)
+            high_masked = (high & Int32(0x7FFFFFFF)) == Int32(0x7FFFFFFF)
+        low_bits = Int32(cute.arch.vote_ballot_sync(low_masked | (token >= length)))
         high_bits = Int32(
-            cute.arch.vote_ballot_sync(
-                ((high & Int32(0x7FFFFFFF)) == Int32(0x7FFFFFFF))
-                | (token + Int32(32) >= length)
-            )
+            cute.arch.vote_ballot_sync(high_masked | (token + Int32(32) >= length))
         )
         return low_bits, high_bits
 
@@ -924,6 +937,8 @@ class SmemKResource(HighThroughputMlaResource):
                 num_slices=cfg.iterations_qk_latent,
                 dst_stride=64 * cfg.mma_qk_tiler_k,
                 col_stride=cfg.mma_qk_tiler_k,
+                masked_row_flag=self.tile_uniform_source
+                and cfg.sparse_masked_rows_in_bounds,
             )
             if cutlass.const_expr(cfg.rope_dim):
                 gather4_tagged_quad_slices(
@@ -937,6 +952,8 @@ class SmemKResource(HighThroughputMlaResource):
                     num_slices=1,
                     dst_stride=64 * cfg.rope_dim,
                     col_stride=0,
+                    masked_row_flag=self.tile_uniform_source
+                    and cfg.sparse_masked_rows_in_bounds,
                 )
 
 
@@ -1787,6 +1804,8 @@ class SmemVResource(HighThroughputMlaResource):
                 num_slices=cfg.iterations_pv_n,
                 dst_stride=128 * cfg.mma_pv_tiler[2],
                 col_stride=256,
+                masked_row_flag=self.tile_uniform_source
+                and cfg.sparse_masked_rows_in_bounds,
             )
 
     @consumer_work(returns=desc_v_base)

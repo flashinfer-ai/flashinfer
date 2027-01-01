@@ -25,7 +25,11 @@ from cutlass.experimental import cuda
 
 from .....device.tensor_map import create_tensor_map_tiled_from_view
 
-from .constants import TMA_GATHER_ROWS
+from .constants import (
+    SPARSE_MASKED_ROW_FLAG,
+    SPARSE_STAGED_ROW_MASK,
+    TMA_GATHER_ROWS,
+)
 from .sparse_indices import SparseKVIndices, SparseSourceTile
 
 
@@ -385,14 +389,23 @@ def gather4_tagged_quad_slices(
     num_slices: cutlass.Constexpr[int],
     dst_stride: cutlass.Constexpr[int],
     col_stride: cutlass.Constexpr[int],
+    masked_row_flag: cutlass.Constexpr[bool] = False,
 ):
     """Issue 2CTA feature slices from a ring quad whose rows 1..3 are clean.
 
     The offset producer clears the source tag of rows 1..3
     (``mask_ring_quad_rows``); row 0 keeps it for the descriptor choice. The
     rows reach TMA exactly as ``gather4_uniform_quad_slices`` would pass them.
+    With ``masked_row_flag`` (sparse index rings, see ``load_sparse_quad``),
+    bit 30 is cleared too: a redirected masked entry loads its live row and
+    the invalid sentinel stays out of bounds, as these pools have fewer than
+    2**30 rows.
     """
-    rows = (raw[0] & Int32(0x7FFFFFFF), raw[1], raw[2], raw[3])
+    if cutlass.const_expr(masked_row_flag):
+        keep = Int32(SPARSE_STAGED_ROW_MASK)
+        rows = (raw[0] & keep, raw[1] & keep, raw[2] & keep, raw[3] & keep)
+    else:
+        rows = (raw[0] & Int32(0x7FFFFFFF), raw[1], raw[2], raw[3])
     gather4_slices(
         dst,
         descriptor,
@@ -439,11 +452,39 @@ def invalid_sparse_token(
 
 
 @cute.jit
-def load_sparse_quad(routes, request, offset):
-    """Keep one contiguous row quadruple in its issuing lane's registers."""
+def load_sparse_quad(
+    routes, request, offset, *, flag_masked: cutlass.Constexpr[bool] = False
+):
+    """Keep one contiguous row quadruple in its issuing lane's registers.
+
+    With ``flag_masked``, each invalid entry (a -1 hole or a token past the
+    source's live length) is redirected to the source's first index with
+    bit 30 set, instead of the out-of-bounds sentinel: partly filled last
+    tiles measured faster with in-bounds rows on SM107, and the redirected
+    row is one this query already attends. Readers must mask bit 30
+    (``read_sparse_mask``) and strip it before TMA
+    (``gather4_tagged_quad_slices``); the masked score gives P = 0, so
+    outputs are unchanged. Sources without a live first index keep the
+    sentinel.
+    """
     if cutlass.const_expr(isinstance(routes, SparseKVIndices)):
         source = routes.select_source_tile(offset, request)
-        return source.load_quad(offset)
+        quad = source.load_quad(offset)
+        if cutlass.const_expr(flag_masked):
+            # Read the first index only inside the live prefix: an empty
+            # source's list may be uninitialized, and it keeps the sentinels.
+            first = Int32(-1)
+            if source.length > Int32(0):
+                first = Int32(source.indices[0])
+            live = first >= Int32(0)
+            for j in cutlass.range_constexpr(4):
+                value = quad[j]
+                masked = (value & Int32(0x7FFFFFFF)) == Int32(0x7FFFFFFF)
+                redirected = (
+                    first | Int32(SPARSE_MASKED_ROW_FLAG) | (value & Int32(-2147483648))
+                )
+                quad[j] = redirected if masked & live else value
+        return quad
     rows = cutlass.Array(Int32, 4, space=cutlass.AddressSpace.rmem)
     for j in cutlass.range_constexpr(4):
         rows[j] = Int32(0x7FFFFFFF)

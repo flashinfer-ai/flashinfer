@@ -466,6 +466,19 @@ def resolve_sparse_mla_plan(
         heads=num_qo_heads,
         sm_count=sm_count,
     )
+    if (
+        profile.family == "2cta"
+        and compute_capability == (10, 7)
+        and q_dtype == torch.float8_e4m3fn
+        and kv_cache_format == "native"
+        and qk_rope_head_dim == 64
+    ):
+        # Measured scope: SM107 D576 (BF16 output) top-k 2048, where rows whose
+        # live lengths leave a partly filled last tile ran up to 1.2x faster
+        # (lengths spread over the whole top-k ran up to 1.5% slower). SM100
+        # showed no gain, and D512 (including its quantized-output schedules)
+        # is not measured, so those keep out-of-bounds tail gathers.
+        profile = replace(profile, masked_rows_in_bounds=True)
     # Reloading V from L2 shortens native FP8 decode's producer lifetime.
     # Sustained grids amortize the retained-KV/CLC pipeline instead; packed
     # caches and two-source/sink plans retain their format-specific schedules.
@@ -533,6 +546,7 @@ def resolve_sparse_mla_plan(
                 fold_output_norm=profile.fold_output_norm,
                 uniform_pages=profile.uniform_offset_cache,
                 balanced_registers=profile.balanced_registers,
+                masked_rows_in_bounds=profile.masked_rows_in_bounds,
             ),
         )
         kernel.kv_cache_format = kv_cache_format
