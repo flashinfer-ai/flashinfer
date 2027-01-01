@@ -4316,6 +4316,26 @@ def _blackwell_ragged_auto_upgrade(
     return None
 
 
+def _multi_item_as_uint16(wrapper, name, tensor):
+    """Return ``tensor`` as uint16, the type the kernels read it as.
+
+    A captured CUDA graph keeps the address of the first plan. In graph mode,
+    once a plan has made a converted buffer, later plans copy into it.
+    """
+    if tensor is None:
+        return None
+    buffers = wrapper.__dict__.setdefault("_multi_item_uint16_bufs", {})
+    buf = buffers.get(name)
+    if buf is not None and buf.shape == tensor.shape:
+        return buf.copy_(tensor)
+    if tensor.dtype == torch.uint16:
+        return tensor
+    tensor = tensor.to(torch.uint16)
+    if wrapper.is_cuda_graph_enabled:
+        buffers[name] = tensor
+    return tensor
+
+
 class BatchPrefillWithPagedKVCacheWrapper:
     r"""Wrapper class for prefill/append attention with a paged KV cache for a batch of
     requests.
@@ -6236,9 +6256,13 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 "required by variant_owns_mask; the two are incompatible."
             )
         self._prefix_len_ptr = prefix_len_ptr
-        self._token_pos_in_items_ptr = token_pos_in_items_ptr
+        self._token_pos_in_items_ptr = _multi_item_as_uint16(
+            self, "token_pos_in_items_ptr", token_pos_in_items_ptr
+        )
         self._token_pos_in_items_len = token_pos_in_items_len
-        self._max_item_len_ptr = max_item_len_ptr
+        self._max_item_len_ptr = _multi_item_as_uint16(
+            self, "max_item_len_ptr", max_item_len_ptr
+        )
 
         self._qo_indptr_last = total_num_rows
         self._max_q_len = max_q_len
@@ -9250,9 +9274,13 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 "required by variant_owns_mask; the two are incompatible."
             )
         self._prefix_len_ptr = prefix_len_ptr
-        self._token_pos_in_items_ptr = token_pos_in_items_ptr
+        self._token_pos_in_items_ptr = _multi_item_as_uint16(
+            self, "token_pos_in_items_ptr", token_pos_in_items_ptr
+        )
         self._token_pos_in_items_len = token_pos_in_items_len
-        self._max_item_len_ptr = max_item_len_ptr
+        self._max_item_len_ptr = _multi_item_as_uint16(
+            self, "max_item_len_ptr", max_item_len_ptr
+        )
 
         self._seq_lens_q = seq_lens_q
         self._seq_lens_kv = seq_lens
