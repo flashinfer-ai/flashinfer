@@ -207,9 +207,14 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
 #endif
 #ifdef ENABLE_FP4
     int const sm = common::getSMVersion();
-    if (sm >= 100 && (isWMxfp4AMxfp8Quant() || isWMxfp4AFp8Quant())) {
+    if (sm >= 100 && isWMxfp4AMxfp8Quant()) {
       mInnerDimMultiplier = 16;  // 16 FP4 -> 1 LONG
       mKernelRunner = switch_output_type<__nv_fp8_e4m3, kernels::Fp4Type>(mOutputDtype);
+    } else if (sm >= 100 && sm < 120 && isWMxfp4AFp8Quant()) {
+      TVM_FFI_LOG_AND_THROW(NotImplementedError)
+          << "FP8 activations with MXFP4 weights require use_mxfp8_act_scaling=True on "
+             "SM100/SM110: the block-scaled grouped GEMM expects MXFP8 activation scale "
+             "factors.";
     }
 
 #if 0

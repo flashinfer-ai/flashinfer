@@ -1937,6 +1937,18 @@ def cutlass_fused_moe(
         if tensor is not None and not tensor.is_contiguous():
             raise ValueError(f"{name} must be contiguous")
     major, minor = get_compute_capability(input.device)
+    if (
+        10 <= major < 12
+        and input.dtype == torch.float8_e4m3fn
+        and fc1_expert_weights.dtype == torch.int64
+        and not use_mxfp8_act_scaling
+    ):
+        raise NotImplementedError(
+            "FP8 activations with int64-packed MXFP4 weights are not supported by the "
+            "SM100/SM110 CUTLASS fused MoE: the block-scaled grouped GEMM expects MXFP8 "
+            "activation scale factors, which this mode does not provide. Pass "
+            "use_mxfp8_act_scaling=True with MXFP8-quantized activations and input_sf."
+        )
     if int(activation_type) == int(ActivationType.ClampedRelu2):
         if clamped_relu2_limit is None:
             raise ValueError(
