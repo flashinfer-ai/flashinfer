@@ -29,10 +29,16 @@ from ...api_logging import flashinfer_api
 from ._constants import AG_RS_MAX_BLOCKS, AG_RS_MAX_THREADS, PACK_BYTES
 
 
-# Historical seed heuristics in per-rank input bytes. These are not universal
-# measured crossovers; tune() compares every admitted variant on this device.
-_SEED_FLAT_TO_RECURSIVE_BYTES = 256 * 1024
+# Historical seed heuristic in per-rank input bytes. It is not a universal
+# measured crossover; tune() compares every admitted variant on this device.
 _SEED_COPY_ENGINE_BYTES = 512 * 1024
+
+# Recursive-doubling grid caps, in blocks of AG_RS_MAX_THREADS threads. On an
+# 8-GPU PCIe host, one or two blocks stayed close to the fastest grid at TP4
+# and TP8 while a grid sized to the payload ran up to several times slower, and
+# FLAT_PUSH lost to recursive doubling at TP4 above the latency floor even at
+# its own best grid. TP2's fastest grids grew with the payload, so it has no cap.
+_SEED_RECURSIVE_DOUBLING_BLOCKS = {4: 2, 8: 1}
 
 
 class PcieIpcAllGatherVariant(IntEnum):
@@ -99,6 +105,18 @@ def get_pcie_ipc_all_gather_launch_config(
 ) -> Optional[PcieIpcAllGatherLaunchConfig]:
     """Return a deterministic all-gather launch seed.
 
+    An ordered 4+4 TP8 workspace seeds the copy engine from 512 KiB per rank.
+    Every other input seeds recursive doubling, with a grid that depends on the
+    world size:
+
+    - TP2: one 16-byte pack per thread, so the grid grows with the payload up
+      to ``max_blocks``.
+    - TP4: 512 threads and at most two blocks.
+    - TP8: one block of 512 threads.
+
+    ``FLAT_PUSH`` is not seeded. ``tune()`` measures every admitted variant and
+    grid, including ``FLAT_PUSH``, on the system it runs on.
+
     Parameters
     ----------
     world_size : int
@@ -131,23 +149,24 @@ def get_pcie_ipc_all_gather_launch_config(
     if max_blocks <= 0 or max_blocks > AG_RS_MAX_BLOCKS:
         return None
 
-    if world_size == 8 and ordered_4plus4:
-        if payload_bytes >= _SEED_COPY_ENGINE_BYTES:
-            return PcieIpcAllGatherLaunchConfig(
-                blocks=1,
-                threads=32,
-                variant=PcieIpcAllGatherVariant.COPY_ENGINE,
-            )
-        variant = PcieIpcAllGatherVariant.RECURSIVE_DOUBLING
-    elif world_size == 4 and payload_bytes < _SEED_FLAT_TO_RECURSIVE_BYTES:
-        variant = PcieIpcAllGatherVariant.FLAT_PUSH
-    else:
-        variant = PcieIpcAllGatherVariant.RECURSIVE_DOUBLING
+    if world_size == 8 and ordered_4plus4 and payload_bytes >= _SEED_COPY_ENGINE_BYTES:
+        return PcieIpcAllGatherLaunchConfig(
+            blocks=1,
+            threads=32,
+            variant=PcieIpcAllGatherVariant.COPY_ENGINE,
+        )
 
     num_packs = payload_bytes // PACK_BYTES
-    threads = _threads_for(num_packs)
-    blocks = min(max_blocks, (num_packs + threads - 1) // threads)
-    config = PcieIpcAllGatherLaunchConfig(blocks, threads, variant)
+    if world_size == 2:
+        threads = _threads_for(num_packs)
+        grid_cap = max_blocks
+    else:
+        threads = AG_RS_MAX_THREADS
+        grid_cap = min(max_blocks, _SEED_RECURSIVE_DOUBLING_BLOCKS[world_size])
+    blocks = min(grid_cap, (num_packs + threads - 1) // threads)
+    config = PcieIpcAllGatherLaunchConfig(
+        blocks, threads, PcieIpcAllGatherVariant.RECURSIVE_DOUBLING
+    )
     return (
         config
         if _is_launchable(world_size, config, max_blocks, ordered_4plus4)
