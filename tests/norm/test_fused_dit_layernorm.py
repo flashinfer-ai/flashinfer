@@ -735,6 +735,26 @@ def test_error_contiguous_gate():
         )
 
 
+def test_error_invalid_batch_stride_gate():
+    device = torch.device("cuda")
+    input_tensor = torch.randn(2, 8, HIDDEN_DIM, dtype=torch.bfloat16, device=device)
+    residual = torch.randn_like(input_tensor)
+    gamma = torch.randn(HIDDEN_DIM, dtype=torch.float32, device=device)
+    beta = torch.randn(HIDDEN_DIM, dtype=torch.float32, device=device)
+    temb = torch.randn(2, 16, 6, HIDDEN_DIM, dtype=torch.bfloat16, device=device)
+    gate = temb[:, :8, :, :].chunk(6, dim=2)[0].squeeze(2)
+
+    with pytest.raises(ValueError, match="batch stride"):
+        fused_dit_gate_residual_layernorm_gamma_beta(
+            input_tensor,
+            residual,
+            gate,
+            gamma,
+            beta,
+            epsilon=EPSILON,
+        )
+
+
 def test_error_pre_allocated_wrong_shape():
     device = torch.device("cuda")
     batch_size, seq_len = 1, 768
