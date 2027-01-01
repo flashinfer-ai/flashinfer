@@ -31,15 +31,39 @@ struct alignas(1024) Tile {
   uint8_t sf[3][512];
 };
 
-constexpr int kStages = 5;
-constexpr int kThreads = 352;
+// SM103 can recycle a K stage as soon as QK finishes. A separate loader
+// keeps six V stages in flight without holding their K tiles until PV.
+// SM100 benefits from keeping both transfers on a single five-stage ring.
+#ifdef FLASHINFER_DECO_SPLIT_KV
+constexpr bool kSplitKV = true;
+#else
+constexpr bool kSplitKV = false;
+#endif
+constexpr int kStages = kSplitKV ? 6 : 5;
+constexpr int kKeyStages = kSplitKV ? 4 : kStages;
+constexpr int kThreads = kSplitKV ? 384 : 352;
 constexpr int kCachedIds = 1024;
+
 struct Stage {
+#ifndef FLASHINFER_DECO_SPLIT_KV
   Tile k;
+#endif
   alignas(1024) uint8_t v[128][128];
 };
+
 struct Shared {
   Tile q;
+#ifdef FLASHINFER_DECO_SPLIT_KV
+  Tile keys[kKeyStages];
+  uint64_t key_free[kKeyStages], key_ready[kKeyStages];
+  __device__ Tile& key(int slot) { return keys[slot]; }
+  __device__ uint64_t* k_ready() { return key_ready; }
+  __device__ uint64_t* k_free() { return key_free; }
+#else
+  __device__ Tile& key(int slot) { return stages[slot].k; }
+  __device__ uint64_t* k_ready() { return ready; }
+  __device__ uint64_t* k_free() { return free_slot; }
+#endif
   Stage stages[kStages];
   alignas(1024) uint32_t ones[32][32];
   alignas(1024) bf16 vmean[2][8][128];
@@ -485,6 +509,43 @@ struct Params {
   CUtensorMap k_map, v_map;
 };
 
+template <bool KeysOnly, bool SkipMean, bool SkipMass>
+__device__ __forceinline__ void load_tiles(Shared& sm, const Params& p, const int* ids, size_t tile,
+                                           int head, size_t first, unsigned elected) {
+  constexpr int stages = KeysOnly ? kKeyStages : kStages;
+  constexpr bool load_k = KeysOnly || !kSplitKV;
+  constexpr bool load_v = !KeysOnly;
+  constexpr unsigned bytes = (load_k ? sizeof(Tile::data) + sizeof(Tile::sf) : 0) +
+                             (load_v ? sizeof(Stage::v) + (SkipMean ? 0 : 128 * sizeof(bf16)) : 0);
+  auto* free = KeysOnly ? sm.k_free() : sm.free_slot;
+  auto* ready = KeysOnly ? sm.k_ready() : sm.ready;
+#pragma unroll(KeysOnly || SkipMass ? 1 : 4)
+  for (int i = 0; i < p.keep; ++i) {
+    int id = i < kCachedIds ? sm.idx[i] : ids[i];
+    if (id < 0 || id >= p.blocks) id = 0;
+    int slot = i % stages;
+    if (i >= stages) wait_stage(free + slot, ((i / stages) - 1) & 1);
+    auto* bar = ready + slot;
+    __syncwarp();
+    if (elected) {
+      asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(addr(bar)),
+                   "r"(bytes)
+                   : "memory");
+      if constexpr (load_k) {
+        Tile& key = sm.key(slot);
+        tma_tile(key.data, &p.k_map, head, first + id * 128, bar);
+        tma_linear(key.sf, p.ks + (tile + id) * 1536, 1536, bar);
+      }
+      if constexpr (load_v) {
+        tma_tile(sm.stages[slot].v, &p.v_map, head, first + id * 128, bar);
+        if constexpr (!SkipMean) {
+          tma_linear(sm.vmean[(i >> 3) & 1][i & 7], p.mean + (tile + id) * 128, 256, bar);
+        }
+      }
+    }
+  }
+}
+
 template <bool SkipMass, bool SkipMean>
 __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_constant__ Params p) {
   extern __shared__ __align__(1024) uint8_t storage[];
@@ -510,6 +571,10 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
     if (!t) ptx::mbarrier_init(sm.pv_ready, 1);
   }
   if (t < 8) ptx::mbarrier_init(sm.anchor_ready + t, 1);
+  if (kSplitKV && t < kKeyStages) {
+    ptx::mbarrier_init(sm.k_ready() + t, 1);
+    ptx::mbarrier_init(sm.k_free() + t, 1);
+  }
   if (t < kStages) {
     if constexpr (SkipMass) sm.mask[t] = 0;
     ptx::mbarrier_init(sm.ready + t, 1);
@@ -546,46 +611,28 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
   unsigned elected = 0;
   asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; @p mov.u32 %0, 1; }" : "+r"(elected));
   const int warp = __shfl_sync(0xffffffff, t >> 5, 0);
-  if (warp == 8) {
-#pragma unroll(SkipMass ? 1 : 4)
-    for (int i = 0; i < p.keep; ++i) {
-      int id = i < kCachedIds ? sm.idx[i] : ids[i];
-      if (id < 0 || id >= p.blocks) id = 0;
-      int slot = i % kStages;
-      if (i >= kStages) wait_stage(sm.free_slot + slot, ((i / kStages) - 1) & 1);
-      Stage& s = sm.stages[slot];
-      auto* bar = sm.ready + slot;
-      constexpr unsigned bytes =
-          sizeof(s.k.data) + sizeof(s.k.sf) + sizeof(s.v) + (SkipMean ? 0 : 128 * sizeof(bf16));
-      __syncwarp();
-      if (elected) {
-        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(addr(bar)),
-                     "r"(bytes)
-                     : "memory");
-        tma_tile(s.k.data, &p.k_map, head, first + id * 128, bar);
-        tma_linear(s.k.sf, p.ks + (tile + id) * 1536, 1536, bar);
-        tma_tile(s.v, &p.v_map, head, first + id * 128, bar);
-        if constexpr (!SkipMean) {
-          tma_linear(sm.vmean[(i >> 3) & 1][i & 7], p.mean + (tile + id) * 128, 256, bar);
-        }
-      }
-    }
+  if (kSplitKV && warp == 11) {
+    load_tiles<true, SkipMean, SkipMass>(sm, p, ids, tile, head, first, elected);
+  } else if (warp == 8) {
+    load_tiles<false, SkipMean, SkipMass>(sm, p, ids, tile, head, first, elected);
   } else if (warp == 9) {
 #pragma unroll 4
     for (int i = 0; i < p.keep; ++i) {
       // The producer owns this score slot again once all four softmax
       // warps have loaded the previous contents into registers.
-      wait_stage(sm.ready + i % kStages, (i / kStages) & 1);
+      wait_stage(sm.k_ready() + i % kKeyStages, (i / kKeyStages) & 1);
       if (i >= 2) wait_stage(sm.drained + (i & 1), ((i >> 1) - 1) & 1);
       __syncwarp();
       if (elected) {
-        issue_qk(base, sm.q, sm.stages[i % kStages].k, i);
+        issue_qk(base, sm.q, sm.key(i % kKeyStages), i);
+        if constexpr (kSplitKV) ptx::tcgen05_commit(ptx::cta_group_1, sm.k_free() + i % kKeyStages);
         ptx::tcgen05_commit(ptx::cta_group_1, sm.qk_ready + (i & 1));
       }
     }
   } else if (warp == 10) {
 #pragma unroll 4
     for (int i = 0; i < p.keep; ++i) {
+      if constexpr (kSplitKV) wait_stage(sm.ready + i % kStages, (i / kStages) & 1);
       wait_stage(sm.p_ready + (i & 1), (i >> 1) & 1);
       // Consume the completed vote once and clear it before releasing
       // the slot. Do not reuse a cached mask across ring iterations.
@@ -595,7 +642,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
         if constexpr (SkipMass) mask = atomicExch(sm.mask + i % kStages, 0u);
         issue_pv<SkipMass>(base, sm.stages[i % kStages], sm.ones, i & 1, i, mask);
         // Mean correction still writes the output but no longer reads P.
-        // Release P on its two-slot ring independently of the KV stages.
+        // Release P independently of the output and the V stage.
         ptx::tcgen05_commit(ptx::cta_group_1, sm.p_free + (i & 1));
         if (!SkipMean && i > 0 && !(i & 7)) apply_mean(base, sm);
         ptx::tcgen05_commit(ptx::cta_group_1, sm.free_slot + i % kStages);

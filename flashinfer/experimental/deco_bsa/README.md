@@ -31,7 +31,10 @@ use the E4M3 probabilities of the FP8 PV product. SM100 and SM103 use
 tcgen05. Two softmax warp groups process alternating tiles of each list.
 They pass each row's anchor to the next tile and accumulate PV in list
 order. SM100 issues three K=64 QK products and SM103 issues two K=96
-products per tile. The mean correction batches up to eight tiles at a time.
+products per tile. SM100 loads K and V together in five stages. SM103
+uses separate loader warps with four K stages and six V stages. QK
+completion releases K for the next load while PV and mean correction
+still own the V stage. The mean correction batches up to eight tiles.
 
 Each FP32 tile weight is decomposed into three BF16 components. Two K=16
 matrix products combine them with the original BF16 means, accumulating
