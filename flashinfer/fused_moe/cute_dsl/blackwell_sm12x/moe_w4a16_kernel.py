@@ -5002,7 +5002,7 @@ class W4A16TopKSumKernel:
         self,
         fc2_ptr: cute.Pointer,
         topk_ids_ptr: cute.Pointer,
-        output_ptr: cute.Pointer,
+        output_flat: cute.Tensor,
         active_m: cutlass.Int32,
         stream: cuda.CUstream,
     ):
@@ -5015,10 +5015,6 @@ class W4A16TopKSumKernel:
         topk_ids_flat = cute.make_tensor(
             topk_ids_ptr,
             layout=cute.make_layout((active_m * Int32(self.topk),), stride=(1,)),
-        )
-        output_flat = cute.make_tensor(
-            output_ptr,
-            layout=cute.make_layout((active_m * Int32(self.hidden_size),), stride=(1,)),
         )
         total = active_m * Int32(self.hidden_size)
         grid = (_covering_count(total, self.cta_threads), 1, 1)
@@ -5169,12 +5165,12 @@ def compile_w4a16_gemm(
             blocks_per_sm=kernel.blocks_per_sm,
         )
 
-    compile_size_m = _fake_m_for_specialization(size_m)
-    compile_route_blocks = 1
-    compile_route_slots = compile_route_blocks * int(moe_block_size)
+    # m-, route-, and scratch-capacity tensors bake (1,) so one cached
+    # artifact serves all m values under TVM-FFI exact-extent checks; weights,
+    # scales, and global scales keep their real extents.
     a_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_size_m * size_k,),
+        (1,),
         assumed_align=16,
     )
     b_fake = cute.runtime.make_fake_compact_tensor(
@@ -5184,7 +5180,7 @@ def compile_w4a16_gemm(
     )
     c_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_size_m * top_k * size_n,),
+        (1,),
         assumed_align=16,
     )
     scales_fake = cute.runtime.make_fake_compact_tensor(
@@ -5206,12 +5202,12 @@ def compile_w4a16_gemm(
     )
     packed_routes_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (compile_route_slots,),
+        (1,),
         assumed_align=16,
     )
     block_experts_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (compile_route_blocks,),
+        (1,),
         assumed_align=16,
     )
     route_count_fake = cute.runtime.make_fake_compact_tensor(
@@ -5221,22 +5217,17 @@ def compile_w4a16_gemm(
     )
     topk_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (compile_size_m * top_k,),
+        (1,),
         assumed_align=4,
     )
     c_tmp_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (
-            max(
-                size_n * compile_route_slots,
-                4 * 256 * moe_block_size * 256,
-            ),
-        ),
+        (1,),
         assumed_align=16,
     )
     locks_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (4 * 256,),
+        (1,),
         assumed_align=16,
     )
 
@@ -5256,9 +5247,9 @@ def compile_w4a16_gemm(
         topk_fake,
         c_tmp_fake,
         locks_fake,
-        Int32(compile_size_m),
         Int32(1),
-        current_cuda_stream(),
+        Int32(1),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.gemm",
             1,
@@ -5639,13 +5630,6 @@ def compile_w4a16_fused_moe(
             blocks_per_sm=kernel.blocks_per_sm,
         )
 
-    compile_size_m = _fake_m_for_specialization(size_m)
-    compile_routed_rows = int(compile_size_m) * int(top_k)
-    compile_route_blocks = compile_routed_rows if direct_topk_routes else 1
-    compile_route_slots = compile_route_blocks * int(moe_block_size)
-    packed_route_fake_elements = (
-        compile_routed_rows if direct_topk_routes else compile_route_slots
-    )
     a_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     if weight_layout == "modelopt":
         w13_fake = cute.runtime.make_fake_compact_tensor(
@@ -5683,17 +5667,17 @@ def compile_w4a16_fused_moe(
         )
     fc1_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_routed_rows * fc1_cols,),
+        (1,),
         assumed_align=16,
     )
     activated_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_routed_rows * intermediate_size,),
+        (1,),
         assumed_align=16,
     )
     fc2_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_routed_rows * hidden_size,),
+        (1,),
         assumed_align=16,
     )
     w13_scales_fake = cute.runtime.make_fake_compact_tensor(
@@ -5734,12 +5718,12 @@ def compile_w4a16_fused_moe(
     )
     packed_routes_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (packed_route_fake_elements,),
+        (1,),
         assumed_align=16,
     )
     block_experts_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (compile_route_blocks,),
+        (1,),
         assumed_align=16,
     )
     route_count_fake = cute.runtime.make_fake_compact_tensor(
@@ -5755,27 +5739,17 @@ def compile_w4a16_fused_moe(
     topk_fake = make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4)
     fc1_c_tmp_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (
-            max(
-                fc1_cols * compile_route_slots,
-                4 * 256 * moe_block_size * 256,
-            ),
-        ),
+        (1,),
         assumed_align=16,
     )
     fc2_c_tmp_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Float32,
-        (
-            max(
-                hidden_size * compile_route_slots,
-                4 * 256 * moe_block_size * 256,
-            ),
-        ),
+        (1,),
         assumed_align=16,
     )
     locks_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
-        (4 * 256 + 2,),
+        (1,),
         assumed_align=16,
     )
 
@@ -5805,7 +5779,7 @@ def compile_w4a16_fused_moe(
         locks_fake,
         1,
         1,
-        current_cuda_stream(),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.fused_moe",
             1,
@@ -5867,7 +5841,7 @@ def compile_w4a16_activation(
 ) -> W4A16ActivationCompileResult:
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     activation = normalize_moe_activation(activation)
-    is_gated = validate_activation(activation)
+    validate_activation(activation)
     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_activation_swiglu_params(
         activation,
         swiglu_limit,
@@ -5892,16 +5866,14 @@ def compile_w4a16_activation(
     if cached is not None:
         return replace(cached, rows=rows)
 
-    w13_shards = 2 if is_gated else 1
-    compile_rows = _fake_m_for_specialization(rows)
     fc1_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_rows * w13_shards * intermediate_size,),
+        (1,),
         assumed_align=16,
     )
     activated_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
-        (compile_rows * intermediate_size,),
+        (1,),
         assumed_align=16,
     )
     raise_if_kernel_resolution_frozen(
@@ -5911,8 +5883,8 @@ def compile_w4a16_activation(
         kernel,
         fc1_fake,
         activated_fake,
-        Int32(compile_rows),
-        current_cuda_stream(),
+        Int32(1),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.activation",
             1,
@@ -5947,7 +5919,11 @@ def compile_w4a16_topk_sum(
 
     fc2_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     topk_ids_fake = make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4)
-    output_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
+    output_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass_dtype,
+        (1,),
+        assumed_align=16,
+    )
     kernel = W4A16TopKSumKernel(
         topk=topk,
         hidden_size=hidden_size,
@@ -5962,7 +5938,7 @@ def compile_w4a16_topk_sum(
         topk_ids_fake,
         output_fake,
         1,
-        current_cuda_stream(),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.topk_sum",
             1,
@@ -6034,9 +6010,6 @@ def _w4a16_fused_moe_launch_flat(
     collect_activation_amax = bool(collect_activation_amax)
     if collect_activation_amax and activation_amax is None:
         raise ValueError("activation_amax is required for calibrated W4A16 launch")
-    activation_amax_arg = (
-        activation_amax.view(-1) if activation_amax is not None else w13_global_scale
-    )
     fused = compile_w4a16_fused_moe(
         size_m=size_m,
         hidden_size=hidden_size,
@@ -6066,44 +6039,51 @@ def _w4a16_fused_moe_launch_flat(
         # identical cache entry instead of silently recompiling with auto tiles.
         force_tile_config=(fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n),
     )
-    # Expert weight banks can exceed 2**31 elements. The implicit TensorAdapter
-    # conversion marks their layout dynamic, and the DSL runtime packs dynamic
-    # sizes 32-bit, so a >2 GiB flat bank overflows during host-side argument
-    # marshalling. The kernel is compiled against static-shape fakes for these
-    # parameters, so wrap the banks in a static-layout from_dlpack instead:
-    # identical MLIR type to the compiled signature, and sizes stay 64-bit.
-    w13_arg = cute.runtime.from_dlpack(w13_arg, assumed_align=16)
-    w2_arg = cute.runtime.from_dlpack(w2_arg, assumed_align=16)
+    if stream_int != int(current_cuda_stream()):
+        raise ValueError(
+            "W4A16 fused MoE launch requires the current CUDA stream: "
+            "TVM-FFI env-stream ABI cannot target another stream"
+        )
+
+    def _cut(buf: torch.Tensor, length: int, name: str) -> torch.Tensor:
+        flat = buf.view(-1)
+        if flat.numel() < length:
+            raise ValueError(
+                f"W4A16 fused MoE launch: {name} holds {flat.numel()} "
+                f"elements; requires >= {length}"
+            )
+        return flat[:length]
+
+    amax_len = num_experts * 2
+    if activation_amax is not None:
+        activation_amax_arg = _cut(activation_amax, amax_len, "activation_amax")
+    elif fc1_scratch.numel() >= amax_len:
+        activation_amax_arg = fc1_scratch.view(-1)[:amax_len]
+    else:
+        activation_amax_arg = torch.empty(
+            (amax_len,), dtype=torch.float32, device=w13_global_scale.device
+        )
+
     fused.compiled(
-        make_ptr(
-            _cutlass_element_dtype(element_dtype),
-            a_input.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        w13_arg,
-        w2_arg,
-        fc1_out,
-        activated,
-        fc2_out,
-        w13_scale_i32,
-        w2_scale_i32,
-        w13_global_scale,
-        w2_global_scale,
-        packed_route_indices,
-        block_expert_ids,
-        packed_route_count,
+        a_input.data_ptr(),
+        w13_arg.view(-1),
+        w2_arg.view(-1),
+        _cut(fc1_out, 1, "fc1_out"),
+        _cut(activated, 1, "activated"),
+        _cut(fc2_out, 1, "fc2_out"),
+        w13_scale_i32.view(-1),
+        w2_scale_i32.view(-1),
+        w13_global_scale.view(-1),
+        w2_global_scale.view(-1),
+        _cut(packed_route_indices, 1, "packed_route_indices"),
+        _cut(block_expert_ids, 1, "block_expert_ids"),
+        _cut(packed_route_count, 1, "packed_route_count"),
         activation_amax_arg,
         int(layer_idx),
-        make_ptr(
-            cutlass.Float32,
-            topk_weights.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        fc1_scratch,
-        fc2_scratch,
-        workspace,
+        topk_weights.data_ptr(),
+        _cut(fc1_scratch, 1, "fc1_scratch"),
+        _cut(fc2_scratch, 1, "fc2_scratch"),
+        _cut(workspace, 1, "workspace locks"),
         m,
         _w4a16_fused_persistent_grid_x(
             fused=fused,
@@ -6114,7 +6094,6 @@ def _w4a16_fused_moe_launch_flat(
             direct_topk_routes=bool(direct_topk_routes),
             sms=sms,
         ),
-        cuda.CUstream(stream_int),
     )
 
 
@@ -6531,27 +6510,16 @@ def _w4a16_topk_sum_launch_flat(
         hidden_size=hidden_size,
         element_dtype=element_dtype,
     )
+    if stream_int != int(current_cuda_stream()):
+        raise ValueError(
+            "W4A16 top-k sum launch requires the current CUDA stream: "
+            "TVM-FFI env-stream ABI cannot target another stream"
+        )
     sum_kernel.compiled(
-        make_ptr(
-            _cutlass_element_dtype(element_dtype),
-            fc2_out.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            Int32,
-            topk_ids.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            _cutlass_element_dtype(element_dtype),
-            output.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
+        fc2_out.data_ptr(),
+        topk_ids.data_ptr(),
+        output.view(-1)[:1],
         m,
-        cuda.CUstream(stream_int),
     )
 
 
