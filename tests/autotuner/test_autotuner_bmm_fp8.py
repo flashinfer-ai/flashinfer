@@ -293,7 +293,7 @@ def test_bmm_fp8_heuristic_sm12x_m_buckets_without_gpu(
     assert actual == expected
 
 
-@pytest.mark.parametrize("m", [1, 2, 33, 128])
+@pytest.mark.parametrize("m", [1, 2, 33, 112, 128])
 @pytest.mark.parametrize("n,k", [(64, 30), (72, 128), (128, 128), (16384, 5120)])
 def test_sm12x_keeps_cutlass_first_without_gpu(monkeypatch, m, n, k):
     """Keep aligned N and unaligned library shapes on their original routes."""
