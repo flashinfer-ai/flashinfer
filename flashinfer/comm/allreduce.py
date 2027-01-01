@@ -67,6 +67,7 @@ from flashinfer.utils import is_confidential_compute
 
 from .trtllm_ar import trtllm_allreduce_fusion
 from .trtllm_ar import trtllm_create_ipc_workspace_for_all_reduce_fusion
+from .trtllm_ar import _free_control_flag_ptr
 from .trtllm_ar import _initialize_allreduce_fusion_protocol
 from .trtllm_ar import check_trtllm_allreduce_fusion_workspace_metadata
 from .trtllm_ar import trtllm_moe_allreduce_fusion
@@ -273,6 +274,11 @@ class TRTLLMAllReduceFusionWorkspace(AllReduceFusionWorkspace):
         """Destroy workspace and free resources."""
         if getattr(self, "_destroyed", False):
             return  # Already destroyed, nothing to do
+
+        # The 5-int control-flag buffer comes from cudaMalloc and is only kept
+        # as an integer, so release it explicitly before dropping the handles.
+        if hasattr(self, "ipc_handles"):
+            _free_control_flag_ptr(self.ipc_handles)
 
         del self.ipc_handles
         del self.workspace_tensor

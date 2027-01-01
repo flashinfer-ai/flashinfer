@@ -354,6 +354,24 @@ def get_trtllm_comm_module():
 
 _symm_workspace_refs: dict[int, list[object]] = {}
 
+# Control-flag buffers (5 int32) allocated with cudaMalloc by
+# trtllm_create_ipc_workspace_for_all_reduce_fusion. The pointer is only handed
+# out as an integer (inside the workspace tensor, and in metadata for the
+# symmetric-device-memory path), so it is recorded here, keyed by
+# id(ipc_handles), together with the ipc_handles list itself so that the id
+# cannot be reused while the allocation is live. Destroy paths cudaFree it.
+_control_flag_ptrs: dict[int, tuple[List[List[int]], int]] = {}
+
+
+def _free_control_flag_ptr(ipc_handles: List[List[int]]) -> None:
+    """Free the control-flag buffer recorded for ``ipc_handles``, if any.
+
+    Idempotent: a second call for the same workspace finds no entry.
+    """
+    entry = _control_flag_ptrs.pop(id(ipc_handles), None)
+    if entry is not None:
+        cudart.cudaFree(c_void_p(entry[1]))
+
 
 def trtllm_destroy_ipc_workspace_for_all_reduce(
     workspace: List[List[int]], group: Optional[ProcessGroup] = None
@@ -374,6 +392,7 @@ def trtllm_destroy_ipc_workspace_for_all_reduce(
         workspace: The ipc_handles list returned by the create function.
         group: Unused, kept for API compatibility.
     """
+    _free_control_flag_ptr(workspace)
     _symm_workspace_refs.pop(id(workspace), None)
 
 
@@ -593,6 +612,7 @@ def trtllm_create_ipc_workspace_for_all_reduce_fusion(
     logger.debug("set flag_ptr[3] = lamport_comm_size: %s", lamport_comm_size)
     # add flag_ptr to workspace
     workspace.append(flag_ptr.value)
+    _control_flag_ptrs[id(ipc_handles)] = (ipc_handles, flag_ptr.value)
 
     for i in range(len(workspace)):
         logger.debug("Rank %s workspace[%d] %s", tp_rank, i, hex(workspace[i]))
@@ -641,6 +661,7 @@ def trtllm_destroy_ipc_workspace_for_all_reduce_fusion(
         workspace: The ipc_handles list returned by the create function.
         group: Unused, kept for API compatibility.
     """
+    _free_control_flag_ptr(workspace)
     _symm_workspace_refs.pop(id(workspace), None)
 
 
