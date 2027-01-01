@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # Licensed under the Apache License, Version 2.0.
-"""Device metadata for the paged PrimsTS selective scorer."""
+"""Device metadata and boundary scores for the paged PrimsTS selective scorer."""
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -19,6 +19,102 @@ from .attn_score_config import (
 )
 
 # NOTE: Do NOT add global constants here.
+
+
+@cute.jit
+def _preload_boundary_q(inputs, row, tid):
+    num_heads = 4
+    head_dim = 128
+    q_words_per_head = head_dim // 4
+    q_words = num_heads * q_words_per_head
+    raw_q, _, _ = inputs
+    word = cutlass.Int32(0)
+    if tid < q_words:
+        q_i32 = cute.make_tensor(
+            cute.recast_ptr(raw_q.iterator, dtype=cutlass.Int32),
+            cute.make_layout(
+                (raw_q.shape[0], q_words_per_head),
+                stride=(raw_q.stride[0] // 4, 1),
+            ),
+        )
+        word = cutlass.Int32(
+            q_i32[row * num_heads + (tid // WARP_SIZE), tid % WARP_SIZE]
+        )
+    return word
+
+
+@cute.jit
+def _store_boundary_q(word, tid, q_smem):
+    q_words = 4 * (128 // 4)
+    if tid < q_words:
+        q_smem[tid] = word
+
+
+@cute.jit
+def decode_boundary_scores(
+    inputs,
+    row,
+    indices,
+    size,
+    scratch,
+    threads: Constexpr,
+    q_smem=None,
+):
+    # Rank only exact K2 ties; this secondary key never replaces a score.
+    num_heads = 4
+    head_dim = 128
+    page_row_bytes = head_dim + 4
+    parts_per_head = head_dim // WARP_SIZE
+    raw_q, raw_pages, binding = inputs
+    table, weight = binding
+    page_size = raw_pages.shape[1] // page_row_bytes
+    next_n = raw_q.shape[0] // (num_heads * table.shape[0])
+    q = (
+        cute.make_tensor(
+            cute.recast_ptr(q_smem.iterator, dtype=cutlass.Float8E4M3FN),
+            cute.make_layout((num_heads, head_dim), stride=(head_dim, 1)),
+        )
+        if cutlass.const_expr(q_smem is not None)
+        else cute.recast_tensor(raw_q, cutlass.Float8E4M3FN)
+    )
+    pages = cute.recast_tensor(raw_pages, cutlass.Float8E4M3FN)
+    lane = cute.arch.lane_idx()
+    warp = cute.arch.thread_idx()[0] // WARP_SIZE
+    for item in cutlass.range(warp, size, threads // WARP_SIZE):
+        token = indices[item]
+        u_tok = cutlass.Uint32(token)
+        u_ps = cutlass.Uint32(page_size)
+        page = table[row // next_n, Int32(u_tok // u_ps)]
+        offset = Int32(u_tok % u_ps) * head_dim
+        p64 = Int64(page)
+        k0 = cutlass.Float32(pages[p64, offset + lane])
+        k1 = cutlass.Float32(pages[p64, offset + WARP_SIZE + lane])
+        k2 = cutlass.Float32(pages[p64, offset + 2 * WARP_SIZE + lane])
+        k3 = cutlass.Float32(pages[p64, offset + 3 * WARP_SIZE + lane])
+        ks = (k0, k1, k2, k3)
+        score = cutlass.Float32(0)
+        for head in cutlass.range_constexpr(num_heads):
+            dot = cutlass.Float32(0)
+            for part in cutlass.range_constexpr(parts_per_head):
+                d = part * WARP_SIZE + lane
+                qv = (
+                    q[head, d]
+                    if cutlass.const_expr(q_smem is not None)
+                    else q[row * num_heads + head, d, 0]
+                )
+                dot += cutlass.Float32(qv) * ks[part]
+            for step in cutlass.range_constexpr(5):
+                dot += cute.arch.shuffle_sync_bfly(dot, 1 << step)
+            score += max(cutlass.Float32(0), dot)
+        if lane == 0:
+            if weight >= 0:
+                scratch[item] = score.bitcast(Int32)
+            else:
+                scratch[item] = -score.bitcast(Int32)
+
+
+decode_boundary_scores.preload_q = _preload_boundary_q
+decode_boundary_scores.store_q = _store_boundary_q
 
 
 def inline_candidate_schedule(lengths, *, l2_raster):

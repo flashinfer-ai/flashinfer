@@ -10,6 +10,7 @@ from functools import cache, partial
 from operator import attrgetter
 from typing import TYPE_CHECKING
 
+from .._selective_math_policy import base_relu_math_mode
 from . import attn_score_prefill_binding as prefill_binding
 from .attn_score_config import (
     AttnScoreArchitectures,
@@ -344,8 +345,10 @@ def resolve_decode_offer(
         metadata = decode_metadata_plan(
             plan, cfg, sampler, next_n=shape.next_n, max_keys=shape.keys
         )
+    # Size the ring after planning: extra slots should not enlarge the
+    # scheduler's KV work item or change the sampler paired with this drain.
     return DecodePlanOffer(
-        k2=cfg,
+        k2=cfg.with_store_depth(tactic),
         capacity=plan.capacity,
         metadata=metadata.mode,
         l2_raster=plan.dispatch.l2_raster,
@@ -509,7 +512,18 @@ def _decode_base_shortlist(shape):
     return shortlist(shape.band(next_n=shape.next_n, allow_outside=True))
 
 
-def decode_shortlist(shape, *, max_tile_q=None, base=None):
+def _score_complete_pdl_tactic(tactic):
+    k1 = dict(tactic.get("k1_sample", {}))
+    if (
+        k1.get("pdl_trigger") is not None
+        or k1.get("implementation") == "pipeline"
+        or k1.get("proposal") == "parallel_histogram"
+    ):
+        return None
+    return {**tactic, "k1_sample": {**k1, "pdl_trigger": "score_complete"}}
+
+
+def _decode_fp32_shortlist(shape, *, max_tile_q=None, base=None):
     """Shortlist tactics, then a one-wave variant of each distinct stored offer."""
     from .attn_score_shortlists import append_variants
 
@@ -533,6 +547,35 @@ def decode_shortlist(shape, *, max_tile_q=None, base=None):
     return append_variants(base, base, one_wave)
 
 
+def decode_shortlist_with_one_wave(shape, *, max_tile_q=None, base=None):
+    """Shortlist tactics plus generated offers and the indices of one-wave offers."""
+    native = shape.math_mode == "native_fp16"
+    source = replace(shape, math_mode="relu_fast") if native else shape
+    base_choices = _decode_base_shortlist(source) if base is None else tuple(base)
+    choices = _decode_fp32_shortlist(source, max_tile_q=max_tile_q, base=base_choices)
+    one_wave = set(range(len(base_choices), len(choices)))
+    # SASS/NCU: in native_fp16 decode, K1 and K2 both saturate the FP16 tcgen05
+    # MMA, packed TMEM load, and HFMA2/HADD2 pipes, so overlapping K1 under early
+    # PDL dilates both stages; score_complete drains K1's FP16 pipes before K2
+    # starts. FP32 K1 uses FP32 MMA, unpacked TMEM loads, and FADD2 and overlaps
+    # cleanly without it.
+    if not native or not choices:
+        return choices, frozenset(one_wave)
+    combined = list(choices)
+    for idx, tactic in enumerate(choices):
+        late = _score_complete_pdl_tactic(tactic)
+        if late is not None:
+            if idx in one_wave:
+                one_wave.add(len(combined))
+            combined.append(late)
+    return tuple(combined), frozenset(one_wave)
+
+
+def decode_shortlist(shape, *, max_tile_q=None, base=None):
+    """Shortlist tactics plus the generated offers that decode autotuning appends."""
+    return decode_shortlist_with_one_wave(shape, max_tile_q=max_tile_q, base=base)[0]
+
+
 def one_wave_fits(shape, plan):
     """An appended one-wave offer is served only if it fills at most one wave."""
     kv_items = (shape.keys + plan.kv_per_work_item - 1) // plan.kv_per_work_item
@@ -547,8 +590,123 @@ def table_decode_offers(
     compression_ratio=None,
     alternates=False,
     spec=None,
+    unit_scale=False,
 ):
-    base = _decode_base_shortlist(shape)
+    native = shape.math_mode == "native_fp16"
+    source = replace(shape, math_mode="relu_fast") if native else shape
+    base = _decode_base_shortlist(source)
+    if not base:
+        return
+    found = set()
+    early_offers = []
+    for index, offer, plan in _fp32_decode_offers(
+        source,
+        num_pages=num_pages,
+        limits=limits,
+        compression_ratio=compression_ratio,
+        spec=spec,
+        base=base,
+    ):
+        try:
+            cfg = offer.k2
+            if native:
+                cfg = cfg.fp16_twin(unit_scale=unit_scale)
+            offer, plan = _fit_decode_offer(source, offer, plan, cfg, num_pages)
+            if offer in found:
+                continue
+            resolved = None
+            if native or plan.kernel.cfg is not cfg:
+                resolved = resolve_shape_decode(
+                    source, plan, num_pages=num_pages, spec=spec
+                )
+        except TacticRejected:
+            continue
+        found.add(offer)
+        yield index, offer, plan
+        if not alternates:
+            return
+        if native:
+            early_offers.append((index, offer, resolved))
+    # Native FP16 only (see decode_shortlist_with_one_wave): K1 and K2 share the
+    # FP16 tcgen05 MMA, packed TMEM, and HFMA2 pipes, whereas FP32 K1 overlaps cleanly.
+    if native and early_offers:
+        fp32_choices = _decode_fp32_shortlist(
+            source, max_tile_q=early_offers[0][1].k2.tile_q
+        )
+        late_indices = {}
+        next_index = len(fp32_choices)
+        for base_index, tactic in enumerate(fp32_choices):
+            if _score_complete_pdl_tactic(tactic) is not None:
+                late_indices[base_index] = next_index
+                next_index += 1
+        for base_index, offer, resolved in early_offers:
+            late_index = late_indices.get(base_index)
+            sampler = offer.sampler
+            if (
+                late_index is None
+                or resolved is None
+                or resolved.sampler is None
+                or sampler.implementation != "max_ctas"
+                or sampler.proposal != "reference"
+                or sampler.pdl_trigger not in (None, "early")
+                or resolved.sampler[0].cfg.pdl_trigger != "early"
+            ):
+                continue
+            try:
+                late_offer = replace(
+                    offer,
+                    sampler=replace(sampler, pdl_trigger="score_complete"),
+                )
+                if late_offer in found:
+                    continue
+                late_plan = bind_decode_offer(source, late_offer, num_pages=num_pages)
+                resolve_shape_decode(source, late_plan, num_pages=num_pages, spec=spec)
+            except TacticRejected:
+                continue
+            found.add(late_offer)
+            yield late_index, late_offer, late_plan
+    if native and not found:
+        raise TacticRejected("no FP16 twin binds this paged shortlist")
+
+
+def resolve_fp16_decode_planner_plan(
+    shape,
+    *,
+    num_pages,
+    limits=None,
+    compression_ratio=None,
+    spec=None,
+    unit_scale=False,
+):
+    """Derive the single untuned FP16 decode plan from the FP32 planner."""
+    source = replace(shape, math_mode="relu_fast")
+    offer = resolve_decode_offer(
+        source,
+        num_pages=num_pages,
+        limits=limits,
+        compression_ratio=compression_ratio,
+        spec=spec,
+    )
+    cfg = offer.k2.fp16_twin(unit_scale=unit_scale)
+    _, plan = _fit_decode_offer(source, offer, None, cfg, num_pages)
+    resolve_shape_decode(source, plan, num_pages=num_pages, spec=spec)
+    return plan
+
+
+def _fit_decode_offer(shape, offer, plan, cfg, num_pages):
+    # FP16 inherits FP32 geometry, not the FP32 weight register footprint.
+    cfg = cfg.fit_decode_drain()
+    if cfg is offer.k2:
+        return offer, plan
+    offer = replace(offer, k2=cfg)
+    return offer, bind_decode_offer(shape, offer, num_pages=num_pages)
+
+
+def _fp32_decode_offers(
+    shape, *, num_pages, limits, compression_ratio, spec, base=None
+):
+    if base is None:
+        base = _decode_base_shortlist(shape)
     if not base:
         return
 
@@ -565,6 +723,12 @@ def table_decode_offers(
     for index, tactic in enumerate(choices):
         try:
             offer, plan = bind_decode_cell_tactic(shape, tactic, incumbent, **options)
+            cfg = offer.k2
+            if cfg.inline_balanced and cfg.buffered_store:
+                cfg = cfg.with_inline_store(tactic.get("k2_candidate", {}))
+            if cfg is not offer.k2:
+                offer = replace(offer, k2=cfg)
+                plan = bind_decode_offer(shape, offer, num_pages=num_pages)
             resolve_shape_decode(shape, plan, num_pages=num_pages, spec=spec)
         except TacticRejected:
             # The first tactic that binds this shape serves it.
@@ -574,8 +738,6 @@ def table_decode_offers(
         if offer in found:
             continue
         yield index, offer, plan
-        if not alternates:
-            return
         found.add(offer)
     if not found:
         if spec is not None and spec.max_num_banks is not None:
@@ -674,7 +836,8 @@ def resolve_bound_decode(
         page_size=cfg.page_size,
         next_n=next_n,
         top_k=plan.top_k,
-        math_mode=cfg.math_mode,
+        math_mode=base_relu_math_mode(cfg.math_mode),
+        fp16_rescale=cfg.rescale_q if cfg.math_mode == "native_fp16" else None,
         uniform_query_weight=cfg.uniform_query_weight,
         sms=num_sms,
         arch=arch,
@@ -729,10 +892,16 @@ def resolve_shape_decode(shape, plan, *, num_pages, spec=None):
     )
 
 
-def resolve_decode_plan(shape, record, incumbent, *, num_pages):
+def resolve_decode_plan(shape, record, incumbent, *, num_pages, unit_scale=False):
     """Bind a shortlist record through K2, METADATA and K1 on the CPU."""
-    _, plan = bind_decode_cell_tactic(shape, record, incumbent, num_pages=num_pages)
-    return resolve_shape_decode(shape, plan, num_pages=num_pages)
+    native = shape.math_mode == "native_fp16"
+    source = replace(shape, math_mode="relu_fast") if native else shape
+    offer, plan = bind_decode_cell_tactic(
+        source, record, incumbent, num_pages=num_pages
+    )
+    cfg = offer.k2.fp16_twin(unit_scale=unit_scale) if native else offer.k2
+    _, plan = _fit_decode_offer(source, offer, plan, cfg, num_pages)
+    return resolve_shape_decode(source, plan, num_pages=num_pages)
 
 
 @dataclass(frozen=True)
@@ -765,6 +934,8 @@ class PrefillBinding:
     top_k: int
     # Apply one uniform head weight after ReLU instead of reading a weight tensor.
     uniform_query_weight: bool
+    # Fund a second arena view from the automatic cluster search budget.
+    exchange_cluster: bool = False
 
 
 @dataclass(frozen=True)
@@ -810,7 +981,7 @@ def prefill_binding_for(
         top_k,
         uniform_query_weight=uniform_query_weight,
     )
-    raster, _ = prefill_binding.raster_offer(
+    raster, _, exchange_cluster = prefill_binding.raster_offer(
         arch,
         heads,
         rows,
@@ -840,6 +1011,7 @@ def prefill_binding_for(
         capacity=capacity,
         max_partitions=incumbent[1].partitions,
         raster=raster,
+        exchange_cluster=exchange_cluster,
         incumbent=incumbent,
     )
 
@@ -940,6 +1112,7 @@ def _prefill_table(
     max_partitions,
     raster=None,
     raster_planner=None,
+    exchange_cluster=False,
     qkv_dtype="fp8",
     num_sms=None,
     incumbent=None,
@@ -1064,29 +1237,52 @@ def _prefill_table(
         return replace(choice, sampler=sampler), cfg
 
     if records is None and not base.packed_kv_origin and raster is not None:
-        first = tactics[0]
-        # Pair the geometry-derived scorer with the band's existing samplers.
-        balanced = dict(first, k2_candidate={"sched_mode": "balanced"})
-        sampler = {name: first[name] for name in SAMPLER_FIELDS if name in first}
+        if exchange_cluster:
+            cluster = [
+                index
+                for index, record in enumerate(tactics)
+                if record.get("k2_candidate", {}).get("cluster_q")
+            ]
+            if len(cluster) >= 2:
+                # Spend two stored cluster slots on one alternate writer. Leave
+                # non-cluster tactics and all other sampler indices in place.
+                first, last = cluster[0], cluster[-1]
+                balanced = dict(tactics[first], k2_candidate={"sched_mode": "balanced"})
+                tactics = tuple(
+                    balanced if index == first else record
+                    for index, record in enumerate(tactics)
+                    if index != last
+                )
+        else:
+            first = tactics[0]
+            # Pair the geometry-derived scorer with the band's existing samplers.
+            balanced = dict(first, k2_candidate={"sched_mode": "balanced"})
+            sampler = {name: first[name] for name in SAMPLER_FIELDS if name in first}
 
-        def promoted(record):
-            # Like uniform-weight promotion, each stored scorer kernel is also tried
-            # on the balanced schedule, once, with the default offer's sampler.
-            scorer = {name: record[name] for name in SCORER_FIELDS if name in record}
-            k2 = prefill_binding.balanced_scorer(scorer.get("k2_candidate", {}))
-            return {**sampler, **scorer, "k2_candidate": k2}
+            def promoted(record):
+                # Like uniform-weight promotion, each stored scorer kernel is also tried
+                # on the balanced schedule, once, with the default offer's sampler.
+                scorer = {
+                    name: record[name] for name in SCORER_FIELDS if name in record
+                }
+                k2 = prefill_binding.balanced_scorer(scorer.get("k2_candidate", {}))
+                return {**sampler, **scorer, "k2_candidate": k2}
 
-        def promoted_direct(record):
-            scorer = {name: record[name] for name in SCORER_FIELDS if name in record}
-            k2 = prefill_binding.balanced_direct_scorer(scorer.get("k2_candidate", {}))
-            return {**sampler, **scorer, "k2_candidate": k2}
+            def promoted_direct(record):
+                scorer = {
+                    name: record[name] for name in SCORER_FIELDS if name in record
+                }
+                k2 = prefill_binding.balanced_direct_scorer(
+                    scorer.get("k2_candidate", {})
+                )
+                return {**sampler, **scorer, "k2_candidate": k2}
 
-        base_tactics = tactics
-        tactics = append_variants(
-            chain_product(tactics, fallback=(balanced,)), base_tactics, promoted
-        )
-        if base.num_heads == 8:
-            tactics = append_variants(tactics, base_tactics, promoted_direct)
+            base_tactics = tactics
+            tactics = append_variants(
+                chain_product(tactics, fallback=(balanced,)), base_tactics, promoted
+            )
+            if base.num_heads == 8:
+                tactics = append_variants(tactics, base_tactics, promoted_direct)
     return tactics, bind
 
 
@@ -1320,7 +1516,7 @@ def prefill_candidate_kernel(
         tactic=tactic,
     )
     _validate_prefill_stage_pair(kernel.cfg.selector_kv_parts)
-    cfg = kernel.cfg
+    cfg = kernel.cfg.with_store_depth(tactic)
     drain = prefill_binding.eager_drain(
         cfg,
         arch=arch,
@@ -1332,7 +1528,6 @@ def prefill_candidate_kernel(
     )
     if drain is not None:
         cfg = replace(cfg, **drain)
-        kernel = type(kernel).from_config(cfg, sms)
     if prefill_binding.paired_append(
         cfg,
         arch=arch,
@@ -1342,12 +1537,10 @@ def prefill_candidate_kernel(
         tactic=tactic,
         capacity=capacity,
     ):
-        kernel = type(kernel).from_config(replace(cfg, skip_popc=True), sms)
+        cfg = replace(cfg, skip_popc=True)
     if packed_kv_origin:
-        kernel = type(kernel).from_config(
-            replace(kernel.cfg, packed_kv_origin=True), sms
-        )
-    return kernel
+        cfg = replace(cfg, packed_kv_origin=True)
+    return kernel if cfg is kernel.cfg else type(kernel).from_config(cfg, sms)
 
 
 def pooled_prefill_config(
@@ -1371,7 +1564,7 @@ def pooled_prefill_config(
         pdl=pdl,
         **prefill_binding.pooled_options(plan, heads),
     )
-    cfg = plan.tactic.apply_to_config(cfg)
+    cfg = plan.tactic.apply_to_config(cfg).with_store_depth(plan.tactic)
     if cfg.num_count_segments != plan.raw_segments:
         raise TacticRejected(
             f"pooled layout derives {cfg.num_count_segments} count segments; "

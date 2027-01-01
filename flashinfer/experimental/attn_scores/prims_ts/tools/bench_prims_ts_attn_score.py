@@ -143,7 +143,7 @@ import string
 import sys
 import time
 import typing
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 
 import torch
@@ -333,7 +333,7 @@ def preview_cell(
     """Preview the CPU binder and list the offers eligible for live autotuning."""
     from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
         decode_shape,
-        decode_shortlist,
+        decode_shortlist_with_one_wave,
         one_wave_fits,
         pool_pages,
         prefill_binding_for,
@@ -343,6 +343,12 @@ def preview_cell(
         resolve_prefill_plan,
     )
 
+    from flashinfer.experimental.attn_scores._selective_math_policy import (
+        base_relu_math_mode,
+    )
+
+    native = math_mode == "native_fp16"
+    relu_mode = base_relu_math_mode(math_mode)
     arch = AttnScoreArchitectures.targets.get(arch_name, AttnScoreArchitectures.default)
     key = serving_key(
         arch_name,
@@ -352,10 +358,10 @@ def preview_cell(
         rows=rows,
         sms=arch.num_sms,
         top_k=top_k,
-        math_mode=math_mode,
+        math_mode=relu_mode,
         next_n=next_n,
         qkv_dtype=in_dtype,
-        logits_dtype=out_dtype,
+        logits_dtype="fp32" if native else out_dtype,
         uniform_query_weight=uniform_query_weight,
     )
     raw_table = Path(path).read_bytes()
@@ -377,10 +383,12 @@ def preview_cell(
             uniform_query_weight=uniform_query_weight,
         )
         pages = pool_pages(shape)
-        incumbent_offer = resolve_decode_offer(shape, num_pages=pages)
+        incumbent_offer = resolve_decode_offer(
+            replace(shape, math_mode=relu_mode) if native else shape,
+            num_pages=pages,
+        )
         # Live autotuning also offers a one-wave variant after the table rows.
-        table_count = len(tactics)
-        tactics = decode_shortlist(
+        tactics, one_wave_indices = decode_shortlist_with_one_wave(
             shape, max_tile_q=incumbent_offer.k2.tile_q, base=tactics
         )
     else:
@@ -391,7 +399,7 @@ def preview_cell(
                 rows=rows,
                 keys=keys,
                 top_k=top_k,
-                math_mode=math_mode,
+                math_mode=relu_mode,
                 compression_ratio=compression_ratio,
                 uniform_query_weight=uniform_query_weight,
             )
@@ -407,12 +415,16 @@ def preview_cell(
         try:
             if next_n is not None:
                 resolved = resolve_decode_plan(
-                    shape, tactic, incumbent_offer, num_pages=pages
+                    shape,
+                    tactic,
+                    incumbent_offer,
+                    num_pages=pages,
+                    unit_scale=uniform_query_weight and heads == 4,
                 )
                 plan = resolved.plan
                 if (
                     index is not None
-                    and index >= table_count
+                    and index in one_wave_indices
                     and not one_wave_fits(shape, plan)
                 ):
                     raise TacticRejected("one-wave offer exceeds one wave")
@@ -435,12 +447,21 @@ def preview_cell(
             else:
                 resolved = resolve_prefill_plan(binding, records=(tactic,))
                 plan = resolved.plan
+                k2 = (
+                    prefill_binding.fp16_prefill_offer(
+                        resolved.k2,
+                        unit_scale=uniform_query_weight and heads == 4,
+                        resident=True,
+                    )[0]
+                    if native
+                    else resolved.k2
+                )
                 record["k1_tactic"] = (
                     asdict(plan.sampler) if plan.sampler is not None else None
                 )
-                record["kernel_names"] = resolved.kernel_names
+                record["kernel_names"] = resolved_kernel_names(k2=k2)
             if overrides and (values := overrides.get("k2")):
-                cfg = plan.kernel.cfg if next_n is not None else resolved.k2
+                cfg = plan.kernel.cfg if next_n is not None else k2
                 ConfigResolver._checked_config(
                     cfg,
                     {
@@ -4542,6 +4563,8 @@ class _Workload:
                 seed=args.seed,
                 request_lengths=args.request_lengths,
             )
+            if args.math_mode == "native_fp16":
+                data.weights = data.weights.half()
             self.requests = tuple(
                 zip(
                     data.q,
@@ -4563,6 +4586,8 @@ class _Workload:
                 distribution="normalized",
                 positive_weights=True,
             )
+            if args.math_mode == "native_fp16":
+                self.weights = self.weights.half()
             self.qo = self._prefix(args.query_rows)
             self.kv = self._prefix(args.kv_len * args.compression_ratio)
             end = (
@@ -5176,6 +5201,12 @@ def _public_owner(workload, *, reference=False, native_prefill=False, align_rows
         compression_ratio=args.compression_ratio,
         math_mode=args.math_mode,
     )
+    if args.math_mode == "native_fp16":
+        common.update(
+            acc_dtype=torch.float16,
+            weights_dtype=torch.float16,
+            logits_dtype=torch.float16,
+        )
     uniform_weight = _uniform_weight_value(args) if uniform else None
     if uniform:
         common["uniform_query_weight"] = True
@@ -5219,6 +5250,100 @@ def prepare_public_chain(workload, *, enabled, cache=None):
         "prepare_seconds": time.perf_counter() - begin,
     }
     return owner, call, output, identity
+
+
+def explore_rescaled_prefill(args):
+    """Match --config against packed offers and check the public wrapper's launch.
+
+    Rescaling belongs to the input ABI, not the FP32 shortlist. Filter the
+    resolved FP16 offers instead of writing that ABI into a tuning record.
+    """
+    from flashinfer.experimental.attn_scores._selective_math_policy import (
+        base_relu_math_mode,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+        prefill_offers,
+        table_prefill_choices,
+    )
+
+    if _decode_route(args) or args.batch != 1 or args.kernel != "candidate":
+        raise ValueError("k2.rescale_q requires single-request prefill exploration")
+    arch = attn_score_arch(torch.cuda.get_device_capability())
+    args.compression_ratio = _decode_compression_ratio(args)
+    args.math_mode = base_relu_math_mode("native_fp16")
+    table = parse_shortlists(json.loads(args.explore_shape_cells.read_bytes()))
+    with use_probe_table(table):
+        binding = _prefill_binding(
+            args, arch, args.query_rows, args.kv_len, args.capacity
+        )
+        records = prefill_offers(binding)
+        choices = table_prefill_choices(**vars(binding), pdl=True)
+    offers = prefill_binding.prefill_choices(
+        choices,
+        False,
+        lambda sampler: sampler,
+        resident=True,
+        packed=True,
+    )
+    key = serving_key(
+        arch.name,
+        args.num_heads,
+        args.head_dim,
+        args.kv_len,
+        rows=args.query_rows,
+        sms=arch.num_sms,
+        top_k=args.top_k,
+        math_mode=args.math_mode,
+        uniform_query_weight=binding.uniform_query_weight,
+    )
+    args.math_mode = "native_fp16"
+    workload = _Workload(args)
+    candidates, arms = [], {}
+    for label, arm in arm_args(args).items():
+        requested = _stage_values(arm.config)["k2"]
+        if requested.get("rescale_q") is not True:
+            raise ValueError("k2.rescale_q=true selects the full-range FP16 contract")
+        matching = {
+            index: cfg
+            for _, (index, cfg) in offers.items()
+            if all(getattr(cfg, k, None) == v for k, v in requested.items())
+        }
+        if not matching:
+            raise ValueError(f"no rescaled prefill offer matches {requested}")
+        with use_probe_table({key: tuple(records[i] for i in matching)}):
+            owner, _, _, report = prepare_public_chain(workload, enabled=True)
+        engine = owner._capacity_plan._engine
+        if int(owner.error) or int(owner.repair_error):
+            raise RuntimeError("public FP16 launch reported invalid inputs")
+        cfg = ConfigResolver._checked_config(engine._candidate_config, requested)
+        plan = engine._candidate_plan
+        if "epi_wg_kv" in requested:
+            ConfigResolver._checked_config(plan, {"epi_wg_kv": requested["epi_wg_kv"]})
+        ConfigResolver._checked_config(
+            plan.tactic,
+            {
+                k: v
+                for k, v in requested.items()
+                if k in cfg.TACTIC_FIELDS and k != "epi_wg_kv"
+            },
+        )
+        expected = tuple(matching.values())[engine.tactic]
+        if cfg != expected:
+            raise RuntimeError("public FP16 launch differs from the draft bind")
+        report["variant"] = cfg.variant_name
+        arms[label] = report
+        candidates.append(
+            dict(
+                arm=label,
+                overrides={"k2": requested},
+                kernel_names=resolved_kernel_names(k2=expected),
+            )
+        )
+    result = dict(status="pass", arms=arms, time_graph="public prefill autotune")
+    record_cell_measurements(
+        result, dict(key=asdict(key), candidates=candidates, rejected=[])
+    )
+    _save_result(args.output, result)
 
 
 def _details(owner, paged):
@@ -6282,6 +6407,12 @@ def main(argv=None):
                 "measured cell exploration requires an autotune-on candidate or sampler sweep "
                 "with --config and --output"
             )
+        if args.explore_shape_cells and any(
+            item.startswith("k2.rescale_q=") for item in args.config
+        ):
+            _reserve_output(args.output)
+            _run_with_l2_policy(args, explore_rescaled_prefill)
+            return
         validate_args(args, gpu=not args.list_config)
         if args.list_config:
             if args.kernel == "chain":

@@ -161,7 +161,8 @@ class PrefillSampleKernel(PrimsTSFP8MQASelectiveLogitsKernel):
         )
 
     def _acc_pipeline_config(self, producer, stream_threads, layout):
-        if not self.cfg.uses_separate_scale_pipeline:
+        # K2's unit-scale drain skips the scale copies and their arrivals.
+        if not self.cfg.uses_separate_scale_pipeline and not self.cfg.unit_scale:
             # One scale load per stage (mma_m == tile_kv): each MMA-warp lane
             # adds one arrival once its copies land.
             producer = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1 + WARP_SIZE)
@@ -206,6 +207,7 @@ class PrefillSampleKernel(PrimsTSFP8MQASelectiveLogitsKernel):
             name="proposal",
             histogram_words=ThresholdOutLayout.histogram_words,
             scalar_words=ThresholdOutLayout.scalar_words if parallel else 0,
+            score_cols=self.cfg.shared_sample_cols,
             slots=self.cfg.tile_q,
             join_barrier=self.sample_join_barrier,
             proposal_barrier=self.sample_proposal_barriers,
@@ -215,7 +217,7 @@ class PrefillSampleKernel(PrimsTSFP8MQASelectiveLogitsKernel):
         )
 
     def _register_output_smem(self, allocator, output):
-        allocator.add_resource(output.proposal)
+        output.proposal.bind(allocator)
 
 
 class PrimsTSPrefillSampler:
@@ -364,6 +366,7 @@ def prepare_prefill_sampler(
     sample_limit=None,
     uniform_query_weight=False,
     uniform_weight=None,
+    fp16_rescale=None,
     **kwargs,
 ):
     """Select a provider through the shared tactic interface and prepare its ABI.
@@ -374,6 +377,10 @@ def prepare_prefill_sampler(
     """
     if sampler_backend not in ("auto", "cutedsl", "primsts"):
         raise TacticRejected("sampler_backend must be auto, cutedsl or primsts")
+    if fp16_rescale is not None:
+        if sampler_backend == "cutedsl":
+            raise TacticRejected("FP16 accumulation requires the PrimsTS sampler")
+        sampler_backend = "primsts"
     requested = kwargs.pop("sampler_tactic", ())
     exhaustive = kwargs.get("exhaustive", False)
     tactic = prefill_binding.bind_prefill_sampler_tactic(
@@ -412,7 +419,11 @@ def prepare_prefill_sampler(
         options = prefill_binding.sampler_launch_options(
             cfg, arch, num_sms, groups, choice.prefill_options(num_sms)
         )
-        return dataclasses.replace(cfg, **options)
+        resolved = dataclasses.replace(cfg, **options)
+        if fp16_rescale is not None:
+            # Match K2's drain before proposing thresholds.
+            resolved = resolved.fp16_twin(unit_scale=not fp16_rescale)
+        return resolved
 
     default = resolve(tactic)
     if uniform_query_weight:
@@ -778,6 +789,7 @@ def prims_decode_sample_scorer(
     uniform_query_weight=False,
     sample_limit=None,
     sample_rank_sigma=None,
+    fp16_rescale=None,
 ):
     """Resolve and validate the paged sample geometry without allocating buffers.
 
@@ -812,6 +824,7 @@ def prims_decode_sample_scorer(
             sample_limit=sample_limit,
             sample_rank_sigma=sample_rank_sigma,
             uniform_query_weight=uniform_query_weight,
+            fp16_rescale=fp16_rescale,
         )
     validate_prims_decode_tactic(tactic)
     if tactic.proposal_warps is not None:
@@ -881,6 +894,11 @@ def prims_decode_sample_scorer(
         pdl=pdl,
         arch=arch,
     )
+    if fp16_rescale is not None:
+        # Match K2's drain before proposing thresholds.
+        scorer.cfg = scorer.cfg.fp16_twin(unit_scale=not fp16_rescale)
+        scorer._assign_tasks()
+        scorer._init_named_barriers()
     return scorer, grid
 
 
@@ -942,6 +960,11 @@ def build_prims_decode_sampler(
             inline_metadata=local_metadata is not None,
             uniform_query_weight=candidate is not None
             and candidate.cfg.uniform_query_weight,
+            fp16_rescale=(
+                candidate.cfg.rescale_q
+                if candidate is not None and candidate.cfg.math_mode == "native_fp16"
+                else None
+            ),
         )
     if tactic.implementation == "max_ctas":
         return compile_max_ctas_sampler(

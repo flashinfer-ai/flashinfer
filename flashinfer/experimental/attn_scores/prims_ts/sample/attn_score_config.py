@@ -49,9 +49,10 @@ def _sample_fields(cfg):
         field.name: getattr(cfg, field.name)
         for field in dataclasses.fields(cfg)
         if (field.name != "uniform_query_weight" or cfg.uniform_query_weight)
+        and (field.name != "rescale_q" or cfg.rescale_q)
         and (field.name != "cluster_q" or cfg.cluster_q != 1)
         and (
-            field.name not in ("sample_limit", "sample_rank_sigma")
+            field.name not in ("fp16_rescale", "sample_limit", "sample_rank_sigma")
             or getattr(cfg, field.name) is not None
         )
     }
@@ -337,9 +338,25 @@ class PrefillSampleConfig(PipelineSampleConfig):
         )
 
     @property
+    def shared_sample_cols(self) -> int:
+        # One fixed draw tile fits in the retained prefix consumed by K3.
+        if (
+            self.sample_fixed == self.tile_kv
+            and self.sample_limit is None
+            and not self.sample_parallel_proposal
+            and self.sample_fixed <= ThresholdOutLayout.retained_scores
+        ):
+            return self.sample_fixed
+        return 0
+
+    @property
     def smem_bytes(self):
-        return super().smem_bytes + ThresholdOutLayout.storage_bytes(
-            self.tile_q, self.sample_parallel_proposal
+        return (
+            super().smem_bytes
+            + ThresholdOutLayout.storage_bytes(
+                self.tile_q, self.sample_parallel_proposal
+            )
+            + self.tile_q * self.shared_sample_cols * ThresholdOutLayout.word_bytes
         )
 
     @property
@@ -398,6 +415,8 @@ class SampleConfigMaxCtas:
     # ---------------------------------------------------------------------------
     # ABI
     # ---------------------------------------------------------------------------
+    # FP16 accumulation: None uses FP32; False skips Q rescale (unit k_scale); True scales Q by 2^-9.
+    fp16_rescale: bool | None = dataclasses.field(default=None, repr=False)
     # Query heads per token.
     heads: int
     # K1 implementation name; always "max_ctas" here.

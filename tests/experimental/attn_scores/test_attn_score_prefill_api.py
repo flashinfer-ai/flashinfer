@@ -55,6 +55,8 @@ def serving_case(seed):
 def make_wrapper(backend, case, *, top_k=512, **kwargs):
     from flashinfer import FP8MQATopKWrapper
 
+    if kwargs.get("acc_dtype") == torch.float16:
+        kwargs.setdefault("weights_dtype", torch.float16)
     return FP8MQATopKWrapper(
         num_heads=case.q.shape[1],
         top_k=top_k,
@@ -781,17 +783,43 @@ def test_all_keys_tied_returns_distinct_valid_keys(backend):
     check_result(wrapper, run_eager(wrapper, case), case)
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_over_capacity_step_sets_bit_4_and_publishes_no_rows(backend):
+@pytest.mark.parametrize(
+    ("mode", "dtype", "backend"),
+    [
+        *both_backends("relu_fast", torch.float32),
+        ("native_fp16", torch.float16, "primsts"),
+    ],
+)
+def test_over_capacity_step_sets_bit_4_and_publishes_no_rows(backend, mode, dtype):
     """K with fewer rows than the live compressed length fails closed."""
     case = serving_case(seed=41)
-    wrapper = make_wrapper(backend, case)
+    case = replace(case, weights=case.weights.to(dtype))
+    wrapper = make_wrapper(
+        backend, case, math_mode=mode, acc_dtype=dtype, logits_dtype=dtype
+    )
     short = replace(
         case, keys=case.keys[:1024].clone(), key_scales=case.key_scales[:1024].clone()
     )
     indices = run_eager(wrapper, short)
+    assert wrapper.resolved_backend == backend
     assert wrapper.error.item() & 4
     assert torch.all(indices.cpu() == -1)
+    if mode != "relu_fast":
+        assert wrapper.active_shape.tolist() == [0, 0]
+    graph, indices = capture_prefill(wrapper, short)
+    for live in (1024, 1025, 1024):
+        short.kv_indptr[-1] = live * short.compression_ratio
+        indices.fill_(-43)
+        graph.replay()
+        if live > len(short.keys):
+            assert wrapper.error.item() & 4
+            if mode != "relu_fast":
+                assert wrapper.active_shape.tolist() == [0, 0]
+            assert torch.all(indices.cpu() == -1)
+        else:
+            assert wrapper.error.item() == 0
+            assert wrapper.active_shape.tolist() == [short.rows, 1]
+            assert ((indices >= 0) & (indices < live)).all()
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -810,14 +838,24 @@ def test_host_hint_violation_sets_bit_2(backend):
 
 
 @pytest.mark.parametrize(
-    "bad",
+    ("bad", "match"),
     [
-        dict(num_heads=12),
-        dict(top_k=300),
-        dict(max_context_length=0),
+        (dict(num_heads=12), None),
+        (dict(top_k=300), None),
+        (dict(max_context_length=0), None),
+        (
+            dict(
+                top_k=1024,
+                math_mode="native_fp16",
+                acc_dtype=torch.float16,
+                weights_dtype=torch.float16,
+                logits_dtype=torch.float16,
+            ),
+            r"H8 \(top_k=512 or 2048\).*top_k=1024",
+        ),
     ],
 )
-def test_constructor_rejects_unsupported_arguments(bad):
+def test_constructor_rejects_unsupported_arguments(bad, match):
     from flashinfer import FP8MQATopKWrapper
 
     args = dict(
@@ -829,7 +867,7 @@ def test_constructor_rejects_unsupported_arguments(bad):
         device="cuda",
         backend="primsts",
     )
-    with pytest.raises((ValueError, TypeError)):
+    with pytest.raises((ValueError, TypeError), match=match):
         FP8MQATopKWrapper(**{**args, **bad})
 
 
@@ -916,6 +954,32 @@ def balanced_replay_probe():
         expected = ranked[:, :512].sort().values
         assert torch.equal(indices, expected.int()), live
         assert torch.equal(scores, ref[expected]), live
+
+
+def _adjacent_cutoff_values(case):
+    # In FP32 these scales tie only when scale and weight round together;
+    # the FP16 drain also ties them, so both modes must keep key 2044.
+    case.q.fill_(1)
+    case.keys.fill_(3)
+    case.key_scales.fill_(0.25)
+    case.key_scales[::4] = 0.75 + 3 * 2**-24
+    case.key_scales[:2044:4] = torch.linspace(1, 2, 511, device="cuda")
+    case.key_scales[2044] = 0.75 + 2 * 2**-24
+    return case
+
+
+def _weighted_cutoff_values(case):
+    # The equal FP32 sums 13+1 and 14 differ by one ULP in the FP16 drain.
+    case.q.zero_()
+    case.q[:, 0, 0] = 1
+    case.q[:, 1, 1] = 1
+    case.keys.zero_()
+    case.keys[:511, 0] = 16
+    case.keys[511, 0] = 13
+    case.keys[511, 1] = 1
+    case.keys[512:, 0] = 14
+    case.key_scales.fill_(1)
+    return case
 
 
 @pytest.mark.parametrize(
@@ -1099,50 +1163,113 @@ def test_deterministic_h32_explicit_balanced_raster():
     check_result(wrapper, indices, case, top_k=512)
 
 
-def test_uniform_cutoff_is_schedule_independent():
-    """A one-ULP difference at rank 512 must not depend on K2 or recovery."""
+@pytest.mark.parametrize(
+    ("math_mode", "value_gen", "arms"),
+    [
+        (
+            "relu_fast",
+            _adjacent_cutoff_values,
+            (
+                ("grid_stride", 16384),
+                ("grid_stride", 512),
+                ("balanced", 16384),
+                ("balanced", 512),
+                (
+                    dict(
+                        sched_mode="balanced",
+                        tmem_ld_width=32,
+                        tmem_ld_wait="chunk",
+                        num_q_stages=2,
+                    ),
+                    16384,
+                ),
+                (
+                    dict(
+                        sched_mode="balanced",
+                        tmem_ld_width=32,
+                        tmem_ld_wait="chunk",
+                        num_q_stages=2,
+                    ),
+                    512,
+                ),
+            ),
+        ),
+        (
+            "native_fp16",
+            _adjacent_cutoff_values,
+            (
+                ("grid_stride", 16384),
+                ("grid_stride", 512),
+                ("balanced", 16384),
+                ("balanced", 512),
+            ),
+        ),
+        (
+            "native_fp16",
+            _weighted_cutoff_values,
+            (("grid_stride", 16384), ("balanced", 512)),
+        ),
+    ],
+    ids=["relu_fast-adjacent", "native_fp16-adjacent", "native_fp16-weighted"],
+)
+def test_uniform_cutoff_is_schedule_independent(math_mode, value_gen, arms):
+    """A one-ULP cutoff difference at rank 512 must match across K2 and recovery."""
     from flashinfer import ThrowawayTopKSpec
     from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
 
-    case = prefill_case(8192, 32768, 4, compression_ratio=4)
-    case.q.fill_(1)
-    case.keys.fill_(3)
-    # These adjacent scales tie only if the key scale and weight round
-    # together. Weighting the sum first would discard key 2044.
-    case.key_scales.fill_(0.25)
-    case.key_scales[::4] = 0.75 + 3 * 2**-24
-    case.key_scales[:2044:4] = torch.linspace(1, 2, 511, device="cuda")
-    case.key_scales[2044] = 0.75 + 2 * 2**-24
-    ids = torch.arange(0, 2048, 4, dtype=torch.int32, device="cuda")
+    case = prefill_case(8192, 32768, 4, compression_ratio=4, value_gen=value_gen)
     weight = 128**-0.5
-    scores = 1536 * (case.key_scales[ids] * weight)
-    for tactic in (
-        AttnScoreTactic(sched_mode="grid_stride"),
-        AttnScoreTactic(sched_mode="balanced"),
-        AttnScoreTactic(
-            sched_mode="balanced",
-            tmem_ld_width=32,
-            tmem_ld_wait="chunk",
-            num_q_stages=2,
-        ),
-    ):
+    if value_gen is _adjacent_cutoff_values:
+        ids = torch.arange(0, 2048, 4, dtype=torch.int32, device="cuda")
+    else:
+        ids = torch.arange(512, dtype=torch.int32, device="cuda")
+        ids[-1] = 512
+
+    fp16 = math_mode == "native_fp16"
+    dtype = torch.float16 if fp16 else torch.float32
+    ref_fp32 = None if fp16 else 1536 * (case.key_scales[ids] * weight)
+    first_bits = None
+    for arm, capacity in arms:
+        tactic = (
+            AttnScoreTactic(sched_mode=arm)
+            if isinstance(arm, str)
+            else AttnScoreTactic(**arm)
+        )
         schedule = tactic.sched_mode
-        for capacity in (16384, 512):
-            with use_tactic(tactic):
-                wrapper = make_wrapper(
-                    "primsts",
-                    case,
-                    math_mode="relu_fast",
-                    uniform_query_weight=True,
-                    deterministic=True,
-                    sort=True,
-                    return_topk_scores=True,
-                    spec=ThrowawayTopKSpec(max_candidates=capacity),
+        with use_tactic(tactic):
+            wrapper = make_wrapper(
+                "primsts",
+                case,
+                math_mode=math_mode,
+                acc_dtype=dtype,
+                logits_dtype=dtype,
+                uniform_query_weight=True,
+                deterministic=True,
+                sort=True,
+                return_topk_scores=True,
+                spec=ThrowawayTopKSpec(max_candidates=capacity),
+            )
+            indices, actual = run_eager(wrapper, replace(case, weights=weight))
+        assert wrapper.error.item() == wrapper.repair_error.item() == 0
+        assert torch.equal(indices, ids.expand_as(indices)), (schedule, capacity)
+        if fp16:
+            assert actual.dtype == torch.float16
+            bits = actual.view(torch.int16)
+            if first_bits is None:
+                first_bits = bits.clone()
+                expected = reference_scores(
+                    case.q[:1],
+                    case.weights[:1].fill_(weight),
+                    case.keys,
+                    case.key_scales,
+                )[0, ids.cpu().long()]
+                torch.testing.assert_close(
+                    actual[0].cpu().float(), expected, rtol=1e-2, atol=1e-2
                 )
-                indices, actual = run_eager(wrapper, replace(case, weights=weight))
-            assert wrapper.error.item() == wrapper.repair_error.item() == 0
-            assert torch.equal(indices, ids.expand_as(indices)), (schedule, capacity)
-            assert torch.equal(actual, scores.expand_as(actual)), (schedule, capacity)
+            else:
+                assert torch.equal(bits, first_bits), (schedule, capacity)
+        else:
+            assert torch.equal(actual, ref_fp32.expand_as(actual)), (schedule, capacity)
 
 
 def test_uniform_query_weight_runtime_scalar_multiplier():
@@ -1293,3 +1420,333 @@ def test_prefill_raster_arena_allocated_lazily_on_bind(heads):
     del raster_wrapper, keys2, scales2
     gc.collect()
     torch.cuda.synchronize()
+
+
+def _qwen_unit_scale_values(case):
+    case.key_scales.fill_(1)
+    return replace(case, weights=128**-0.5)
+
+
+def _full_range_fp16_values(case):
+    q = case.q.float()
+    case.q.copy_((q * (448.0 / q.abs().amax(-1, keepdim=True))).to(case.q.dtype))
+    case.weights.sub_(0.5).mul_(0.01)
+    return replace(case, weights=case.weights.half())
+
+
+def _banded_unit_scale_values(case, *, weight, inject_nan=False):
+    # Positive q with three key bands (negative -> ReLU 0, straddling, larger positive).
+    case.key_scales.fill_(1)
+    case.q.copy_(case.q.float().abs().clamp(min=0.5, max=1.0).to(case.q.dtype))
+    k_pos = case.keys.float().abs()
+    case.keys[:256].copy_(torch.full_like(k_pos[:256], -1.0).to(case.keys.dtype))
+    case.keys[256:1024].copy_(
+        (0.125 + 0.25 * (k_pos[256:1024] % 1.0)).to(case.keys.dtype)
+    )
+    case.keys[1024:].copy_((1.0 + 0.5 * (k_pos[1024:] % 1.0)).to(case.keys.dtype))
+    if inject_nan:
+        case.keys[:600].view(torch.uint8).fill_(0x7F)
+    return replace(case, weights=weight)
+
+
+def _neg_weight_zero_relu_values(case):
+    return _banded_unit_scale_values(case, weight=-(128**-0.5))
+
+
+def _nan_keys_values(case):
+    return _banded_unit_scale_values(case, weight=128**-0.5, inject_nan=True)
+
+
+def _exact_sum_fp16_values(case, *, unit_scale):
+    exact_q = torch.ones_like(case.q, dtype=torch.float32).to(case.q.dtype)
+    exact_k = torch.full_like(case.keys, 0.25, dtype=torch.float32)
+    exact_k[:512] = (torch.arange(512, device="cuda")[:, None] % 4 + 2).float() * 0.25
+    exact_ks = torch.full_like(case.key_scales, 1.0 if unit_scale else 0.5)
+    if not unit_scale:
+        exact_ks[:512] = 1.0
+    exact_w = (
+        128**-0.5
+        if unit_scale
+        else torch.full_like(case.weights, 0.015625, dtype=torch.float16)
+    )
+    return replace(
+        case,
+        q=exact_q,
+        keys=exact_k.to(case.keys.dtype),
+        key_scales=exact_ks,
+        weights=exact_w,
+    )
+
+
+def _large_random_unit_values(case):
+    case.key_scales.fill_(1)
+    case.q.copy_((case.q.float() * 4.0).clamp(-32.0, 32.0).to(case.q.dtype))
+    case.keys.copy_((case.keys.float() * 4.0).clamp(-32.0, 32.0).to(case.keys.dtype))
+    return replace(case, weights=128**-0.5)
+
+
+def _large_random_rescaled_values(case):
+    case = _full_range_fp16_values(case)
+    return replace(case, weights=(case.weights.float() * 2.0).half())
+
+
+@requires_cutedsl_topk
+@pytest.mark.parametrize(
+    "value_gen",
+    [_neg_weight_zero_relu_values, _nan_keys_values],
+    ids=["negative_weight", "nan_keys"],
+)
+def test_native_fp16_packed_mask_negative_weight_and_nan(value_gen):
+    """Packed admission mask matches CuTeDSL for negative weights, -0, and NaN."""
+    case = prefill_case(
+        8192, 4 * 131072, 4, seed=7, compression_ratio=4, value_gen=value_gen
+    )
+    shared = dict(
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        logits_dtype=torch.float16,
+        return_topk_scores=True,
+    )
+    primsts = make_wrapper("primsts", case, model_config="Qwen3.8-Flash-Next", **shared)
+    cutedsl = make_wrapper("cutedsl", case, **shared)
+    assert primsts.resolved_backend == "primsts"
+    assert cutedsl.resolved_backend == "cutedsl"
+
+    weight = case.weights
+    ref_w = torch.full((case.rows, 4), weight, device="cuda", dtype=torch.float16)
+    got_ids_all, got_scores_all = run_eager(primsts, case)
+    ref_ids_all, ref_scores_all = run_eager(cutedsl, replace(case, weights=ref_w))
+    assert primsts.error.item() == primsts.repair_error.item() == 0
+
+    rows = slice(0, 128, 16)
+    ref_keys = case.keys.clone()
+    if value_gen is _nan_keys_values:
+        ref_keys[:600].zero_()
+    scores = reference_scores(case.q[rows], ref_w[rows], ref_keys, case.key_scales)
+    ends = case.visible(int(case.kv_indptr[-1]))[rows]
+    min_key = 600 if value_gen is _nan_keys_values else 0
+    for got_ids, got_vals, ref_ids, ref_vals, values, end in zip(
+        got_ids_all[rows].cpu().long(),
+        got_scores_all[rows].cpu().view(torch.uint16),
+        ref_ids_all[rows].cpu().long(),
+        ref_scores_all[rows].cpu().view(torch.uint16),
+        scores,
+        ends,
+        strict=True,
+    ):
+        assert (
+            got_ids.unique().numel() == 512
+            and min_key <= got_ids.min() <= got_ids.max() < end
+        )
+        if value_gen is _nan_keys_values:
+            assert (ref_ids >= 600).all()
+        else:
+            # All 256 zero-ReLU keys must be admitted with exact +0.0 bits (0x0000),
+            # matching CuTeDSL instead of emitting -0.0 (0x8000) under negative weight.
+            zero_mask = got_ids < 256
+            assert zero_mask.sum().item() == 256
+            assert (got_vals[zero_mask] == 0).all()
+            assert (ref_vals[ref_ids < 256] == 0).all()
+        ref_cut = values[ref_ids].min()
+        if value_gen is _neg_weight_zero_relu_values:
+            assert ref_cut < 0.0
+        assert (values[got_ids] >= ref_cut).float().mean() >= 0.99
+
+
+@pytest.mark.parametrize(
+    ("route", "value_gen", "max_ulp", "min_shared"),
+    [
+        ("unit_scale", lambda c: _exact_sum_fp16_values(c, unit_scale=True), 0, 512),
+        ("unit_scale", _large_random_unit_values, 4, 500),
+        ("rescaled", lambda c: _exact_sum_fp16_values(c, unit_scale=False), 0, 512),
+        ("rescaled", _large_random_rescaled_values, 8, 500),
+    ],
+    ids=[
+        "unit_scale-exact",
+        "unit_scale-random",
+        "rescaled-exact",
+        "rescaled-random",
+    ],
+)
+def test_native_fp16_mirror_scores_match_k2_bits(route, value_gen, max_ulp, min_shared):
+    """Returned scores (mma.sync m16n8k32) match K2 tcgen05 bit-for-bit on exact sums
+    and stay within hardware K=32 MMA rounding bounds on large random K=128 dots."""
+    from flashinfer import ThrowawayTopKSpec
+
+    if route == "unit_scale":
+        case = prefill_case(
+            256, 32768, 4, seed=11, compression_ratio=4, value_gen=value_gen
+        )
+        extra = dict(model_config="Qwen3.8-Flash-Next")
+    else:
+        case = prefill_case(256, 8192, 32, seed=13, value_gen=value_gen)
+        extra = {}
+
+    shared = dict(
+        top_k=512,
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        logits_dtype=torch.float16,
+        sort=True,
+        return_topk_scores=True,
+        spec=ThrowawayTopKSpec(max_candidates=16384),
+        **extra,
+    )
+    # Non-deterministic emits K2 tcgen05 candidate bits directly; deterministic
+    # recomputes returned scores through the mma.sync m16n8k32 mirror kernel.
+    k2_wrapper = make_wrapper("primsts", case, deterministic=False, **shared)
+    mirror_wrapper = make_wrapper("primsts", case, deterministic=True, **shared)
+    k2_ids, k2_scores = run_eager(k2_wrapper, case)
+    mirror_ids, mirror_scores = run_eager(mirror_wrapper, case)
+    assert k2_wrapper.error.item() == k2_wrapper.repair_error.item() == 0
+    assert mirror_wrapper.error.item() == mirror_wrapper.repair_error.item() == 0
+    rows = slice(0, 256, 16)
+    for ids_a, bits_a, ids_b, bits_b in zip(
+        k2_ids[rows].cpu().tolist(),
+        k2_scores[rows].cpu().view(torch.uint16).tolist(),
+        mirror_ids[rows].cpu().tolist(),
+        mirror_scores[rows].cpu().view(torch.uint16).tolist(),
+        strict=True,
+    ):
+        by_id_a = dict(zip(ids_a, bits_a, strict=True))
+        by_id_b = dict(zip(ids_b, bits_b, strict=True))
+        shared_ids = {k for k in by_id_a.keys() & by_id_b.keys() if k >= 0}
+        assert len(shared_ids) >= min_shared
+        mismatches = [
+            (k, hex(by_id_a[k]), hex(by_id_b[k]))
+            for k in sorted(shared_ids)
+            if abs(by_id_a[k] - by_id_b[k]) > max_ulp
+        ]
+        assert not mismatches, mismatches[:8]
+
+
+@pytest.mark.parametrize(
+    ("heads", "backend", "keys", "top_k", "model_config", "value_gen", "tactic_fields"),
+    [
+        (4, "auto", 16384, 2048, None, _full_range_fp16_values, None),
+        (
+            4,
+            "primsts",
+            4 * 131072,
+            512,
+            "Qwen3.8-Flash-Next",
+            _qwen_unit_scale_values,
+            None,
+        ),
+        (
+            8,
+            "primsts",
+            16384,
+            512,
+            None,
+            _full_range_fp16_values,
+            dict(
+                sched_mode="balanced",
+                tile_q=8,
+                num_umma_stages=2,
+                raster_q_streams=1,
+                raster_direct_publish=True,
+                raster_wide_tma=True,
+                raster_parts=2,
+                skip_popc=True,
+            ),
+        ),
+        (
+            4,
+            "primsts",
+            4 * 32768,
+            512,
+            "Qwen3.8-Flash-Next",
+            _qwen_unit_scale_values,
+            dict(
+                sched_mode="balanced",
+                tile_q=128,
+                raster_q_streams=2,
+                raster_direct_publish=False,
+            ),
+        ),
+        (32, "primsts", 16384, 2048, None, _full_range_fp16_values, None),
+        (32, "primsts", 8192, 512, None, _full_range_fp16_values, None),
+        (8, "primsts", 8192, 512, None, _full_range_fp16_values, None),
+        (8, "primsts", 16384, 2048, None, _full_range_fp16_values, None),
+        (64, "primsts", 16384, 2048, None, _full_range_fp16_values, None),
+    ],
+)
+def test_native_fp16_rescaled_prefill(
+    monkeypatch, heads, backend, keys, top_k, model_config, value_gen, tactic_fields
+):
+    from contextlib import nullcontext
+
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        TacticRejected,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+        AttnScoreTactic,
+        use_tactic,
+    )
+
+    monkeypatch.setenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", "1")
+    qwen = model_config == "Qwen3.8-Flash-Next"
+    rows_n = (
+        8192 if qwen else (2048 if tactic_fields else (1024 if top_k == 512 else 256))
+    )
+    case = prefill_case(
+        rows_n,
+        keys,
+        heads,
+        seed=0 if qwen else 1,
+        compression_ratio=4 if qwen else 1,
+        value_gen=value_gen,
+    )
+    ref_weights = (
+        torch.full((case.rows, heads), case.weights, device="cuda", dtype=torch.float32)
+        if not isinstance(case.weights, torch.Tensor)
+        else case.weights
+    )
+    rows = slice(0, 128, 32) if qwen else slice(None, None, 17)
+    wrapper_opts = dict(
+        top_k=top_k,
+        model_config=model_config,
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        logits_dtype=torch.float16,
+    )
+    if tactic_fields and qwen:
+        # Packed FP16 raster must reject <32 queries/math-WG and 1 Q stream on live wrappers.
+        for bad, match in (
+            (dict(tile_q=16), "32 queries per math warpgroup"),
+            (dict(tile_q=32), "32 queries per math warpgroup"),
+            (dict(tile_q=64), "32 queries per math warpgroup"),
+            (dict(raster_q_streams=1), "MMA N exceeds 256 columns|two Q streams"),
+        ):
+            with (
+                use_tactic(AttnScoreTactic(**{**tactic_fields, **bad})),
+                pytest.raises(TacticRejected, match=match),
+            ):
+                bad_wrapper = make_wrapper(backend, case, **wrapper_opts)
+                run_eager(bad_wrapper, case)
+    ctx = (
+        use_tactic(AttnScoreTactic(**tactic_fields)) if tactic_fields else nullcontext()
+    )
+    with ctx:
+        wrapper = make_wrapper(backend, case, **wrapper_opts)
+        assert wrapper.resolved_backend == "primsts"
+        first = run_eager(wrapper, case).clone()
+        outputs = [first]
+        if not qwen and not tactic_fields:
+            graph, indices = capture_prefill(wrapper, case)
+            indices.fill_(-2)
+            graph.replay()
+            outputs.append(indices)
+    assert wrapper.error.item() == wrapper.repair_error.item() == 0
+    scores = reference_scores(
+        case.q[rows], ref_weights[rows], case.keys, case.key_scales
+    )
+    visible = case.visible(int(case.kv_indptr[-1]))[rows]
+    for output in outputs:
+        for ids, values, end in zip(
+            output[rows].cpu().long(), scores, visible, strict=True
+        ):
+            assert ids.unique().numel() == top_k and 0 <= ids.min() <= ids.max() < end
+            cutoff = values[:end].topk(top_k).values[-1]
+            assert (values[ids] >= cutoff).float().mean() >= 0.99

@@ -64,6 +64,8 @@ class SmemProposalResource(MemoryResource):
     proposes them after the persistent loop.
     """
 
+    # Owner of the optional fixed-draw score plane.
+    _allocator: Constexpr[SmemAllocator] = None
     # Runtime operands of ``body``, ahead of the scratch tensors.
     arguments: Any = None
     # Standalone proposal step; called as body(*arguments, histogram, scalars).
@@ -82,6 +84,10 @@ class SmemProposalResource(MemoryResource):
     scalars: Constexpr[Any] = None
     # Words in one scalar slot.
     scalar_words: Constexpr[int] = 0
+    # FP32 scores per query kept until the warp proposal consumes the tile.
+    score_cols: Constexpr[int] = 0
+    # Private fixed-draw plane; each math warpgroup owns disjoint rows.
+    scores: Constexpr[Any] = None
     # Rows proposed concurrently, each with its own histogram and scalar slot.
     slots: Constexpr[int] = 1
 
@@ -91,6 +97,7 @@ class SmemProposalResource(MemoryResource):
         name,
         histogram_words,
         scalar_words=2,
+        score_cols=0,
         slots=1,
         pending_rows=0,
         join_barrier=0,
@@ -111,6 +118,14 @@ class SmemProposalResource(MemoryResource):
             count=slots * histogram_words,
             alignment=16,
         )
+        self.score_cols = score_cols
+        self.scores = (
+            SmemAllocation(
+                name + "_scores", dtype=Float32, count=slots * score_cols, alignment=16
+            )
+            if score_cols
+            else None
+        )
         self.scalars = (
             SmemAllocation(
                 name + "_scalars", dtype=Int32, count=slots * scalar_words, alignment=16
@@ -126,10 +141,14 @@ class SmemProposalResource(MemoryResource):
             else None
         )
 
+    def bind(self, allocator: SmemAllocator) -> None:
+        self._allocator = allocator
+        allocator.add_resource(self)
+
     def get_smem_requirements(self):
         return [
             allocation
-            for allocation in (self.histogram, self.scalars, self.pending)
+            for allocation in (self.histogram, self.scalars, self.pending, self.scores)
             if allocation is not None
         ]
 
@@ -151,6 +170,22 @@ class SmemProposalResource(MemoryResource):
             assumed_align=alignment,
         )
         return cute.make_tensor(pointer, cute.make_layout(count))
+
+    @cute.jit
+    def score_plane(self):
+        storage = self._allocator.get(self.scores)
+        pointer = cute.make_ptr(
+            Float32,
+            storage.data_ptr(),
+            cutlass.AddressSpace.smem,
+            assumed_align=16,
+        )
+        return cute.make_tensor(
+            pointer,
+            cute.make_layout(
+                (self.slots, self.score_cols), stride=(self.score_cols, 1)
+            ),
+        )
 
     @cute.jit
     def histogram_slot(self, smem_base, slot=0):
@@ -192,10 +227,36 @@ class SmemProposalResource(MemoryResource):
             self.finish_prefill_tile(stage_info, output)
 
     @cute.jit
+    def _retain_fixed_draw(
+        self, scores, upper, positions, tile, row, slot, lane, lower, limit
+    ):
+        # SASS: issue independent position LDGs before masking, rather than
+        # waiting on each draw. Each lane retains its own scores before sync.
+        drawn = cute.make_rmem_tensor(self.score_cols // WARP_SIZE, Int32)
+        for j in cutlass.range_constexpr(self.score_cols // WARP_SIZE):
+            drawn[j] = positions[tile, lane + Int32(j * WARP_SIZE)]
+        for offset in cutlass.range_constexpr(
+            0, ThresholdOutLayout.retained_scores, WARP_SIZE
+        ):
+            pos = lane + offset
+            value = Float32(float("-inf"))
+            if cutlass.const_expr(offset < self.score_cols):
+                physical = drawn[offset // WARP_SIZE]
+                if (physical >= lower) & (physical < limit):
+                    value = scores[slot, pos]
+                scores[slot, pos] = value
+            upper[row, pos] = value
+
+    @cute.jit
     def finish_prefill_tile(self, stage_info, out):
         """Mask, retain and propose every query row of a finished prefill tile."""
         cfg = out.cfg
         smem_base = stage_info.context.smem_base
+        # NCU: a global score round trip stalls the proposal on long scoreboards.
+        if cutlass.const_expr(self.score_cols != 0):
+            scores = self.score_plane()
+        else:
+            scores = out.values
         (
             starts,
             ends,
@@ -232,26 +293,34 @@ class SmemProposalResource(MemoryResource):
             )
             slot = group * Int32(cfg.queries_per_epi_wg) + group_slot
             row = first + slot
+            score_row = slot if cutlass.const_expr(self.score_cols != 0) else row
             lane = local_thread % Int32(lanes_per_row)
             if (group_slot < cfg.queries_per_epi_wg) & (row < rows):
-                for pos in cutlass.range(lane, samples, lanes_per_row):
-                    # The KV producer publishes these positions before the
-                    # accumulator completion and this math-role join.
-                    physical = positions[tile, pos]
-                    if (physical < starts[row]) | (physical >= ends[row]):
-                        out.values[row, pos] = Float32(float("-inf"))
+                if cutlass.const_expr(self.score_cols != 0):
+                    lower, limit = starts[row], ends[row]
+                    self._retain_fixed_draw(
+                        scores, upper, positions, tile, row, slot, lane, lower, limit
+                    )
+                else:
+                    for pos in cutlass.range(lane, samples, lanes_per_row):
+                        # The KV producer publishes these positions before the
+                        # accumulator completion and this math-role join.
+                        physical = positions[tile, pos]
+                        if (physical < starts[row]) | (physical >= ends[row]):
+                            scores[score_row, pos] = Float32(float("-inf"))
                 if lane == 0:
                     out.index_counts[row] = 0
                     if row == 0:
                         queue[0] = 0
                         queue[queue.shape[0] - 1] = 0
-                for pos in cutlass.range(
-                    lane, ThresholdOutLayout.retained_scores, lanes_per_row
-                ):
-                    value = Float32(float("-inf"))
-                    if pos < samples:
-                        value = out.values[row, pos]
-                    upper[row, pos] = value
+                if cutlass.const_expr(self.score_cols == 0):
+                    for pos in cutlass.range(
+                        lane, ThresholdOutLayout.retained_scores, lanes_per_row
+                    ):
+                        value = Float32(float("-inf"))
+                        if pos < samples:
+                            value = scores[score_row, pos]
+                        upper[row, pos] = value
                 if cutlass.const_expr(
                     cfg.math_mode == "relu_fast" and not cfg.uniform_query_weight
                 ):
@@ -261,7 +330,10 @@ class SmemProposalResource(MemoryResource):
                             + row * cfg.num_heads
                             + head
                         ] = weights[row * cfg.num_heads + head] * Float32(0.5)
-                width = cutlass.max(1, ends[row] - starts[row])
+                if cutlass.const_expr(self.score_cols != 0):
+                    width = cutlass.max(1, limit - lower)
+                else:
+                    width = cutlass.max(1, ends[row] - starts[row])
                 if cutlass.const_expr(cfg.sample_common_domain):
                     width = cutlass.max(1, key_count)
                 rank = sample_reference.model_proposal_rank(
@@ -305,7 +377,7 @@ class SmemProposalResource(MemoryResource):
                     sample_reference.propose_warp(
                         row,
                         lane,
-                        out.values,
+                        scores,
                         self.histogram_slot(smem_base, slot),
                         thresholds,
                         samples,
@@ -313,7 +385,16 @@ class SmemProposalResource(MemoryResource):
                         high_rank,
                         upper,
                         extend_short=cfg.sample_extend_short,
+                        score_row=score_row,
+                        # NCU: a uniform finite-span branch avoids repeated
+                        # key conversions on the shared single-tile draw.
+                        separate_span_loops=self.score_cols != 0,
                     )
+        if cutlass.const_expr(self.score_cols != 0):
+            # The next tile's writers include warps that did not propose a row.
+            prims.barrier_cta_sync(
+                barrier_id=Int32(self.join_barrier) + group, thread_count=128
+            )
 
     @cute.jit
     def _pending_rows(self, smem_base):

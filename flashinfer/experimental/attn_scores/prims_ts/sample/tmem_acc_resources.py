@@ -25,6 +25,13 @@ from cutlass.experimental.task_scheduling.resources import (
     consumer_work,
 )
 
+from ...kernels.selective_topk.prefill.native_lowp_math import (
+    fp16_drain_finish,
+    fp16_drain_packed_pair,
+    native_add,
+    native_fp8_pack,
+    native_pack,
+)
 from ..tmem_acc_resources import TmemAccResource, _uniform_weight_scale
 from .gmem_out_resources import GmemSampleOutResource
 from .smem_k_resources import ring_state
@@ -63,6 +70,7 @@ class TmemSampleAccResource(TmemAccResource):
     # The preallocated rings have their own task schedules.
     read_scale: ClassVar = None
     acc_lanes: ClassVar = None
+    drain_direct: ClassVar = None
     drain_scores: ClassVar = None
     load_stage: ClassVar = None
 
@@ -97,6 +105,8 @@ class TmemSampleAccResource(TmemAccResource):
     @cute.jit
     def _key_scale(self, scale):
         cfg = self.keys.owner.cfg
+        if cutlass.const_expr(cfg.fp16_rescale is not None):
+            return scale
         if cutlass.const_expr(cfg.uniform_query_weight):
             return scale * _uniform_weight_scale(cfg, self.query_stage[1])
         return scale
@@ -104,7 +114,48 @@ class TmemSampleAccResource(TmemAccResource):
     @cute.jit
     def _reduce_score(self, registers, weights, scale):
         cfg = self.keys.owner.cfg
-        score = TmemAccResource.reduce_sample_fragment(cfg, registers, weights) * scale
+        if cutlass.const_expr(cfg.fp16_rescale is not None):
+            if cutlass.const_expr(not cfg.fp16_rescale):
+                assert cfg.heads == 4, "unit-scale FP16 sampler drain assumes H4"
+            # Match K2's four FP16 chains and balanced half reduction.
+            w = (
+                self.query_stage[1]
+                if cutlass.const_expr(cfg.uniform_query_weight)
+                else None
+            )
+            acc = cute.make_rmem_tensor((2,), cutlass.Uint32)
+            acc.fill(0)
+            # The TMEM copy already packed adjacent heads; keep those bits.
+            packed = cute.make_tensor(
+                cute.recast_ptr(registers.iterator, dtype=cutlass.Uint32),
+                cute.make_layout(cfg.heads // 2),
+            )
+            if cutlass.const_expr(cfg.uniform_query_weight):
+                if cutlass.const_expr(cfg.fp16_rescale):
+                    uniform = native_fp8_pack(cutlass.Float16, w, w)
+                else:
+                    mag = abs(cutlass.Float32(w))
+                    uniform = native_pack(cutlass.Float16, mag, mag)
+            for h in cutlass.range_constexpr(0, cfg.heads, 4):
+                for p in cutlass.range_constexpr(2):
+                    j = h // 2 + p
+                    weight = (
+                        uniform
+                        if cutlass.const_expr(
+                            cfg.uniform_query_weight or not cfg.fp16_rescale
+                        )
+                        else weights[j, 0]
+                    )
+                    acc[p] = fp16_drain_packed_pair(
+                        packed[j], weight, acc[p], cfg.fp16_rescale, cfg.heads
+                    )
+            score = fp16_drain_finish(
+                native_add(cutlass.Float16, acc[0], acc[1]), scale, w, cfg.fp16_rescale
+            )
+        else:
+            score = (
+                TmemAccResource.reduce_sample_fragment(cfg, registers, weights) * scale
+            )
         # Proposal ranks NaNs after finite scores, matching the reference.
         if score != score:
             score = cutlass.Float32(float("-inf"))
@@ -143,16 +194,20 @@ class TmemSampleAccResource(TmemAccResource):
                 local = group * owner.cfg.query_group_stride + offset
                 fragment = cute.make_tensor(
                     accumulator[None, None, None, full.index].iterator
-                    + offset * owner.drain_columns,
+                    + offset * owner.drain_columns * (32 // owner.acc_dtype.width),
                     resident,
                 )
                 cute.copy(tmem_copy, thread_copy.partition_S(fragment), registers)
                 cute.arch.fence_view_async_tmem_load()
                 weights = None
                 if cutlass.const_expr(not owner.cfg.uniform_query_weight):
+                    divisor = (
+                        2 if cutlass.const_expr(owner.cfg.fp16_rescale is True) else 1
+                    )
                     weights = cute.make_tensor(
-                        shared_weights.iterator + local * owner.drain_columns,
-                        cute.make_layout((owner.heads, 1)),
+                        shared_weights.iterator
+                        + local * (owner.drain_columns // divisor),
+                        cute.make_layout((owner.heads // divisor, 1)),
                     )
                 score = self._reduce_score(registers, weights, scale)
                 self.publish_shared_score(

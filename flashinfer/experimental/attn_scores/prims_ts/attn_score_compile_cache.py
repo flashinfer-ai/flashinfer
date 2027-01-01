@@ -39,7 +39,9 @@ import json
 import os
 from pathlib import Path
 import shlex
+import stat
 import struct
+import sys
 import tempfile
 from typing import Any, Callable
 
@@ -245,6 +247,48 @@ def metadata_signature(kernel, arguments):
     return kernel, tuple(bind(operand) for operand in arguments)
 
 
+def pooled_selector_signature(kernel, arguments):
+    """Declare symbolic row and page-table layouts for boundary-aware pooled K3."""
+    import torch
+
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.pooled_selection import (
+        PooledSelector,
+    )
+
+    if not isinstance(kernel, PooledSelector):
+        return kernel, None
+
+    def bind_rows(operand):
+        if isinstance(operand, torch.Tensor):
+            return TensorSignature.bind(operand, axes=(0,))
+        if isinstance(operand, float):
+            return 1.0
+        if isinstance(operand, tuple):
+            return tuple(bind_rows(item) for item in operand)
+        return operand
+
+    def bind_2d(tensor):
+        return TensorSignature.bind(tensor, axes=(0, 1), strides=((0, 1),))
+
+    # select_args: (candidates, reservations, counts, starts, ends, output, thresholds, samples, recovery)
+    *head, samples, recovery = arguments
+    if isinstance(samples, tuple) and len(samples) == 4:
+        upper, qview, pageview, (table, weight) = samples
+        samples_sig = (
+            bind_2d(upper),
+            bind_rows(qview),
+            bind_rows(pageview),
+            (bind_2d(table), bind_rows(weight)),
+        )
+    else:
+        samples_sig = (
+            bind_2d(samples)
+            if isinstance(samples, torch.Tensor)
+            else bind_rows(samples)
+        )
+    return kernel, (*(bind_rows(arg) for arg in head), samples_sig, bind_rows(recovery))
+
+
 def ptxas_register_flags(kernel):
     kernel = getattr(kernel, "__self__", kernel)
     cap = getattr(kernel, "ptxas_max_registers", None)
@@ -254,39 +298,283 @@ def ptxas_register_flags(kernel):
     return f" --ptxas-options=--maxrregcount={cap}" if cap is not None else ""
 
 
-def _kernel_closure():
-    """Import closure of attn_score_kernel.py (_cute_dsl_source, as the strict
-    CuTe-DSL cache key builds it, whatever FLASHINFER_CUTE_DSL_STRICT_CACHE_KEY
-    says): the device code inlines helpers of the modules it imports (e.g.
-    selective_score_f32 and abs_f32 from attn_score_math.py), so their edits
-    must invalidate."""
-    from flashinfer.jit._cute_dsl_source import _import_closure
+def _snapshot_key(root: Path) -> str | None:
+    """Only reuse analysis of an identical, non-editable package installation."""
+    from flashinfer.jit._cute_dsl_source import cute_dsl_strict_cache_key
 
-    return _import_closure(Path(__file__).resolve().parent / "attn_score_kernel.py")
+    if (root.parent / ".git").exists() or cute_dsl_strict_cache_key():
+        return None
+    digest = hashlib.sha256(str((root, sys.version)).encode())
+
+    def scan(directory):
+        if directory.is_symlink() or os.access(directory, os.W_OK):
+            raise ValueError("mutable package")
+        for path in sorted(directory.iterdir()):
+            if path.is_symlink():
+                raise ValueError("unverified package link")
+            if path.is_dir():
+                scan(path)
+            elif path.suffix == ".py":
+                if not path.is_file() or os.access(path, os.W_OK):
+                    raise ValueError("mutable source")
+                # Include names as well as bytes: a new module may shadow an
+                # existing package or satisfy a previously unresolved import.
+                digest.update(os.fsencode(path) + b"\0")
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+
+    try:
+        scan(root)
+    except (OSError, ValueError):
+        return None
+    return digest.hexdigest()
 
 
 @functools.cache
-def _kernel_source_files() -> tuple[str, ...]:
+def _package_key():
+    # As with the in-process compiler cache, loaded modules are fixed for
+    # this interpreter. Revalidate the snapshot in every fresh process.
+    return _snapshot_key(Path(__file__).resolve().parents[3])
+
+
+_EDITABLE_MANIFEST_VERSION = 2
+
+
+def _write_verified_manifest(path: Path, key: str, value: Any) -> None:
+    try:
+        payload = json.dumps(value).encode()
+        checksum = hashlib.sha256(key.encode() + payload).hexdigest().encode()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            pending = Path(tmp) / path.name
+            pending.write_bytes(checksum + b"\n" + payload)
+            pending.replace(path)
+    except OSError:
+        pass  # A read-only kernel cache can still serve the original lookup.
+
+
+def _read_verified_manifest(path: Path, key: str):
+    try:
+        checksum, payload = path.read_bytes().split(b"\n", 1)
+        if hashlib.sha256(key.encode() + payload).hexdigest().encode() == checksum:
+            return True, json.loads(payload)
+    except (OSError, ValueError):
+        pass
+    return False, None
+
+
+def _source_manifest(key, directory, discover):
+    if key is None:
+        return discover()
+    path = directory / f"attn-score-{key}.json"
+    hit, cached = _read_verified_manifest(path, key)
+    if hit:
+        return cached
+    result = discover()
+    _write_verified_manifest(path, key, result)
+    return result
+
+
+def _file_fingerprint(path: Path) -> list:
+    """Consistent ``[st_mtime_ns, st_size, sha256]`` snapshot of one source file."""
+    st = path.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"not a regular file: {path}")
+    data = path.read_bytes()
+    st_after = path.stat()
+    if (st.st_mtime_ns, st.st_size) != (st_after.st_mtime_ns, st_after.st_size):
+        raise ValueError(f"modified during scan: {path}")
+    return [st.st_mtime_ns, st.st_size, hashlib.sha256(data).hexdigest()]
+
+
+def _dir_entries(directory: Path) -> list[str]:
+    from flashinfer.jit._cute_dsl_source import _dir_py_entries
+
+    st = directory.stat()
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"not a directory: {directory}")
+    return _dir_py_entries(directory)
+
+
+def _validate_editable_manifest(watched_files: Any, watched_dirs: Any) -> bool:
+    if (
+        not isinstance(watched_files, dict)
+        or not isinstance(watched_dirs, dict)
+        or not watched_files
+        or not watched_dirs
+    ):
+        return False
+    try:
+        for raw_dir, expected in watched_dirs.items():
+            if not isinstance(expected, list) or not all(
+                isinstance(entry, str) for entry in expected
+            ):
+                return False
+            # Always verify sorted .py / subdir entries so restored dir mtimes
+            # cannot hide changes and first-time __pycache__ creation does not
+            # spuriously invalidate an unchanged package tree.
+            if _dir_entries(Path(raw_dir)) != expected:
+                return False
+        for raw_file, expected in watched_files.items():
+            if not isinstance(expected, list) or len(expected) != 3:
+                return False
+            path = Path(raw_file)
+            st = path.stat()
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_mtime_ns != expected[0]
+                or st.st_size != expected[1]
+            ):
+                return False
+            if hashlib.sha256(path.read_bytes()).hexdigest() != expected[2]:
+                return False
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def _editable_source_manifest(root: Path, directory: Path, discover):
+    """Reuse source discovery on an editable install only when every parsed file
+    and traversed package directory matches its recorded metadata and digest."""
+    from flashinfer.jit._cute_dsl_source import cute_dsl_strict_cache_key
+
+    if cute_dsl_strict_cache_key():
+        return discover()[0]
+    key = hashlib.sha256(
+        json.dumps((str(root.resolve()), sys.version)).encode()
+    ).hexdigest()
+    path = directory / f"attn-score-editable-{key}.json"
+    hit, manifest = _read_verified_manifest(path, key)
+    if (
+        hit
+        and isinstance(manifest, dict)
+        and manifest.get("version") == _EDITABLE_MANIFEST_VERSION
+        and "result" in manifest
+        and _validate_editable_manifest(manifest.get("files"), manifest.get("dirs"))
+    ):
+        return manifest["result"]
+    result, pre_files, pre_dirs = discover()
+    try:
+        files_before = {
+            str(p): fp for p, fp in sorted(pre_files.items(), key=lambda x: str(x[0]))
+        }
+        dirs_before = {
+            str(d): entries
+            for d, entries in sorted(pre_dirs.items(), key=lambda x: str(x[0]))
+        }
+        if (
+            not files_before
+            or not dirs_before
+            or any(fp is None for fp in files_before.values())
+        ):
+            return result
+        files_after = {str(p): _file_fingerprint(Path(p)) for p in files_before}
+        dirs_after = {str(d): _dir_entries(Path(d)) for d in dirs_before}
+    except (OSError, ValueError):
+        return result
+    if files_after != files_before or dirs_after != dirs_before:
+        return result
+    snapshot = {
+        "version": _EDITABLE_MANIFEST_VERSION,
+        "result": result,
+        "files": files_after,
+        "dirs": dirs_after,
+    }
+    _write_verified_manifest(path, key, snapshot)
+    return result
+
+
+@functools.cache
+def _sources():
+    from flashinfer.jit.env import FLASHINFER_JIT_DIR
+
+    key = _package_key()
+    if key is not None:
+        return _source_manifest(key, FLASHINFER_JIT_DIR, _discover_sources)
+    root = Path(__file__).resolve().parents[3]
+    return _editable_source_manifest(
+        root, FLASHINFER_JIT_DIR, _discover_sources_with_deps
+    )
+
+
+def _discover_sources_with_deps():
     """Sources whose content invalidates every persisted scorer: the
     attention-score package, every module the kernel imports (its import
     closure) and the CuTe-DSL bootstrap of Prims-TS. The selective-logits
     wrapper only builds the launch arguments, whose types are part of each
     kernel's name instead."""
     package = Path(__file__).resolve().parent
+    root = Path(__file__).resolve().parents[3]
     from importlib.util import find_spec
 
-    from flashinfer.jit._cute_dsl_source import _import_closure
+    from flashinfer.jit import _cute_dsl_source
 
-    sample_closure = _import_closure(
+    source_file = Path(_cute_dsl_source.__file__).resolve()
+    self_file = Path(__file__).resolve()
+    cutlass_dsl = Path(find_spec("flashinfer.prims_ts.cutlass_dsl").origin).resolve()
+
+    pre_files: dict[Path, Any] = {}
+    pre_dirs: dict[Path, list[str]] = {}
+
+    def record_dir(directory: Path) -> None:
+        if directory not in pre_dirs:
+            pre_dirs[directory] = _dir_entries(directory)
+
+    def record_file(file_path: Path) -> None:
+        if file_path not in pre_files:
+            try:
+                pre_files[file_path] = _file_fingerprint(file_path)
+            except (OSError, ValueError):
+                pre_files[file_path] = None
+
+    for anchor in (package, cutlass_dsl, source_file):
+        start = anchor if anchor.is_dir() else anchor.parent
+        for directory in (start, *start.parents):
+            if directory.is_relative_to(root):
+                record_dir(directory)
+    pkg_py_files = sorted(p.resolve() for p in package.glob("*.py"))
+    for p in (self_file, source_file, cutlass_dsl, *pkg_py_files):
+        record_file(p)
+
+    kernel = _cute_dsl_source._import_closure(package / "attn_score_kernel.py")
+    sample_closure = _cute_dsl_source._import_closure(
         package / "sample" / "attn_score_sample_max_ctas_kernel.py"
     )
     files = {
         *(Path(f) for f in sample_closure.files),
-        *package.glob("*.py"),
-        Path(find_spec("flashinfer.prims_ts.cutlass_dsl").origin),
-        *(Path(f) for f in _kernel_closure().files),
+        *pkg_py_files,
+        cutlass_dsl,
+        *kernel.files,
     }
-    return tuple(sorted(str(path) for path in files))
+    result = {
+        "files": sorted(map(str, files)),
+        "initializers": {
+            str(p): sorted(names) for p, names in kernel.initializers.items()
+        },
+    }
+    for closure in (kernel, sample_closure):
+        for p, fp in closure.file_fingerprints.items():
+            pre_files.setdefault(p, fp)
+        for d, entries in closure.dir_entries.items():
+            pre_dirs.setdefault(d, entries)
+    for p in (
+        set(kernel.parsed_files)
+        | set(sample_closure.parsed_files)
+        | files
+        | set(kernel.initializers)
+        | set(sample_closure.initializers)
+    ):
+        record_file(p)
+    for d in set(kernel.directories) | set(sample_closure.directories):
+        record_dir(d)
+    return result, pre_files, pre_dirs
+
+
+def _discover_sources():
+    return _discover_sources_with_deps()[0]
+
+
+def _kernel_source_files() -> tuple[str, ...]:
+    return tuple(_sources()["files"])
 
 
 @functools.cache
@@ -304,10 +592,12 @@ def _kernel_source_sha256() -> str | None:
 
     try:
         sha = hashlib.sha256(_hash_source_files(_kernel_source_files()).encode())
-        initializers = _kernel_closure().initializers
+        initializers = _sources()["initializers"]
         for path in sorted(initializers, key=_source_label):
             sha.update(f"{_source_label(path)} (initializer)".encode())
-            sha.update(_initializer_digest(Path(path), initializers[path]).encode())
+            sha.update(
+                _initializer_digest(Path(path), set(initializers[path])).encode()
+            )
         return sha.hexdigest()
     except (OSError, SyntaxError, ValueError) as exc:
         logger.warning(
@@ -428,7 +718,7 @@ def _decode_source_files() -> tuple[str, ...]:
                 str(path)
                 for path in (
                     *_kernel_source_files(),
-                    *_kernel_closure().initializers,
+                    *_sources()["initializers"],
                     *_source_files(),
                 )
             }
@@ -444,9 +734,21 @@ def _decode_source_sha256() -> str | None:
     )
     from flashinfer.jit._cute_dsl_source import _hash_source_files
     from flashinfer.jit.core import logger
+    from flashinfer.jit.env import FLASHINFER_JIT_DIR
 
     try:
-        return _hash_source_files((*attention_source_files(), *_decode_source_files()))
+        paths = (*attention_source_files(), *_decode_source_files())
+        key = _package_key()
+        if key:
+            root = Path(__file__).resolve().parents[3]
+            if not all(Path(p).is_relative_to(root) for p in paths):
+                return _hash_source_files(paths)
+            key = hashlib.sha256(json.dumps((key, paths)).encode()).hexdigest()
+        return _source_manifest(
+            key,
+            FLASHINFER_JIT_DIR / "attn-score-metadata",
+            lambda: _hash_source_files(paths),
+        )
     except (OSError, TypeError, SyntaxError, ValueError) as exc:
         logger.warning(
             f"Cannot hash the PrimsTS decode-stage sources ({exc}); compiled "

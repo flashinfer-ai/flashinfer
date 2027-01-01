@@ -50,6 +50,10 @@ from cutlass.experimental.task_scheduling.memory import (
     TmemAllocator,
 )
 
+from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.native_lowp_math import (
+    e4m3x4_shift9,
+    scale_fp16_weights,
+)
 from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.proposal_parallel import (
     _increment_histogram,
     _proposal_bucket,
@@ -201,6 +205,9 @@ def _publish_inline_sample_bounds(starts, ends, next_n: cutlass.Constexpr[int]):
 class DecodeSamplerMaxCtas:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.acc_dtype = (
+            cutlass.Float16 if cfg.fp16_rescale is not None else cutlass.Float32
+        )
         self.key_resource = SmemPagedGatheredKResource
         self.scale_index = scale_index
         self.scale_slot = scale_slot
@@ -380,7 +387,7 @@ class DecodeSamplerMaxCtas:
             dtype,
             major,
             major,
-            cutlass.Float32,
+            self.acc_dtype,
             tcgen05.CtaGroup.ONE,
             self.tile[:2],
         )
@@ -589,16 +596,84 @@ class DecodeSamplerMaxCtas:
     ):
         """Stage the row's query and weights; every thread joins the barrier.
 
-        Only the gather warps (``stage``) copy. The MMA warp compiles just the
-        barrier, so its code path carries no staging loop.
+        The gather warps (``stage``) copy the query; when FP16 rescaling is
+        active, the MMA warp stages the packed weights in parallel before the
+        barrier.
         """
         if cutlass.const_expr(not prefetched) or ordinal != 0:
             if cutlass.const_expr(stage):
                 self._stage_query(
-                    thread, row, query_fp8, weights, shared_query, shared_weights, copy
+                    thread,
+                    row,
+                    query_fp8,
+                    weights,
+                    shared_query,
+                    shared_weights,
+                    copy,
+                    stage_weights=False,
                 )
             else:
+                # Explicit fp16_rescale only (see _stage_query MMA-warp weight offload).
+                if cutlass.const_expr(
+                    self.cfg.fp16_rescale is True and not self.cfg.uniform_query_weight
+                ):
+                    self._stage_fp16_weights(
+                        thread - WARPS_PER_WARPGROUP * WARP_SIZE,
+                        row,
+                        weights,
+                        shared_weights,
+                    )
                 cute.arch.barrier()
+
+    @cute.jit
+    def _stage_fp16_weights(self, lane, row, weights, shared_weights):
+        # Pack once per query, with K2's scale and half rounding.
+        stride = (
+            self.drain_columns
+            if cutlass.const_expr(self.cfg.request_aligned)
+            else self.heads
+        )
+        rows = self.next_n if cutlass.const_expr(self.cfg.request_aligned) else 1
+        pairs_per_row = self.heads // 2
+        total_pairs = rows * pairs_per_row
+        passes = (total_pairs + WARP_SIZE - 1) // WARP_SIZE
+        packed = cute.make_tensor(
+            cute.recast_ptr(weights.iterator, dtype=cutlass.Uint32),
+            cute.make_layout(
+                (weights.shape[0], pairs_per_row),
+                stride=(pairs_per_row, 1),
+            ),
+        )
+        if cutlass.const_expr(self.cfg.request_aligned and passes <= 8):
+            coords = []
+            vals = []
+            for p in cutlass.range_constexpr(passes):
+                pair = lane + p * WARP_SIZE
+                full = p * WARP_SIZE + WARP_SIZE <= total_pairs
+                safe = (
+                    pair
+                    if cutlass.const_expr(full)
+                    else (pair if pair < total_pairs else cutlass.Int32(0))
+                )
+                local = safe // pairs_per_row
+                half_head = safe % pairs_per_row
+                coords.append((pair, full, local, half_head))
+                vals.append(packed[row + local, half_head])
+            for p in cutlass.range_constexpr(passes):
+                pair, full, local, half_head = coords[p]
+                dst_idx = local * (stride // 2) + half_head
+                if cutlass.const_expr(full):
+                    shared_weights[dst_idx, 0] = scale_fp16_weights(vals[p])
+                else:
+                    if pair < total_pairs:
+                        shared_weights[dst_idx, 0] = scale_fp16_weights(vals[p])
+        else:
+            for pair in cutlass.range(lane, total_pairs, WARP_SIZE):
+                local = pair // pairs_per_row
+                half_head = pair % pairs_per_row
+                shared_weights[local * (stride // 2) + half_head, 0] = (
+                    scale_fp16_weights(packed[row + local, half_head])
+                )
 
     @cute.jit
     def finish_row(self):
@@ -606,47 +681,199 @@ class DecodeSamplerMaxCtas:
         cute.arch.barrier()
 
     @cute.jit
+    def _stage_query_chunk(self, index, row, query_fp8, shared_query, copy):
+        column, chunk = index // 8, index % 8
+        group = cutlass.Int32(0)
+        query_row, head = row, column
+        if cutlass.const_expr(self.overlap_query_groups):
+            group = cutlass.Int32(column >= self.tile[1])
+            query_row += column // self.drain_columns
+            head = column % self.drain_columns
+            column -= group * self.cfg.query_group_stride * self.drain_columns
+        elif cutlass.const_expr(self.cfg.request_aligned):
+            group = column // self.tile[1]
+            column %= self.tile[1]
+            query_row += group * self.cfg.tile_q + column // self.drain_columns
+            head = column % self.drain_columns
+        dst = cute.local_tile(
+            cute.slice_(shared_query, ((column, None), 0, chunk // 2, group)),
+            (16,),
+            (chunk % 2,),
+        )
+        valid = head < self.heads
+        if cutlass.const_expr(
+            self.cfg.request_aligned and not self.overlap_query_groups
+        ):
+            valid &= query_row < row + self.next_n
+        if valid:
+            src = cute.local_tile(query_fp8[query_row, head, None], (16,), (chunk,))
+            if cutlass.const_expr(self.cfg.fp16_rescale is True):
+                # Match K2's E4M3 query rounding before MMA.
+                data = cute.make_rmem_tensor((16,), cutlass.Float8E4M3FN)
+                cute.autovec_copy(src, data)
+                self._store_rescaled_chunk(data, dst)
+            else:
+                cute.copy(copy, src, dst)
+        else:
+            self._store_zero_chunk(dst)
+
+    def _rescaled_chunk_geom(self, base_col):
+        assert self.cfg.request_aligned
+        if self.overlap_query_groups:
+            group = 1 if base_col >= self.tile[1] else 0
+            row_off = base_col // self.drain_columns
+            head_base = base_col % self.drain_columns
+            dst_base = (
+                base_col - group * self.cfg.query_group_stride * self.drain_columns
+            )
+            always_valid = (head_base + 15) < self.heads
+            always_invalid = head_base >= self.heads
+        else:
+            group = base_col // self.tile[1]
+            local_base = base_col % self.tile[1]
+            row_off = group * self.cfg.tile_q + local_base // self.drain_columns
+            head_base = local_base % self.drain_columns
+            dst_base = local_base
+            always_valid = (row_off < self.next_n) and ((head_base + 15) < self.heads)
+            always_invalid = (row_off >= self.next_n) or (head_base >= self.heads)
+        return group, row_off, head_base, dst_base, always_valid, always_invalid
+
+    @cute.jit
+    def _store_rescaled_chunk(self, data, dst):
+        words = cute.recast_tensor(data, cutlass.Uint32)
+        for j in cutlass.range_constexpr(4):
+            words[j] = e4m3x4_shift9(words[j])
+        cute.autovec_copy(data, dst)
+
+    @cute.jit
+    def _store_zero_chunk(self, dst):
+        zero = cute.make_rmem_tensor((16,), cutlass.Float8E4M3FN)
+        zero.fill(0)
+        cute.autovec_copy(zero, dst)
+
+    @cute.jit
+    def _stage_rescaled_query(
+        self, thread, row, query_fp8, shared_query, copy, load_columns
+    ):
+        n_passes = load_columns // 16
+        if cutlass.const_expr(self.drain_columns % 16 == 0 and self.tile[1] % 16 == 0):
+            col_off = thread // 8
+            chunk = thread % 8
+            batch = 5
+            n_batches = (n_passes + batch - 1) // batch
+            for bi in cutlass.range_constexpr(n_batches):
+                b0 = bi * batch
+                b1 = min(b0 + batch, n_passes)
+                bufs = []
+                dsts = []
+                flags = []
+                for k in cutlass.range_constexpr(b1 - b0):
+                    (
+                        group,
+                        row_off,
+                        head_base,
+                        dst_base,
+                        always_valid,
+                        always_invalid,
+                    ) = self._rescaled_chunk_geom((b0 + k) * 16)
+                    dst = cute.local_tile(
+                        cute.slice_(
+                            shared_query,
+                            ((dst_base + col_off, None), 0, chunk // 2, group),
+                        ),
+                        (16,),
+                        (chunk % 2,),
+                    )
+                    dsts.append(dst)
+                    flags.append((always_valid, always_invalid, head_base))
+                    if cutlass.const_expr(always_valid):
+                        src = cute.local_tile(
+                            query_fp8[row + row_off, head_base + col_off, None],
+                            (16,),
+                            (chunk,),
+                        )
+                        data = cute.make_rmem_tensor((16,), cutlass.Float8E4M3FN)
+                        cute.autovec_copy(src, data)
+                        bufs.append(data)
+                    elif cutlass.const_expr(always_invalid):
+                        bufs.append(None)
+                    else:
+                        data = cute.make_rmem_tensor((16,), cutlass.Float8E4M3FN)
+                        head = head_base + col_off
+                        if head < self.heads:
+                            src = cute.local_tile(
+                                query_fp8[row + row_off, head, None], (16,), (chunk,)
+                            )
+                            cute.autovec_copy(src, data)
+                        bufs.append(data)
+                for k in cutlass.range_constexpr(b1 - b0):
+                    always_valid, always_invalid, head_base = flags[k]
+                    if cutlass.const_expr(always_valid):
+                        self._store_rescaled_chunk(bufs[k], dsts[k])
+                    elif cutlass.const_expr(always_invalid):
+                        self._store_zero_chunk(dsts[k])
+                    elif head_base + col_off < self.heads:
+                        self._store_rescaled_chunk(bufs[k], dsts[k])
+                    else:
+                        self._store_zero_chunk(dsts[k])
+        else:
+            for i in cutlass.range_constexpr(n_passes):
+                self._stage_query_chunk(
+                    thread + i * 128, row, query_fp8, shared_query, copy
+                )
+        if cutlass.const_expr(load_columns % 16 != 0):
+            if thread < (load_columns % 16) * 8:
+                self._stage_query_chunk(
+                    thread + n_passes * 128,
+                    row,
+                    query_fp8,
+                    shared_query,
+                    copy,
+                )
+
+    @cute.jit
     def _stage_query(
-        self, thread, row, query_fp8, weights, shared_query, shared_weights, copy
+        self,
+        thread,
+        row,
+        query_fp8,
+        weights,
+        shared_query,
+        shared_weights,
+        copy,
+        stage_weights: cutlass.Constexpr[bool] = True,
     ):
         if thread < 128:
             load_columns = self.tile[1] * self.query_groups
             if cutlass.const_expr(self.overlap_query_groups):
                 load_columns = self.next_n * self.drain_columns
-            for index in cutlass.range(thread, load_columns * 8, 128):
-                column, chunk = index // 8, index % 8
-                group = cutlass.Int32(0)
-                query_row, head = row, column
-                if cutlass.const_expr(self.overlap_query_groups):
-                    group = cutlass.Int32(column >= self.tile[1])
-                    query_row += column // self.drain_columns
-                    head = column % self.drain_columns
-                    column -= group * self.cfg.query_group_stride * self.drain_columns
-                elif cutlass.const_expr(self.cfg.request_aligned):
-                    group = column // self.tile[1]
-                    column %= self.tile[1]
-                    query_row += group * self.cfg.tile_q + column // self.drain_columns
-                    head = column % self.drain_columns
-                dst = cute.local_tile(
-                    cute.slice_(shared_query, ((column, None), 0, chunk // 2, group)),
-                    (16,),
-                    (chunk % 2,),
+            if cutlass.const_expr(
+                self.cfg.fp16_rescale is True and self.cfg.request_aligned
+            ):
+                # Resolve chunk validity at compile time and batch loads before
+                # E4M3 rescaling so request-aligned passes do not serialize.
+                self._stage_rescaled_query(
+                    thread, row, query_fp8, shared_query, copy, load_columns
                 )
-                valid = head < self.heads
-                if cutlass.const_expr(
-                    self.cfg.request_aligned and not self.overlap_query_groups
-                ):
-                    valid &= query_row < row + self.next_n
-                if valid:
-                    src = cute.local_tile(
-                        query_fp8[query_row, head, None], (16,), (chunk,)
+            else:
+                # Expose independent loads across the CTA width. Each pass covers
+                # 128 lanes of 16 bytes, or 16 query columns.
+                for i in cutlass.range_constexpr(load_columns // 16):
+                    self._stage_query_chunk(
+                        thread + i * 128, row, query_fp8, shared_query, copy
                     )
-                    cute.copy(copy, src, dst)
-                else:
-                    zero = cute.make_rmem_tensor((16,), cutlass.Float8E4M3FN)
-                    zero.fill(0)
-                    cute.autovec_copy(zero, dst)
-            if cutlass.const_expr(not self.cfg.uniform_query_weight):
+                if cutlass.const_expr(load_columns % 16 != 0):
+                    if thread < (load_columns % 16) * 8:
+                        self._stage_query_chunk(
+                            thread + (load_columns // 16) * 128,
+                            row,
+                            query_fp8,
+                            shared_query,
+                            copy,
+                        )
+            if cutlass.const_expr(
+                not self.cfg.uniform_query_weight and self.cfg.fp16_rescale is not True
+            ):
                 if cutlass.const_expr(self.cfg.request_aligned):
                     for column in cutlass.range(
                         thread, self.next_n * self.drain_columns, 128
@@ -664,9 +891,23 @@ class DecodeSamplerMaxCtas:
                         shared_weights[thread, 0] = stage_sample_relu_weight(
                             weights[row, thread], thread, self.cfg
                         )
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_wait_group(0)
+            if cutlass.const_expr(self.cfg.fp16_rescale is not True):
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
             cute.arch.fence_view_async_shared()
+        # Explicit fp16_rescale only: overlaps weight packing with synchronous Q
+        # rescaling; unit-scale has no weight array and FP32 uses cp.async.
+        elif cutlass.const_expr(
+            stage_weights
+            and self.cfg.fp16_rescale is True
+            and not self.cfg.uniform_query_weight
+        ):
+            self._stage_fp16_weights(
+                thread - WARPS_PER_WARPGROUP * WARP_SIZE,
+                row,
+                weights,
+                shared_weights,
+            )
         cute.arch.barrier()
 
     @cute.jit
@@ -716,8 +957,13 @@ class DecodeSamplerMaxCtas:
             slots = cute.arch.grid_dim()[0]
             capacity_tiles = values.shape[1] // self.tile[0]
             total_tiles = cutlass.Int64(ends.shape[0]) * capacity_tiles
-            begin = total_tiles * cta // slots
-            finish = total_tiles * (cta + 1) // slots
+            # Unsigned because begin and finish are never negative; signed division spilled its low half.
+            begin = cutlass.Int64(
+                cutlass.Uint64(total_tiles * cta) // cutlass.Uint64(slots)
+            )
+            finish = cutlass.Int64(
+                cutlass.Uint64(total_tiles * (cta + 1)) // cutlass.Uint64(slots)
+            )
             first_row = cutlass.Int32(begin // capacity_tiles)
             last_row = cutlass.Int32((finish + capacity_tiles - 1) // capacity_tiles)
 
@@ -756,6 +1002,13 @@ class DecodeSamplerMaxCtas:
         weight_rows = (
             self.next_n * self.drain_columns if self.cfg.request_aligned else self.heads
         )
+        weight_dtype = (
+            cutlass.Uint32
+            if cutlass.const_expr(self.cfg.fp16_rescale is True)
+            else cutlass.Float32
+        )
+        if cutlass.const_expr(self.cfg.fp16_rescale is True):
+            weight_rows = weight_rows // 2
         smem = SmemAllocator()
         # The framework sorts allocations by alignment, so a 128-aligned slot
         # declared first keeps the key ring off SMEM offset 0. SASS of the
@@ -783,7 +1036,7 @@ class DecodeSamplerMaxCtas:
             weights_alloc = smem.add(
                 SmemAllocation(
                     "sample_weights",
-                    dtype=cutlass.Float32,
+                    dtype=weight_dtype,
                     count=weight_rows,
                     alignment=16,
                 )
@@ -813,7 +1066,7 @@ class DecodeSamplerMaxCtas:
         if allocator_warp:
             cute.arch.alloc_tmem(self.columns, tmem_address)
         prims.barrier_cta_sync(barrier_id=self.tmem_bar, thread_count=self.threads)
-        tmem_base = cute.arch.retrieve_tmem_ptr(cutlass.Float32, 16, tmem_address)
+        tmem_base = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_address)
         if allocator_warp:
             cute.arch.relinquish_tmem_alloc_permit()
         smem.assign_barrier_ptrs()
@@ -844,7 +1097,7 @@ class DecodeSamplerMaxCtas:
             shared_weights = smem_tensor(
                 block,
                 weights_alloc,
-                cutlass.Float32,
+                weight_dtype,
                 cute.make_layout((weight_rows, 1)),
             )
         shared_scales = key_ring.staged_scales(
@@ -891,13 +1144,19 @@ class DecodeSamplerMaxCtas:
         )
         page_bytes = self.page_size * (128 + 4)
         drain_shape = (self.tile[0], self.drain_columns)
-        resident = cute.make_layout(drain_shape, stride=(1 << 16, 1))
-        load_atom = cute.make_copy_atom(
-            tcgen05.Ld32x32bOp(
+        if cutlass.const_expr(self.acc_dtype == cutlass.Float16):
+            # Match K2's packed drain: one low half per TMEM column.
+            resident = cute.make_layout(drain_shape, stride=(1 << 16, 2))
+            load_op = tcgen05.Ld32x32bOp(
+                tcgen05.Repetition(self.drain_columns // 2),
+                tcgen05.Pack.PACK_16b_IN_32b,
+            )
+        else:
+            resident = cute.make_layout(drain_shape, stride=(1 << 16, 1))
+            load_op = tcgen05.Ld32x32bOp(
                 tcgen05.Repetition(self.drain_columns), tcgen05.Pack.NONE
-            ),
-            cutlass.Float32,
-        )
+            )
+        load_atom = cute.make_copy_atom(load_op, self.acc_dtype)
         tmem_copy = tcgen05.make_tmem_copy(
             load_atom,
             cute.make_tensor(tmem_base, resident),
@@ -905,7 +1164,7 @@ class DecodeSamplerMaxCtas:
         thread_copy = tmem_copy.get_slice(thread % 128)
         registers = cute.make_fragment_like(
             thread_copy.partition_D(cute.make_identity_tensor(drain_shape)),
-            cutlass.Float32,
+            self.acc_dtype,
         )
         # Each CTA owns a contiguous range of the sample tile plane.
         # Drain the row before its query operand and shared weights are replaced.
@@ -1140,6 +1399,7 @@ def resolve_max_ctas_sample_scorer(
     uniform_query_weight=False,
     sample_limit=None,
     sample_rank_sigma=None,
+    fp16_rescale=None,
 ):
     validate_max_ctas_tactic(tactic)
     _validate_sample_plane(capacity, "max_ctas")
@@ -1192,6 +1452,7 @@ def resolve_max_ctas_sample_scorer(
         extra["proposal_ctas"] = tactic.proposal_ctas or DEFAULT_PROPOSAL_CTAS
     cfg = config_type(
         uniform_query_weight=uniform_query_weight,
+        fp16_rescale=fp16_rescale,
         heads=heads,
         page_size=page_size,
         next_n=next_n,
@@ -1222,8 +1483,8 @@ def resolve_max_ctas_sample_scorer(
         else 0,
         gather_warps=tactic.gather_warps or WARPS_PER_WARPGROUP,
         proposal_warps=sampler_binding.max_ctas_proposal_warps(tactic, capacity),
-        relu_alu_count=tactic.relu_alu_count or 0,
-        relu_alu_period=tactic.relu_alu_period or 0,
+        relu_alu_count=(tactic.relu_alu_count or 0) if fp16_rescale is None else 0,
+        relu_alu_period=(tactic.relu_alu_period or 0) if fp16_rescale is None else 0,
         pdl_trigger=tactic.pdl_trigger
         or ("score_complete" if shared_sample_bounds else "early"),
         gather_completion=tactic.gather_completion or "wait_group",

@@ -14,6 +14,11 @@
 import torch
 import cutlass
 
+from ..._selective_math_policy import (
+    acc_math_mode_resolved,
+    resolve_acc_math_mode,
+    resolve_prefill_backend,
+)
 from ...indexer_config import validate_uniform_query_weight
 
 DTYPES = {
@@ -26,12 +31,31 @@ DTYPES = {
 }
 
 
-def _prefill_weights(q, weights, uniform_query_weight, math_mode):
+def _prefill_weights(
+    q, weights, uniform_query_weight, math_mode, acc_dtype, *, backend="cutedsl"
+):
     weights = validate_uniform_query_weight(
         weights, uniform_query_weight=uniform_query_weight, math_mode=math_mode
     )
     if uniform_query_weight:
-        return weights, torch.float32
+        return weights, acc_dtype
+    if acc_dtype == torch.float16:
+        allowed = (
+            (torch.float16,)
+            if backend == "primsts"
+            else (torch.float32, torch.bfloat16, torch.float16)
+        )
+        label = "FP16" if backend == "primsts" else "FP32, BF16, or FP16"
+        if (
+            not isinstance(weights, torch.Tensor)
+            or weights.shape != q.shape[:2]
+            or weights.dtype not in allowed
+        ):
+            raise ValueError(
+                f"{label} weights [M,H] required; "
+                f"got dtype={getattr(weights, 'dtype', None)!r}"
+            )
+        return weights, weights.dtype
     if weights is None or weights.shape != q.shape[:2] or weights.dtype not in (
         torch.float32,
         torch.bfloat16,
@@ -40,9 +64,9 @@ def _prefill_weights(q, weights, uniform_query_weight, math_mode):
     return weights, weights.dtype
 
 
-def _bf16_weights(qkv, signature):
+def _weight_dtype(qkv, signature):
     spec = signature[4 if qkv == "mxfp4" else 3]
-    return spec not in (None, "f32") and DTYPES[spec[0]] == cutlass.BFloat16
+    return cutlass.Float32 if spec in (None, "f32") else DTYPES[spec[0]]
 
 
 class ThrowawayTopK:
@@ -53,8 +77,9 @@ class ThrowawayTopK:
     in [0, N] and FP8 scales for all N keys on each replay. With candidate blocks,
     active rows start at zero. Each block addresses eight keys. Candidate valid
     lengths are writable K1 scratch. Returned indices address the source keys.
-    acc_dtype=torch.float16 (native_fp16 only) also accumulates the filter's QK
-    dots in FP16; see FP8MQATopKWrapper for the Q rescale it implies.
+    acc_dtype=torch.float16 requires FP16 weight tensors and selects native_fp16
+    unless that mode is supplied explicitly. Uniform weights stay scalar.
+    FP32 accumulation defaults to relu_strict.
     """
 
     def __init__(
@@ -74,7 +99,7 @@ class ThrowawayTopK:
         _filter_config=None,
         model_config=None,
         pdl=True,
-        math_mode="relu_strict",
+        math_mode=None,
         acc_dtype=torch.float32,
         uniform_query_weight=False,
         out=None,
@@ -132,9 +157,33 @@ class ThrowawayTopK:
                 max_keys = 2**31 - 1
         if q.shape[0] == 0 or not 0 < k.shape[0] <= max_keys:
             raise ValueError(f"requires nonempty Q and 1..{max_keys} K entries")
-        weights, weights_dtype = _prefill_weights(q, weights, uniform_query_weight, math_mode)
-        from ..._selective_math_policy import resolve_prefill_backend
-
+        resolved_weights_dtype = (
+            acc_dtype if uniform_query_weight else getattr(weights, "dtype", None)
+        )
+        if not acc_math_mode_resolved(
+            acc_dtype, math_mode, resolved_weights_dtype, backend=backend
+        ):
+            math_mode = resolve_acc_math_mode(
+                acc_dtype,
+                math_mode,
+                resolved_weights_dtype,
+                default="relu_strict",
+                backend=backend,
+            )
+        weights, weights_dtype = _prefill_weights(
+            q, weights, uniform_query_weight, math_mode, acc_dtype, backend=backend
+        )
+        if backend == "primsts" and acc_dtype == torch.float16:
+            if (_filter_config or {}).get("publish_blocks"):
+                raise ValueError(
+                    "backend='primsts' with acc_dtype=torch.float16 does not support "
+                    "publish_blocks: PrimsTS has no candidate-block publication kernel"
+                )
+            if candidate_k_block_ids is not None:
+                raise ValueError(
+                    "backend='primsts' with acc_dtype=torch.float16 does not support "
+                    "candidate_k_block_ids: PrimsTS has no sparse candidate-block consumption kernel"
+                )
         backend = resolve_prefill_backend(
             backend,
             num_heads=q.shape[1],
@@ -143,6 +192,8 @@ class ThrowawayTopK:
             weights_dtype=weights_dtype,
             logits_dtype=logits_dtype,
             math_mode=math_mode,
+            acc_dtype=acc_dtype,
+            fp16_filter=True,
         )
         for bounds in (starts, ends):
             if bounds.shape != (q.shape[0],) or bounds.dtype != torch.int32:
@@ -302,6 +353,7 @@ class ThrowawayTopK:
             math_mode=math_mode,
             acc_dtype=acc_dtype,
             uniform_query_weight=uniform_query_weight,
+            unit_scale=model_config == "Qwen3.8-Flash-Next",
             out=out,
             _score_ends=_score_ends,
             _token_score_buffers=_token_score_buffers,

@@ -76,6 +76,44 @@ def test_tuned_decode_is_correct_eager_and_replayed(tmp_path):
     check_decode(replayed, case, 512)
 
 
+def test_tuned_fp16_decode_tiles_starting_at_odd_rows(tmp_path):
+    """H4 FP16 tuning profiles one-wave tiles that start at an odd query row.
+
+    B1 next_n=2 at 16K keys exercises tile_q=1 only while the shortlist offers
+    it; its second tile reads row 1's head weights. Each row's weights pick a
+    different key range.
+    """
+    from flashinfer import FP8PagedMQATopKWrapper
+    from flashinfer.autotuner import autotune
+    from tests.experimental.attn_scores.attn_score_reference import (
+        head_split_decode_case,
+    )
+
+    keys, top_k, page = DECODE_KEYS, 512, 64
+    case = head_split_decode_case(1, 2, 4, keys=keys, page_size=page, top_k=top_k)
+    case.weights[0, 0, :2] = torch.tensor([1 / 128, 1 / 1024])
+    case.weights[0, 1, :2] = torch.tensor([1 / 1024, 1 / 128])
+    wrapper = FP8PagedMQATopKWrapper(
+        num_heads=4,
+        max_context_length=keys,
+        max_chunk_size=2,
+        max_batch_size=1,
+        device="cuda",
+        page_size=page,
+        top_k=top_k,
+        acc_dtype=torch.float16,
+        weights_dtype=torch.float16,
+        logits_dtype=torch.float16,
+    )
+    wrapper.plan(case.seq_lens, case.block_table, next_n=2)
+    with autotune(True, cache=str(tmp_path / "tune.json")):
+        wrapper.run(case.q, case.weights, case.pool)
+    indices = wrapper.run(case.q, case.weights, case.pool).view(2, top_k).sort().values
+    winners = torch.arange(top_k, device="cuda", dtype=torch.int32)
+    assert torch.equal(indices[0], winners + top_k)
+    assert torch.equal(indices[1], winners + 2 * top_k)
+
+
 def test_tuned_prefill_is_correct_eager_and_replayed(tmp_path):
     from flashinfer.autotuner import autotune
 

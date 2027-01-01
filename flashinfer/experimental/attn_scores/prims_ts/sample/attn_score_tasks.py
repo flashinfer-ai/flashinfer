@@ -82,6 +82,7 @@ def create_prefill_sample_tasks(
     qw_fork=None,
     stream_outputs=None,
     smem_outputs=None,
+    q_ready=None,
 ):
     tasks, graph = _create_tasks(
         cfg,
@@ -97,6 +98,7 @@ def create_prefill_sample_tasks(
         qw_fork,
         stream_outputs,
         smem_outputs,
+        q_ready=q_ready,
         proposal=out.proposal,
     )
 
@@ -190,6 +192,7 @@ def create_sample_tasks(
     qw_fork=None,
     stream_outputs=None,
     smem_outputs=None,
+    q_ready=None,
 ):
     metadata.sample_bounds_data = keys[0].tile_meta
     tasks, graph = _create_tasks(
@@ -206,6 +209,7 @@ def create_sample_tasks(
         qw_fork,
         stream_outputs,
         smem_outputs,
+        q_ready=q_ready,
         proposal=out.proposal,
     )
 

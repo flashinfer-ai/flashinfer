@@ -59,7 +59,8 @@ def banked_raster_config(
         num_kv_stages=4,
         num_umma_stages=1,
         stage_unroll=1,
-        tmem_ld_width=16,
+        # SASS: wider packed loads move the accumulator release earlier.
+        tmem_ld_width=64 if math_mode == "native_fp16" else 16,
         tmem_ld_wait="stage",
         math_registers=112,
         specialized_registers=32,
@@ -302,17 +303,19 @@ def raster_offer(
     max_partitions=None,
     *,
     max_num_banks=None,
+    rescale_q=False,
 ):
     """Offer a balanced raster wherever it binds; autotune decides where it wins."""
     if (
         not is_sm100_family(arch.name)
         or heads not in (4, 8)
-        or top_k != 512
         or math_mode != "relu_fast"
     ):
-        return None, None
+        return None, None, False
     try:
         cfg = banked_raster_config(arch, heads, math_mode, pdl, uniform_query_weight)
+        if rows > sms * cfg.tile_q:
+            return None, None, False
         table = _banked_raster(
             cfg,
             rows,
@@ -325,8 +328,28 @@ def raster_offer(
         )
     except TacticRejected:
         # A serving band can include partial tiles and over-split schedules.
-        return None, None
-    return cfg, table
+        return None, None, False
+    if rescale_q or top_k != 512:
+        pieces = stages = 0
+        for row in table[:-1]:
+            pieces += 1 + (row[4] >= 0)
+            stages += row[2] - row[1] + row[6] - row[5]
+        if rescale_q:
+            # NCU: distributing rescaled weights removes the raster's spill cost.
+            # Keep enough keys per piece to amortize its private candidate banks.
+            if stages * cfg.tile_kv < pieces * cfg.num_count_segments * top_k:
+                return None, None, False
+        else:
+            # SASS: the half-warp FP32 transpose spills its schedule state. The
+            # wider selector spills bank cursors too, so amortize the entire
+            # private arena per piece before trading cluster slots for a raster.
+            if (
+                cfg.raster_words < WARP_SIZE
+                or stages * cfg.tile_kv < pieces * raster_capacity(cfg, top_k)
+            ):
+                return None, None, False
+            return cfg, table, True
+    return cfg, table, False
 
 
 def _candidate_tiling(heads, rows, num_sms, math_mode, arch, tactic=None):
@@ -408,6 +431,96 @@ def work_item_length(cfg, rows, num_sms, arch, tactic=None):
         if tiling is None or tiling[0] != cfg.tile_q:
             quantum = 256
     return cfg.work_item_length((quantum + unroll - 1) // unroll * unroll)
+
+
+def fp16_prefill_offer(cfg, *, unit_scale, resident):
+    """Bind the packed drain before a tactic is offered or compiled."""
+    cfg = cfg.fp16_twin(unit_scale=unit_scale)
+    if cfg.banked_raster and (cfg.rescale_q or cfg.raster_words < WARP_SIZE):
+        # SASS: rescaled and half-warp rasters spill the schedule pointer at 32
+        # registers. Give the specialized group the spare math registers.
+        cfg = replace(cfg, math_registers=104, specialized_registers=64)
+    if (
+        cfg.rescale_q
+        and cfg.banked_candidates
+        and cfg.split_kv == 1
+        and cfg.sched == "grid_stride"
+        and cfg.cols_per_epi_wg > 2 * cfg.tmem_ld_width
+    ):
+        # SASS: x16.PACK16BIT leaves a second load behind the first stores.
+        # Drain up to 64 half columns with one x32 load instead.
+        cfg = replace(cfg, tmem_ld_width=32)
+    return resident_prefill_offer(cfg) if resident else (cfg, None)
+
+
+def resident_prefill_offer(cfg):
+    """Retile a direct CLC slot without changing its sampler or work size."""
+    if (
+        (cfg.rescale_q or cfg.math_mode == "relu_fast")
+        and cfg.banked_candidates
+        and cfg.contiguous_kv
+        and not cfg.packed_kv_origin
+        and not cfg.has_store_wg
+        and not cfg.publish_pipeline
+        and cfg.split_kv == 1
+        and cfg.epi_wg_kv == 1
+        and cfg.queries_per_epi_wg == 1
+        and cfg.sched == "clc"
+        and cfg.cluster_q == 1
+        and cfg.epi_wg_q == 4
+        and cfg.mma_n == 128
+        and cfg.blocks_per_unit == 2
+        and cfg.stage_unroll == 2
+        and cfg.num_q_stages == cfg.num_umma_stages == 2
+        and cfg.num_kv_stages == 4
+        and not cfg.uses_separate_scale_pipeline
+    ):
+        # NCU: two resident CTAs raise issue activity from 62% to 72%.
+        # One 128-key slice per stage halves TMEM; unroll four to keep 512 keys.
+        resident_tactic = AttnScoreTactic(
+            ctas_per_sm=2,
+            epi_wg_q=2,
+            math_registers=104,
+            skip_popc=False,
+            specialized_registers=32,
+            stage_unroll=4,
+            static_register_pool=False,
+            tile_kv=cfg.mma_m,
+        )
+        return resident_tactic.apply_to_config(cfg), resident_tactic
+    return cfg, None
+
+
+def prefill_choices(cell_choices, unit_scale, sampler_identity, *, resident, packed):
+    unique = {}
+    for choice, (index, source) in cell_choices.items():
+        try:
+            if packed:
+                twin, layout = fp16_prefill_offer(
+                    source, unit_scale=unit_scale, resident=resident
+                )
+            else:
+                twin, layout = resident_prefill_offer(source)
+        except TacticRejected:
+            continue
+        # Keep the actual layout rather than an obsolete total WG count.
+        fields = {
+            name: getattr(twin, name)
+            for name in sorted(twin.TACTIC_FIELDS)
+            if name != "epi_wg_kv"
+            and hasattr(choice.tactic, name)
+            and (
+                getattr(choice.tactic, name) is not None
+                or getattr(layout, name, None) is not None
+                or getattr(twin, name) != getattr(source, name)
+            )
+        }
+        if choice.tactic.num_epi_wg is not None:
+            fields["num_epi_wg"] = twin.epi_wg_kv * twin.epi_wg_q
+        choice = replace(choice, tactic=replace(choice.tactic, **fields))
+        identity = (twin, choice.kv_per_work_item, sampler_identity(choice.sampler))
+        unique.setdefault(identity, (choice, (index, twin)))
+    return dict(unique.values())
 
 
 def capacity_profile_engine(
@@ -691,9 +804,15 @@ def sampler_launch_options(cfg, arch, num_sms, groups, options):
     accumulator_stages = options.get("num_umma_stages", cfg.num_umma_stages)
     if (
         groups > num_sms
-        and (cfg.sample_fixed == 0 or cfg.sample_fixed > cfg.tile_kv)
+        and (
+            cfg.sample_fixed == 0
+            or cfg.sample_fixed > cfg.tile_kv
+            or cfg.shared_sample_cols
+        )
         and scale_stages == accumulator_stages
     ):
+        # NCU: the shared fixed draw also avoids recomputing the scale
+        # positions and reduces long scoreboard stalls with MMA-owned scales.
         # Local-memory spills appear before accumulator and scale barrier waits.
         # Share the accumulator barrier and shorten the LDTM chunks.
         options.update(

@@ -35,6 +35,7 @@ class SelectivePrefillMetadata:
         top_k=512,
         pdl=True,
         uniform_weights=False,
+        early_sampler=False,
     ):
         self.top_k = top_k
         self.heads = heads
@@ -43,6 +44,7 @@ class SelectivePrefillMetadata:
         self.block_scaled = block_scaled
         if uniform_weights:
             self.uniform_weights = True
+        self.early_sampler = early_sampler or uniform_weights
         self.check = qwen or (fast and not uniform_weights)
         self.check_ctas = check_ctas
         # Without validate there is no predecessor in this module to depend on.
@@ -134,10 +136,12 @@ class SelectivePrefillMetadata:
                 w = weights[weight_base + index]
                 if cutlass.const_expr(self.qwen):
                     # Compare against the representable input constant. The DSL
-                    # can fold a BF16 -> FP32 constant cast before rounding it.
+                    # can fold a BF16/FP16 -> FP32 constant cast before rounding it.
                     expected = (
                         181 / 2048
-                        if cutlass.const_expr(weights.element_type == cutlass.BFloat16)
+                        if cutlass.const_expr(
+                            weights.element_type in (cutlass.BFloat16, cutlass.Float16)
+                        )
                         else 128**-0.5
                     )
                     good = cutlass.Float32(w) == cutlass.Float32(expected)
@@ -202,6 +206,10 @@ class SelectivePrefillMetadata:
         block, _, _ = cute.arch.block_idx()
         if cutlass.const_expr(self.pdl):
             # Wait before reading validation flags or reusing row outputs still owned by K4.
+            if cutlass.const_expr(self.early_sampler):
+                # SASS: let K1 set up before the validation acquire. Its own
+                # dependency wait still orders reads of the published bounds.
+                cute.arch.griddepcontrol_launch_dependents()
             pre_row = block * 32 + lane
             pre_live = active[0]
             pre_end = cutlass.Int32(0)

@@ -430,7 +430,7 @@ def envelope_cells():
         for top_k in (512, 1024, 2048):
             for next_n in (1, 5, 8):
                 cell = (batches[i % 4], keys[i % 4], pages[i % 3])
-                cells.append(("decode", heads, top_k, next_n, *cell))
+                cells.append(("decode", heads, top_k, next_n, *cell, "relu_fast"))
                 i += 1
             # Causal prefill rows never exceed the keys they attend to.
             for rows, k in (
@@ -438,8 +438,17 @@ def envelope_cells():
                 (256, 8192),
                 (8192, max(8192, keys[(i + 1) % 4])),
             ):
-                cells.append(("prefill", heads, top_k, None, rows, k, None))
+                cells.append(
+                    ("prefill", heads, top_k, None, rows, k, None, "relu_fast")
+                )
                 i += 1
+    cells.extend(
+        [
+            ("decode", 4, 512, 5, 1, 131072, 64, "native_fp16"),
+            ("decode", 32, 512, 5, 1, 131072, 64, "native_fp16"),
+            ("prefill", 4, 512, None, 8192, 32768, None, "native_fp16"),
+        ]
+    )
     return cells
 
 
@@ -448,29 +457,32 @@ def preview(path, *, page_size=64, top_k=512, compression_ratio=1, **cell):
         preview_cell,
     )
 
-    cell = dict(next_n=None, autotune=False) | cell
+    cell = (
+        dict(next_n=None, autotune=False, math_mode="relu_fast", out_dtype="fp32")
+        | cell
+    )
     return preview_cell(
         path,
         arch_name=ARCH,
         dim=128,
         page_size=page_size,
         top_k=top_k,
-        math_mode="relu_fast",
         compression_ratio=compression_ratio,
         in_dtype="fp8",
-        out_dtype="fp32",
         **cell,
     )
 
 
 @pytest.mark.parametrize(
-    ("phase", "heads", "top_k", "next_n", "size", "keys", "page"), envelope_cells()
+    ("phase", "heads", "top_k", "next_n", "size", "keys", "page", "math_mode"),
+    envelope_cells(),
 )
 def test_every_envelope_shape_binds_every_offer(
-    phase, heads, top_k, next_n, size, keys, page
+    phase, heads, top_k, next_n, size, keys, page, math_mode
 ):
     """No miss path: every envelope shape has a legal plan, and a binder bug in
     any offer fails instead of hiding as an ineligible offer."""
+    fp16 = math_mode == "native_fp16"
     result = preview(
         PACKAGED,
         rows=size * next_n if phase == "decode" else size,
@@ -479,6 +491,10 @@ def test_every_envelope_shape_binds_every_offer(
         next_n=next_n,
         page_size=page or 64,
         top_k=top_k,
+        math_mode=math_mode,
+        out_dtype="fp16" if fp16 else "fp32",
+        compression_ratio=4 if fp16 and heads == 4 else 1,
+        uniform_query_weight=fp16 and heads == 4,
         autotune=True,
     )
     assert result["cpu_preview"] and result["candidates"], result["rejected"]
@@ -1165,9 +1181,54 @@ wrapper.plan(case.seq_lens, case.block_table)
 check_decode(wrapper.run(case.q, case.weights, case.pool), case, 512)
 """
 
+D16_DECODE_PROBE = """
+import torch
+from flashinfer import FP8PagedMQATopKWrapper
+
+wrapper = FP8PagedMQATopKWrapper(
+    max_context_length=8192,
+    max_chunk_size=10,
+    max_batch_size=2,
+    device="cuda",
+    num_heads=8,
+    page_size=32,
+    math_mode="native_fp16",
+    acc_dtype=torch.float16,
+    weights_dtype=torch.float16,
+    logits_dtype=torch.float16,
+)
+lengths = torch.full((2,), 8192, device="cuda", dtype=torch.int32)
+table = torch.zeros((2, 256), device="cuda", dtype=torch.int32)
+table[0, 16:32] = 1
+table[1, 32:48] = 1
+pool = torch.zeros((2, 32, 1, 132), device="cuda", dtype=torch.uint8)
+pages = pool.view(2, -1)
+pages[:, : 32 * 128].view(torch.float8_e4m3fn).fill_(2)
+scales = pages[:, 32 * 128 :].view(torch.float32)
+scales[0].fill_(0.25)
+scales[1].fill_(0.5)
+q = torch.full((2, 5, 8, 128), 448.0, device="cuda").to(torch.float8_e4m3fn)
+weights = torch.full((2, 5, 8), 1 / 128, device="cuda", dtype=torch.float16)
+wrapper.plan(lengths, table, next_n=5)
+actual = wrapper.run(q, weights, pool)
+expected = torch.arange(512, device="cuda", dtype=torch.int32)[None, None, :]
+expected = (
+    expected
+    + torch.tensor([512, 1024], device="cuda", dtype=torch.int32)[:, None, None]
+)
+assert torch.equal(actual.view(2, 5, 512).sort().values, expected.expand(-1, 5, -1))
+"""
+
 
 @gpu
-def test_jit_cache_fills_once_across_processes_and_serves_read_only(tmp_path):
+@pytest.mark.parametrize(
+    "probe",
+    [
+        pytest.param(DECODE_PROBE, id="fp32"),
+        pytest.param(D16_DECODE_PROBE, id="fp16"),
+    ],
+)
+def test_jit_cache_fills_once_across_processes_and_serves_read_only(tmp_path, probe):
     """Concurrent cold processes build each kernel once; a read-only cache serves hits."""
     from collections import Counter
 
@@ -1185,7 +1246,7 @@ def test_jit_cache_fills_once_across_processes_and_serves_read_only(tmp_path):
         try:
             for _ in range(count):
                 process = subprocess.Popen(
-                    [sys.executable, "-c", DECODE_PROBE],
+                    [sys.executable, "-c", probe],
                     cwd=REPO,
                     env={**env, **extra},
                     stdout=subprocess.PIPE,
@@ -1363,6 +1424,12 @@ def test_decode_route_check_validates_layer_graph():
 
 
 SAMPLER = "--kernel sample --config k1.implementation="
+MULTI_GROUP_STORE = (
+    "--preset decode --num-heads 4 --query-rows 5 --kv-len 262144 "
+    "--compression-ratio 4 --config k2.warp_local_store=true "
+    "--config k2.store_warps_q=2 --config k2.store_warps_kv=2 "
+    "--config k2.kv_per_work_item=256"
+)
 
 
 @gpu
@@ -1373,9 +1440,16 @@ SAMPLER = "--kernel sample --config k1.implementation="
         f"--preset decode --query-rows 1 {SAMPLER}pipeline,max_ctas",
         f"--preset decode --query-rows 5 {SAMPLER}max_ctas",
         "--preset decode --query-rows 1 --kv-len 2048 --config k2.tile_kv=128",
+        f"{MULTI_GROUP_STORE} --config k2.num_umma_stages=2 "
+        "--config k2.early_store_reservation=false",
         "--preset prefill --query-rows 255 --config k2.tile_kv=128",
         # The autotuned public plan needs an H8-aligned Q capacity.
         "--preset prefill --num-heads 8 --query-rows 16 --config k2.tile_kv=128",
+        "--preset prefill --num-heads 8 --query-rows 8192 --top-k 512 "
+        "--config k2.rescale_q=true --config k2.cluster_q=4 --config k2.tmem_ld_width=32",
+        # The resident drain must be recorded as offered, not retiled after selection.
+        "--preset prefill --query-rows 1024 --kv-len 8192 --top-k 512 "
+        "--config k2.rescale_q=true --config k2.ctas_per_sm=2",
     ],
 )
 def test_bench_explores_the_kernels_the_wrapper_launches(tmp_path, flags):
@@ -1589,6 +1663,39 @@ def test_balanced_direct_publish_config_contracts():
         "raster_parts": 2,
     }
 
+    # Packed FP16 raster requires 32 queries/math-WG (tile_q=128 at H=4) and 2 Q streams.
+    ok_paired = prefill_binding.banked_raster_config(
+        arch,
+        4,
+        "native_fp16",
+        True,
+        uniform_query_weight=True,
+        tactic=AttnScoreTactic(
+            sched_mode="balanced",
+            tile_q=128,
+            raster_q_streams=2,
+            raster_direct_publish=False,
+        ),
+    )
+    assert ok_paired.paired_raster and ok_paired.queries_per_epi_wg == 32
+    for overrides, match in (
+        (dict(tile_q=16, raster_q_streams=2), "32 queries per math warpgroup"),
+        (dict(tile_q=32, raster_q_streams=2), "32 queries per math warpgroup"),
+        (dict(tile_q=64, raster_q_streams=2), "32 queries per math warpgroup"),
+        (dict(tile_q=128, raster_q_streams=1), "two Q streams"),
+    ):
+        with pytest.raises(TacticRejected, match=match):
+            prefill_binding.banked_raster_config(
+                arch,
+                4,
+                "native_fp16",
+                True,
+                uniform_query_weight=True,
+                tactic=AttnScoreTactic(
+                    sched_mode="balanced", raster_direct_publish=False, **overrides
+                ),
+            )
+
     # CodeRabbit #4: direct-publish balanced layouts require MMA N = queries_per_epi_wg * num_heads % 16 == 0.
     for heads, tile_q in ((4, 4), (4, 8), (8, 4)):
         for q_streams in (1, 2):
@@ -1673,10 +1780,10 @@ def test_banked_raster_caps_ctas_on_high_sm_count_devices():
     # Automatic raster_offer requires full-device occupancy on SM100/SM103.
     assert prefill_binding.raster_offer(
         arch, 8, 256, 8192, 512, "relu_fast", 148, 4, True, False
-    ) == (None, None)
+    ) == (None, None, False)
     assert prefill_binding.raster_offer(
         arch, 4, 2048, 32768, 512, "relu_fast", 148, 1, True, False
-    ) == (None, None)
+    ) == (None, None, False)
     assert (
         prefill_binding.raster_offer(
             arch, 4, 8192, 32768, 512, "relu_fast", 148, 1, True, False
@@ -1829,6 +1936,122 @@ def test_decode_tuning_pool_limit_non_shortlisted_and_high_memory(monkeypatch):
         RuntimeError, match=rf"{needed} bytes.*batch={batch}.*max_keys={keys}"
     ):
         _capacity_tuning_inputs(fake_inputs, keys)
+
+
+def test_non_shortlisted_fp16_decode_uses_planner_twin(monkeypatch):
+    """Non-shortlisted SM10x targets return empty shortlist offers for FP16 decode
+    and fall back to a planner-derived FP16 twin without weakening shortlisted checks."""
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        AttnScoreArchitectures,
+        AttnScoreConfig,
+        TacticRejected,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+        decode_shape,
+        pool_pages,
+        resolve_fp16_decode_planner_plan,
+        table_decode_offers,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+        serving_key,
+        shortlist,
+        use_probe_table,
+    )
+
+    arch = AttnScoreArchitectures.targets["sm_107a"]
+    cases = [
+        (2, 5, 8, 8192, 32, 512, 1, False, False),
+        (2, 5, 4, 8192, 32, 1024, 1, False, False),
+        (2, 5, 32, 8192, 32, 1024, 1, False, False),
+        (2, 5, 8, 8192, 32, 2048, 1, False, False),
+        (2, 5, 64, 8192, 32, 2048, 1, False, False),
+        (2, 1, 4, 131072 + 64, 64, 512, 1, False, False),
+        (32, 1, 4, 131072, 64, 512, 4, True, True),
+        (1, 2, 4, 16384, 64, 512, 1, False, False),
+    ]
+    for batch, next_n, heads, keys, page, top_k, cr, uqw, unit_scale in cases:
+        shape = decode_shape(
+            arch,
+            rows=batch * next_n,
+            keys=keys,
+            heads=heads,
+            next_n=next_n,
+            page_size=page,
+            top_k=top_k,
+            math_mode="native_fp16",
+            compression_ratio=cr,
+            uniform_query_weight=uqw,
+        )
+        pages = max(5, pool_pages(shape))
+        assert (
+            list(
+                table_decode_offers(
+                    shape,
+                    num_pages=pages,
+                    compression_ratio=cr,
+                    alternates=True,
+                    unit_scale=unit_scale,
+                )
+            )
+            == []
+        )
+        plan = resolve_fp16_decode_planner_plan(
+            shape,
+            num_pages=pages,
+            compression_ratio=cr,
+            unit_scale=unit_scale,
+        )
+        assert plan.kernel.cfg.math_mode == "native_fp16"
+        assert plan.kernel.cfg.rescale_q == (not unit_scale)
+        assert plan.kernel.cfg.uniform_query_weight == uqw
+
+    # When a probe table supplies a shortlist on sm_107a, table_decode_offers still
+    # binds FP16 twins and still raises when no twin binds a non-empty shortlist.
+    probe_shape = decode_shape(
+        arch,
+        rows=10,
+        keys=8192,
+        heads=8,
+        next_n=5,
+        page_size=32,
+        top_k=512,
+        math_mode="native_fp16",
+        compression_ratio=1,
+    )
+    key = serving_key(
+        arch.name,
+        8,
+        128,
+        8192,
+        rows=10,
+        sms=arch.num_sms,
+        top_k=512,
+        math_mode="relu_fast",
+        next_n=5,
+    )
+    assert shortlist(key) == ()
+    probe_offers = ({"route": "sampled", "k2_candidate": {"tile_kv": 128}},)
+    with use_probe_table({key: probe_offers}):
+        entries = list(
+            table_decode_offers(
+                probe_shape, num_pages=pool_pages(probe_shape), alternates=True
+            )
+        )
+        assert len(entries) >= 1
+        assert entries[0][1].k2.math_mode == "native_fp16"
+
+        def _reject_twin(self, *, unit_scale):
+            raise TacticRejected("forced FP16 twin rejection")
+
+        monkeypatch.setattr(AttnScoreConfig, "fp16_twin", _reject_twin)
+        with pytest.raises(
+            TacticRejected, match="no FP16 twin binds this paged shortlist"
+        ):
+            list(
+                table_decode_offers(
+                    probe_shape, num_pages=pool_pages(probe_shape), alternates=True
+                )
+            )
 
 
 def test_bench_decode_audit_uses_whole_row_capacity():

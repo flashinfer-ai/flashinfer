@@ -322,7 +322,7 @@ class FP8PrefillMQALogitsKernel:
         self.weight_dtype = weight_dtype
         # Cache native H32 weight pairs per query, with the 512x FP16 rescale.
         self.packed_native_weights = self.native_lowp
-        self.weight_bytes = 2 if weight_dtype == cutlass.BFloat16 else 4
+        self.weight_bytes = weight_dtype.width // 8
         # The optional ReLU identity (x+abs(x))/2 can overflow for x >= 2**127.
         # Enable it only when input scales and weights keep the intermediate finite.
         self.use_relu_trick = use_relu_trick

@@ -162,7 +162,7 @@ class FP8PrefillMQALogitsKernel:
         self.num_epi_subtiles = num_epi_subtiles
         self.epi_dtype = epi_dtype
         self.weight_dtype = weight_dtype
-        self.weight_bytes = 2 if weight_dtype == cutlass.BFloat16 else 4
+        self.weight_bytes = weight_dtype.width // 8
         # The optional ReLU identity (x+abs(x))/2 can overflow for x >= 2**127.
         # Enable it only when input scales and weights keep the intermediate finite.
         self.use_relu_trick = use_relu_trick

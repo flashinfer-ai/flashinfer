@@ -19,9 +19,15 @@ its Q tiles by 2**-9 first (e4m3x4_shift9), except for unit-scale Qwen inputs.
 """
 
 import cutlass
+import cutlass.cute as cute
 from cutlass.cutlass_dsl import dsl_user_op
-from cutlass._mlir.dialects import llvm
+from cutlass._mlir.dialects import arith, llvm
 from cutlass._mlir import ir
+
+FP16_REBALANCE_SHIFT = 9
+FP16_REBALANCE_SCALE = float(1 << FP16_REBALANCE_SHIFT)
+FP16_REBALANCE_INV = 2.0**-FP16_REBALANCE_SHIFT
+_FP16_REBALANCE_INV_F16X2_BITS = ((15 - FP16_REBALANCE_SHIFT) << 10) * 0x10001
 
 
 @dsl_user_op
@@ -266,14 +272,14 @@ def native_bf16_pair_sum_fp32(a0, a1, b0, b1, *, broadcast=False, loc=None, ip=N
 
 @dsl_user_op
 def e4m3x4_shift9(a, *, loc=None, ip=None):
-    # Four packed E4M3 values times 2**-9: unpack to FP16 pairs (exact), scale (exact in FP16), repack to E4M3
-    # (round to nearest even; values below 2**-6 land on the subnormal grid). A NaN stays NaN (positive).
+    # Four packed E4M3 values times 2**-FP16_REBALANCE_SHIFT: unpack to FP16 pairs (exact), scale (exact in FP16),
+    # repack to E4M3 (round to nearest even; values below 2**-6 land on the subnormal grid). A NaN stays NaN.
     r = llvm.inline_asm(
         cutlass.Uint32.mlir_type,
         [cutlass.Uint32(a).ir_value(loc=loc, ip=ip)],
         "{ .reg .b16 lo, hi; .reg .b32 x, y, s; mov.b32 {lo, hi}, $1; "
         "cvt.rn.f16x2.e4m3x2 x, lo; cvt.rn.f16x2.e4m3x2 y, hi; "
-        "mov.b32 s, 0x18001800; mul.rn.f16x2 x, x, s; mul.rn.f16x2 y, y, s; "
+        f"mov.b32 s, 0x{_FP16_REBALANCE_INV_F16X2_BITS:08x}; mul.rn.f16x2 x, x, s; mul.rn.f16x2 y, y, s; "
         "cvt.rn.satfinite.e4m3x2.f16x2 lo, x; cvt.rn.satfinite.e4m3x2.f16x2 hi, y; mov.b32 $0, {lo, hi}; }",
         "=r,r",
         has_side_effects=False,
@@ -281,6 +287,54 @@ def e4m3x4_shift9(a, *, loc=None, ip=None):
         ip=ip,
     )
     return cutlass.Uint32(r)
+
+
+def _v2f16_splat(value, *, loc=None, ip=None):
+    v2f16 = ir.VectorType.get([2], cutlass.Float16.mlir_type)
+    return arith.constant(
+        v2f16,
+        ir.DenseElementsAttr.get_splat(
+            v2f16, ir.FloatAttr.get(cutlass.Float16.mlir_type, value)
+        ),
+        loc=loc,
+        ip=ip,
+    )
+
+
+def _fp16_drain_ir(vp, vw, vt, *, rescale, use_relu_fma=False, loc=None, ip=None):
+    v2f16 = ir.VectorType.get([2], cutlass.Float16.mlir_type)
+    vz = _v2f16_splat(0.0, loc=loc, ip=ip)
+    if not rescale:
+        return llvm.call_intrinsic(
+            v2f16, "llvm.nvvm.fma.rn.relu.f16x2", [vp, vw, vz], [], [], loc=loc, ip=ip
+        )
+    if use_relu_fma:
+        v1 = _v2f16_splat(1.0, loc=loc, ip=ip)
+        pos = llvm.call_intrinsic(
+            v2f16, "llvm.nvvm.fma.rn.relu.f16x2", [vp, v1, vz], [], [], loc=loc, ip=ip
+        )
+    else:
+        pos = llvm.call_intrinsic(
+            v2f16, "llvm.nvvm.fmax.nan.f16x2", [vp, vz], [], [], loc=loc, ip=ip
+        )
+    return llvm.call_intrinsic(
+        v2f16, "llvm.fma.v2f16", [pos, vw, vt], [], [], loc=loc, ip=ip
+    )
+
+
+@dsl_user_op
+def scale_fp16_weights(pair, *, loc=None, ip=None):
+    # Compensate the 2**-FP16_REBALANCE_SHIFT query shift on both packed FP16 head lanes.
+    v2f16 = ir.VectorType.get([2], cutlass.Float16.mlir_type)
+    val = llvm.bitcast(
+        v2f16, cutlass.Uint32(pair).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    prod = arith.mulf(
+        val, _v2f16_splat(FP16_REBALANCE_SCALE, loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    return cutlass.Uint32(
+        llvm.bitcast(cutlass.Uint32.mlir_type, prod, loc=loc, ip=ip)
+    )
 
 
 @dsl_user_op
@@ -296,3 +350,97 @@ def half2_relu(a, *, loc=None, ip=None):
         ip=ip,
     )
     return cutlass.Uint32(r)
+
+
+def fp16_drain_vec(pair, factor, total=None, *, rescale=True, use_relu_fma=False):
+    """Packed half2 ReLU + weighted FMA on cutlass.Vector<2, Float16>."""
+    return cutlass.Vector(
+        _fp16_drain_ir(
+            pair, factor, total, rescale=rescale, use_relu_fma=use_relu_fma
+        ),
+        dtype=cutlass.Float16,
+    )
+
+
+@dsl_user_op
+def fp16_drain_packed_pair(
+    pair,
+    weight,
+    total,
+    rescale: cutlass.Constexpr,
+    heads: cutlass.Constexpr = 4,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Accumulate one packed half2 dot pair using K2's LLVM intrinsic drain."""
+    if not rescale:
+        assert heads == 4, "unit-scale FP16 drain assumes H4"
+    v2f16 = ir.VectorType.get([2], cutlass.Float16.mlir_type)
+    vp = llvm.bitcast(
+        v2f16, cutlass.Uint32(pair).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    vw = llvm.bitcast(
+        v2f16, cutlass.Uint32(weight).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    vt = (
+        llvm.bitcast(
+            v2f16, cutlass.Uint32(total).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+        )
+        if rescale
+        else None
+    )
+    out = _fp16_drain_ir(vp, vw, vt, rescale=bool(rescale), loc=loc, ip=ip)
+    return cutlass.Uint32(
+        llvm.bitcast(cutlass.Uint32.mlir_type, out, loc=loc, ip=ip)
+    )
+
+
+@cute.jit
+def fp16_drain_pair(
+    x, y, a, b, total, rescale: cutlass.Constexpr, heads: cutlass.Constexpr = 4
+):
+    # Match K2's signed scaled chains or magnitude-only unit FMA.
+    if cutlass.const_expr(not rescale):
+        assert heads == 4, "unit-scale FP16 drain assumes H4"
+    pair = native_pack(cutlass.Float16, x, y)
+    if cutlass.const_expr(rescale):
+        weight = native_fp8_pack(cutlass.Float16, a, b)
+    else:
+        mag = abs(cutlass.Float32(a))
+        weight = native_pack(cutlass.Float16, mag, mag)
+    return fp16_drain_packed_pair(pair, weight, total, rescale, heads)
+
+
+@dsl_user_op
+def _fma_rn_f32(a, b, c, *, loc=None, ip=None):
+    return cutlass.Float32(
+        llvm.call_intrinsic(
+            cutlass.Float32.mlir_type,
+            "llvm.nvvm.fma.rn.f",
+            [
+                cutlass.Float32(a).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(b).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(c).ir_value(loc=loc, ip=ip),
+            ],
+            [],
+            [],
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def fp16_drain_finish(pair, scale, weight, rescale: cutlass.Constexpr):
+    # Match K2's final half add, then key scale or unit-weight sign.
+    value = native_sum_fp32_halves(pair)
+    if cutlass.const_expr(rescale):
+        return cutlass.Float32(cutlass.Float16(value * cutlass.Float32(scale)))
+    # Sign-multiply by +-1.0 via RN FMA with +0.0 so negative-weight zero sums
+    # canonicalize to +0.0 (matching CuTeDSL bits) in one FFMA instruction.
+    sign_one = (
+        (cutlass.Float32(weight).bitcast(cutlass.Int32) & cutlass.Int32(-2147483648))
+        | cutlass.Int32(0x3F800000)
+    ).bitcast(cutlass.Float32)
+    return _fma_rn_f32(value, sign_one, cutlass.Float32(0.0))

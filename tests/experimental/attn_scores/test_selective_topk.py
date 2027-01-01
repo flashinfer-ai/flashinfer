@@ -1930,13 +1930,29 @@ def test_continuous_selective_acc_dtype():
         logits_dtype=torch.float16,
     )
     assert FP8MQATopKWrapper(**options).acc_dtype == torch.float32
-    wrapper = FP8MQATopKWrapper(
-        **options, math_mode="native_fp16", acc_dtype=torch.float16
-    )
-    # The requested type: the H64 filter of a K buffer this small accumulates in FP32.
-    assert wrapper.acc_dtype == torch.float16
-    with pytest.raises(ValueError, match="acc_dtype=torch.float16 requires"):
-        FP8MQATopKWrapper(**options, acc_dtype=torch.float16)  # default math mode
+    # CuTeDSL preserves FP32, BF16, and FP16 head weights with acc_dtype=torch.float16.
+    for weight_dtype in (torch.float32, torch.bfloat16, torch.float16):
+        wrapper = FP8MQATopKWrapper(
+            **options,
+            weights_dtype=weight_dtype,
+            math_mode="native_fp16",
+            acc_dtype=torch.float16,
+        )
+        # The requested type: the H64 filter of a K buffer this small accumulates in FP32.
+        assert wrapper.acc_dtype == torch.float16
+        assert (
+            FP8MQATopKWrapper(
+                **options, weights_dtype=weight_dtype, acc_dtype=torch.float16
+            ).math_mode
+            == "native_fp16"
+        )
+    with pytest.raises(ValueError, match="native_fp16"):
+        FP8MQATopKWrapper(
+            **options,
+            weights_dtype=torch.float16,
+            acc_dtype=torch.float16,
+            math_mode="relu_fast",
+        )
 
 
 @pytest.mark.parametrize(
@@ -6684,16 +6700,17 @@ def test_selective_production_fp16_acc_recall(model):
 
 
 @pytest.mark.parametrize(
-    "top_k,n,wdtype",
+    "top_k,n,weight_dtype",
     [
         (512, 16384, torch.bfloat16),
         (512, 65536, torch.float32),
         (1024, 32768, torch.bfloat16),
+        (1024, 32768, torch.float16),
         (2048, 65536, torch.bfloat16),
     ],
-    ids=["k512-N128", "k512-N64-wfp32", "k1024-N128", "k2048-N128"],
+    ids=["k512-N128", "k512-N64-wfp32", "k1024-N128", "k1024-N128-wfp16", "k2048-N128"],
 )
-def test_selective_production_fp16_acc_generic_h4(top_k, n, wdtype):
+def test_selective_production_fp16_acc_generic_h4(top_k, n, weight_dtype):
     """Generic H4 (model_config=None, per-key k_scale, learnable weights) with FP16
     accumulation across top_k=512/1024/2048 and both N=128 and N=64 paths: rescales Q
     by 2**-9, handles +-448 extreme inputs, and achieves >= 99.5% exact TopK recall."""
@@ -6705,7 +6722,9 @@ def test_selective_production_fp16_acc_generic_h4(top_k, n, wdtype):
     q = (q * (448.0 / q.abs().amax(dim=-1, keepdim=True))).to(torch.float8_e4m3fn)
     k = torch.randn((n, 128), device=dev, generator=g).to(torch.float8_e4m3fn)
     ks = torch.exp2(torch.randint(-3, 2, (n,), device=dev, generator=g).float())
-    w = (torch.rand((q_rows, 4), device=dev, generator=g) * 0.05 + 0.01).to(wdtype)
+    w = (torch.rand((q_rows, 4), device=dev, generator=g) * 0.05 + 0.01).to(
+        weight_dtype
+    )
 
     op = FP8MQATopKWrapper(
         backend="cutedsl",
@@ -6714,7 +6733,7 @@ def test_selective_production_fp16_acc_generic_h4(top_k, n, wdtype):
         top_k=top_k,
         math_mode="native_fp16",
         acc_dtype=torch.float16,
-        weights_dtype=wdtype,
+        weights_dtype=weight_dtype,
         compression_ratio=1,
         max_context_length=n,
         max_chunk_size=q_rows,
@@ -6759,7 +6778,7 @@ def test_selective_production_fp16_acc_generic_h4(top_k, n, wdtype):
         )
         kx = (448.0 * _sign(n, 1)).expand(n, 128).to(torch.float8_e4m3fn).contiguous()
         wx = ((torch.rand((q_rows, 4), device=dev, generator=g) + 1.0) * 1e-5).to(
-            wdtype
+            weight_dtype
         )
         ksx = torch.linspace(0.5, 1.0, n, device=dev)[
             torch.randperm(n, device=dev, generator=g)

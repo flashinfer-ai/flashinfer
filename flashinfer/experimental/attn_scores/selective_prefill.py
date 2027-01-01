@@ -12,6 +12,12 @@ import warnings
 import torch
 
 from ...utils import get_compute_capability
+from ._selective_math_policy import (
+    acc_math_mode_resolved,
+    resolve_acc_math_mode,
+    resolve_prefill_backend,
+    validate_acc_dtype,
+)
 from .indexer_config import (
     resolve_model_config,
     resolve_uniform_query_weight,
@@ -138,7 +144,15 @@ class _SelectiveStepInputs(_CapacityStepInputs):
 
 def _complete_candidate_domain(options):
     capacity = options.get("candidate_capacity")
-    if capacity != 2048 or options.get("deterministic") or options.get("sort"):
+    if (
+        capacity != 2048
+        or options.get("deterministic")
+        or options.get("sort")
+        or (
+            options.get("backend") == "primsts"
+            and options.get("acc_dtype") == torch.float16
+        )
+    ):
         return False
     context = options["max_context_length"]
     chunk = options["max_chunk_size"]
@@ -207,7 +221,7 @@ class _CapacitySelectiveTopKPlan:
         head_dim=128,
         top_k=512,
         compression_ratio=1,
-        math_mode="relu_strict",
+        math_mode=None,
         acc_dtype=torch.float32,
         uniform_query_weight=None,
         qkv_dtype="fp8",
@@ -260,12 +274,34 @@ class _CapacitySelectiveTopKPlan:
             raise ValueError("qkv_dtype must be 'fp8', 'mxfp4' or 'mxfp8'")
         if logits_dtype not in (torch.float16, torch.bfloat16, torch.float32):
             raise ValueError("logits_dtype must be float16, bfloat16 or float32")
-        if weights_dtype not in (torch.float32, torch.bfloat16):
+        if not acc_math_mode_resolved(
+            acc_dtype, math_mode, weights_dtype, backend=backend
+        ):
+            math_mode = resolve_acc_math_mode(
+                acc_dtype,
+                math_mode,
+                weights_dtype,
+                default="relu_strict",
+                backend=backend,
+            )
+        if acc_dtype != torch.float16 and weights_dtype not in (
+            torch.float32,
+            torch.bfloat16,
+        ):
             raise ValueError("weights_dtype must be float32 or bfloat16")
         if top_k not in (512, 1024, 2048):
             raise ValueError("selective prefill supports top_k=512/1024/2048")
-        from ._selective_math_policy import resolve_prefill_backend
-
+        if backend == "primsts" and acc_dtype == torch.float16:
+            if publish_candidate_blocks:
+                raise ValueError(
+                    "backend='primsts' with acc_dtype=torch.float16 does not support "
+                    "publish_candidate_blocks: PrimsTS has no candidate-block publication kernel"
+                )
+            if candidate_capacity:
+                raise ValueError(
+                    "backend='primsts' with acc_dtype=torch.float16 does not support "
+                    "candidate_capacity: PrimsTS has no sparse candidate-block consumption kernel"
+                )
         backend = resolve_prefill_backend(
             backend,
             num_heads=num_heads,
@@ -274,13 +310,14 @@ class _CapacitySelectiveTopKPlan:
             weights_dtype=weights_dtype,
             logits_dtype=logits_dtype,
             math_mode=math_mode,
+            acc_dtype=acc_dtype,
+            fp16_filter=True,
         )
         if backend == "primsts" and (
             (self._supports_packed and not self._packed_windows)
-            or acc_dtype != torch.float32
+            or (acc_dtype != torch.float32 and math_mode != "native_fp16")
         ):
-            # PrimsTS serves token TopK over one request or packed request windows,
-            # with FP32 accumulation; candidate-block plans stay on cutedsl.
+            # PrimsTS serves token TopK over one request or packed request windows.
             backend = resolve_prefill_backend(
                 "cutedsl",
                 num_heads=num_heads,
@@ -289,6 +326,7 @@ class _CapacitySelectiveTopKPlan:
                 weights_dtype=weights_dtype,
                 logits_dtype=logits_dtype,
                 math_mode=math_mode,
+                acc_dtype=acc_dtype,
             )
         if spec is not None and backend != "primsts":
             raise ValueError("spec requires PrimsTS FP8 scoring on this path")
@@ -361,35 +399,22 @@ class _CapacitySelectiveTopKPlan:
         self._logits_dtype = logits_dtype
         self._model_config = model_config
         self._top_k = top_k
-        from ._selective_math_policy import validate_acc_dtype, validate_math_mode
-
-        if math_mode is None:
-            math_mode = (
-                "relu_strict"
-                if qkv_dtype == "mxfp8"
-                or publish_candidate_blocks
-                or candidate_capacity
-                else "relu_fast"
-            )
         if (
             publish_candidate_blocks or candidate_capacity
         ) and math_mode == "relu_fast":
             raise ValueError(
                 "candidate publication and consumption require relu_strict, native_bf16 or native_fp16"
             )
-        self._math_mode = validate_math_mode(
-            math_mode,
-            qkv_dtype=qkv_dtype,
-            num_heads=num_heads,
-            logits_dtype=logits_dtype,
-        )
+        self._math_mode = math_mode
         self._acc_dtype = validate_acc_dtype(
             acc_dtype,
             self._math_mode,
             qkv_dtype=qkv_dtype,
             num_heads=num_heads,
             logits_dtype=logits_dtype,
+            weights_dtype=weights_dtype,
             top_k=top_k,
+            backend=backend,
         )
         if publish_candidate_blocks and not (
             model_config == "DS-V4.1-Flash"
@@ -513,14 +538,13 @@ class _CapacitySelectiveTopKPlan:
             self._candidate_starts = torch.zeros_like(self._starts)
         self._keys = None
         self._scales = None
-        self._qwen = model_config == "Qwen3.8-Flash-Next" and backend != "primsts"
+        qwen = model_config == "Qwen3.8-Flash-Next"
+        self._qwen = qwen and (backend != "primsts" or self._acc_dtype == torch.float16)
         self._fast = math_mode == "relu_fast"
-        # PrimsTS checks the bound K extent in per-layer metadata. Step-only
-        # bounds check a shorter K with the key-capacity guard.
-        self._step_only_bounds = (
-            not self._supports_packed
-            and backend != "primsts"
-            and not (candidate_capacity or self._fast or self._qwen)
+        # Publish layer-independent score windows once during plan refresh.
+        # A layer bound to a shorter K pool still runs the capacity guard.
+        self._step_only_bounds = not (
+            self._supports_packed or candidate_capacity or self._fast or qwen
         )
         if self._step_only_bounds:
             self._state.bind_score_windows(
@@ -729,7 +753,11 @@ class _CapacitySelectiveTopKPlan:
             layout = template = None
             self._keys, self._scales = keys, self._k_scale
             try:
-                self._prepare_metadata(keys)
+                primsts_bounds = (
+                    self._backend == "primsts" and not self._candidate_capacity
+                )
+                if not primsts_bounds:
+                    self._prepare_metadata(keys)
                 score_keys, score_scale = self._scoring_pool(keys, scale)
                 # One template engine and scratch arena per scored K/scale layout;
                 # bindings of the same layout rebind its stages.
@@ -883,6 +911,10 @@ class _CapacitySelectiveTopKPlan:
                             engine, key, uniform_weight
                         )
                 self._engines[key] = self._engine = engine
+                if primsts_bounds:
+                    # The sampler and the publisher must agree on PDL before
+                    # the first layer binds its validation and bounds kernels.
+                    self._prepare_metadata(keys)
                 self._prepare_key_capacity_guard(keys, key)
                 self._guard_key_capacity(key)
                 self._prepare_layer_inputs(keys, warmup=True)
@@ -904,6 +936,12 @@ class _CapacitySelectiveTopKPlan:
                         self._score_ready,
                         engine.pdl,
                         uniform_weight=uniform_weight,
+                        fp16_rescale=(
+                            not engine._unit_scale
+                            if getattr(engine, "fp16_acc", False)
+                            and engine.resolved_backend == "primsts"
+                            else None
+                        ),
                     )
                     rows = self._step_rows
                     launch(*args, self._selected[:rows], self._scores[:rows])
@@ -1161,6 +1199,7 @@ class _CapacitySelectiveTopKPlan:
                     self._metadata_flags.numel(),
                     top_k=self.top_k,
                     uniform_weights=self._uniform_query_weight,
+                    early_sampler=self._engine._candidate_config.pdl,
                 )
                 self._metadata_compiled = _bind_metadata_module_lifetime(
                     _compile_runtime_metadata(kernel, arguments, state.device)
@@ -1269,6 +1308,15 @@ class _CapacitySelectiveTopKPlan:
         uniform_weight = None
         if self._uniform_query_weight:
             uniform_weight, weights = weights, None
+        elif (
+            self._backend == "primsts"
+            and self._acc_dtype == torch.float16
+            and getattr(weights, "dtype", None) != torch.float16
+        ):
+            raise ValueError(
+                "acc_dtype=torch.float16 requires weights_dtype=torch.float16; "
+                f"got weights.dtype={getattr(weights, 'dtype', None)!r}"
+            )
         copies = self._state._payload_copies(q, weights)
         direct_candidates = None
         key = self._pool_key(kv_fused, k_scale)

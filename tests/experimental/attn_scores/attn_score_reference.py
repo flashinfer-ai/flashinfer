@@ -120,10 +120,10 @@ class PrefillCase:
         return (live_tokens - self.rows + rows).clamp_min(0) // self.compression_ratio
 
 
-def prefill_case(rows, tokens, heads, *, seed=0, compression_ratio=1):
+def prefill_case(rows, tokens, heads, *, seed=0, compression_ratio=1, value_gen=None):
     generator = torch.Generator().manual_seed(seed)
     keys = tokens // compression_ratio
-    return PrefillCase(
+    case = PrefillCase(
         q=fp8((rows, heads, HEAD_DIM), generator),
         weights=torch.rand(rows, heads, generator=generator).cuda(),
         keys=fp8((keys, HEAD_DIM), generator),
@@ -132,6 +132,7 @@ def prefill_case(rows, tokens, heads, *, seed=0, compression_ratio=1):
         kv_indptr=torch.tensor([0, tokens], dtype=torch.int32, device="cuda"),
         compression_ratio=compression_ratio,
     )
+    return case if value_gen is None else value_gen(case)
 
 
 def check_prefill(indices, case, top_k, live_tokens=None):
@@ -173,7 +174,17 @@ class DecodeCase:
         return keys[:length], scales[:length]
 
 
-def decode_case(lengths, next_n, heads, *, page_size, max_keys, seed=0, spare_pages=3):
+def decode_case(
+    lengths,
+    next_n,
+    heads,
+    *,
+    page_size,
+    max_keys,
+    seed=0,
+    spare_pages=3,
+    value_gen=None,
+):
     """Requests with the given compressed lengths and a shuffled page table."""
     generator = torch.Generator().manual_seed(seed)
     batch = len(lengths)
@@ -189,12 +200,47 @@ def decode_case(lengths, next_n, heads, *, page_size, max_keys, seed=0, spare_pa
         dim=1,
     ).reshape(num_pages, page_size, 1, 132)
     order = torch.randperm(num_pages, generator=generator)[: batch * pages_per_request]
-    return DecodeCase(
+    case = DecodeCase(
         q=fp8((batch, next_n, heads, HEAD_DIM), generator),
         weights=torch.rand(batch, next_n, heads, generator=generator).cuda(),
         pool=pool.cuda(),
         seq_lens=torch.tensor(lengths, dtype=torch.int32, device="cuda"),
         block_table=order.reshape(batch, pages_per_request).to(torch.int32).cuda(),
+        page_size=page_size,
+    )
+    return case if value_gen is None else value_gen(case)
+
+
+def head_split_decode_case(
+    batch, next_n, heads, *, keys, page_size, top_k, bg=0.0, weights_dtype=torch.float16
+):
+    """Paged decode case where keys [top_k, 2*top_k) match head 0 and [2*top_k, 3*top_k) head 1."""
+    pages_k = top_k // page_size
+    table = torch.zeros((batch, keys // page_size), device="cuda", dtype=torch.int32)
+    table[:, pages_k : 2 * pages_k] = 1
+    table[:, 2 * pages_k : 3 * pages_k] = 2
+    pool = torch.zeros((3, page_size, 1, 132), device="cuda", dtype=torch.uint8)
+    pages = pool.view(3, -1)
+    values = (
+        pages[:, : page_size * HEAD_DIM]
+        .view(torch.float8_e4m3fn)
+        .view(3, page_size, HEAD_DIM)
+    )
+    if bg:
+        values[0].fill_(bg)
+    values[1, :, : HEAD_DIM // 2].fill_(2)
+    values[2, :, HEAD_DIM // 2 :].fill_(2)
+    pages[:, page_size * HEAD_DIM :].view(torch.float32).fill_(1)
+    q = torch.zeros((batch, next_n, heads, HEAD_DIM), device="cuda")
+    q[:, :, 0, : HEAD_DIM // 2] = 448
+    q[:, :, 1, HEAD_DIM // 2 :] = 448
+    weights = torch.zeros((batch, next_n, heads), device="cuda", dtype=weights_dtype)
+    return DecodeCase(
+        q=q.to(torch.float8_e4m3fn),
+        weights=weights,
+        pool=pool,
+        seq_lens=torch.full((batch,), keys, device="cuda", dtype=torch.int32),
+        block_table=table,
         page_size=page_size,
     )
 

@@ -108,7 +108,7 @@ from .smem_out_resources import (
     SmemThrowawayOutResource,
     ThrowawayOutLayout,
 )
-from .smem_q_resources import SmemQResource
+from .smem_q_resources import RescaledQResource, SmemQResource
 from .smem_sf_k_resources import SmemSfKResource
 from .smem_w_resources import SmemWResource
 from .tmem_acc_resources import TmemAccResource
@@ -344,7 +344,7 @@ class _PrimsTSCandidateKernelBase:
 
     def _register_output_smem(self, allocator, output):
         if cutlass.const_expr(output.exchange is not None):
-            allocator.add_resource(output.exchange)
+            output.exchange.bind(allocator)
 
     @property
     def static_register_cap(self) -> Optional[int]:
@@ -377,6 +377,9 @@ class _PrimsTSCandidateKernelBase:
         blocks = self.min_blocks_per_mp
         if blocks == 1:
             return None
+        if self.cfg.cta_shards is None:
+            # NCU: the default carveout fits only one direct CTA despite the register bound.
+            return 100
         # Size the carveout for the resident shards using the target budget.
         # An explicit hint avoids a CuTe device query during offline builds.
         capacity = self.cfg.smem_capacity
@@ -385,7 +388,7 @@ class _PrimsTSCandidateKernelBase:
 
     @property
     def launch_thread_bound(self):
-        if self.static_register_cap is not None:
+        if self.static_register_cap is not None or self.min_blocks_per_mp > 1:
             return (self.threads, 1, 1)
         cfg = self.cfg
         budget = 96
@@ -416,6 +419,9 @@ class _PrimsTSCandidateKernelBase:
         """Launch register cap before the tasks redistribute the CTA pool."""
         if self.static_register_cap is not None:
             return self.static_register_cap
+        if self.min_blocks_per_mp > 1:
+            # SASS: 80 launch registers fund the 104/32 math/producer split.
+            return (65536 // self.min_blocks_per_mp // self.threads) // 8 * 8
         if self.cfg.publish_pipeline or (
             self.cfg.has_store_wg and self.cfg.num_epi_wg > 2
         ):
@@ -478,7 +484,7 @@ class _PrimsTSCandidateKernelBase:
                             (head_dim + 4)]`` (with one FP32 scale per key); contiguous KV (``page_size`` 0): FP8 key rows as
                             uint8 ``[tokens, head_dim]``.
             q: FP8 E4M3 queries as uint8 ``[rows * num_heads, head_dim, 1]``.
-            weights: FP32 head weights ``[rows, num_heads]``.
+            weights: Head weights ``[rows, num_heads]`` (FP16 for native_fp16, otherwise FP32).
             values: CANDIDATE: int64 ``[rows, capacity]`` packed candidates (FP32
                             score bits in the high word, request-local key index in
                             the low word), fixed segments at ``s * segment_capacity``;
@@ -643,7 +649,29 @@ class _PrimsTSCandidateKernelBase:
             q_fp8.iterator,
             cute.make_layout((cfg.head_dim, q.shape[0]), stride=(1, cfg.head_dim)),
         )
-        if cutlass.const_expr(cfg.epi_qi or cfg.tile_q == 1):
+        if cutlass.const_expr(cfg.paired_raster):
+            # Put the same head of two rows half a warp apart in adjacent
+            # columns; otherwise scores are widened and repacked before SMEM store.
+            cols = cfg.instruction_n
+            pairs = cute.make_tensor(
+                q_fp8.iterator,
+                cute.make_layout(
+                    (cfg.head_dim, 2, cols // 2, q.shape[0] // cols),
+                    stride=(
+                        1,
+                        cfg.head_dim * (cols // 2),
+                        cfg.head_dim,
+                        cfg.head_dim * cols,
+                    ),
+                ),
+            )
+            tma_q = ts_cuda.create_tensor_map_tiled_from_view(
+                pairs,
+                box_dims=(cfg.head_dim, 2, cols // 2, 1),
+                stride_order=(0, 1, 2, 3),
+                swizzle=ts_cuda.TensorMapSwizzle.s128b,
+            )
+        elif cutlass.const_expr(cfg.epi_qi or cfg.tile_q == 1):
             q_heads = cute.make_tensor(
                 q_fp8.iterator,
                 cute.make_layout(
@@ -756,6 +784,15 @@ class _PrimsTSCandidateKernelBase:
         uniform_weight = None
         if cutlass.const_expr(cfg.uniform_query_weight):
             uniform_weight = weights
+        elif cutlass.const_expr(cfg.rescale_q and cfg.num_heads == 4):
+            # A 4-head half row has only 8 bytes; its row stride is not TMA aligned.
+            w_view = cute.make_tensor(
+                weights.iterator,
+                cute.make_layout((weights.shape[0] * cfg.num_heads,)),
+            )
+            tma_w = ts_cuda.create_tensor_map_tiled_from_view(
+                w_view, box_dims=(min(256, cfg.w_stage_bytes // 2),), stride_order=(0,)
+            )
         else:
             w_view = cute.make_tensor(
                 weights.iterator,
@@ -1039,6 +1076,25 @@ class _PrimsTSCandidateKernelBase:
             pipeline_config=q_cfg,
             name="SmemQ",
         )
+        q_ready = None
+        if cutlass.const_expr(cfg.rescale_q):
+            threads = self.task_warps.math[0].num_warps * WARP_SIZE
+            q_ready = RescaledQResource(
+                name="RescaledQ",
+                allocation=smem_q._alloc,
+                stage_bytes=smem_q.stage_bytes,
+                threads=threads,
+                pipeline_config=PipelineConfig.create_async_async_pipeline_cfg(
+                    num_stages=cfg.num_q_stages,
+                    producer_group=pipeline.CooperativeGroup(
+                        pipeline.Agent.Thread, threads
+                    ),
+                    consumer_group=pipeline.CooperativeGroup(
+                        pipeline.Agent.Thread, WARP_SIZE
+                    ),
+                    cta_layout_vmnk=vmnk,
+                ),
+            )
         smem_w = SmemWResource(
             cfg=cfg,
             tma_desc=w_ptr,
@@ -1246,6 +1302,8 @@ class _PrimsTSCandidateKernelBase:
                 ),
             )
         smem_allocator = SmemAllocator()
+        if cutlass.const_expr(q_ready is not None):
+            smem_allocator.add_resource(q_ready)
         if cutlass.const_expr(cfg.uses_raster_exchange):
             for output in stream_outputs:
                 self._register_output_smem(smem_allocator, output)
@@ -1369,6 +1427,8 @@ class _PrimsTSCandidateKernelBase:
             and not wait_for_sampler_bounds
         )
         task_options = {}
+        if cutlass.const_expr(q_ready is not None):
+            task_options["q_ready"] = q_ready
         if cutlass.const_expr(pdl_output):
             task_options["pdl_wait"] = PdlWaitBarrier(
                 name="PdlWait",
@@ -1434,7 +1494,9 @@ class _PrimsTSCandidateKernelBase:
             # PTXAS requires each register action to start from the launch pool,
             # rather than the scheduler's unconstrained 64K-per-CTA estimate.
             for task in tasks:
-                task.default_num_registers = 96
+                task.default_num_registers = (
+                    self.ptxas_max_registers if self.min_blocks_per_mp > 1 else 96
+                )
 
         if cutlass.const_expr(inline_schedule):
             # Read bounds after their producer and publish this CTA's range at
@@ -1475,6 +1537,11 @@ class _PrimsTSCandidateKernelBase:
                     and warp_idx != self.task_warps.mma.warp_idx
                 ):
                     wait_for_predecessor()
+                    if cutlass.const_expr(
+                        cfg.cta_shards is None and cfg.ctas_per_sm == 2
+                    ):
+                        # SASS: trigger after the acquire so K3 can launch as CLC drains.
+                        launch_dependents()
 
         clear_headers = cutlass.const_expr(
             not skip_empty_headers
@@ -1492,6 +1559,22 @@ class _PrimsTSCandidateKernelBase:
         if cutlass.const_expr(prefetch_first_pages):
             if warp_idx == self.task_warps.load.warp_idx:
                 gmem_meta.consume_first_item(Int32(wq.clc_ring[0]))
+
+        # SASS: only the unit-scale half selector has boundary scoring to
+        # set up. Otherwise an early PREEXIT leaves K3 waiting on K2's stores.
+        early_selector = cutlass.const_expr(
+            pdl_output
+            and cfg.inline_balanced
+            and cfg.warp_local_store
+            and cfg.math_mode == "native_fp16"
+            and not cfg.rescale_q
+        )
+        if cutlass.const_expr(early_selector):
+            # SASS: move PREEXIT off the final CTA barrier. The padding warp
+            # acquires K1 even on empty tiles; K3 still acquires K2 before reads.
+            if warp_idx == self.task_warps.padding.warp_idx:
+                wait_for_predecessor()
+                launch_dependents()
 
         task_manager.run()
         if cutlass.const_expr(clear_headers and pdl_output and not cfg.global_pooled):
@@ -1517,7 +1600,7 @@ class _PrimsTSCandidateKernelBase:
 
         self.finalize_output(gmem_out, smem_allocator)
 
-        if cutlass.const_expr(cfg.global_pooled and cfg.pdl):
+        if cutlass.const_expr(cfg.global_pooled and cfg.pdl and not early_selector):
             cute.arch.barrier()
             launch_dependents()
 
@@ -1677,8 +1760,14 @@ class PrimsTSFP8MQASelectiveLogitsKernel(_PrimsTSCandidateKernelBase):
                 buffered_store=tactic.buffered_store if tactic is not None else None,
                 tmem_ld_width=tiling.tmem_ld_width,
             )
-        if math_registers is None and tactic is not None:
-            math_registers = tactic.math_registers
+        if tactic is not None:
+            if math_registers is None and tactic.math_registers is not None:
+                math_registers = tactic.math_registers
+            if (
+                specialized_registers is None
+                and tactic.specialized_registers is not None
+            ):
+                specialized_registers = tactic.specialized_registers
         if math_registers is None:
             math_registers = default_registers[0]
             if global_pooled and direct and requested_store is not True:

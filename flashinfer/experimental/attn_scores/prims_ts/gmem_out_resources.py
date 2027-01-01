@@ -19,7 +19,7 @@ from typing import Any
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Float16, Float32, Int32, Int64, Uint32
 from cutlass.cute.arch import WARP_SIZE, WARPS_PER_WARPGROUP
 from cutlass.cutlass_dsl import Constexpr
 from cutlass.experimental import primitives as prims
@@ -28,6 +28,10 @@ from cutlass.experimental.task_scheduling.resources import (
     MemoryResource,
     StageInfo,
     producer_work,
+)
+
+from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.half_filter_boundary import (
+    filter_boundary,
 )
 
 from .attn_score_config import (
@@ -78,10 +82,30 @@ def _peel_candidate_bounds(cfg: AttnScoreConfig) -> bool:
     )
 
 
+def _defer_score_round(cfg):
+    return (
+        cfg.rescale_q
+        and _peel_candidate_bounds(cfg)
+        and cfg.can_pair_banked_appends
+        and cfg.skip_popc
+        and cfg.queries_per_epi_wg == cfg.bank_append_pair_rows
+    )
+
+
 def _shared_row_base(cfg):
     # SASS: four cached row addresses are spill-free; eight spill two 64-bit addresses.
     max_cached_row_addresses = 4
     return not cfg.has_store_wg and cfg.queries_per_epi_wg > max_cached_row_addresses
+
+
+@cute.jit
+def _stored_score_bits(score, canonicalize_zero: Constexpr[bool] = False):
+    if cutlass.const_expr(canonicalize_zero):
+        # Unit-scale negative-weight XOR leaves zero sums as -0.0; adding +0.0
+        # only at admitted-candidate stores keeps the drain loop unchanged while
+        # matching CuTeDSL +0.0 score bits.
+        score = Float32(score) + Float32(0.0)
+    return fp32_to_i32_bits(score)
 
 
 @cute.jit
@@ -97,6 +121,7 @@ def _publish_warp_ranked(
     slot_offset_fits_u32: Constexpr[bool],
     interior: Constexpr[bool] = False,
     uniform_ballot: Constexpr[bool] = False,
+    canonicalize_zero: Constexpr[bool] = False,
 ):
     """Append selected records at their warp ballot ranks and return the count."""
     if cutlass.const_expr(interior):
@@ -125,7 +150,7 @@ def _publish_warp_ranked(
             hit & (slot < span),
             cutlass.Uint64(base) + cutlass.Uint64(offset),
             index,
-            fp32_to_i32_bits(score),
+            _stored_score_bits(score, canonicalize_zero),
         )
         if cutlass.const_expr(not skip_popc):
             count = Int32(cute.arch.popc(mask))
@@ -436,7 +461,9 @@ class GmemThrowawayOutResource(MemoryResource):
                         pointer = self.staging._slice(stage_info, local_row, half)
                         pointer += slot * Int32(ThrowawayOutLayout.record_words)
                         pointer.store(Int32(index))
-                        (pointer + 1).store(fp32_to_i32_bits(score))
+                        (pointer + 1).store(
+                            _stored_score_bits(score, self.cfg.unit_scale)
+                        )
                     cursor += n
                     cute.arch.sync_warp()
             self.bulk_state[5 * group] = cursor
@@ -613,7 +640,10 @@ class GmemThrowawayOutResource(MemoryResource):
     @cute.jit
     def _packed(self, score, logical):
         return (
-            cutlass.Uint64(cutlass.Uint32(fp32_to_i32_bits(score))) << 32
+            cutlass.Uint64(
+                cutlass.Uint32(_stored_score_bits(score, self.cfg.unit_scale))
+            )
+            << 32
         ) | cutlass.Uint64(cutlass.Uint32(logical))
 
     @cute.jit
@@ -642,10 +672,16 @@ class GmemThrowawayOutResource(MemoryResource):
             ok_0 = sel_0 & (slot_0 < seg_end)
             ok_1 = sel_1 & (slot_1 < seg_end)
         _store_pair_if(
-            ok_0, addr + Int64(slot_0) * Int64(8), base_0, fp32_to_i32_bits(s0)
+            ok_0,
+            addr + Int64(slot_0) * Int64(8),
+            base_0,
+            _stored_score_bits(s0, self.cfg.unit_scale),
         )
         _store_pair_if(
-            ok_1, addr + Int64(slot_1) * Int64(8), base_1, fp32_to_i32_bits(s1)
+            ok_1,
+            addr + Int64(slot_1) * Int64(8),
+            base_1,
+            _stored_score_bits(s1, self.cfg.unit_scale),
         )
         return cursor_1 + Int32(sel_1)
 
@@ -1060,15 +1096,18 @@ class GmemThrowawayOutResource(MemoryResource):
             lo += first_key
             group = (row & 7) ^ (first_key >> 2)
         end = self.row_end[0]
-        partial = cute.make_rmem_tensor(4, Uint32)
-        for r in cutlass.range_constexpr(4):
-            partial[r] = Uint32(0)
-        for j in cutlass.range_constexpr(0, rows, 4):
-            quad = self.exchange.load_quad(stage_info, group ^ (j // 4), row)
+        if cutlass.const_expr(self.exchange.packed):
+            mask = self.exchange.load_packed_mask(stage_info, self.row_thr[0])
+        else:
+            partial = cute.make_rmem_tensor(4, Uint32)
             for r in cutlass.range_constexpr(4):
-                if quad[r] >= self.row_thr[0]:
-                    partial[r] = partial[r] | Uint32(1 << (j + r))
-        mask = (partial[0] | partial[1]) | (partial[2] | partial[3])
+                partial[r] = Uint32(0)
+            for j in cutlass.range_constexpr(0, rows, 4):
+                quad = self.exchange.load_quad(stage_info, group ^ (j // 4), row)
+                for r in cutlass.range_constexpr(4):
+                    if quad[r] >= self.row_thr[0]:
+                        partial[r] = partial[r] | Uint32(1 << (j + r))
+            mask = (partial[0] | partial[1]) | (partial[2] | partial[3])
         count = cutlass.max(Int32(0), cutlass.min(Int32(rows), end - lo))
         if count < rows:
             mask = mask & ((Uint32(1) << Uint32(count)) - Uint32(1))
@@ -1098,7 +1137,7 @@ class GmemThrowawayOutResource(MemoryResource):
                 cursor < self.item[1],
                 cutlass.Uint64(dest) + cutlass.Uint64(Uint32(cursor)) * 8,
                 lo + k,
-                fp32_to_i32_bits(score),
+                _stored_score_bits(score, self.cfg.unit_scale),
             )
             cursor += Int32(1)
             mask = mask & (mask - Uint32(1))
@@ -1217,6 +1256,9 @@ class GmemThrowawayOutResource(MemoryResource):
                             Int64(self.values.layout.stride[0]) * Int64(g * 8)
                         )
                 self.cursors[g] = Int32(0)
+            if cutlass.const_expr(_defer_score_round(cfg)):
+                for g in cutlass.range_constexpr(cfg.queries_per_epi_wg):
+                    self.row_thr[g] = filter_boundary(self.row_thr[g], Float16)
             if cutlass.const_expr(cfg.can_pair_banked_appends and cfg.skip_popc):
                 # Raster capacity reserves private headroom per piece; scale back to
                 # one piece's effective candidate budget so sparsity skips match grid-stride.
@@ -1360,7 +1402,10 @@ class GmemThrowawayOutResource(MemoryResource):
                     weights is not None and not cfg.uniform_query_weight
                 ):
                     lane = Int32(cute.arch.lane_idx())
-                    w_bits = fp32_to_i32_bits(weights[cfg.num_heads - 1])
+                    last = (
+                        cfg.num_heads // 2 - 1 if cfg.rescale_q else cfg.num_heads - 1
+                    )
+                    w_bits = fp32_to_i32_bits(weights[last])
                     tagged = w_bits ^ lane
                     delta = tagged ^ cute.arch.shuffle_sync(tagged, lane)
                 raw0 = self.row_start[0]
@@ -1375,6 +1420,12 @@ class GmemThrowawayOutResource(MemoryResource):
                 self.row_thr[1] = i32_bits_to_fp32(
                     cute.arch.shuffle_sync(raw1, delta + Int32(2))
                 )
+
+            if cutlass.const_expr(_defer_score_round(cfg)):
+                # Compare the FP32 product against the RNE preimage before the
+                # uniform ballot. K3 still consumes half-rounded records.
+                for g in cutlass.range_constexpr(cfg.queries_per_epi_wg):
+                    self.row_thr[g] = filter_boundary(self.row_thr[g], Float16)
 
             if cutlass.const_expr(cfg.can_pair_banked_appends and cfg.skip_popc):
                 # The arena includes headroom for uneven bank occupancy.
@@ -1485,6 +1536,16 @@ class GmemThrowawayOutResource(MemoryResource):
 
     @producer_work
     @cute.jit
+    def publish_reduced(
+        self, stage_info: StageInfo, *, scores, sub: Constexpr[int]
+    ) -> None:
+        if cutlass.const_expr(self.cfg.queries_per_epi_wg == 1):
+            self._publish_row_block(stage_info, Float32(scores[0]), sub, 0)
+        else:
+            self._publish_row_pair(stage_info, scores, sub)
+
+    @producer_work
+    @cute.jit
     def reduce_publish(
         self,
         stage_info: StageInfo,
@@ -1569,6 +1630,7 @@ class GmemThrowawayOutResource(MemoryResource):
             key_slot=sub // cfg.epi_wg_kv,
             relu_block_base=relu_base,
             uniform_weight=self.uniform_weight,
+            defer_round=_defer_score_round(cfg),
         )
 
     @cute.jit
@@ -1684,11 +1746,13 @@ class GmemThrowawayOutResource(MemoryResource):
                     if cutlass.const_expr(self.cfg.banked_raster)
                     else self.seg_cap
                 )
+                if cutlass.const_expr(_defer_score_round(self.cfg)):
+                    score = Float32(Float16(score))
                 _store_pair_if(
                     hit & (slot < span),
                     cutlass.Uint64(row_addr) + cutlass.Uint64(Uint32(slot)) * 8,
                     kv_pos,
-                    fp32_to_i32_bits(score),
+                    _stored_score_bits(score, self.cfg.unit_scale),
                 )
                 count = Int32(cute.arch.popc(mask))
                 if cutlass.const_expr(peeled):
@@ -1741,6 +1805,7 @@ class GmemThrowawayOutResource(MemoryResource):
             and self.cfg.num_count_segments >= 4,
             interior=interior,
             uniform_ballot=peeled,
+            canonicalize_zero=self.cfg.unit_scale,
         )
 
     @producer_work

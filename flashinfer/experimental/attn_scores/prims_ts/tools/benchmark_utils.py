@@ -1565,11 +1565,17 @@ def _check_reference(
                 stop = min(first + 32, qe)
                 query = q[first:stop].float()
                 # Match the FP8 filter's requantization of Q for FP16 accumulation.
-                native_query = (
-                    (query * 2.0**-9).to(torch.float8_e4m3fn).float() * 512.0
-                    if do_rescale
-                    else query
-                )
+                if do_rescale:
+                    from ...kernels.selective_topk.prefill.native_lowp_math import (
+                        FP16_REBALANCE_INV,
+                        FP16_REBALANCE_SCALE,
+                    )
+
+                    native_query = (query * FP16_REBALANCE_INV).to(
+                        torch.float8_e4m3fn
+                    ).float() * FP16_REBALANCE_SCALE
+                else:
+                    native_query = query
                 weight = weights[first:stop]
                 ends = groups.real_ends[first:stop]
                 reference = torch.empty(

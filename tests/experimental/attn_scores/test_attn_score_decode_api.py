@@ -22,6 +22,7 @@ from tests.experimental.attn_scores.attn_score_reference import (
     check_decode,
     decode_case,
     fp8,
+    head_split_decode_case,
     reference_scores,
     requires_sm100f,
 )
@@ -1085,3 +1086,243 @@ def test_qwen38_paged_decode_auto_enables_uniform_query_weight(uniform_query_wei
         ValueError, match="scalar weights require uniform_query_weight=True"
     ):
         wrapper.run(case.q, 1.0, case.pool)
+
+
+@pytest.mark.parametrize(
+    ("heads", "top_k"), [(8, 512), (4, 1024), (32, 1024), (8, 2048), (64, 2048)]
+)
+def test_scaled_fp16_paged_decode(heads, top_k):
+    """Each query row's own head weights pick its winners, eager and replayed."""
+    # With next_n=5 the second request starts at odd row 5.
+    next_n = 5
+    case = head_split_decode_case(
+        2, next_n, heads, keys=8192, page_size=32, top_k=top_k
+    )
+    wrapper = make_wrapper(
+        case,
+        heads=heads,
+        max_keys=8192,
+        top_k=top_k,
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        weights_dtype=torch.float16,
+        logits_dtype=torch.float16,
+    )
+    # Even rows weight head 0, odd rows head 1, so a row read from its
+    # neighbour's weights selects the other key range.
+    odd = (torch.arange(2 * next_n, device="cuda") % 2).view(2, next_n)
+
+    def set_weights(flip):
+        side = odd ^ flip
+        case.weights[..., 0] = torch.where(side == 0, 1 / 128, 1 / 1024)
+        case.weights[..., 1] = torch.where(side == 1, 1 / 128, 1 / 1024)
+        winners = torch.arange(top_k, device="cuda", dtype=torch.int32)
+        return winners + top_k * (side[..., None] + 1).to(torch.int32)
+
+    expected = set_weights(0)
+    wrapper.plan(case.seq_lens, case.block_table, next_n=next_n)
+    with pytest.raises(ValueError, match="torch.float16"):
+        wrapper.run(case.q, case.weights.float(), case.pool)
+    actual = wrapper.run(case.q, case.weights, case.pool)
+    assert torch.equal(actual.view(2, next_n, top_k).sort().values, expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.plan(case.seq_lens, case.block_table, next_n=next_n)
+        indices = wrapper.run(case.q, case.weights, case.pool)
+    indices.fill_(-2)
+    expected = set_weights(1)
+    graph.replay()
+    assert torch.equal(indices.view(2, next_n, top_k).sort().values, expected)
+
+
+@pytest.mark.parametrize("bg", [0.5, 0.0], ids=["k1_nonzero_bg", "k4_overflow_bg"])
+def test_scaled_fp16_pipeline_sampler_odd_rows(bg):
+    """H4 FP16 pipeline K1 and K4 align odd query rows and read each row's weights.
+
+    >128K next_n=1 B=2 defaults to the pipeline decode sampler on sm100f.
+    """
+    top_k, page = 512, 64
+    keys = 131072 + page
+    case = head_split_decode_case(
+        2, 1, 4, keys=keys, page_size=page, top_k=top_k, bg=bg
+    )
+    # Row 0's weights are 8x larger than row 1's and select the opposite head.
+    case.weights[0, 0, 0] = 1 / 32
+    case.weights[1, 0, 1] = 1 / 256
+    wrapper = make_wrapper(
+        case,
+        heads=4,
+        max_keys=keys,
+        top_k=top_k,
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        weights_dtype=torch.float16,
+        logits_dtype=torch.float16,
+    )
+    winners = torch.arange(top_k, device="cuda", dtype=torch.int32)
+    indices = run_eager(wrapper, case).view(2, top_k).sort().values
+    assert torch.equal(indices[0], winners + top_k)
+    assert torch.equal(indices[1], winners + 2 * top_k)
+    if bg:
+        thresholds = wrapper._last_workspace._reset[2][:2]
+        assert thresholds[0] > 4 * thresholds[1] > 0
+
+
+def _qwen_decode_clear_values(table, pages):
+    return None, torch.arange(4096, 4608, device="cuda", dtype=torch.int32).expand(
+        32, -1
+    )
+
+
+def _qwen_decode_tie_values(table, pages):
+    # Leave 511 clear winners. The last key beats 64 others by 1/64
+    # in FP32, but all 65 dots round to 95.25 in the FP16 filter.
+    table[:, 71] = 3
+    table[:, 72] = 4
+    keys = pages[:, : 64 * 128].view(torch.float8_e4m3fn).view(5, 64, 128)
+    keys[3, :63].fill_(1)
+    keys[3, 63, :127].fill_(0.75)
+    keys[4, :, :127].fill_(0.75)
+    keys[4, 63, 127].fill_(1 / 64)
+    winners = (
+        torch.arange(4096, 4608, device="cuda", dtype=torch.int32)
+        .expand(32, -1)
+        .clone()
+    )
+    winners[:, -1] = 73 * 64 - 1
+    return 128**-0.5, winners
+
+
+@pytest.mark.parametrize(
+    "value_gen",
+    [_qwen_decode_clear_values, _qwen_decode_tie_values],
+    ids=["clear_winners", "fp16_tie_cutoff"],
+)
+def test_native_fp16_paged_decode(value_gen, monkeypatch, tmp_path):
+    from flashinfer import FP8PagedMQATopKWrapper
+
+    build_log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(build_log))
+
+    wrapper = FP8PagedMQATopKWrapper(
+        max_context_length=4 * 131072,
+        max_chunk_size=32,
+        max_batch_size=32,
+        device="cuda",
+        num_heads=4,
+        compression_ratio=4,
+        page_size=64,
+        model_config="Qwen3.8-Flash-Next",
+        acc_dtype=torch.float16,
+        weights_dtype=torch.float16,
+        logits_dtype=torch.float16,
+    )
+    assert wrapper.math_mode == "native_fp16"
+    lengths = torch.full((32,), 131072, dtype=torch.int32, device="cuda")
+    table = torch.zeros((32, 2048), dtype=torch.int32, device="cuda")
+    # Give the sampler a middle band so the zero tail doesn't force recovery.
+    table[:, :64] = 2
+    table[:, 64:72] = 1
+    pool = torch.zeros((5, 64, 1, 132), dtype=torch.uint8, device="cuda")
+    pages = pool.view(5, -1)
+    pages[:, 64 * 128 :].view(torch.float32).fill_(1)
+    pages[1, : 64 * 128].view(torch.float8_e4m3fn).fill_(1)
+    pages[2, : 64 * 128].view(torch.float8_e4m3fn).fill_(0.5)
+    q = (
+        torch.eye(4, device="cuda")
+        .repeat(8, 1)
+        .view(32, 1, 4, 1)
+        .expand(-1, -1, -1, 128)
+        .to(torch.float8_e4m3fn)
+        .contiguous()
+    )
+    weight, expected = value_gen(table, pages)
+    wrapper.plan(lengths, table, next_n=1)
+    indices = (
+        wrapper.run(q, kv_fused=pool)
+        if weight is None
+        else wrapper.run(q, weight, pool)
+    )
+    assert torch.equal(indices.sort().values, expected)
+
+    if value_gen is _qwen_decode_clear_values:
+        # A second batch size, page-table width, and scalar weight must reuse
+        # the already-compiled boundary-aware pooled K3 binary.
+        before_len = len(build_log.read_text()) if build_log.exists() else 0
+        wrapper_small = FP8PagedMQATopKWrapper(
+            max_context_length=4 * 65536,
+            max_chunk_size=2,
+            max_batch_size=2,
+            device="cuda",
+            num_heads=4,
+            compression_ratio=4,
+            page_size=64,
+            model_config="Qwen3.8-Flash-Next",
+            acc_dtype=torch.float16,
+            weights_dtype=torch.float16,
+            logits_dtype=torch.float16,
+        )
+        wrapper_small.plan(
+            lengths[:2].clamp_max(65536), table[:2, :1024].contiguous(), next_n=1
+        )
+        indices_small = wrapper_small.run(q[:2].contiguous(), 0.5, pool)
+        assert torch.equal(indices_small.sort().values, expected[:2])
+        new_builds = (
+            build_log.read_text()[before_len:].splitlines()
+            if build_log.exists()
+            else []
+        )
+        assert not any("pooled_selector" in line for line in new_builds), new_builds
+
+
+def test_non_shortlisted_fp16_paged_decode_planner_fallback(monkeypatch):
+    """Non-shortlisted SM10x targets serve FP16 paged decode via the planner twin."""
+    from flashinfer.experimental.attn_scores.prims_ts import attn_score_shortlists
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+        AttnScoreTactic,
+        use_tactic,
+    )
+
+    monkeypatch.setattr(attn_score_shortlists, "shortlist", lambda *a, **kw: ())
+    next_n, top_k = 5, 512
+    case = head_split_decode_case(2, next_n, 8, keys=8192, page_size=32, top_k=top_k)
+    wrapper = make_wrapper(
+        case,
+        heads=8,
+        max_keys=8192,
+        top_k=top_k,
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        weights_dtype=torch.float16,
+        logits_dtype=torch.float16,
+    )
+    odd = (torch.arange(2 * next_n, device="cuda") % 2).view(2, next_n)
+
+    def set_weights(flip):
+        side = odd ^ flip
+        case.weights[..., 0] = torch.where(side == 0, 1 / 128, 1 / 1024)
+        case.weights[..., 1] = torch.where(side == 1, 1 / 128, 1 / 1024)
+        winners = torch.arange(top_k, device="cuda", dtype=torch.int32)
+        return winners + top_k * (side[..., None] + 1).to(torch.int32)
+
+    expected = set_weights(0)
+    wrapper.plan(case.seq_lens, case.block_table, next_n=next_n)
+    actual = wrapper.run(case.q, case.weights, case.pool)
+    assert torch.equal(actual.view(2, next_n, top_k).sort().values, expected)
+    assert list(wrapper._impl._tactic_plans.values()) == [None]
+    assert wrapper._last_workspace.candidate_plan.kernel.cfg.math_mode == "native_fp16"
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.plan(case.seq_lens, case.block_table, next_n=next_n)
+        indices = wrapper.run(case.q, case.weights, case.pool)
+    indices.fill_(-2)
+    expected = set_weights(1)
+    graph.replay()
+    assert torch.equal(indices.view(2, next_n, top_k).sort().values, expected)
+
+    with (
+        use_tactic(AttnScoreTactic(tile_kv=128)),
+        pytest.raises(ValueError, match="without tactic overrides"),
+    ):
+        wrapper.run(case.q, case.weights, case.pool)

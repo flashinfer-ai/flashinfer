@@ -267,6 +267,7 @@ def build_prefill_candidate(
     tile_q=None,
     tactic=None,
     use_family_defaults=False,
+    resident=False,
     kv_per_work_item=None,
     packed_kv_origin=False,
     resolved_config=None,
@@ -326,6 +327,14 @@ def build_prefill_candidate(
         kv_per_work_item = prefill_binding.work_item_length(
             kernel.cfg, m, sms, arch.name, tactic
         )
+    if getattr(engine, "fp16_acc", False) and kernel.cfg.math_mode != "native_fp16":
+        engine._geometry_config = kernel.cfg
+        cfg, _ = prefill_binding.fp16_prefill_offer(
+            kernel.cfg,
+            unit_scale=engine._unit_scale,
+            resident=resident and use_family_defaults,
+        )
+        kernel = PrimsTSFP8MQASelectiveLogitsKernel.from_config(cfg, sms)
     cfg = engine._candidate_config = kernel.cfg
     buffers = cfg.candidate_buffers(m, capacity)
     if cfg.banked_candidates:
@@ -363,7 +372,10 @@ def build_prefill_candidate(
 
 
 def _compile_prefill_candidate(kernel, arguments, arch):
-    options = f"--enable-tvm-ffi --gpu-arch {arch.name}"
+    # SASS: sm_103a schedules up to 61 of 64 packed max/FMA instructions
+    # with one stall and no yield. The family schedule improves tensor activity.
+    target = "sm_100f" if arch.name == "sm_103a" and kernel.cfg.rescale_q else arch.name
+    options = f"--enable-tvm-ffi --gpu-arch {target}"
     if kernel.ptxas_max_registers is not None:
         options += f" --ptxas-options=--maxrregcount={kernel.ptxas_max_registers}"
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
@@ -381,7 +393,7 @@ def _compile_prefill_candidate(kernel, arguments, arch):
         kernel,
         (stream,),
         options,
-        arch.name,
+        target,
         compile_kernel,
         enable_tvm_ffi=True,
         tensor_specs=_decode_compile_spec(kernel, signature)[1:],

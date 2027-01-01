@@ -19,7 +19,11 @@ from typing import Any, Literal
 
 import torch
 
-from ..api_logging import flashinfer_experimental_api
+from ..api_logging import (
+    experimental_auto_backends_allowed,
+    flashinfer_experimental_api,
+    require_experimental_auto_backends,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -144,6 +148,9 @@ class FP8MQATopKWrapper:
     FP32 scales, weights and logits, and head dimension 128, including
     ``deterministic``, ``sort`` and ``return_topk_scores``. Candidate-block
     publication and consumption use cutedsl.
+    With FP8 inputs, FP16 weights and FP16 logits, opt in
+    to FP16 filter accumulation with ``acc_dtype=torch.float16``. Generic Q
+    must fill the E4M3FN range (448 / amax); no range check is performed.
     An unsupported PrimsTS input contract uses cutedsl when supported there.
     Construction raises if neither backend supports the contract.
     ``resolved_backend`` reports the serving backend, including PrimsTS
@@ -154,9 +161,10 @@ class FP8MQATopKWrapper:
     Model selection uses head count, head dimension, TopK and compression ratio.
     Kimi-K3.1-Pro and GLM-5.3 share a policy. Explicit Qwen selection on
     CuTeDSL requires weights equal to ``1/sqrt(128)`` rounded to the planned
-    dtype and unit K scales for FP8. PrimsTS uses a runtime scalar (default
-    ``1.0``) and retains K scales. Head arithmetic and logits precision are
-    independent. ``logits_dtype`` defines score ordering, including ties.
+    dtype and unit K scales for FP8. With FP32 accumulation, PrimsTS uses a
+    runtime scalar (default ``1.0``) and retains K scales. Head arithmetic
+    and logits precision are independent. ``logits_dtype`` defines score
+    ordering, including ties.
 
     ``run`` returns shared int32 token indices local to each request, padded
     with -1. ``deterministic=True`` favors smaller indices at the cutoff.
@@ -182,10 +190,17 @@ class FP8MQATopKWrapper:
         Scoring strategy, currently ``"selective"``.
     backend : {"auto", "cutedsl", "primsts", "specialized"}, optional
         Kernel backend, default ``"cutedsl"``. ``"specialized"`` serves SM103
-        full prefill. ``"auto"`` routes between cutedsl and specialized as
-        described below. Explicit ``"primsts"`` supports H4/H8/H32/H64,
-        contiguous FP8 keys with FP32 key scales, FP32 weights and logits,
-        TopK 512/1024/2048, and ``relu_fast`` or ``relu_strict`` arithmetic.
+        full prefill. With ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1``,
+        ``"auto"`` prefers PrimsTS for single-request H4 FP16 accumulation
+        within its capacity limits, with default index-only output. Named
+        Qwen requires ``uniform_query_weight=True`` for this route; otherwise
+        auto preserves the tensor-weight contract. Other auto requests use
+        cutedsl or specialized as described below. Explicit
+        ``"primsts"`` supports H4/H8/H32/H64,
+        contiguous FP8 keys with FP32 key scales, TopK 512/1024/2048, FP32
+        weights and logits with ``relu_fast`` or ``relu_strict`` arithmetic,
+        and FP16 weights and logits with ``acc_dtype=torch.float16``
+        (``native_fp16``).
         PrimsTS accepts up to 8,192 query rows and 1,048,576 compressed keys,
         the same key limit as paged decode. Larger capacities raise.
         Unsupported head, dtype or math contracts
@@ -196,13 +211,18 @@ class FP8MQATopKWrapper:
     top_k : int
         Selected token count per row (512, 1024 or 2048).
     math_mode : str, optional
-        Head reduction mode. The default depends on the Q/K encoding.
+        Head reduction mode. With FP32 accumulation, the default depends on
+        the Q/K encoding and candidate options. FP16 accumulation defaults to
+        ``"native_fp16"`` and rejects any other mode.
     acc_dtype : torch.dtype
         QK dot accumulation type in the filter (``torch.float32`` or
-        ``torch.float16``). ``torch.float16`` requires ``math_mode="native_fp16"``,
-        FP8 inputs, FP16 logits and H4 (``top_k=512``, 1024 or 2048), H32
-        (``top_k=2048`` or 512) or H64 (``top_k=2048``). The sampler, recovery
-        and H64 K buffers of at most ``32 * top_k`` keys keep FP32 dots.
+        ``torch.float16``). ``torch.float16`` requires FP8 inputs, FP16 logits
+        (plus ``weights_dtype=torch.float16`` on ``backend="primsts"``; CuTeDSL
+        also accepts FP32 or BF16 weights), and H4 (``top_k=512``, 1024 or 2048), H32
+        (``top_k=2048`` or 512) or H64 (``top_k=2048``). PrimsTS also supports
+        H8 with ``top_k=512`` or 2048 and serves FP16 across all H64 context
+        lengths. On CuTeDSL, the dense H64 route with at most ``32 * top_k``
+        keys keeps FP32 dots.
     compression_ratio : int
         Original tokens per physical key.
     num_keys : int, optional
@@ -217,12 +237,18 @@ class FP8MQATopKWrapper:
         Python float as ``weights`` in ``run`` or ``run_scaled``, or omit
         ``weights`` to use ``1.0``. ``None`` (the default) enables this
         automatically for ``model_config="Qwen3.8-Flash-Next"`` when resolved
-        to PrimsTS (keeping real key scales) and leaves other configs opt-in.
-        Pass ``False`` explicitly to keep the ``[Q, H]`` head-weight tensor
+        to PrimsTS (keeping real key scales in FP32 accumulation) and leaves
+        other configs opt-in. Only explicitly named Qwen with native FP16
+        accumulation requires unit key scales; it does not rescale Q. Pass
+        ``False`` explicitly to keep the ``[Q, H]`` head-weight tensor
         contract (including ``input_buffers()["weights"]``) for
         ``model_config="Qwen3.8-Flash-Next"`` on PrimsTS.
     weights_dtype : torch.dtype
-        Head-weight storage dtype (FP32 or BF16).
+        Head-weight storage dtype (FP32 or BF16 for FP32 accumulation).
+        With ``acc_dtype=torch.float16``, ``backend="primsts"`` requires
+        ``torch.float16`` (even when passing a scalar or ``None`` with
+        ``uniform_query_weight=True``), while ``backend="cutedsl"`` accepts
+        FP32, BF16, or FP16.
     model_config : str, optional
         Model policy matching the head geometry, TopK and compression ratio.
     publish_candidate_blocks : bool
@@ -253,7 +279,7 @@ class FP8MQATopKWrapper:
     lifetime of the graph. Avoid ``plan``, ``clear_pools`` and a ``run`` that
     binds new K storage while another thread performs global capture.
 
-    ``backend="auto"`` routes between the named backends and preserves this
+    Outside the FP16 route, ``backend="auto"`` preserves the following
     common contract: the "specialized" backend's narrower numerical
     contract (unit ``k_scale``, positive per-row-constant ``weights``) is
     verified on every eager call, and a violating eager call falls back to
@@ -287,10 +313,10 @@ class FP8MQATopKWrapper:
     tile by ``2**-9`` in shared memory (rounded to E4M3FN) and apply the 512
     factor to weights so partial sums stay within FP16; Q should fill the E4M3FN
     range because values with ``|q| < 8`` round to integers. Exception:
-    CuTeDSL with ``model_config="Qwen3.8-Flash-Next"`` uses unit-scale FP8 inputs
-    (``k_scale=1``), skips the ``2**-9`` Q rescale, and therefore requires raw
-    ``Q . K`` dot products and partial sums to stay within FP16 range
-    (``<= 65504``).
+    ``model_config="Qwen3.8-Flash-Next"`` uses unit-scale FP8 inputs
+    (``k_scale=1``) and a scalar weight, skips the ``2**-9`` Q
+    rescale, and therefore requires raw ``Q . K`` dot products and partial sums
+    to stay within FP16 range (``<= 65504``).
 
     See ``flashinfer/experimental/attn_scores/README.md`` for numerical
     contracts, candidate layouts and workspace sizing.
@@ -342,8 +368,6 @@ class FP8MQATopKWrapper:
             )
         if uniform_query_weight is not None and type(uniform_query_weight) is not bool:
             raise TypeError("uniform_query_weight must be bool or None")
-        if uniform_query_weight and backend != "primsts":
-            raise ValueError("uniform_query_weight requires backend='primsts'")
 
         spec = _validate_spec(spec, top_k)
         if spec is not None and (
@@ -351,6 +375,15 @@ class FP8MQATopKWrapper:
         ):
             raise ValueError(
                 "spec requires backend='primsts' with continuous token TopK"
+            )
+
+        if acc_dtype == torch.float16:
+            from ..experimental.attn_scores._selective_math_policy import (
+                resolve_acc_math_mode,
+            )
+
+            math_mode = resolve_acc_math_mode(
+                acc_dtype, math_mode, weights_dtype, backend=backend
             )
 
         options = dict(
@@ -377,6 +410,24 @@ class FP8MQATopKWrapper:
             sort=sort,
             return_topk_scores=return_topk_scores,
         )
+        auto_primsts = False
+        if (
+            backend == "auto"
+            and acc_dtype == torch.float16
+            and experimental_auto_backends_allowed()
+            and not declare_specialized_contract
+            and (model_config != "Qwen3.8-Flash-Next" or uniform_query_weight is True)
+        ):
+            from ..experimental.attn_scores._selective_math_policy import (
+                prefer_fp16_prefill,
+            )
+
+            if prefer_fp16_prefill(options):
+                require_experimental_auto_backends("FP8MQATopKWrapper -> primsts")
+                backend = "primsts"
+                auto_primsts = True
+        if uniform_query_weight and backend != "primsts":
+            raise ValueError("uniform_query_weight requires backend='primsts'")
         self._capacity_plan: Any
         if backend == "specialized":
             # Agent-generated SM103 kernel for aligned full prefill
@@ -411,7 +462,9 @@ class FP8MQATopKWrapper:
             if backend == "primsts" and self._capacity_plan._backend == "primsts":
                 from ..api_logging import warn_experimental_backend_once
 
-                warn_experimental_backend_once("FP8MQATopKWrapper", backend)
+                warn_experimental_backend_once(
+                    "FP8MQATopKWrapper", backend, automatic=auto_primsts
+                )
         self._uniform_query_weight = bool(
             getattr(self._capacity_plan, "_uniform_query_weight", False)
         )
@@ -568,12 +621,16 @@ class FP8MQATopKWrapper:
             Contiguous CUDA queries. FP8 and MXFP8 use E4M3FN ``[Q, H, D]``;
             MXFP4 uses packed int8 or uint8 ``[Q, H, D/2]``.
         weights : torch.Tensor, float, or None
-            CUDA head weights ``[Q, H]`` with the configured FP32 or BF16 dtype
-            when ``uniform_query_weight=False``. FP32 weights are contiguous;
-            BF16 rows may be padded. With ``uniform_query_weight=True``, pass a
-            finite Python float scalar applied to every head at runtime without
-            recompiling, or omit this operand to use ``1.0``. No head-dimension
-            normalization is applied. CUDA graphs retain the captured scalar.
+            CUDA head weights ``[Q, H]`` with the configured dtype when
+            ``uniform_query_weight=False``. On ``backend="primsts"``, FP16
+            accumulation accepts only FP16 weight tensors; ``backend="cutedsl"``
+            accepts FP32, BF16, or FP16. FP32 weights are contiguous and BF16
+            rows may be padded. With
+            ``uniform_query_weight=True``, pass a finite Python float scalar
+            applied to every head at runtime without
+            recompiling, or omit this operand to use ``1.0``.
+            No head-dimension normalization is applied. CUDA graphs retain the
+            captured scalar.
         k : torch.Tensor
             Contiguous CUDA keys: E4M3FN ``[N, D]`` for FP8 and MXFP8, or
             packed int8 or uint8 ``[N, D/2]`` for MXFP4. Block-scaled storage has
@@ -801,7 +858,7 @@ class FP8MQATopKWrapper:
 
     @property
     def acc_dtype(self) -> torch.dtype:
-        """The requested QK accumulation type. The filter of an H64 wrapper whose
+        """The requested QK accumulation type. On CuTeDSL, an H64 wrapper whose
         K buffer holds at most ``32 * top_k`` keys accumulates in FP32 regardless."""
         return self._capacity_plan.acc_dtype
 

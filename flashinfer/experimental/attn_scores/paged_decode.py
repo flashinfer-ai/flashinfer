@@ -17,6 +17,11 @@ import weakref
 
 import torch
 
+from ._selective_math_policy import (
+    _PRIMS_TS_FP16_ACC_TOP_K,
+    resolve_acc_math_mode,
+    validate_acc_dtype,
+)
 from .indexer_config import (
     resolve_model_config,
     resolve_uniform_query_weight,
@@ -167,7 +172,8 @@ class PagedSelectiveTopK:
         strategy,
         head_dim,
         top_k,
-        math_mode,
+        math_mode=None,
+        acc_dtype=torch.float32,
         uniform_query_weight,
         compression_ratio,
         qkv_dtype,
@@ -184,7 +190,34 @@ class PagedSelectiveTopK:
         self._deterministic = deterministic
         self._sort = sort
         self._return_topk_scores = return_topk_scores
-        if (
+        math_mode = resolve_acc_math_mode(
+            acc_dtype, math_mode, weights_dtype, default="relu_fast"
+        )
+        self.acc_dtype = validate_acc_dtype(
+            acc_dtype,
+            math_mode,
+            qkv_dtype=qkv_dtype,
+            num_heads=num_heads,
+            logits_dtype=logits_dtype,
+            weights_dtype=weights_dtype,
+            top_k=top_k,
+            backend="primsts",
+            supported={h: (512, 1024, 2048) for h in _PRIMS_TS_FP16_ACC_TOP_K},
+        )
+        self._weights_dtype = weights_dtype
+        if acc_dtype == torch.float16:
+            if (
+                head_dim != 128
+                or deterministic
+                or sort
+                or return_topk_scores
+                or spec is not None
+            ):
+                raise ValueError(
+                    "acc_dtype=torch.float16 requires D128 and default index-only "
+                    "selection without spec"
+                )
+        elif (
             head_dim != 128
             or qkv_dtype != "fp8"
             or logits_dtype != torch.float32
@@ -196,6 +229,7 @@ class PagedSelectiveTopK:
         model_config = resolve_model_config(
             num_heads, head_dim, top_k, compression_ratio, model_config
         )
+        self._unit_scale = model_config == "Qwen3.8-Flash-Next"
         uniform_query_weight = resolve_uniform_query_weight(
             uniform_query_weight,
             backend="primsts",
@@ -243,10 +277,16 @@ class PagedSelectiveTopK:
                 f"PrimsTS paged shortlist supports at most {AttnScoreBindingEnvelope.decode_batch} requests"
             )
         self._max_chunk_size, self._max_batch_size = max_chunk_size, max_batch_size
-        self._math_mode = "relu_fast" if math_mode is None else math_mode
+        self._math_mode = math_mode
         self.uniform_query_weight = uniform_query_weight
-        if self._math_mode not in ("relu_fast", "relu_strict"):
-            raise ValueError("backend='primsts' requires relu_fast or relu_strict")
+        if acc_dtype == torch.float32 and self._math_mode not in (
+            "relu_fast",
+            "relu_strict",
+        ):
+            raise ValueError(
+                "backend='primsts' with acc_dtype=torch.float32 requires "
+                f"math_mode='relu_fast' or 'relu_strict'; got math_mode={self._math_mode!r}"
+            )
         from flashinfer.experimental.attn_scores.selective_decode import decode_dispatch
         from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
             attn_score_arch,
@@ -377,9 +417,11 @@ class PagedSelectiveTopK:
             math_mode=self.math_mode,
         )
         if not self.uniform_query_weight:
-            _check_tensor("weights", weights, self.device, torch.float32)
+            _check_tensor("weights", weights, self.device, self._weights_dtype)
             if tuple(weights.shape) != (batch, next_n, self.num_heads):
-                raise ValueError("weights must be contiguous FP32 [B,next_n,H]")
+                raise ValueError(
+                    f"weights must be contiguous {self._weights_dtype} [B,next_n,H]"
+                )
         _check_tensor("kv_fused", kv_fused, self.device, torch.uint8)
         if (
             kv_fused.ndim != 4
@@ -493,45 +535,63 @@ class PagedSelectiveTopK:
             )
             if selected is not None:
                 return self._launch(selected, out=out)
+        elif self.acc_dtype == torch.float16:
+            raise ValueError(
+                "FP16 accumulation requires a supported paged shortlist plan without tactic overrides"
+            )
 
         # The selected sampler determines whether K2 needs a written range.
-        plan_key = (batch, next_n, tactic_key, sampler_tactic)
+        plan_key = (
+            (batch, next_n, inputs.block_table.shape[1], inputs.pages.shape[0])
+            if self.acc_dtype == torch.float16
+            else (batch, next_n, tactic_key, sampler_tactic)
+        )
         if plan_key not in self._candidate_plans:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("run each input shape once eagerly before capture")
-            from flashinfer.experimental.attn_scores.selective_decode import (
-                decode_candidate_plan,
-            )
-            from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
-                attn_score_arch,
-            )
-
-            props = torch.cuda.get_device_properties(self.device)
-
-            def choice(name, default):
-                value = getattr(requested, name, None)
-                return default if value is None else value
-
-            with use_tactic(requested, sampler=sampler_tactic):
-                self._candidate_plans[plan_key] = decode_candidate_plan(
-                    compression_ratio=self._compression_ratio,
-                    batch=batch,
-                    num_heads=self.num_heads,
-                    next_n=next_n,
-                    page_size=self.page_size,
-                    max_keys=self.max_keys,
-                    top_k=self.top_k,
-                    math_mode=self.math_mode,
-                    uniform_query_weight=self.uniform_query_weight,
-                    num_sms=props.multi_processor_count,
-                    arch=attn_score_arch(torch.cuda.get_device_capability(self.device)),
-                    global_pooled=choice("_global_pooled", self._global_pooled),
-                    balanced_kv=choice("_balanced_kv", self._split_kv),
-                    l2_raster=choice("_l2_raster", self._l2_raster),
-                    max_batch_size=self.max_batch_size,
-                    max_chunk_size=self.max_chunk_size,
-                    l2_cache_bytes=props.L2_cache_size,
+            if self.acc_dtype == torch.float16:
+                self._candidate_plans[plan_key] = self._fp16_planner_plan(
+                    batch,
+                    next_n,
+                    inputs.block_table.shape[1],
+                    inputs.pages.shape[0],
                 )
+            else:
+                from flashinfer.experimental.attn_scores.selective_decode import (
+                    decode_candidate_plan,
+                )
+                from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+                    attn_score_arch,
+                )
+
+                props = torch.cuda.get_device_properties(self.device)
+
+                def choice(name, default):
+                    value = getattr(requested, name, None)
+                    return default if value is None else value
+
+                with use_tactic(requested, sampler=sampler_tactic):
+                    self._candidate_plans[plan_key] = decode_candidate_plan(
+                        compression_ratio=self._compression_ratio,
+                        batch=batch,
+                        num_heads=self.num_heads,
+                        next_n=next_n,
+                        page_size=self.page_size,
+                        max_keys=self.max_keys,
+                        top_k=self.top_k,
+                        math_mode=self.math_mode,
+                        uniform_query_weight=self.uniform_query_weight,
+                        num_sms=props.multi_processor_count,
+                        arch=attn_score_arch(
+                            torch.cuda.get_device_capability(self.device)
+                        ),
+                        global_pooled=choice("_global_pooled", self._global_pooled),
+                        balanced_kv=choice("_balanced_kv", self._split_kv),
+                        l2_raster=choice("_l2_raster", self._l2_raster),
+                        max_batch_size=self.max_batch_size,
+                        max_chunk_size=self.max_chunk_size,
+                        l2_cache_bytes=props.L2_cache_size,
+                    )
         candidate_plan = self._candidate_plans[plan_key]
         mode = candidate_plan.dispatch
         key = (binding, mode.global_pooled, mode.balanced_kv, mode.l2_raster)
@@ -621,7 +681,10 @@ class PagedSelectiveTopK:
                 # of the same history. Use CUPTI to isolate one cold graph
                 # call without including the flush or warming those pages.
                 tuning_config=TuningConfig(
-                    use_cuda_graph=True, use_cold_l2_cache=True, prefer_cupti=True
+                    use_cuda_graph=True,
+                    use_cold_l2_cache=True,
+                    prefer_cupti=True,
+                    profiling_repeat=40,
                 ),
             )
             index = runner.choose_index(tuner, self.device)
@@ -639,25 +702,17 @@ class PagedSelectiveTopK:
         self._tactic_bindings.put(binding, state, watched)
         return state
 
-    def _tactic_offers(self, batch, next_n, page_table_extent, num_pages):
+    def _decode_shape(self, batch, next_n, page_table_extent):
         from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
             attn_score_arch,
         )
         from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
             DecodeShape,
-            decode_shortlist,
-            table_decode_offers,
-        )
-        from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
-            offer_key,
-        )
-        from flashinfer.experimental.attn_scores.prims_ts.runner import (
-            decode_winner_source_digest,
         )
 
         props = torch.cuda.get_device_properties(self.device)
         arch = attn_score_arch(torch.cuda.get_device_capability(self.device))
-        shape = DecodeShape(
+        return DecodeShape(
             arch=arch.name,
             uniform_query_weight=self.uniform_query_weight,
             num_sms=props.multi_processor_count,
@@ -678,6 +733,37 @@ class PagedSelectiveTopK:
             balanced=self._split_kv,
             l2_raster=self._l2_raster,
         )
+
+    def _fp16_planner_plan(self, batch, next_n, page_table_extent, num_pages):
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+            resolve_fp16_decode_planner_plan,
+        )
+
+        return resolve_fp16_decode_planner_plan(
+            self._decode_shape(batch, next_n, page_table_extent),
+            num_pages=num_pages,
+            limits=dict(
+                max_batch_size=self.max_batch_size,
+                max_chunk_size=self.max_chunk_size,
+            ),
+            compression_ratio=self._compression_ratio,
+            spec=self._spec,
+            unit_scale=self._unit_scale,
+        )
+
+    def _tactic_offers(self, batch, next_n, page_table_extent, num_pages):
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+            decode_shortlist,
+            table_decode_offers,
+        )
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+            offer_key,
+        )
+        from flashinfer.experimental.attn_scores.prims_ts.runner import (
+            decode_winner_source_digest,
+        )
+
+        shape = self._decode_shape(batch, next_n, page_table_extent)
         entries = tuple(
             table_decode_offers(
                 shape,
@@ -689,6 +775,7 @@ class PagedSelectiveTopK:
                 compression_ratio=self._compression_ratio,
                 alternates=True,
                 spec=self._spec,
+                unit_scale=self._unit_scale,
             )
         )
         if not entries:
@@ -699,6 +786,8 @@ class PagedSelectiveTopK:
             choices = decode_shortlist(shape, max_tile_q=offers[0].k2.tile_q)
             tactic_keys = tuple((index, offer_key(choices[index])) for index in indices)
             context = (shape.tuning_key(), decode_winner_source_digest(), "layer_cupti")
+            if self.acc_dtype == torch.float16:
+                context = (*context, ("unit_scale", self._unit_scale))
             if self._spec is not None:
                 context = (*context, ("spec", self._spec._key))
             options = (self.deterministic, self.sort, self.return_topk_scores)

@@ -10,6 +10,9 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from flashinfer.experimental.attn_scores._selective_math_policy import (
+    base_relu_math_mode,
+)
 from flashinfer.experimental.attn_scores.indexer_config import (
     validate_uniform_query_weight,
 )
@@ -1300,6 +1303,10 @@ class DecodeSelectiveWorkspace:
             raise ValueError(
                 "candidate_plan uniform_query_weight must match uniform_query_weight"
             )
+        if plan.kernel.cfg.math_mode != math_mode:
+            raise ValueError("candidate_plan math_mode must match math_mode")
+        # Reuse base FP8 ReLU mode for shared K1/K4/score helpers; K1/K4 take FP16 math from the plan.
+        relu_mode = base_relu_math_mode(math_mode)
         global_pooled, balanced_kv = (
             plan.dispatch.global_pooled,
             plan.dispatch.balanced_kv,
@@ -1437,6 +1444,7 @@ class DecodeSelectiveWorkspace:
                 candidate_signature,
                 compile_spill_free_decode_scorer,
                 metadata_signature,
+                pooled_selector_signature,
                 ptxas_register_flags,
                 signature_arguments,
             )
@@ -1449,6 +1457,8 @@ class DecodeSelectiveWorkspace:
                 stage, signature = candidate_signature(stage, args)
             elif signature is None:
                 stage, signature = metadata_signature(stage, args)
+                if signature is None:
+                    stage, signature = pooled_selector_signature(stage, args)
                 persistent |= signature is not None
             if registers:
                 flags += ptxas_register_flags(stage)
@@ -1503,13 +1513,18 @@ class DecodeSelectiveWorkspace:
             max_keys=max_keys,
             next_n=next_n,
             top_k=top_k,
-            math_mode=math_mode,
+            math_mode=relu_mode,
             sms=sms,
             request_recovery=self._request_recovery,
             recycle=True,
             reset_counts=None if global_pooled else counts,
             deterministic=deterministic,
             sort=sort if deterministic else True,
+            fp16_rescale=(
+                candidate.cfg.rescale_q
+                if candidate.cfg.math_mode == "native_fp16"
+                else None
+            ),
         )
 
         sharded = candidate.cfg.cta_shards is not None
@@ -1593,7 +1608,7 @@ class DecodeSelectiveWorkspace:
             page_size=page_size,
             next_n=next_n,
             top_k=top_k,
-            math_mode=math_mode,
+            math_mode=relu_mode,
             sms=sms,
             arch=arch,
             compile_stage=compile_stage,
@@ -1693,7 +1708,7 @@ class DecodeSelectiveWorkspace:
             else queue
         )
 
-        def selector_args(output, recovery):
+        def selector_args(output, recovery, *, samples=upper):
             banks = (candidates, reservations) if global_pooled else (candidates,)
             return (
                 *banks,
@@ -1702,7 +1717,7 @@ class DecodeSelectiveWorkspace:
                 ends,
                 output,
                 thresholds[:rows],
-                upper,
+                samples,
                 recovery,
             )
 
@@ -1710,7 +1725,26 @@ class DecodeSelectiveWorkspace:
         selector_builder = (
             compile_private_selector if split_kv == 2 else compile_selector
         )
-        if global_pooled:
+        if candidate.cfg.unit_scale and global_pooled:
+            from .kernels.selective_topk.prefill.pooled_selection import PooledSelector
+            from .prims_ts.attn_score_decode import decode_boundary_scores
+
+            assert not selector_options
+            selector = PooledSelector(
+                top_k,
+                1,
+                1,
+                pdl=True,
+                recover_failed_row=True,
+                boundary_scores=decode_boundary_scores,
+            )
+            select_args = selector_args(
+                selector_output,
+                selector_queue,
+                samples=(upper, qview, pageview, (block_table, wview)),
+            )
+            selector = compile_stage(selector, select_args, persistent=True)
+        elif global_pooled:
             from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.pooled_selection import (
                 compile_pooled_selector,
             )
@@ -1791,7 +1825,7 @@ class DecodeSelectiveWorkspace:
             )
 
             score, args = bind_paged_scores(
-                operands, score_ready, self.out, self.scores, sms, math_mode
+                operands, score_ready, self.out, self.scores, sms, relu_mode
             )
             post.append(("scores", score, args))
         self._post_stages = tuple(post)

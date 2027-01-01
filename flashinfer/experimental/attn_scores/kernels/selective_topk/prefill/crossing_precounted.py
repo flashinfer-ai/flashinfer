@@ -64,7 +64,19 @@ def bucket_for(key, tau_key, shift: cutlass.Constexpr):
 
 
 @cute.jit
-def numeric_bucket(score, lower, inverse_span, bins: cutlass.Constexpr = 1024):
+def numeric_bucket(
+    score,
+    lower,
+    inverse_span,
+    bins: cutlass.Constexpr = 1024,
+    paired_cache: cutlass.Constexpr = False,
+):
+    if cutlass.const_expr(paired_cache):
+        # SASS: numeric max maps NaNs to zero without per-entry selects.
+        # Callers clamp invalid spans to zero; exact keys still decide rank.
+        value = (score - lower) * inverse_span
+        clipped = min(cutlass.Float32(bins - 1), cute.arch.fmax(value, 0.0))
+        return (bins - 1) - cutlass.Int32(clipped)
     # FP32 subtraction and scaling are monotone; clipping only merges buckets.
     # Exact original keys are retained for crossing-bin selection/recovery.
     bucket = cutlass.Int32(0)
@@ -107,6 +119,7 @@ class Crossing:
         sort=True,
         compact_h4=False,
         with_scores=False,
+        primsts=False,
     ):
         self.with_scores = with_scores
         self.copy_full_cache = bool(copy_full_cache)
@@ -188,7 +201,22 @@ class Crossing:
             and not self.wide_indices
         )
 
-        if narrow_cache:
+        self.paired_cache = (
+            primsts
+            and self.full_warps
+            and self.threads == 256
+            and k == 512
+            and not det_capacity
+            and not exhaustive
+            and candidate_cols > 8
+            and (candidate_cols - 8) % 8 == 0
+        )
+        if self.paired_cache:
+            # Eight 8-byte entries per lane keep eight CTAs resident per SM
+            # while limiting suffix reloads beyond 512 entries per bank.
+            self.cache_items = 8
+            self.bank_cache = self.bank_threads * self.cache_items
+        elif narrow_cache:
             if not (wide_cache and k == 512 and dtype == cutlass.BFloat16):
                 raise ValueError("narrow cache requires the wide BF16 K=512 selector")
             self.threads = 256
@@ -338,6 +366,7 @@ class Crossing:
             threshold_value,
             inverse_span,
             self.bins,
+            self.paired_cache,
         )
         tid = cute.arch.thread_idx()[0]
         index = selection_index(entry, self.packed, tid // self.bank_threads,
@@ -748,8 +777,11 @@ class Crossing:
                                 )
                                 cute.copy(tail_atom, tail_src, tail_dst)
             else:
+                copy_op = cpasync.CopyG2SOp()
+                if cutlass.const_expr(self.paired_cache):
+                    copy_op = cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL)
                 copy_atom = cute.make_copy_atom(
-                    cpasync.CopyG2SOp(), cutlass.Int64, num_bits_per_copy=128
+                    copy_op, cutlass.Int64, num_bits_per_copy=128
                 )
                 tail_atom = cute.make_copy_atom(
                     cpasync.CopyG2SOp(), cutlass.Int64, num_bits_per_copy=64
@@ -773,7 +805,11 @@ class Crossing:
                             ),
                             cute.make_layout(2),
                         )
-                        if offset + 1 < bank_count:
+                        # SASS: one 128-bit copy even for an odd count. The bank
+                        # has even capacity and only live lanes consume it.
+                        if cutlass.const_expr(self.paired_cache):
+                            cute.copy(copy_atom, src, dst)
+                        elif offset + 1 < bank_count:
                             cute.copy(copy_atom, src, dst)
                         else:
                             tail_src = cute.make_tensor(
@@ -829,7 +865,7 @@ class Crossing:
                     cached, candidates, row, bank, local, bank_count, span, hist
                 )
             span_value = upper - threshold_value
-            inverse_span = cutlass.Float32(-1.0)
+            inverse_span = cutlass.Float32(0.0 if self.paired_cache else -1.0)
             if (span_value > 0.0) & (span_value < float("inf")):
                 # Full keys preserve exact selection despite approximate monotone buckets.
                 # Exceptional spans use division to avoid reciprocal FTZ or overflow.
@@ -902,6 +938,7 @@ class Crossing:
                             threshold_value,
                             inverse_span,
                             self.bins,
+                            self.paired_cache,
                         )
                         if cutlass.const_expr(self.ds_half or self.wide_indices):
                             prefix_meta[j // 2] = prefix_meta[j // 2] | (
@@ -927,7 +964,11 @@ class Crossing:
                     offset = base + j * self.bank_threads + local
                     entry_buffer[j] = self.entry_type(0)
                     if offset < bank_count:
-                        if offset < self.bank_cache:
+                        if cutlass.const_expr(self.paired_cache):
+                            entry_buffer[j] = records[
+                                record_row, 8 + record_bank * span + offset
+                            ]
+                        elif offset < self.bank_cache:
                             entry_buffer[j] = cached[bank * self.bank_cache + offset]
                         else:
                             entry_buffer[j] = records[
@@ -943,6 +984,7 @@ class Crossing:
                             threshold_value,
                             inverse_span,
                             self.bins,
+                            self.paired_cache,
                         )
                         cute.arch.atomic_add(
                             (hist.iterator + bucket).llvm_ptr,
@@ -1202,7 +1244,11 @@ class Crossing:
                             score = candidate_score(entry, self.dtype, self.packed)
                             if (
                                 numeric_bucket(
-                                    score, threshold_value, inverse_span, self.bins
+                                    score,
+                                    threshold_value,
+                                    inverse_span,
+                                    self.bins,
+                                    self.paired_cache,
                                 )
                                 == crossing
                             ):
@@ -1321,7 +1367,11 @@ class Crossing:
                         offset = base + j * self.bank_threads + local
                         entry_buffer[j] = self.entry_type(0)
                         if offset < bank_count:
-                            if offset < self.bank_cache:
+                            if cutlass.const_expr(self.paired_cache):
+                                entry_buffer[j] = records[
+                                    record_row, 8 + record_bank * span + offset
+                                ]
+                            elif offset < self.bank_cache:
                                 entry_buffer[j] = cached[
                                     bank * self.bank_cache + offset
                                 ]
@@ -1344,6 +1394,7 @@ class Crossing:
                                 threshold_value,
                                 inverse_span,
                                 self.bins,
+                                self.paired_cache,
                             )
                             if (bucket < crossing) | (whole & (bucket == crossing)):
                                 if cutlass.const_expr(
@@ -1568,7 +1619,7 @@ class Crossing:
 
 
 @functools.lru_cache(maxsize=128)
-@disk_cached_compile("selector_precounted", omit_defaults=("arena_cols",))
+@disk_cached_compile("selector_precounted", omit_defaults=("arena_cols", "primsts"))
 def compile_selector(
     k,
     dtype,
@@ -1595,6 +1646,7 @@ def compile_selector(
     score_dtype=None,
     request_recovery=False,
     arena_cols=0,
+    primsts=False,
 ):
     if request_recovery and qblock != 1:
         raise ValueError("request recovery requires one query row per selector CTA")
@@ -1644,6 +1696,7 @@ def compile_selector(
             row_readiness=row_readiness,
             copy_full_cache=copy_full_cache,
             narrow_cache=narrow_cache,
+            primsts=primsts,
             compact_h4=compact_h4,
             det_capacity=det_capacity,
             sort=sort,

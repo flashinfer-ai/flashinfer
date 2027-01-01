@@ -20,14 +20,16 @@ from typing import Any, Optional
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
-from cutlass import Float32, Int32, Int64, Uint16
-from cutlass.cute.nvgpu import warp as nvwarp
+from cutlass import Float16, Float32, Int32, Int64, Uint16, Uint32
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import arith, llvm, vector
 from cutlass._mlir.dialects._nvvm_enum_gen import SharedSpace
 from cutlass.cute.arch import WARP_SIZE, WARPS_PER_WARPGROUP
-from cutlass.cutlass_dsl import Constexpr
+from cutlass.cute.nvgpu import warp as nvwarp
+from cutlass.cutlass_dsl import Constexpr, dsl_user_op
 from cutlass.experimental import primitives as prims
 from cutlass.experimental.task_scheduling.enums import WorkAttr
-from cutlass.experimental.task_scheduling.memory import SmemAllocation
+from cutlass.experimental.task_scheduling.memory import SmemAllocation, SmemAllocator
 from cutlass.experimental.task_scheduling.resources import (
     MemoryResource,
     StageInfo,
@@ -43,14 +45,25 @@ from .attn_score_utils import (
     _qi_row,
     _smem_stage,
     _warp_ballot_rank,
-    smem_tensor,
 )
 from .tmem_acc_resources import _reduce_rows, relu_kv_block_base
 
 
+@dsl_user_op
+def _f16x2_oge(a, b, *, loc=None, ip=None):
+    v2f16 = ir.VectorType.get([2], Float16.mlir_type)
+    va = llvm.bitcast(v2f16, Uint32(a).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+    vb = llvm.bitcast(v2f16, Uint32(b).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+    cmp = arith.cmpf(arith.CmpFPredicate.OGE, va, vb, loc=loc, ip=ip)
+    return (
+        cutlass.Boolean(vector.extract(cmp, [], [0], loc=loc, ip=ip)),
+        cutlass.Boolean(vector.extract(cmp, [], [1], loc=loc, ip=ip)),
+    )
+
+
 @dataclass(kw_only=True)
 class SmemScoreTransposeResource(MemoryResource):
-    """One warp-private FP32 score tile per writer in a Q stream.
+    """Warp-private tiles of FP32 scores or packed FP16 score pairs.
 
     The same warp writes and reads each tile, so two warp syncs suffice
     for visibility and reuse. No stage ring or cross-warp handoff is needed.
@@ -58,14 +71,19 @@ class SmemScoreTransposeResource(MemoryResource):
 
     # One 32-key stripe per warp, after head reduction.
     _alloc: Constexpr[SmemAllocation] = None
-    # Query rows in each stripe.
+    # Owner of the aligned warp-private storage.
+    _allocator: Constexpr[SmemAllocator] = None
+    # Each 32-bit word holds two FP16 scores for the same key.
+    packed: Constexpr[bool] = False
+    # Rows of 32-bit words in each stripe.
     rows: Constexpr[int] = 0
     # Number of consecutive math warps assigned to this stream.
     warps: Constexpr[int] = 0
 
     def __init__(self, cfg: AttnScoreConfig, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.rows = cfg.queries_per_epi_wg
+        self.packed = cfg.paired_raster
+        self.rows = cfg.raster_words
         self.warps = cfg.num_epi_wg * WARPS_PER_WARPGROUP // cfg.epi_stream_q
         self._alloc = SmemAllocation(
             self.name,
@@ -77,24 +95,27 @@ class SmemScoreTransposeResource(MemoryResource):
     def get_smem_requirements(self) -> list:
         return [self._alloc]
 
+    def bind(self, allocator: SmemAllocator) -> None:
+        self._allocator = allocator
+        allocator.add_resource(self)
+
     @cute.jit
-    def _tile(self, stage_info: StageInfo):
-        return smem_tensor(
+    def _tile(self):
+        storage = self._allocator.get(self._alloc)
+        return cute.make_tensor(
             cute.make_ptr(
-                cutlass.Uint8,
-                stage_info.context.smem_base.data_ptr(),
+                Float32,
+                storage.data_ptr(),
                 cutlass.AddressSpace.smem,
                 assumed_align=128,
             ),
-            self._alloc,
-            Float32,
             cute.make_layout((4, 8, self.rows, self.warps)),
         )
 
     @producer_work
     @cute.jit
     def transpose(self, stage_info: StageInfo, *, scores):
-        tile = self._tile(stage_info)
+        tile = self._tile()
         lane = cute.arch.lane_idx()
         warp = cute.arch.warp_idx() % self.warps
         rows = self.rows
@@ -117,19 +138,65 @@ class SmemScoreTransposeResource(MemoryResource):
     @cute.jit
     def load_quad(self, stage_info, group, row):
         warp = cute.arch.warp_idx() % self.warps
-        tile = self._tile(stage_info)
+        tile = self._tile()
         return prims.load_ext(
             tile[None, group, row, warp].iterator, dtype=Float32, count=4
         )
 
     @cute.jit
+    def load_packed_mask(self, stage_info, threshold):
+        lane = cute.arch.lane_idx()
+        warp = cute.arch.warp_idx() % self.warps
+        tile = self._tile()
+        # Round threshold up to the smallest half c >= threshold so ordered
+        # half compare (h >= c) matches Float32(h) >= threshold for all signs,
+        # signed zeros, infinities, and NaNs.
+        rounded = Float16(threshold)
+        thr = Uint32(rounded.bitcast(Uint16))
+        if Float32(rounded) < threshold:
+            if thr >= Uint32(0x8000):
+                thr = thr - Uint32(1)
+            else:
+                thr = thr + Uint32(1)
+        peer = cute.arch.shuffle_sync_bfly(thr, 16)
+        both = thr | (peer << 16)
+        if lane >= 16:
+            both = peer | (thr << 16)
+        words = cute.recast_tensor(tile, Uint32)
+        group = (lane & 7) ^ ((lane >> 4) * 4)
+        lo = Uint32(0)
+        hi = Uint32(0)
+        for j in cutlass.range_constexpr(0, 16, 4):
+            quad = prims.load_ext(
+                words[None, group ^ (j // 4), lane & 15, warp].iterator,
+                dtype=Uint32,
+                count=4,
+            )
+            for r in cutlass.range_constexpr(4):
+                p0, p1 = _f16x2_oge(Uint32(quad[r]), both)
+                if p0:
+                    lo = lo | Uint32(1 << (j + r))
+                if p1:
+                    hi = hi | Uint32(1 << (16 + j + r))
+        bits = lo | hi
+        # Each half-warp reads sixteen keys for both rows; restore one row per lane.
+        other = cute.arch.shuffle_sync_bfly(bits, 16)
+        mask = (bits & Uint32(0xFFFF)) | (other << 16)
+        if lane >= 16:
+            mask = (bits & Uint32(0xFFFF0000)) | (other >> 16)
+        return mask
+
+    @cute.jit
     def load_score(self, stage_info, group, row, k):
         # The XOR swizzle leaves the two low key bits intact.
         words = cute.make_tensor(
-            self._tile(stage_info).iterator,
+            self._tile().iterator,
             cute.make_layout((WARP_SIZE, self.rows, self.warps)),
         )
         warp = cute.arch.warp_idx() % self.warps
+        if cutlass.const_expr(self.packed):
+            halves = cute.recast_tensor(words, Float16)
+            return Float32(halves[2 * ((group * 4) ^ k) + (row >> 4), row & 15, warp])
         return words[(group * 4) ^ k, row, warp]
 
     @consumer_work
@@ -1330,7 +1397,7 @@ class SmemBufferedThrowawayOutResource(MemoryResource):
                 (destination + offset + record).store((source + record).load())
 
     @cute.jit
-    def _flush_warp(self, stage_info, group: Constexpr[int], count):
+    def _flush_warp(self, stage_info, group: Constexpr[int], count, reservations=None):
         warp = cute.arch.make_warp_uniform(
             cute.arch.warp_idx() % self.cfg.num_store_warps
         )
@@ -1339,15 +1406,18 @@ class SmemBufferedThrowawayOutResource(MemoryResource):
         half = self.state[2 * group + 1]
         count = cute.arch.make_warp_uniform(count)
         if count > 0:
-            offset = Int32(0)
-            if lane == 0:
-                offset = cute.arch.atomic_add(
-                    (self.index_counts.iterator + row * 2 + 1).llvm_ptr,
-                    count,
-                    sem="relaxed",
-                    scope="gpu",
-                )
-            offset = cute.arch.shuffle_sync(offset, 0)
+            if cutlass.const_expr(reservations is not None):
+                offset = cute.arch.shuffle_sync(reservations, group)
+            else:
+                offset = Int32(0)
+                if lane == 0:
+                    offset = cute.arch.atomic_add(
+                        (self.index_counts.iterator + row * 2 + 1).llvm_ptr,
+                        count,
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+                offset = cute.arch.shuffle_sync(offset, 0)
             valid = min(count, max(Int32(0), self.capacity - offset))
             kv_warps = self.cfg.resolved_store_warps_kv
             local_row = warp // kv_warps + group * self.cfg.resolved_store_warps_q
@@ -1726,10 +1796,37 @@ class SmemBufferedThrowawayOutResource(MemoryResource):
     @producer_work
     @cute.jit
     def publish_counts(self, stage_info: StageInfo) -> None:
+        cfg = self.cfg
+        reservations = None
+        if cutlass.const_expr(
+            self.warp_local
+            and cfg.early_store_reservation
+            and cfg.store_q_groups <= WARP_SIZE
+            # SASS: lane selection adds SEL and IMAD.WIDE even for warps
+            # with just one row. Batch only with two full groups to drain.
+            and not cfg.store_query_group_has_padding(1)
+        ):
+            # SASS: serial ATOMG/SHFL pairs delay the final CTA barrier.
+            # Reserve all nonempty rows together, one per lane. Overflow
+            # flushes still reserve independently as each slice fills.
+            lane = cute.arch.lane_idx()
+            row, count = Int32(0), Int32(0)
+            for group in cutlass.range_constexpr(cfg.store_q_groups):
+                if lane == group:
+                    row = self.row_info[4 * group]
+                    count = self.state[2 * group]
+            reservations = Int32(0)
+            if count > 0:
+                reservations = cute.arch.atomic_add(
+                    (self.index_counts.iterator + row * 2 + 1).llvm_ptr,
+                    count,
+                    sem="relaxed",
+                    scope="gpu",
+                )
         for group in cutlass.range_constexpr(self.cfg.store_q_groups):
             if cutlass.const_expr(self.warp_local):
                 cursor, half = self._flush_warp(
-                    stage_info, group, self.state[2 * group]
+                    stage_info, group, self.state[2 * group], reservations
                 )
             else:
                 cursor, half = self._flush(stage_info, group, self.state[2 * group])

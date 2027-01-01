@@ -80,6 +80,35 @@ assert legacy is canonical
 
 
 @pytest.mark.cpu_only
+def test_vc_quantization_legacy_first_import_resolves_canonical_prepare():
+    _run_isolated(
+        """
+import sys
+from importlib import import_module
+
+import torch
+
+legacy = import_module("flashinfer.attention.prims_ts.vc_attention.quantization")
+canonical = import_module("flashinfer.attention.prims_ts.variants.vc_attention.quantization")
+assert legacy is canonical
+
+x = torch.zeros((1, 128, 1, 128), dtype=torch.bfloat16)
+try:
+    legacy.vc_quantize_fp8(x, x, x)
+except ValueError:
+    pass
+else:
+    raise AssertionError("expected ValueError on CPU tensor after canonical prepare import")
+
+assert (
+    "flashinfer.attention.prims_ts.variants.vc_attention.kernel.prepare"
+    in sys.modules
+)
+"""
+    )
+
+
+@pytest.mark.cpu_only
 def test_prims_ts_bootstrap_scopes_work_tile_info_customization():
     from flashinfer.prims_ts import is_prims_ts_available
 

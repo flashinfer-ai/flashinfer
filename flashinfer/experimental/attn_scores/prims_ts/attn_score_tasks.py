@@ -47,6 +47,7 @@ from .gmem_meta_resources import GmemMetaResource
 from .gmem_out_resources import (
     GmemThrowawayOutResource,
     _InteriorKvPublish,
+    _defer_score_round,
     _peel_candidate_bounds,
 )
 from .smem_k_resources import SmemKResource
@@ -385,6 +386,7 @@ def _create_tasks(
     smem_outputs: Optional[list[SmemThrowawayOutResource]] = None,
     pdl_wait: Optional[PdlWaitBarrier] = None,
     proposal: Optional[MemoryResource] = None,
+    q_ready: Optional[MemoryResource] = None,
 ) -> tuple[list[Task], dict[MemoryResource, list[MemoryResource]]]:
     """Build the task list; ``accs``/``scores`` hold one resource per stream."""
 
@@ -399,6 +401,7 @@ def _create_tasks(
 
     streams = cfg.epi_wg_kv
     banks = cfg.accumulator_banks
+    ready = [q_ready] if q_ready is not None else []
 
     def unrolled(stage: int) -> dict:
         """Raster loads address their unrolled stage; paged loads use the page."""
@@ -542,12 +545,16 @@ def _create_tasks(
         *rest: MemoryResource,
     ) -> None:
         kvs = rest[: cfg.kv_banks]
-        acc = rest[cfg.kv_banks : -1]
+        acc = rest[cfg.kv_banks : -1 - len(ready)]
         queue = rest[-1]
         for index in range(cfg.accumulator_streams * banks):
             acc[index].init_mma_state()
         with work_tile_loop(queue):
             q.wait()
+            if ready:
+                token = rest[-2]
+                token.wait()
+                token.release()
             q_desc = q.mma_desc()
             with domain_loop(
                 0, _ItemDomainTask.get_domain, cfg.stage_unroll
@@ -681,7 +688,7 @@ def _create_tasks(
     direct = not cfg.has_store_wg and not cfg.publish_pipeline
     staged = not cfg.has_store_wg and cfg.publish_pipeline
     eager = cfg.tmem_ld_wait == "eager"
-    use_address = cfg.smem_weights
+    use_address = cfg.smem_weights and not cfg.rescale_q
     prefetch_pair = (
         direct and not cfg.banked_raster and hasattr(gmem_out, "prefetch_row_pair")
     )
@@ -695,6 +702,26 @@ def _create_tasks(
         stream: int,
     ) -> None:
         acc.wait()
+        if cutlass.const_expr(
+            not load_scales
+            and cfg.blocks_per_unit == 1
+            and (
+                _defer_score_round(cfg)
+                or (
+                    cfg.rescale_q
+                    and cfg.banked_candidates
+                    and cfg.queries_per_epi_wg == 1
+                    and _peel_candidate_bounds(cfg)
+                )
+            )
+        ):
+            # SASS: publishing before release holds the stage through the
+            # ballot and store even after the last packed TMEM load.
+            scores = acc.drain_direct(weights=weights)
+            acc.fence_reads()
+            acc.release()
+            out.publish_reduced(scores=scores, sub=stage)
+            return
         if cutlass.const_expr(load_scales):
             scales.wait()
         if cutlass.const_expr(eager):
@@ -743,7 +770,7 @@ def _create_tasks(
             acc.fence_reads()
             acc.release()
 
-    def math_schedule(stream: int) -> Callable[..., Schedule]:
+    def math_schedule(stream: int, rescale: bool) -> Callable[..., Schedule]:
         @schedule
         def body(
             w: SmemWResource,
@@ -752,7 +779,7 @@ def _create_tasks(
             *resources: MemoryResource,
         ) -> None:
             acc = resources[:banks]
-            scales = resources[banks:]
+            scales = resources[banks:-1] if rescale else resources[banks:]
             for bank in range(banks):
                 acc[bank].init_math_state()
             if cutlass.const_expr(direct and not cfg.uses_raster_exchange):
@@ -765,6 +792,12 @@ def _create_tasks(
                 if cutlass.const_expr(cfg.uses_raster_exchange):
                     out.begin_piece()
                 w.wait()
+                if rescale:
+                    # The joint Q/W barrier orders the query TMA before the rewrite.
+                    token = resources[-1]
+                    token.acquire()
+                    token.rescale()
+                    token.commit()
                 weights = (
                     w.stage_address()
                     if cutlass.const_expr(use_address)
@@ -822,7 +855,8 @@ def _create_tasks(
                 if cutlass.const_expr(cfg.uses_raster_exchange):
                     out.publish_piece_count()
                 elif cutlass.const_expr(proposal is not None):
-                    resources[-1].finish_tile(output=gmem_out)
+                    # K1 appends the optional Q-rescale token after the proposal.
+                    resources[-2 if rescale else -1].finish_tile(output=gmem_out)
                 elif cutlass.const_expr(direct):
                     out.publish_row_count()
                 _work_queue_tail(queue)
@@ -1124,6 +1158,7 @@ def _create_tasks(
         stream = group % cfg.accumulator_streams
         out = math_outputs[stream]
         resources = stream_math_resources(stream)
+        produced = ready if group == 0 else []
         scratch = [out.exchange] if cfg.uses_raster_exchange else []
         # A fused K1 proposal reads the completed sample plane.
         reads = [out] if proposal is not None else []
@@ -1139,18 +1174,18 @@ def _create_tasks(
         tasks.append(
             math_task(
                 src_resources=[smem_w, *resources, wq, *scratch, *reads],
-                dst_resources=[out, *scratch, *writes],
+                dst_resources=[out, *scratch, *writes, *produced],
                 warp_idx=assignment.warp_idx,
                 num_warps=assignment.num_warps,
-                schedule=math_schedule(stream)(
-                    w_ref, out, wq, *resources, *scratch, *writes
+                schedule=math_schedule(stream, bool(produced))(
+                    w_ref, out, wq, *resources, *scratch, *writes, *produced
                 ),
                 num_registers=cfg.math_registers,
                 name=name,
             )
         )
     # Only the warp that loads key scales needs the page metadata.
-    mma_inputs = [smem_q, *smem_kv, wq]
+    mma_inputs = [smem_q, *smem_kv, *ready, wq]
     if not load_scales:
         mma_inputs.insert(0, gmem_meta)
     tasks += [
@@ -1175,7 +1210,7 @@ def _create_tasks(
             dst_resources=list(accs),
             warp_idx=warps.mma.warp_idx,
             num_warps=warps.mma.num_warps,
-            schedule=mma_schedule(gmem_meta, q_ref, *smem_kv, *accs, wq),
+            schedule=mma_schedule(gmem_meta, q_ref, *smem_kv, *accs, *ready, wq),
             num_registers=spec_regs,
             name="MmaTask",
         ),
@@ -1213,6 +1248,8 @@ def _create_tasks(
         graph[kv] = [gmem_meta, wq]
     for scale_ring in scale_rings:
         graph[scale_ring] = [gmem_meta, wq]
+    if q_ready is not None:
+        graph[q_ready] = [smem_w, wq]
     for accumulator in accs:
         graph[accumulator] = list(mma_inputs)
     if cfg.publish_pipeline:
