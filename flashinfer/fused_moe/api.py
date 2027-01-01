@@ -2505,6 +2505,12 @@ class SpecializedFp8BlockSmallTConfig:
     view as its own, with no second weight copy. Externally prepared views
     must supply finite, strictly positive FC1 and FC2 block scales.
 
+    Single-token decode requires a hidden size divisible by 512. Supported
+    intermediate sizes are 256 or 512 for top-k 8, 256 for top-k 9, and
+    128, 256 or 512 for top-k 10. Batches of 2 to 16 tokens use the same
+    decode kernels on those shapes and retain the generic small-batch path
+    for other supported shapes.
+
     Before CUDA graph capture, finish all eager calls that could donate a
     workspace on the device, not just calls on the capture stream. Capture
     can adopt a buffer from another stream without waiting for its last use.

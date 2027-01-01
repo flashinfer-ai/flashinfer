@@ -3016,26 +3016,19 @@ class SpecializedFp8BlockSmallTRunner(CutlassFp8BlockRunner):
             )
 
     def _band_geometry_ok(self, num_tokens: int, hidden_size: int) -> bool:
-        from .smallt_sm90 import _BAND2_LO, _BAND2_HI, _MAX_TOKENS
+        from .smallt_sm90 import (
+            _BAND2_LO,
+            _BAND2_HI,
+            _MAX_TOKENS,
+            _smallt_geometry_reason,
+        )
 
         routing = self.config.routing
         intermediate = self.config.experts.intermediate_size
         if 1 <= num_tokens <= _MAX_TOKENS:
-            if num_tokens == 1 and not (
-                hidden_size % 512 == 0 and intermediate == 256 and routing.top_k == 9
-            ):
-                return False
-            if hidden_size % 128:
-                return False
-            # The dispatch's shared-memory predicate, verbatim: without it the
-            # runner accepts small-band geometries (e.g. H=4096, I=14336,
-            # top_k=2 at T=4) whose dispatch declines, and forward then raises
-            # out of the auto shootout instead of letting the stock backend
-            # serve the call.
-            from .smallt_sm90 import _smallt_smem_reason
-
             return (
-                _smallt_smem_reason(
+                hidden_size % 128 == 0
+                and _smallt_geometry_reason(
                     num_tokens, hidden_size, intermediate, routing.top_k
                 )
                 is None
@@ -3148,6 +3141,7 @@ class SpecializedFp8BlockSmallTRunner(CutlassFp8BlockRunner):
             self._quant_scales(inputs),
             inputs[0],
             flags={},
+            enable_pdl=self._enable_pdl,
         )
         if out is None:
             # _accepts_shape admitted the call, so a decline here is a

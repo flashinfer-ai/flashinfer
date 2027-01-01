@@ -26,9 +26,9 @@
 // shared memory, dequantising fp8 weight tiles against their block scales
 // in registers and writing the silu(gate) * up intermediate as fp16; fc2
 // consumes the fp16 intermediates per token with the per-slot combine
-// weights folded into the final bf16 reduction (the T == 1 class runs a
-// PDL-serialized split pair, T == 4 and larger a per-token tiling). Two to
-// three kernel launches total, no host round trips, no atomics.
+// weights folded into the final bf16 reduction. For T <= 16, supported
+// decode shapes optionally use PDL. Other multi-token shapes keep the generic
+// small-batch tiling. No host round trips or atomics on either small path.
 //
 // The grouped (expert-binned wgmma) large-T path of the measured kernel IS
 // exported: `run` below dispatches to it at T >= 256 (the native launch
@@ -425,8 +425,7 @@ void launch_moe_grouped(const void* X, const void* W13, const float* W13S, const
 }
 
 // ---------------------------------------------------------------------------
-// Host side. `launch_moe_small` above is carried verbatim from the measured
-// kernel's same-SKU re-time; the fp16 intermediate moved from a
+// Host side. The fp16 intermediate moved from a
 // per-call torch allocation in the measured entry point to a caller-owned
 // plan-time workspace so that `run` never allocates and is CUDA-graph
 // capturable with a stable workspace pointer.
@@ -500,6 +499,7 @@ int64_t moe_fp8_grouped_smallt_sm90_plan_workspace_bytes(int64_t tokens, int64_t
       .total;
 }
 
+template <bool EnablePDL>
 void moe_fp8_grouped_smallt_sm90_run(TensorView hidden_states, TensorView fc1_weights,
                                      TensorView fc1_scales, TensorView fc2_weights,
                                      TensorView fc2_scales, TensorView topk_ids,
@@ -556,8 +556,8 @@ void moe_fp8_grouped_smallt_sm90_run(TensorView hidden_states, TensorView fc1_we
   TVM_FFI_ICHECK_EQ(topk_weights.size(1), KTOP);
   // Geometry invariants of the specialized launch classes, mirrored by the
   // Python dispatcher's _eligibility and enforced here so every entry point
-  // is safe. T == 1 uses the 512-half swizzled fc1 staging and the fixed
-  // 256-column / 9-slot fc2_t1_pr pair. T >= 256 uses the expert-binned
+  // is safe. T == 1 uses the 512-half swizzled fc1 staging and one of the
+  // specialized (top_k, intermediate_size) fc2 pairs. T >= 256 uses the expert-binned
   // grouped path: k_prefix scans in one 288-thread CTA (E <= 288), the fp16
   // fc2 tiles 256 output columns (H % 256 == 0), the T >= 2048 native-fp8
   // fc2 consumes exactly two 128-column K blocks (I == 256), and both
@@ -566,8 +566,8 @@ void moe_fp8_grouped_smallt_sm90_run(TensorView hidden_states, TensorView fc1_we
   TVM_FFI_ICHECK_EQ(I % 128, 0) << "intermediate_size must be 128-aligned (block-scale grid)";
   if (T == 1) {
     TVM_FFI_ICHECK_EQ(H % 512, 0) << "T == 1 requires hidden_size % 512 == 0 (fc1 staging)";
-    TVM_FFI_ICHECK_EQ(I, 256) << "T == 1 requires intermediate_size == 256 (fc2 tile width)";
-    TVM_FFI_ICHECK_EQ(KTOP, 9) << "T == 1 requires top_k == 9 (fc2 routing slots)";
+    TVM_FFI_ICHECK(select_decode_fc2(KTOP, I) != nullptr)
+        << "T == 1 has no fc2 kernel for top_k=" << KTOP << ", intermediate_size=" << I;
   }
   if (T >= 256) {
     TVM_FFI_ICHECK_EQ(KTOP, 9) << "grouped path requires top_k == 9 (combine slots)";
@@ -625,12 +625,13 @@ void moe_fp8_grouped_smallt_sm90_run(TensorView hidden_states, TensorView fc1_we
   const cudaStream_t stream = get_stream(hidden_states.device());
 
   if (T < 256) {
-    launch_moe_small(hidden_states.data_ptr(), fc1_weights.data_ptr(),
-                     static_cast<const float*>(fc1_scales.data_ptr()), fc2_weights.data_ptr(),
-                     static_cast<const float*>(fc2_scales.data_ptr()),
-                     static_cast<const int*>(topk_ids.data_ptr()),
-                     static_cast<const float*>(topk_weights.data_ptr()), out.data_ptr(),
-                     workspace.data_ptr(), T, H, I, E, KTOP, stream);
+    launch_moe_small<EnablePDL>(hidden_states.data_ptr(), fc1_weights.data_ptr(),
+                                static_cast<const float*>(fc1_scales.data_ptr()),
+                                fc2_weights.data_ptr(),
+                                static_cast<const float*>(fc2_scales.data_ptr()),
+                                static_cast<const int*>(topk_ids.data_ptr()),
+                                static_cast<const float*>(topk_weights.data_ptr()), out.data_ptr(),
+                                workspace.data_ptr(), T, H, I, E, KTOP, stream);
   } else {
     const MoeWsLayout L = moe_grouped_ws_layout(T, KTOP, I, H, E);
     char* wp = static_cast<char*>(workspace.data_ptr());
@@ -648,6 +649,7 @@ void moe_fp8_grouped_smallt_sm90_run(TensorView hidden_states, TensorView fc1_we
       << "moe_fp8_grouped_smallt_sm90 launch failed: " << cudaGetErrorString(status);
 }
 
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, moe_fp8_grouped_smallt_sm90_run);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, moe_fp8_grouped_smallt_sm90_run<true>);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_no_pdl, moe_fp8_grouped_smallt_sm90_run<false>);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(plan_workspace_bytes,
                               moe_fp8_grouped_smallt_sm90_plan_workspace_bytes);

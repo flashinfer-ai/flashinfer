@@ -34,8 +34,9 @@ declined call with a different kernel): SM90 device, DeepSeek-style fp8
 fc2_block_scales]``), bf16 unquantized activations, bf16 output, gated SiLU
 (Swiglu) activation, no biases / input_sf / swiglu parameters / expert
 parallelism / min-latency mode, the measured kernel geometry per launch
-class (T == 1: hidden 512-aligned, intermediate 256, top_k 9; the grouped
-band: hidden 256-aligned, intermediate 256, top_k 9, at most 288 experts),
+class (T == 1: hidden 512-aligned, (top_k, intermediate) in
+``_DECODE_FC2_SHAPES``; the grouped band: hidden 256-aligned, intermediate
+256, top_k 9, at most 288 experts),
 and token counts inside the measured won bands **T <= 16 or
 256 <= T <= 4096** — the measured envelope where this kernel beats the
 serving engines' dispatched triton fused-MoE on the captured GLM-class
@@ -83,11 +84,8 @@ _MAX_TOKENS = 16  # small-path band cap (measured won rows T=1/4/16)
 _BAND2_LO = 256
 _BAND2_HI = 4096
 _COMPUTE_CAPABILITY = (9, 0)
-# Per-block dynamic shared memory available WITHOUT the explicit opt-in the
-# launcher performs only for the grouped band's constant-size kernels. The
-# small path's launches are data-dependent (fc1 stages H halves (+ the fc1
-# scale grid for T >= 2), fc2 stages top_k * I halves), so geometry whose
-# requirement exceeds this must be declined before launch.
+# The small kernels use the default shared-memory limit. Preserve the
+# generic T > 1 bounds even when a decode specialization uses less.
 _SMEM_LIMIT = 48 * 1024
 # The kernels read activations, weights and the fp16 intermediate through
 # uint4 (16-byte) vectors; CUDA requires natural alignment, which a
@@ -197,16 +195,21 @@ def _get_module() -> Any:
     return _module
 
 
-def _smallt_smem_reason(T: int, H: int, I: int, KTOP: int) -> Optional[str]:
-    """Dynamic shared-memory capacity of the small-path launches; ``None``
-    when the geometry fits. The SINGLE predicate used by both ``_eligibility``
-    (dispatch) and ``SpecializedFp8BlockSmallTRunner._band_geometry_ok``
-    (acceptance), so the two checks cannot drift apart: a runner that accepts
-    a call its dispatch declines would raise out of the auto shootout."""
+# (top_k, intermediate_size) pairs instantiated by select_decode_fc2.
+_DECODE_FC2_SHAPES = {(8, 256), (8, 512), (9, 256), (10, 128), (10, 256), (10, 512)}
+
+
+def _smallt_geometry_reason(T: int, H: int, I: int, KTOP: int) -> Optional[str]:
+    """Share launch constraints between candidate selection and dispatch."""
     if T == 1:
+        if H % 512:
+            return f"H={H} not 512-aligned (T=1 fc1 staging)"
+        if (KTOP, I) not in _DECODE_FC2_SHAPES:
+            return f"unsupported top_k={KTOP}, I={I} (T=1 fc2)"
         if 2 * H > _SMEM_LIMIT:
             return f"fc1 staging smem {2 * H}B > {_SMEM_LIMIT}B (H={H})"
-    elif T <= _MAX_TOKENS:
+    else:
+        # Keep the generic T > 1 envelope. Specialized launches use less smem.
         fc1_smem = 2 * H + 4 * ((2 * I + 127) // 128) * ((H + 127) // 128)
         if fc1_smem > _SMEM_LIMIT:
             return f"fc1 smem {fc1_smem}B > {_SMEM_LIMIT}B (H={H}, I={I})"
@@ -278,20 +281,8 @@ def _eligibility(
         return f"token_selected_experts {ids.dtype} {tuple(ids.shape)}"
     if tw is None or tw.dim() != 2 or tuple(tw.shape) != tuple(ids.shape):
         return "token_final_scales shape"
-    # Per-launch-class geometry of the measured contract (mirrored by the
-    # native validation in the .cu): T == 1 runs the 512-half swizzled fc1
-    # staging and the fixed 256-column / 9-slot fc2 pair; the grouped band
-    # runs the 288-thread prefix scan, 256-column fp16 fc2 tiles, the
-    # 2x128-block fp8 fc2 and the 9-slot reductions. T in [2, 16] keeps the
-    # generic small-path envelope (any top_k / experts, 128-aligned H / I).
     KTOP = ids.shape[1]
-    if T == 1:
-        if H % 512:
-            return f"H={H} not 512-aligned (T=1 fc1 staging)"
-        if I != 256:
-            return f"I={I} != 256 (T=1 fc2 tile width)"
-        if KTOP != 9:
-            return f"top_k={KTOP} != 9 (T=1 fc2 routing slots)"
+    # The grouped band has fixed prefix-scan, tile and reduction widths.
     if T >= _BAND2_LO:
         if KTOP != 9:
             return f"top_k={KTOP} != 9 (grouped combine slots)"
@@ -301,14 +292,10 @@ def _eligibility(
             return f"H={H} not 256-aligned (grouped fc2 tiles)"
         if I != 256:
             return f"I={I} != 256 (grouped fp8 fc2 K blocks)"
-    # Dynamic shared-memory capacity of the small-path launches (mirrored by
-    # the native validation; the grouped band's kernels use launch-class
-    # constants and opt in where they exceed the default limit). Shared with
-    # the unified runner's _band_geometry_ok so acceptance cannot admit a
-    # geometry the dispatch declines.
-    smem_reason = _smallt_smem_reason(T, H, I, KTOP)
-    if smem_reason is not None:
-        return smem_reason
+    else:
+        reason = _smallt_geometry_reason(T, H, I, KTOP)
+        if reason is not None:
+            return reason
     if output is not None and (
         output.dtype != torch.bfloat16 or tuple(output.shape) != (T, H)
     ):
@@ -354,6 +341,8 @@ def _moe_smallt_sm90_dispatch(
     quant_scales: List[torch.Tensor],
     output: Optional[torch.Tensor],
     flags: Dict[str, Any],
+    *,
+    enable_pdl: bool = True,
 ) -> Optional[torch.Tensor]:
     """Serve the call with the specialized small-T kernel, or return None
     (nothing launched; the call is DECLINED and the reason recorded — the
@@ -442,7 +431,8 @@ def _moe_smallt_sm90_dispatch(
     # needed. In capture the allocator uses the capturing stream's pool.
     ws = torch.empty(need, dtype=torch.uint8, device=input.device)
     _counters["workspace_allocs"] += 1
-    module.run(
+    run = module.run if enable_pdl else module.run_no_pdl
+    run(
         input,
         fc1_expert_weights,
         quant_scales[0],
