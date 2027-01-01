@@ -1362,3 +1362,70 @@ def test_dsv3_fused_routing_cake_many_tokens_negative_logits(num_tokens, data_ty
     reference = selected / selected.sum(dim=-1, keepdim=True) * routed_scaling_factor
     torch.testing.assert_close(cake_values.double(), reference, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(default_values.double(), reference, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "num_experts,n_group,topk_group,topk",
+    [(256, 8, 4, 8), (384, 1, 1, 1), (128, 1, 1, 1)],
+)
+@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "routed_scaling_factor,negative_logits",
+    [
+        (2.5, False),
+        (2.5000001192092896, False),
+        (2.5, True),
+    ],
+)
+def test_dsv3_fused_routing_fp32_weight_matches_fp64_exact(
+    monkeypatch,
+    num_experts,
+    n_group,
+    topk_group,
+    topk,
+    bias_dtype,
+    routed_scaling_factor,
+    negative_logits,
+):
+    """Float32 routing weights match the FP64 reference bit-for-bit across kill-switch states."""
+    num_tokens = 257
+    gen = torch.Generator(device="cuda").manual_seed(9001 + num_experts)
+    if negative_logits:
+        scores = -18.0 - 7.0 * torch.rand(
+            num_tokens, num_experts, device="cuda", generator=gen, dtype=torch.float32
+        )
+    else:
+        scores = torch.randn(
+            num_tokens, num_experts, device="cuda", generator=gen, dtype=torch.float32
+        )
+    bias = (torch.randperm(num_experts, device="cuda", generator=gen).float() / 64).to(
+        bias_dtype
+    )
+
+    def run(disable_fp32_weight: bool):
+        monkeypatch.setenv(
+            "FLASHINFER_DISABLE_NOAUX_TC_FP32_WEIGHT",
+            "1" if disable_fp32_weight else "0",
+        )
+        vals = torch.empty(num_tokens, topk, device="cuda", dtype=torch.float32)
+        idxs = torch.empty(num_tokens, topk, device="cuda", dtype=torch.int32)
+        replay = torch.empty(num_tokens, topk, device="cuda", dtype=torch.int16)
+        fused_topk_deepseek(
+            scores,
+            bias,
+            n_group,
+            topk_group,
+            topk,
+            routed_scaling_factor,
+            vals,
+            idxs,
+            routing_replay_out=replay,
+            backend="default",
+        )
+        return vals, idxs, replay
+
+    vals_fast, idxs_fast, replay_fast = run(False)
+    vals_fp64, idxs_fp64, replay_fp64 = run(True)
+    assert torch.equal(idxs_fast, idxs_fp64)
+    assert torch.equal(vals_fast, vals_fp64)
+    assert torch.equal(replay_fast, replay_fp64)

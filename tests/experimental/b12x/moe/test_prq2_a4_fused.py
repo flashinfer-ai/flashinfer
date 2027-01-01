@@ -38,29 +38,29 @@ def _nvfp4(values: torch.Tensor) -> torch.Tensor:
 @pytest.mark.parametrize("tokens", [1, 2, 4, 5, 17])
 def test_fused_prq2_a4_matches_nvfp4_oracle(activation, tokens):
     # I 384: FC2 rows of three K128 units start off the 64-byte windows.
-    _check_fused_case(activation, tokens, i=384, w2_group=128)
+    _check_fused_case(activation, tokens, i=384, group=128)
 
 
 @pytest.mark.parametrize("activation", ["silu", "gelu_tanh"])
 @pytest.mark.parametrize("tokens", [1, 5, 17, 64])
-def test_fused_prq2_a4_fc2_g64_half_k_tile(activation, tokens):
+def test_fused_prq2_a4_g64_half_k_tile(activation, tokens):
     """FC2 G64 (two scales per K128 tile) at I 192 = 1.5 K128 tiles, as Gemma 4 I 704."""
-    _check_fused_case(activation, tokens, i=192, w2_group=64)
+    _check_fused_case(activation, tokens, i=192, group=64)
 
 
 @pytest.mark.parametrize("activation", ["relu2", "silu", "gelu_tanh"])
 @pytest.mark.parametrize("tokens", [17, 40])
 def test_fused_prq2_a4_m16_route_blocks(activation, tokens):
     """M16 route blocks: one N8 token MMA per 8-row half, epilogue per half."""
-    _check_fused_case(activation, tokens, i=384, w2_group=128, block=16)
+    _check_fused_case(activation, tokens, i=384, group=128, block=16)
 
 
 @pytest.mark.parametrize("tokens", [17, 40])
-def test_fused_prq2_a4_m16_fc2_g64(tokens):
-    _check_fused_case("gelu_tanh", tokens, i=192, w2_group=64, block=16)
+def test_fused_prq2_a4_m16_g64(tokens):
+    _check_fused_case("gelu_tanh", tokens, i=192, group=64, block=16)
 
 
-def _check_fused_case(activation, tokens, *, i, w2_group, block=8):
+def _check_fused_case(activation, tokens, *, i, group, block=8):
     from b12x.testing.reference.helpers import require_b12x
     from b12x.moe._shared.kernels.w4a16.host import make_w4a16_packed_buffers
     from b12x.moe._shared.kernels.w4a16.kernel import run_w4a16_moe
@@ -70,8 +70,8 @@ def _check_fused_case(activation, tokens, *, i, w2_group, block=8):
     e, h, topk = 4, 256, 2
     gated = activation != "relu2"
     rows13 = 2 * i if gated else i
-    up_seed, up_scale = [x.to(device) for x in raw_weights(e, rows13, h, 128)]
-    down_seed, down_scale = [x.to(device) for x in raw_weights(e, h, i, w2_group)]
+    up_seed, up_scale = [x.to(device) for x in raw_weights(e, rows13, h, group)]
+    down_seed, down_scale = [x.to(device) for x in raw_weights(e, h, i, group)]
     prepared = prepare_prq2_moe_weights(
         up_seed.view(torch.uint8),
         up_scale,
@@ -81,9 +81,8 @@ def _check_fused_case(activation, tokens, *, i, w2_group, block=8):
         intermediate_size=i,
         num_experts=e,
         activation=activation,
-        group_size=128,
-        activation_mode="a4",
-        w2_group_size=w2_group,
+        group_size=group,
+        row_planes=True,
     )
     buffers = make_w4a16_packed_buffers(
         prepared,
@@ -101,8 +100,8 @@ def _check_fused_case(activation, tokens, *, i, w2_group, block=8):
     weights = torch.softmax(
         torch.randn(tokens, topk, device=device, generator=generator), -1
     )
-    up = decode(up_seed, up_scale, 128)
-    down = decode(down_seed, down_scale, w2_group)
+    up = decode(up_seed, up_scale, group)
+    down = decode(down_seed, down_scale, group)
 
     actual = run_w4a16_moe(
         x,
@@ -180,7 +179,7 @@ def test_single_token_a4_runs_on_the_launch_stream_in_preallocated_ids():
         num_experts=e,
         activation="relu2",
         group_size=128,
-        activation_mode="a4",
+        row_planes=True,
     )
     x = (torch.randn(1, h, device=device) * 0.125).bfloat16()
     ids = torch.tensor([[2, e, 0]], device=device, dtype=torch.int32)  # e: dropped

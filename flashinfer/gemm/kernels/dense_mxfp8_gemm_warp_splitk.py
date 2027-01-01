@@ -47,18 +47,19 @@ from .dense_bf16_gemm_warp_splitk import (
     _MAILBOX_PADDED_GROUP_VALUES,
     _MAX_K_TILES,
     _MAX_STAGES,
-    _SM_SMEM_BYTES,
-    _SMEM_CAPACITY,
     _SUPPORTED_B_LOADER_WARPS,
     _SUPPORTED_OUTPUT_TILES,
     _a_fragment_offset,
     _align_up,
     _b_pair_offset,
+    _cp_async_wait_all,
     _issue_weight_tile,
     _l2_policy_evict_first,
     _ldmatrix_x4,
     _make_smem_layout,
     _partial_offset,
+    _sm_smem_bytes,
+    _smem_capacity,
 )
 
 # One K block per MMA step: m16n8k32 in E4M3, run as two FP16 m16n8k16.
@@ -243,6 +244,7 @@ def _legal_stages(
     k_tile_count = k // k_tile
     if k_tile_count > _MAX_K_TILES or not _k_tile_count_supported(k_tile, k_tile_count):
         return ()
+    capacity = _smem_capacity()
     return tuple(
         stages
         for stages in range(_min_stages(k, k_tile), min(_MAX_STAGES, k_tile_count) + 1)
@@ -251,7 +253,7 @@ def _legal_stages(
                 output_tile, token_tile, k_tile, stages, b_loader_warps
             )
         )
-        <= _SMEM_CAPACITY
+        <= capacity
     )
 
 
@@ -314,7 +316,7 @@ def validate_tactic(tactic: MxFp8WarpSplitKTactic, m: int, n: int, k: int) -> No
     ):
         raise ValueError(f"invalid stages={tactic.stages}")
     required_smem = _smem_bytes(tactic)
-    if required_smem > _SMEM_CAPACITY:
+    if required_smem > _smem_capacity():
         raise ValueError(f"tactic requires {required_smem} bytes of shared memory")
 
 
@@ -428,7 +430,7 @@ def default_tactic(m: int, n: int, k: int) -> MxFp8WarpSplitKTactic:
             )
             + _CTA_RESERVED_SMEM
         )
-        <= _SM_SMEM_BYTES
+        <= _sm_smem_bytes()
     )
     # The ring closest to _TARGET_RING_BYTES (deeper on ties).
     stages = min(
@@ -633,7 +635,10 @@ class CpAsyncMxFp8WarpSplitKKernel:
             if lane_idx < self.stages:
                 cute.arch.mbarrier_init(bar_full + lane_idx, self.load_threads)
                 if const_expr(reuse_stages):
-                    cute.arch.mbarrier_init(bar_empty + lane_idx, _COMPUTE_WARPS)
+                    # Every compute lane releases the stage it read (see the K loop).
+                    cute.arch.mbarrier_init(
+                        bar_empty + lane_idx, _COMPUTE_WARPS * cute.arch.WARP_SIZE
+                    )
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
 
@@ -678,6 +683,7 @@ class CpAsyncMxFp8WarpSplitKKernel:
                 prims.cp_async_mbarrier_arrive((bar_full + stage).llvm_ptr, noinc=True)
                 if stage == self.stages - 1:
                     empty_phase = empty_phase ^ 1
+            _cp_async_wait_all()
         elif warp_idx < self.compute_warp_base:
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
@@ -729,6 +735,7 @@ class CpAsyncMxFp8WarpSplitKKernel:
             if const_expr(self.use_pdl):
                 # This grid-level hint is idempotent across B-loader warps.
                 cute.arch.griddepcontrol_launch_dependents()
+            _cp_async_wait_all()
         else:
             compute_warp = warp_idx - self.compute_warp_base
             acc = cute.make_rmem_tensor(
@@ -871,8 +878,11 @@ class CpAsyncMxFp8WarpSplitKKernel:
                                     acc[acc_base + i],
                                 )
                 if const_expr(reuse_stages):
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(bar_empty + stage)
+                    # Every lane arrives (count 4 x 32): each lane's ldmatrix and
+                    # shared scale reads of this stage then precede its own release,
+                    # so the loaders' next cp.async into the stage is ordered after
+                    # all of them.
+                    cute.arch.mbarrier_arrive(bar_empty + stage)
                 if stage == self.stages - 1:
                     full_phase = full_phase ^ 1
             for value in cutlass.range_constexpr(values_per_lane):
@@ -907,6 +917,13 @@ class CpAsyncMxFp8WarpSplitKKernel:
                     )
                 final_acc[value] = total
 
+            if const_expr(self.use_pdl):
+                # Order this warp's output stores after the prerequisite grids
+                # directly: only the loaders waited, and their wait reaches this
+                # warp through asynchronous mbarrier arrives alone. The
+                # prerequisites completed before any tile arrived, so this
+                # returns at once.
+                cute.arch.griddepcontrol_wait()
             output_base = output_tile_idx * self.output_tile
             token_base = token_tile_idx * self.token_tile
             for value in cutlass.range_constexpr(values_per_lane):
@@ -1030,10 +1047,11 @@ def run_mxfp8_warp_splitk(
     a, b, a_descale, b_descale, out, pdl: bool, tactic: MxFp8WarpSplitKTactic
 ):
     m, n, k = validate_inputs(a, b, a_descale, b_descale, out)
-    validate_tactic(tactic, m, n, k)
     device_index = a.device.index
     assert device_index is not None
     with _torch.cuda.device(a.device):
+        # The SMEM bound is the device's.
+        validate_tactic(tactic, m, n, k)
         compiled = _compile(device_index, out.dtype, n, k, tactic, pdl)
         # Two E4M3 bytes read as one 16-bit element; the kernel only moves them.
         compiled(

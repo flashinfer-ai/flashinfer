@@ -13,6 +13,7 @@ import flashinfer.prefill as prefill
 pytestmark = pytest.mark.cpu_only
 
 FLOOR = 2 * 1024 * 1024
+SMALL_PAGE_FLOOR = 4 * 1024 * 1024
 
 
 def route(monkeypatch, qs, ks, *, cc=(10, 0), available=True, **changes):
@@ -139,6 +140,52 @@ def test_short_queries_over_long_caches_need_hnd(monkeypatch, dim):
     assert route(monkeypatch, [129] * 4, [131072] * 4, layout="NHD", **dims)
 
 
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+@pytest.mark.parametrize("page", [1, 2, 4, 8])
+def test_small_pages_admit_long_d128_chunks(monkeypatch, cc, layout, page):
+    assert route(
+        monkeypatch, [2048, 512], [34816, 8704], cc=cc, layout=layout, page_size=page
+    )
+
+
+@pytest.mark.parametrize("page", [1, 2, 4, 8])
+@pytest.mark.parametrize(
+    "qs, ks, dim",
+    [([128, 64], [8192, 8192], 128), ([2048], [34816], 64), ([2048], [34816], 256)],
+)
+def test_small_pages_keep_short_chunks_and_other_dims_on_fa2(
+    monkeypatch, page, qs, ks, dim
+):
+    assert not route(
+        monkeypatch, qs, ks, page_size=page, head_dim_qk=dim, head_dim_vo=dim
+    )
+
+
+@pytest.mark.parametrize("page", [1, 2, 4, 8])
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(cc=(10, 7)),
+        dict(cc=(12, 0)),
+        dict(q_dtype=torch.float16, kv_dtype=torch.float16, o_dtype=torch.float16),
+    ],
+)
+def test_small_pages_keep_unmeasured_arches_and_dtypes_on_fa2(
+    monkeypatch, page, change
+):
+    assert not route(monkeypatch, [2048, 512], [34816, 8704], page_size=page, **change)
+
+
+@pytest.mark.parametrize("page", [1, 2, 4, 8])
+@pytest.mark.parametrize("q", [129, 512])
+def test_small_pages_keep_their_own_work_floor(monkeypatch, page, q):
+    for kv in range(q, 1 << 16, 1024 + q):
+        assert route(monkeypatch, [q], [kv], page_size=page) is (
+            causal_work(32, [q], [kv]) >= SMALL_PAGE_FLOOR
+        )
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -148,7 +195,8 @@ def test_short_queries_over_long_caches_need_hnd(monkeypatch, dim):
         dict(head_dim_qk=96, head_dim_vo=96),
         dict(head_dim_qk=512, head_dim_vo=512),
         dict(page_size=128),
-        dict(page_size=8),
+        dict(page_size=3),
+        dict(page_size=12),
         dict(hq=4, hk=1),
         dict(hq=128, hk=8),
         dict(hk=3),
@@ -201,3 +249,46 @@ def test_device_lengths_use_the_declared_bound(monkeypatch):
     short = dict(layout="NHD", max_q=256, max_kv=65536, kv_lens=DeviceOnly())
     assert not route(monkeypatch, [64] * 4, [32768] * 4, **short)
     assert route(monkeypatch, [64, 64, 64, 256], [32768] * 4, **short)
+
+
+def versus_trtllm_gen(monkeypatch, qs, ks, **changes):
+    return route(monkeypatch, qs, ks, versus_trtllm_gen=True, **changes)
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+def test_against_trtllm_gen_short_chunks_need_a_cache_over_8k(monkeypatch, dim):
+    # D256 short chunks over caches above 32K are outside the base rule.
+    kw = dict(head_dim_qk=dim, head_dim_vo=dim)
+    assert route(monkeypatch, [64] * 4, [8192] * 4, **kw)
+    assert not versus_trtllm_gen(monkeypatch, [64] * 4, [8192] * 4, **kw)
+    assert versus_trtllm_gen(monkeypatch, [64] * 4, [8193] * 4, **kw)
+    assert versus_trtllm_gen(monkeypatch, [128, 16], [32768, 2048], **kw)
+
+
+def test_against_trtllm_gen_long_queries_need_a_large_fresh_d128_prompt(monkeypatch):
+    floor = 128 * 1024 * 1024
+    # 32 heads over a fresh 2048-token prompt sit just above the floor at 64 heads,
+    # below it at 32.
+    assert causal_work(64, [2048], [2048]) >= floor > causal_work(32, [2048], [2048])
+    assert versus_trtllm_gen(monkeypatch, [2048], [2048], hq=64, hk=8)
+    assert not versus_trtllm_gen(monkeypatch, [2048], [2048], hq=32, hk=8)
+    assert versus_trtllm_gen(monkeypatch, [2048] * 4, [2048] * 4, hq=32, hk=8)
+    # Fewer than 32 heads, a cached prefix, or another head dim: trtllm-gen.
+    assert not versus_trtllm_gen(monkeypatch, [8192], [8192], hq=16, hk=2)
+    assert not versus_trtllm_gen(monkeypatch, [2048] * 4, [8192] * 4, hq=64, hk=8)
+    for dim in (64, 256):
+        assert route(monkeypatch, [8192], [8192], head_dim_qk=dim, head_dim_vo=dim)
+        assert not versus_trtllm_gen(
+            monkeypatch, [8192], [8192], head_dim_qk=dim, head_dim_vo=dim
+        )
+
+
+def test_against_trtllm_gen_narrows_the_base_rule(monkeypatch):
+    for qs, ks in (
+        ([64] * 4, [16384] * 4),
+        ([2048] * 4, [2048] * 4),
+        ([512], [512]),
+        ([1024] * 2, [33792] * 2),
+    ):
+        if versus_trtllm_gen(monkeypatch, qs, ks):
+            assert route(monkeypatch, qs, ks)

@@ -203,6 +203,10 @@ class MoERunner(TunableRunner):
                 self.num_experts,
                 packed=(routing_input_mode != RoutingInputMode.UnpackedPrecomputed),
             )
+        # Graph capture plus its first replay already warm each candidate, and
+        # most factorized-search candidates are far from the bucket leader.
+        kwargs.setdefault("profile_warmup", 1)
+        kwargs.setdefault("early_stop_ratio", 1.1)
         return make_moe_tuning_config(
             moe_inputs,
             num_experts=self.num_experts,
@@ -446,6 +450,7 @@ class MoERunner(TunableRunner):
                 prepare_da_body,
                 workspace_buffer,
                 False,  # query_workspace_size
+                kwargs.get("num_active_tokens"),
             )
             if prepare_da_body or da_routing_metadata:
                 return list(result)
@@ -505,6 +510,7 @@ class MoERunner(TunableRunner):
                     kwargs.get("valid_intermediate_size"),
                     workspace_buffer,
                     False,  # query_workspace_size
+                    kwargs.get("num_active_tokens"),
                 )
             elif self.fp8_quantization_type == Fp8QuantizationType.PerChannelFp8:
                 result = self.moe_op.trtllm_fp8_per_channel_scale_moe(

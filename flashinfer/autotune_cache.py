@@ -49,7 +49,17 @@ import pathlib
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, NamedTuple, Optional, Set, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from .jit.core import logger
 
@@ -62,7 +72,7 @@ except ImportError:  # Windows: writers proceed unlocked
 _LOCK_TIMEOUT_S = 10.0
 _held_lock_fds: Set[int] = set()
 _fd_registry_lock = threading.Lock()
-_unlocked_env_dirs: Set[str] = set()
+_unlocked_writers: Set[str] = set()
 
 
 def _close_inherited_locks() -> None:
@@ -99,6 +109,41 @@ def _lock_exclusive(fd: int) -> None:
                 ) from None
             time.sleep(delay)
             delay = min(delay * 2, 0.05)
+
+
+@contextlib.contextmanager
+def _file_lock(path: pathlib.Path, writers: str) -> Iterator[None]:
+    """Hold the lock file *path* for one block.
+
+    It is opened for writing: NFS turns ``flock`` into a byte-range lock,
+    which needs that for an exclusive lock. Without ``fcntl``, on a filesystem
+    without ``flock``, or after waiting ``_LOCK_TIMEOUT_S`` for a stuck
+    holder, the block runs unlocked, and a warning logged once names the
+    affected *writers*.
+    """
+    fd = None
+    owner_pid = os.getpid()
+    try:
+        if fcntl is not None:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with _fd_registry_lock:
+                    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+                    _held_lock_fds.add(fd)
+                _lock_exclusive(fd)
+            except OSError as e:
+                if writers not in _unlocked_writers:
+                    _unlocked_writers.add(writers)
+                    logger.warning(
+                        f"[Autotuner]: {writers} proceed without a lock: {e}"
+                    )
+        yield
+    finally:
+        if fd is not None and owner_pid == os.getpid():
+            with _fd_registry_lock:
+                _held_lock_fds.discard(fd)
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
 
 # Bump the schema directory (v2 -> v3) on any incompatible change to the
@@ -441,8 +486,8 @@ class ManagedAutotuneCache:
         self.env_dir = root / _SCHEMA / self.env_hash
         self.entries_dir = self.env_dir / "entries"
         # Positive/negative lookup memos: at most one filesystem probe per
-        # key per process.  A concurrent process's publish becomes visible
-        # on the next attach.
+        # key until refreshed.  A concurrent process's publish becomes visible
+        # after autotune_v2_reload() (or AutoTuner.clear_cache()).
         self._hits: Dict[str, _ManagedCacheRecord] = {}
         self._missing: Set[str] = set()
 
@@ -462,31 +507,11 @@ class ManagedAutotuneCache:
         on a filesystem without ``flock``, or after waiting
         ``_LOCK_TIMEOUT_S`` for a stuck holder, the writer proceeds unlocked.
         """
-        fd = None
-        owner_pid = os.getpid()
-        try:
-            if fcntl is not None:
-                try:
-                    path = self._lock_path(file_key)
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    with _fd_registry_lock:
-                        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-                        _held_lock_fds.add(fd)
-                    _lock_exclusive(fd)
-                except OSError as e:
-                    if str(self.env_dir) not in _unlocked_env_dirs:
-                        _unlocked_env_dirs.add(str(self.env_dir))
-                        logger.warning(
-                            f"[Autotuner]: Managed cache writers under "
-                            f"{self.env_dir} proceed without a lock: {e}"
-                        )
+        with _file_lock(
+            self._lock_path(file_key),
+            f"Managed cache writers under {self.env_dir}",
+        ):
             yield
-        finally:
-            if fd is not None and owner_pid == os.getpid():
-                with _fd_registry_lock:
-                    _held_lock_fds.discard(fd)
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
 
     def _ensure_dirs(self) -> None:
         self.entries_dir.mkdir(parents=True, exist_ok=True)
@@ -761,6 +786,44 @@ def _resolve_managed_store(
         return store
 
 
+def _warn_other_environments(store) -> None:
+    """Say why an empty store re-tunes when the root holds other environments.
+
+    After an upgrade the new environment hash starts empty while the old
+    directory keeps its entries; without this, the minutes of re-tuning on
+    the next start have no visible cause.
+    """
+    others = []
+    for env_dir in (store.root / _SCHEMA).glob("*/"):
+        if env_dir.name == store.env_hash:
+            continue
+        try:
+            with open(env_dir / "manifest.json", encoding="utf-8") as f:
+                manifest = json.load(f)
+            entries = sum(1 for _ in (env_dir / "entries").glob("*.json"))
+            mtime = (env_dir / "entries").stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if entries and isinstance(manifest, dict):
+            others.append((mtime, entries, manifest))
+    if not others:
+        return
+    _, _, latest = max(others, key=lambda o: o[0])
+    diff = ", ".join(
+        f"{k}: {latest.get(k)} -> {v}"
+        for k, v in sorted(store.manifest.items())
+        if latest.get(k) != v
+    )
+    logger.warning(
+        f"[Autotuner]: Managed autotune cache {store.root} has no entries for "
+        f"this environment; {sum(o[1] for o in others)} entries from "
+        f"{len(others)} other environment(s) are not reused (most recent "
+        f"differs in {diff or 'measurement policy'}). Operations are tuned "
+        f"again on first use; stale environment directories under "
+        f"{store.root / _SCHEMA} can be deleted."
+    )
+
+
 def _hydrate_from_store(tuner, store) -> None:
     """Populate the tuner's decoded-hit memo from *store*, once per identity.
 
@@ -806,6 +869,8 @@ def _hydrate_from_store(tuner, store) -> None:
                 f"entries into memory"
                 + (f" ({skipped} not preloadable, served lazily)" if skipped else "")
             )
+        else:
+            _warn_other_environments(store)
     except Exception as e:  # never let a cache optimisation break serving
         logger.warning(
             f"[Autotuner]: Managed cache preload skipped ({e}); entries will "
@@ -883,6 +948,8 @@ def autotune_v2(
     tuning_buckets: Optional[Tuple[int, ...]] = None,
     round_up: Optional[bool] = None,
     skip_ops: Optional[Union[str, Set[str]]] = None,
+    max_candidates: Optional[int] = None,
+    tactic_overrides: Any = None,
 ):
     """Autotune with FlashInfer-managed on-disk persistence (experimental v2).
 
@@ -954,8 +1021,11 @@ def autotune_v2(
             non-skipped operation. Only supported for identified context scopes
             in single-rank replay, before or during capture-time lookup. Run
             all planned profiles through replay before capturing. A miss raises
-            without profiling or publishing replacement winners. Creates a report
-            if none was supplied; the context yields that report. Defaults to False.
+            without profiling or publishing replacement winners. A valid tactic
+            override satisfies strict replay as ``source="override"`` without a
+            stored measured winner (and does not establish measured cache
+            coverage). Creates a report if none was supplied; the context
+            yields that report. Defaults to False.
         tuning_buckets: Forwarded to :func:`flashinfer.autotune`.
         round_up: Forwarded to :func:`flashinfer.autotune`.  Context-
             scoped: post-context lookups use each op's default bucket
@@ -964,6 +1034,12 @@ def autotune_v2(
         skip_ops: Forwarded to :func:`flashinfer.autotune`; quarantines
             specific ``custom_op`` names (e.g. an op whose tuning
             crashes) without losing autotune for everything else.
+        max_candidates: Forwarded to :func:`flashinfer.autotune`; per-bucket
+            candidate budget (``0`` requests full search).
+        tactic_overrides: Forwarded to :func:`flashinfer.autotune`; external
+            JSON file path or mapping pinning specific tactics. Valid overrides
+            also count as hits under ``strict_replay=True`` without a stored
+            measured winner.
         measurement_policy: Optional :class:`MeasurementPolicy` -- measure
             tactics the way the deployment runs:
             ``MeasurementPolicy(execution_mode="cuda_graph")`` or
@@ -1050,6 +1126,8 @@ def autotune_v2(
         tuning_buckets=tuning_buckets,
         round_up=round_up,
         skip_ops=skip_ops,
+        max_candidates=max_candidates,
+        tactic_overrides=tactic_overrides,
     ):
         if persistent_cache:
             manifest = _collect_metadata()
@@ -1059,6 +1137,10 @@ def autotune_v2(
             store = _resolve_managed_store(
                 tuner, cache_root, manifest, attach_ambient=cache_scope == "process"
             )
+            if enable_tuning and not any(store.entries_dir.glob("*.json")):
+                from .autotuner.autotuner import _log_cold_cache_hint
+
+                _log_cold_cache_hint(str(store.root))
         else:
             # Disk forbidden for this context: lookups and publishes skip the
             # managed store even if one is attached as ambient (the ambient

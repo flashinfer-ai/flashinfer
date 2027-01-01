@@ -25,7 +25,7 @@ after the fold (the fixup applies it for the workspace split; the in-CTA fold af
 Each class has a biased variant (``BIAS_NOTE``): the bias of the output column, widened from bf16 to binary32 exactly, is
 added once with ``add.rn`` to the fully reduced accumulator before the single ``cvt.rn``; the fold is untouched.
 
-The block-scale fp8 class ``gemm.e4m3.kblock128`` (format key ``e4m3_bs``; :func:`flashinfer.gemm_fp8_nt_groupwise` with
+The block-scale fp8 class ``gemm.e4m3.kblock128`` (format key ``e4m3_bs``; :func:`flashinfer.gemm.gemm_fp8_nt_groupwise` with
 ``scale_granularity_mnk = (1, 128, 128)``): the same e4m3 ``mma32`` step, but K is folded in blocks of ``BLOCK_K`` elements
 (one fp8 smem stage: 4 steps), each block an ``mma32`` fold from +0, and the block partials are folded in block order from +0
 with ``fma.rn(mul.rn(s_a[m, kb], s_b[n // SCALE_BLOCK_N, kb]), P_kb, acc)``: A's fp32 scale of the row's 1x128 block and B's
@@ -436,9 +436,8 @@ def scale_term(fp, in_fmt: str = "e4m3"):
 class EpilogueChain:
     """The elementwise ops after the fold, in order: ``mul.rn alpha`` for the scaled (fp8) classes, ``add.rn bias`` for
     the biased chain (the bias of the output column, widened to binary32 exactly: ``BIAS_NOTE``), then exactly one
-    ``cvt.rn <out>``. One object, one ``apply``: the spec term (:func:`output_elem`, ``fp`` = the term algebra), the
-    kernel (``blocks/epilogue.py``: ``fp`` = ``CuteF32`` for the ops before the conversion, the vector ``.to(out dtype)``
-    for the conversion itself) and the fixup all run this code."""
+    ``cvt.rn <out>``. :func:`output_elem` applies this chain in the term algebra to construct the
+    arithmetic specification. The cuDNN batch-invariant GEMM plan implements the same order."""
 
     ops: Tuple[str, ...]
 

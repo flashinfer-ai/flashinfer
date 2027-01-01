@@ -4,6 +4,7 @@
 
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -11,6 +12,7 @@ import torch
 from flashinfer import ReplayCoverage
 from flashinfer.autotune_cache import autotune_v2
 from flashinfer.autotuner import AutoTuner, autotune
+from flashinfer.gemm import gemm_base
 
 from .test_autotune_cache_scope import (
     _CONFIG,
@@ -57,6 +59,58 @@ def test_strict_hit_reports_managed_then_memory(scoped):
     assert all(r["requested_policy"] == r["stored_policy"] for r in report.records)
     assert not calls
     json.dumps(report.records)
+
+
+@pytest.mark.parametrize("op", ["fp4_gemm", "mxfp8_gemm", "bf16_gemm", "fp8_gemm"])
+def test_cutlass_replay_requires_the_tuned_output_dtype(scoped, monkeypatch, op):
+    tuner, calls = scoped
+    # Keep the real runners and cache path, replacing only the CUDA module.
+    module = SimpleNamespace(**{op: lambda *args: None, f"{op}_tactic_num": lambda: 3})
+
+    def stub_spec():
+        return SimpleNamespace(build_and_load=lambda: module)
+
+    if op == "fp4_gemm":
+        runner = gemm_base._create_cutlass_fp4_gemm_module(
+            module, op, op
+        ).cutlass_fp4_gemm_runner()
+    elif op == "mxfp8_gemm":
+        runner = gemm_base._create_cutlass_mxfp8_gemm_module(
+            module, op, op
+        ).cutlass_mxfp8_gemm_runner()
+    elif op == "bf16_gemm":
+        # Bypass the cached factories so the stub cannot leak into other tests.
+        monkeypatch.setattr(gemm_base, "gen_gemm_sm100_module_cutlass_bf16", stub_spec)
+        mod = gemm_base.get_gemm_sm100_module_cutlass_bf16.__wrapped__()
+        runner = mod.cutlass_bf16_gemm_runner()
+    else:
+        monkeypatch.setattr(gemm_base, "gen_gemm_sm100_module_cutlass_fp8", stub_spec)
+        mod = gemm_base.get_gemm_sm100_module_cutlass_fp8.__wrapped__()
+        runner = mod.cutlass_fp8_gemm_runner()
+
+    def choose(dtype):
+        x = torch.zeros(16, 16)
+        out = torch.empty_like(x, dtype=dtype)
+        inputs = [x, x.T, x, x.T]
+        if op == "fp4_gemm":
+            inputs.extend([None, dtype, out, 16, True, None])
+        elif op == "mxfp8_gemm":
+            inputs.extend([dtype, out, None])
+        elif op == "bf16_gemm":
+            inputs = [x, x.T, None, False, out, None]
+        else:
+            inputs = [x[None], x.T[None], torch.ones(1), torch.ones(1), out[None], None]
+        return tuner.choose_one(op, [runner], _CONFIG, inputs)[1]
+
+    with autotune_v2(cache_scope="context", measurement_policy=_GRAPH):
+        assert choose(torch.bfloat16) == 2
+    tuner.clear_cache()
+    calls.clear()
+    with _strict(), pytest.raises(RuntimeError, match="strict replay miss"):
+        choose(torch.float16)
+    with _strict():
+        assert choose(torch.bfloat16) == 2
+    assert not calls
 
 
 def test_cached_default_is_a_hit_not_fallback(scoped, monkeypatch):

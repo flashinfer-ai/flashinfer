@@ -361,6 +361,88 @@ def test_output_adapt_inplace_writeback():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("precomputed_axes", [False, True])
+@pytest.mark.parametrize("nq,nv", [(4, 8), (8, 4)])
+@pytest.mark.parametrize("op", ["gdn", "gdn2", "gdp"])
+def test_prefill_dps_output_uses_larger_head_count(precomputed_axes, nq, nv, op):
+    from flashinfer.trace.templates.gdn import gdn_prefill_trace
+    from flashinfer.trace.templates.gdn2 import gdn2_prefill_trace
+    from flashinfer.trace.templates.gdp import gdp_prefill_trace
+
+    template = {
+        "gdn": gdn_prefill_trace,
+        "gdn2": gdn2_prefill_trace,
+        "gdp": gdp_prefill_trace,
+    }[op]()
+    q = torch.zeros(3, nq, 128, dtype=torch.float16)
+    v = q.new_ones((6 if op == "gdp" else 3, nv, 128))
+    expected = q.new_ones((3, max(nq, nv), 128))
+    state = torch.ones(1, max(nq, nv), 128, 128)
+    namespace = dict(
+        q=q,
+        k=q.repeat(2, 1, 1) if op == "gdp" else q,
+        v=v,
+        initial_state=state,
+        cu_seqlens=torch.tensor([0, 3]),
+    )
+    axes = (
+        extract_axes(build_extractor_maps([template]), namespace)
+        if precomputed_axes
+        else None
+    )
+
+    def solution(output, **kwargs):
+        output.copy_(expected)
+        kwargs["new_state" if op == "gdn" else "final_state"].zero_()
+
+    out, final = adapt.adapt_and_call(
+        template=template,
+        fn=solution,
+        namespace=namespace,
+        dps=True,
+        is_inplace=False,
+        dests=adapt.output_dests(template),
+        axes=axes,
+    )
+    torch.testing.assert_close(out, expected)
+    assert final.data_ptr() != state.data_ptr()
+    torch.testing.assert_close(final, torch.zeros_like(state))
+    torch.testing.assert_close(state, torch.ones_like(state))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("axes", [None, {}])
+def test_dps_preserves_source_layout_for_matching_or_unknown_shape(axes):
+    template = _live_template(FI_API)
+    x = torch.empty(8, 4).t()
+    out = adapt._alloc_like(template, "output", {"input": x}, axes)
+    assert out.shape == x.shape
+    assert out.stride() == x.stride()
+
+
+@pytest.mark.cpu_only
+def test_rmsnorm_dps_preserves_live_rank():
+    # The trace describes a 2D input, but rmsnorm also accepts [B, H, D].
+    template = _live_template(FI_API)
+    x = torch.randn(3, 4, 8)
+    namespace = {"input": x, "weight": torch.ones(8)}
+
+    def solution(hidden_states, weight, output):
+        output.copy_(hidden_states)
+
+    out = adapt.adapt_and_call(
+        template=template,
+        fn=solution,
+        namespace=namespace,
+        dps=True,
+        is_inplace=False,
+        dests=adapt.output_dests(template),
+        axes=extract_axes(build_extractor_maps([template]), namespace),
+    )
+    torch.testing.assert_close(out, x)
+
+
+@pytest.mark.cpu_only
 def test_output_adapt_dps_solution():
     tmpl = _live_template(FI_API)
     x = torch.randn(4, 8)
@@ -1680,3 +1762,66 @@ def test_multi_head_latent_moe_apply_prepared_weights(backend, return_routing):
         assert out is x and got_idx is idx and got_probs is probs
     else:
         assert result is x
+
+
+@pytest.mark.cpu_only
+def test_moe_apply_keeps_original_for_num_active_tokens(monkeypatch):
+    """A registered solution works on every row, so a call bounded by a device
+    token count keeps the original API."""
+    import functools
+
+    import flashinfer.fused_moe.core as core
+
+    calls = []
+
+    @functools.wraps(core.cutlass_fused_moe)
+    def cpu_original(*args, **kwargs):
+        calls.append("original")
+        return torch.zeros(1)
+
+    def solution(**kwargs):
+        calls.append("solution")
+        return torch.zeros(1)
+
+    monkeypatch.setattr(core, "cutlass_fused_moe", cpu_original)
+    # The template's own name prefix is a name it can produce, so the API is wrapped.
+    assert ta.enable_apply({"cutlass_fused_moe": solution})
+    core.cutlass_fused_moe(num_active_tokens=torch.tensor([4], dtype=torch.int32))
+    assert calls == ["original"]
+    fallbacks = sum(
+        stats.get("fallback_num_active_tokens", 0)
+        for fi_api, stats in ta.stats().items()
+        if fi_api.endswith(".cutlass_fused_moe")
+    )
+    assert fallbacks == 1
+
+
+@pytest.mark.cpu_only
+def test_trtllm_moe_apply_keeps_original_for_num_active_tokens(monkeypatch):
+    """A registered TRT-LLM MoE solution works on every row, so a call bounded by a
+    device token count keeps the original API."""
+    import functools
+
+    import flashinfer.fused_moe.core as core
+
+    attr = MOE_FP8_API.rsplit(".", 1)[1]
+    call_kwargs = _fp8_moe_kwargs(0)
+    name = _moe_definition_name(MOE_FP8_API, call_kwargs)
+    calls = []
+
+    @functools.wraps(getattr(core, attr))
+    def cpu_original(*args, **kwargs):
+        calls.append("original")
+        return torch.zeros(1)
+
+    def solution(**kwargs):
+        calls.append("solution")
+        return torch.zeros(1)
+
+    monkeypatch.setattr(core, attr, cpu_original)
+    assert ta.enable_apply({name: solution})
+    getattr(core, attr)(**call_kwargs)
+    count = torch.tensor([4], dtype=torch.int32)
+    getattr(core, attr)(**call_kwargs, num_active_tokens=count)
+    assert calls == ["solution", "original"]
+    assert ta.stats().get(MOE_FP8_API, {}).get("fallback_num_active_tokens", 0) == 1

@@ -163,6 +163,11 @@
       "dtype": "bool",
       "optional": true
     },
+    "partial_o_dtype": {
+      "shape": null,
+      "dtype": "dtype",
+      "optional": true
+    },
     "share_pattern_across_kv_heads": {
       "shape": null,
       "dtype": "bool",

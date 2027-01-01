@@ -209,6 +209,8 @@ class SharedExpertKernelMixin:
                 "token_back_push_data": False,
                 # shared_output is a plain local tensor; only the routed combine plane is self-validating.
                 "combine_ll_encoded": False,
+                # Shared FC2 tiles keep their own rows: the ring of the local FC2 output holds routed tiles only.
+                "fc2_output_ring_blocks": 0,
             }
         )
         self.shared_epilogue = SwapABGatedActEpilogue(shared_epilogue_problem_desc, shared_epilogue_impl_desc)

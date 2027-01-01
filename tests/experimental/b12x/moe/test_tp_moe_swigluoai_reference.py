@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import pytest
-import torch
 from types import SimpleNamespace
 
+import pytest
+import torch
 from b12x._lib.intrinsics import pack_grouped_fp4_values, swizzle_block_scale
 from b12x.moe.fused_moe._impl import (
     B12XFP4ExpertWeights,

@@ -125,9 +125,9 @@ def test_sm120_svdquant_can_implement_rejects_ragged_rank():
     )
 
 
-def _skip_unless_sm100():
+def _skip_unless_sm100(sm8x: bool = False):
     compute_capability = get_compute_capability(torch.device(device="cuda"))
-    if compute_capability[0] != 10:
+    if compute_capability[0] != 10 and not (sm8x and compute_capability[0] == 8):
         pytest.skip(
             "NVFP4 SVDQuant kernels require SM100-class GPUs, "
             f"got compute capability {compute_capability}."
@@ -288,12 +288,15 @@ def _make_gemm_problem(
 
 
 # n=3072 / n=12288 exercise the dedicated fast-path kernels; n=4096 the legacy
-# (generic-width) kernel. m values cover token tails and non-multiple-of-128 rows
-# (SF row padding).
+# (generic-width) kernel. The other widths give the legacy kernel a partial warp:
+# n=4080 launches 510 threads, so its last warp has 30 lanes; n=4112 and n=4160
+# (n > 4096, n % 256 != 0) end the column loop with lanes that quantize, lanes that
+# take the SF-padding branch (4112 only) and lanes that have left the loop. m values
+# cover token tails and non-multiple-of-128 rows (SF row padding).
 @pytest.mark.parametrize("m", [44, 129, 256, 1000])
-@pytest.mark.parametrize("n", [3072, 12288, 4096])
+@pytest.mark.parametrize("n", [3072, 12288, 4096, 4080, 4112, 4160])
 def test_nvfp4_quantize_smooth(m, n):
-    _skip_unless_sm100()
+    _skip_unless_sm100(sm8x=True)
     torch.manual_seed(0)
     device = "cuda"
     x = torch.randn(m, n, dtype=torch.bfloat16, device=device) / (n**0.25)
@@ -433,7 +436,7 @@ def test_mm_nvfp4_svdquant_rank_chunks(m, rank, tactic):
 
 
 def test_mm_nvfp4_svdquant_rejects_bad_rank():
-    _skip_unless_sm100()
+    _skip_unless_sm100(sm8x=True)
     torch.manual_seed(0)
     m, n, k = 128, 3072, 3072
     p = _make_gemm_problem(m, n, k, rank=64)
@@ -455,7 +458,7 @@ def test_mm_nvfp4_svdquant_rejects_bad_rank():
 
 
 def test_mm_nvfp4_svdquant_sm100_pooled_alpha_uses_first_element():
-    _skip_unless_sm100()
+    _skip_unless_sm100(sm8x=True)
     torch.manual_seed(0)
     p = _make_gemm_problem(129, 3072, 3072, rank=32)
     expected = mm_nvfp4_svdquant(
@@ -487,7 +490,7 @@ def test_mm_nvfp4_svdquant_sm100_pooled_alpha_uses_first_element():
 @pytest.mark.parametrize("m", [129, 6912])
 @pytest.mark.parametrize("rank", [32, 96])
 def test_mm_nvfp4_svdquant_autotuned(m, rank):
-    _skip_unless_sm100()
+    _skip_unless_sm100(sm8x=True)
     torch.manual_seed(0)
     n, k = 3072, 3072
     p = _make_gemm_problem(m, n, k, rank=rank)
@@ -523,7 +526,7 @@ def test_mm_nvfp4_svdquant_autotuned(m, rank):
 @pytest.mark.parametrize("use_bias", [False, True])
 @pytest.mark.parametrize("rank", [_RANK, 64])
 def test_svdquant_linear_matches_reference(use_bias, rank):
-    _skip_unless_sm100()
+    _skip_unless_sm100(sm8x=True)
     torch.manual_seed(0)
     m, n, k = 129, 3072, 3072
     device = "cuda"

@@ -33,6 +33,11 @@ from ...common.paged_kv import (
     normalize_paged_kv_scale_factors,
 )
 from ...common.scales import GlobalScale, fake_scale, normalize_scale
+from ...common.tuning import (
+    DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    AttentionTuning,
+    resolve_attention_tuning,
+)
 from ...common.tensors import (
     attention_dtype_key,
     cutlass_dtype,
@@ -326,6 +331,7 @@ def uses_nvfp4_prims_scratch(cfg: "FmhaDecodeConfig", head_dim: int) -> bool:
 
     return (
         cfg.use_q_token_kv_block_sparse_route
+        and not cfg.fp32_partial_o
         and cfg.uses_keeps_transformed_kv
         and cfg.use_bf16_q
         and cfg.use_nvfp4_kv
@@ -515,7 +521,9 @@ def get_compiled_decode(
     quant_output = cfg.quant_output
     carrier_dtype = cfg.out_dtype
     partial_dtype = carrier_dtype
-    if cfg.use_separate_reduction_kernel and cfg.use_bf16_separate_partial_o:
+    if cfg.fp32_partial_o:
+        partial_dtype = cutlass.Float32
+    elif cfg.use_separate_reduction_kernel and cfg.use_bf16_separate_partial_o:
         partial_dtype = cutlass.BFloat16
     elif carrier_dtype == cutlass.Float8E4M3FN or not cfg.use_split_kv:
         partial_dtype = cutlass.Float16
@@ -1139,6 +1147,16 @@ def launch_decode(
 def decode_reducer_compile_spec(compile_spec: DecodeCompileSpec) -> DecodeCompileSpec:
     """Share the runtime-Q reducer across exact-Q main kernels."""
     items = dict(compile_spec.config_items)
+    # The standalone reducer consumes normalized partials. Only the FP8 PV
+    # sink term uses the producer's threshold-dependent quantization scale.
+    # Preserve unknown or incomplete configurations conservatively.
+    if "v_dtype" in items and items.get("softmax_rescale_threshold_log2"):
+        from .kernel.config import FmhaDecodeConfig
+
+        if not FmhaDecodeConfig(**items).use_fp8_pv:
+            items["softmax_rescale_threshold_log2"] = (
+                DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+            )
     if items.get("fixed_seqlen_q"):
         items["fixed_seqlen_q"] = False
         del items["max_seq_len_q"]
@@ -1259,6 +1277,7 @@ def make_decode_workspace_layout(
     use_split_kv: bool = False,
     scratch_reserve: int = 0,
     bf16_separate_partials: bool = False,
+    fp32_partial_o: bool = False,
 ) -> DecodeWorkspaceLayout:
     """Lay out partials first, then zero-at-rest state.
 
@@ -1269,7 +1288,17 @@ def make_decode_workspace_layout(
     """
     partial_o_shape, partial_stats_shape, counter_shape = scratch_shapes
     partial_o_dtype = out_dtype
-    if use_separate_reduction_kernel and (
+    if fp32_partial_o:
+        if not (
+            use_split_kv
+            and use_separate_reduction_kernel
+            and out_dtype == torch.bfloat16
+        ):
+            raise ValueError(
+                "FP32 partial O requires separate reduction with BF16 output"
+            )
+        partial_o_dtype = torch.float32
+    elif use_separate_reduction_kernel and (
         bf16_separate_partials or out_dtype in (torch.bfloat16, torch.float8_e4m3fn)
     ):
         partial_o_dtype = torch.bfloat16
@@ -1559,6 +1588,8 @@ def resolve_decode_launch_spec(
     share_pattern_across_kv_heads: bool = True,
     use_attention_sinks: bool = False,
     out_scale_dtype_key: Optional[str] = None,
+    *,
+    fp32_partial_o: bool = False,
 ) -> DecodeLaunchSpec:
     """Resolve automatic policy and workspace geometry without compiling.
 
@@ -1596,7 +1627,27 @@ def resolve_decode_launch_spec(
     out_sf_dtype = (
         None if out_scale_dtype_key is None else cutlass_dtype(out_scale_dtype_key)
     )
-    arch_args = arch_config_args(torch.cuda.get_device_capability(device_index))
+    capability = torch.cuda.get_device_capability(device_index)
+    arch_args = arch_config_args(capability)
+    if fp32_partial_o and not (
+        use_q_token_kv_block_sparse_route
+        and split_kv
+        and capability == (10, 3)
+        and (num_qo_heads, num_kv_heads, head_dim, seq_len_q) == (16, 2, 256, 1)
+        and (page_size, storage_page_size) == (4, 64)
+        and q_dtype_key == out_dtype_key == "bfloat16"
+        and k_dtype_key == v_dtype_key == "float4_e2m1fn"
+        and share_pattern_across_kv_heads
+        and not packed_query
+        and not use_attention_sinks
+        and kv_layout == "HND"
+        and mask_type == "causal"
+        and window_left == -1
+    ):
+        raise ValueError(
+            "partial_o_dtype=torch.float32 requires SM103 fixed G1, HND NVFP4 KV with BF16 Q/O, "
+            "16/2 heads, D256, shared 4-token blocks, 64-token pages and split_kv=True"
+        )
 
     # Resolve a candidate against this request geometry and device policy.
     def make_config(
@@ -1775,6 +1826,13 @@ def resolve_decode_launch_spec(
                     max_splits_kv=safe_splits,
                 )
 
+    # The direct NVFP4 kernel fuses a 16-bit reduction. Select the static
+    # producer and standalone reducer before deriving scratch or the cache key.
+    if fp32_partial_o and cfg.use_split_kv:
+        if not cfg.supports_fp32_partial_o:
+            raise ValueError("Unsupported FP32 partial-O reduction geometry")
+        cfg = replace(cfg, fp32_partial_o=True)
+
     requested_splits = int(cfg.splits_kv)
     if (
         cfg.use_split_kv
@@ -1849,6 +1907,30 @@ def resolve_decode_launch_spec(
     return replace(
         resolved, policy=tuple(policy.items()), requested_splits=requested_splits
     )
+
+
+def apply_decode_softmax_rescale_threshold(
+    spec: DecodeLaunchSpec,
+    tuning: AttentionTuning | None,
+) -> tuple[DecodeLaunchSpec, float]:
+    """Validate ``tuning`` against effective ``pv_dtype`` and return an immutable spec.
+
+    Schedules without safe deferred-anchor support (FMHA Swaps-MMA-AB and fused
+    GMEM split-KV with FP16 partial O) keep exact rescaling and normalize the
+    compiled threshold to ``0.0`` so they share one compiled kernel.
+    """
+    requested = resolve_attention_tuning(tuning, p_dtype=spec.config.pv_dtype)
+    effective = (
+        requested
+        if spec.config.supports_deferred_softmax_anchor
+        else DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+    )
+    if effective != spec.config.softmax_rescale_threshold_log2:
+        spec = replace(
+            spec,
+            config=replace(spec.config, softmax_rescale_threshold_log2=effective),
+        )
+    return spec, effective
 
 
 def resolve_decode_workspace_layout(

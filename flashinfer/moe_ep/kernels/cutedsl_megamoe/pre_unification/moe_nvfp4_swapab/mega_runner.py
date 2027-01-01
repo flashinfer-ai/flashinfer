@@ -236,8 +236,7 @@ class TokenCommProblemDesc:
     combine_format: CombineFormat = CombineFormat.parse("bf16")
     # ``balanced``: locally uniform random block assignment, with exact
     # per-expert balance on each full E-token block and randomized tails.
-    # ``power_law``: Zipf-rank-frequency, matches the empirical
-    # token-to-expert distribution shape reported by the TRT team.
+    # ``power_law``: select by a Zipf rank-frequency distribution.
     route_distribution: Literal["balanced", "power_law"] = "balanced"
     # Only consulted when route_distribution == "power_law".  1.0 = classic
     # Zipf (top ~10% experts absorb ~50% tokens); larger = more skewed; 0
@@ -410,8 +409,7 @@ def _generate_topk_idx_power_law(
 ) -> np.ndarray:
     """Power-law (Zipf-rank-frequency) routing.
 
-    Matches the token-to-expert distribution shape observed by the TRT
-    team: the expert with popularity rank ``r`` (1-indexed) receives
+    The expert with popularity rank ``r`` (1-indexed) receives
     probability proportional to ``1 / r ** exponent``.  ``exponent = 1.0``
     is the classic Zipf law (top ~10% experts absorb ~50% of tokens);
     larger exponents skew further; ``exponent = 0`` degenerates to uniform.
@@ -670,10 +668,15 @@ def _compute_peer_offsets(
         local_base = int(sym_tensor.data_ptr())
         return local_base, tuple(0 for _ in range(world_size))
     import nvshmem.core
+    from nvshmem.bindings import my_pe
+
     local_base = int(sym_tensor.data_ptr())
+    local_pe = int(my_pe())
+    # NVSHMEM4Py 0.3.0 retains an extra owner reference for a self-peer view.
+    # Its offset is already known; querying it prevents the allocation freeing.
     peer_offsets_list = tuple(
-        int(nvshmem.core.get_peer_tensor(sym_tensor, peer).data_ptr())
-        - local_base
+        0 if peer == local_pe else
+        int(nvshmem.core.get_peer_tensor(sym_tensor, peer).data_ptr()) - local_base
         for peer in range(world_size)
     )
     return local_base, peer_offsets_list
@@ -912,8 +915,8 @@ class MegaMoETester:
         Reads the pipeline-timing region over a side stream while the kernel
         still occupies the launch stream; each (CTA, warp) writes a stage's
         start/end pair when that stage function completes, so a stage with
-        fewer ends than expected is where the hang sits. Diagnostic only
-        (``MEGA_HANG_DUMP_SEC``), requires ``MEGA_PIPELINE_TIMING=1``.
+        fewer ends than starts indicates where progress stopped. Pipeline timing
+        must be active for this diagnostic.
         """
         try:
             timing = self._pipeline_timing_region()
@@ -940,7 +943,7 @@ class MegaMoETester:
             print(f"[hang-dump] rank={self.rank} {tag} failed: {exc!r}", flush=True)
 
     def _start_hang_dump_watchdog(self, tag: str):
-        """Arm ``MEGA_HANG_DUMP_SEC`` dumps at 1x and 2x the delay; returns timers."""
+        """Return watchdog timers for the configured delay and twice that delay."""
         import threading
 
         seconds = self.config.diagnostics.hang_dump_sec
@@ -1501,7 +1504,7 @@ class MegaMoETester:
         nbytes = numel * torch.empty((), dtype=dtype).element_size()
         return arena.narrow(0, byte_offset, nbytes).view(dtype).reshape(shape)
 
-    def allocate_workspaces(self) -> None:
+    def allocate_workspaces(self, *, shared_workspace: Optional[torch.Tensor] = None) -> None:
         """Allocate local memory and the peer-accessible communication arena.
 
         Legacy intranode mode preserves the NVSHMEM allocations and its one
@@ -1525,9 +1528,19 @@ class MegaMoETester:
             (local_ws_bytes,), dtype=torch.uint8, device="cuda",
         )
 
+        if shared_workspace is not None:
+            if self.impl.enable_internode_relay:
+                raise ValueError("reserved NVSHMEM workspace is intranode-only")
+            if (shared_workspace.device != torch.device("cuda", torch.cuda.current_device())
+                    or shared_workspace.dtype != torch.uint8
+                    or tuple(shared_workspace.shape) != (shared_ws_bytes,)
+                    or not shared_workspace.is_contiguous()):
+                raise ValueError("reserved symmetric workspace does not match the device and kernel layout")
+
         if not self.impl.enable_internode_relay:
-            self.shared_workspace = _sym_zeros(
-                (shared_ws_bytes,), torch.uint8,
+            self.shared_workspace = (
+                _sym_zeros((shared_ws_bytes,), torch.uint8)
+                if shared_workspace is None else shared_workspace
             )
             self.symmetric_base, self.peer_offsets_list = _compute_peer_offsets(
                 self.shared_workspace, self.world_size,
@@ -2944,7 +2957,7 @@ class MegaMoETester:
             )
 
     # ------------------------------------------------------------------
-    # Workspace peek (MEGA_PEEK_WORKSPACE=1)
+    # Workspace inspection
     # ------------------------------------------------------------------
 
     def _peek_workspace(
@@ -2961,9 +2974,7 @@ class MegaMoETester:
         cast), or (c) fc2 epi (STG indexing / peer_rank_ptr_mapper.map peer
         redirect).
 
-        Gated by ``MEGA_PEEK_WORKSPACE=1`` so it never fires on perf or
-        clean validate runs.  All slicing assumes ``_kernel`` has cached
-        the region specs (it does, after ``run_kernel``).
+        Call only after the kernel has cached the region specifications.
         """
         from .megamoe_kernel import _layout_regions
 

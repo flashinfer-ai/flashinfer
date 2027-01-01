@@ -25,6 +25,13 @@ import signal
 import sys
 import threading
 from datetime import timedelta
+from pathlib import Path
+
+# Support direct execution by torchrun as well as module execution.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.comm.test_helpers.distributed import new_rank_tcp_store
 
 _PG_TIMEOUT = timedelta(minutes=60)
 _FT_TIMEOUT_MS = 2000
@@ -102,14 +109,7 @@ def main() -> int:
     )
     t = MoEEpTensors(hidden_states=x, topk_ids=topk_ids, topk_weights=topk_weights)
 
-    tcp_store = None
-    if backend == "nixl_ep":
-        tcp_store = dist.TCPStore(
-            host_name=os.environ.get("MASTER_ADDR", "127.0.0.1"),
-            port=int(os.environ.get("MASTER_PORT", "29500")) + 1,
-            world_size=world_size,
-            is_master=(rank == 0),
-        )
+    tcp_store = new_rank_tcp_store() if backend == "nixl_ep" else None
 
     knobs = [FleetAlgoKnobFaultTolerance(timeout_ms=_FT_TIMEOUT_MS)]
     if backend == "nixl_ep":

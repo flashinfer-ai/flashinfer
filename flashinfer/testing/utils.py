@@ -267,6 +267,10 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
     """
     Quantizes a 2D or 3D tensor to FP8.
 
+    Supports partial final tiles when any dimension of ``x`` is not a multiple
+    of the corresponding tile size and ``scale_shape`` is sized with ceil
+    division.
+
     Args:
         x (torch.Tensor): The 2D or 3D input tensor.
         scale_shape (tuple): The shape of the scale tensor.
@@ -286,13 +290,44 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
     fp8_info = torch.finfo(torch.float8_e4m3fn)
     fp8_amax = torch.tensor(fp8_info.max, device=x.device, dtype=torch.float32)
 
-    # 2. Tiling and Scale Calculation
     if ndim == 2:
         s0, s1 = scale_shape
         t0, t1 = tile_shape
+        logical_scale_shape = (s0, s1) if scale_major_mode == "K" else (s1, s0)
+    else:
+        s0, s1, s2 = scale_shape
+        t0, t1, t2 = tile_shape
+        logical_scale_shape = (s0, s1, s2) if scale_major_mode == "K" else (s0, s2, s1)
+
+    padded_shape = tuple(
+        s * t for s, t in zip(logical_scale_shape, tile_shape, strict=True)
+    )
+    for dim, (d, p, t) in enumerate(
+        zip(x.shape, padded_shape, tile_shape, strict=True)
+    ):
+        if t <= 0:
+            raise ValueError(f"tile_shape[{dim}] must be positive, got {t}")
+        if p < d:
+            raise ValueError(
+                f"scale_shape {scale_shape} with tile_shape {tile_shape} "
+                f"(padded_shape={padded_shape}) is too small for input shape {tuple(x.shape)}"
+            )
+
+    if tuple(x.shape) != padded_shape:
+        pad = []
+        for d, p in zip(reversed(x.shape), reversed(padded_shape), strict=True):
+            pad.extend([0, p - d])
+        x_work = torch.nn.functional.pad(x, pad)
+    else:
+        x_work = x
+
+    # 2. Tiling and Scale Calculation
+    if ndim == 2:
         if scale_major_mode == "K":
             # Tile x and find the max absolute value in each tile
-            x_tiled = rearrange(x, "(s0 t0) (s1 t1) -> s0 s1 t0 t1", s0=s0, s1=s1)
+            x_tiled = rearrange(
+                x_work, "(s0 t0) (s1 t1) -> s0 s1 t0 t1", s0=s0, s1=s1, t0=t0, t1=t1
+            )
             abs_max = reduce(x_tiled.abs(), "s0 s1 t0 t1 -> s0 s1", "max").clamp(1e-4)
             x_scale = abs_max / fp8_amax
             x_scale = torch.pow(2.0, torch.ceil(torch.log2(x_scale.abs())))
@@ -301,7 +336,9 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
             scales_repeated = repeat(x_scale, "s0 s1 -> (s0 t0) (s1 t1)", t0=t0, t1=t1)
         else:
             # Handle column-major tiling
-            x_tiled = rearrange(x, "(s1 t0) (s0 t1) -> s0 s1 t0 t1", s0=s0, s1=s1)
+            x_tiled = rearrange(
+                x_work, "(s1 t0) (s0 t1) -> s0 s1 t0 t1", s0=s0, s1=s1, t0=t0, t1=t1
+            )
             abs_max = reduce(x_tiled.abs(), "s0 s1 t0 t1 -> s0 s1", "max").clamp(1e-4)
             x_scale = abs_max / fp8_amax
             x_scale = torch.pow(2.0, torch.ceil(torch.log2(x_scale.abs())))
@@ -313,12 +350,17 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
             )
 
     elif ndim == 3:
-        s0, s1, s2 = scale_shape
-        t0, t1, t2 = tile_shape
         if scale_major_mode == "K":
             # Tile x and find the max absolute value in each tile
             x_tiled = rearrange(
-                x, "(s0 t0) (s1 t1) (s2 t2) -> s0 s1 s2 t0 t1 t2", s0=s0, s1=s1, s2=s2
+                x_work,
+                "(s0 t0) (s1 t1) (s2 t2) -> s0 s1 s2 t0 t1 t2",
+                s0=s0,
+                s1=s1,
+                s2=s2,
+                t0=t0,
+                t1=t1,
+                t2=t2,
             )
             abs_max = reduce(
                 x_tiled.abs(), "s0 s1 s2 t0 t1 t2 -> s0 s1 s2", "max"
@@ -333,7 +375,14 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
         else:
             # Handle layout where the last two axes are swapped
             x_tiled = rearrange(
-                x, "(s0 t0) (s2 t1) (s1 t2) -> s0 s1 s2 t0 t1 t2", s0=s0, s1=s1, s2=s2
+                x_work,
+                "(s0 t0) (s2 t1) (s1 t2) -> s0 s1 s2 t0 t1 t2",
+                s0=s0,
+                s1=s1,
+                s2=s2,
+                t0=t0,
+                t1=t1,
+                t2=t2,
             )
             abs_max = reduce(
                 x_tiled.abs(), "s0 s1 s2 t0 t1 t2 -> s0 s1 s2", "max"
@@ -351,6 +400,9 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
                 t2=t2,
             )
 
+    if tuple(x.shape) != padded_shape:
+        scales_repeated = scales_repeated[tuple(slice(0, d) for d in x.shape)]
+
     # 3. Final Quantization
     # Divide the original tensor by the broadcasted scales
     x_fp32 = x / (scales_repeated + 1e-8)
@@ -361,20 +413,23 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
     return x_fp8, x_scale
 
 
-def dequantize_fp8(x, x_scale, scale_major_mode):
+def dequantize_fp8(x, x_scale, scale_major_mode, tile_shape=None):
     """
-    Quantizes a 2D or 3D tensor to FP8.
+    Dequantizes a 2D or 3D FP8 tensor to float32 using blockwise scales.
 
     Args:
-        x (torch.Tensor): The 2D or 3D input tensor.
-        scale_shape (tuple): The shape of the scale tensor.
-        tile_shape (tuple): The shape of the tiles.
+        x (torch.Tensor): The 2D or 3D FP8 input tensor.
+        x_scale (torch.Tensor): The float32 block scale tensor.
         scale_major_mode (str): The tiling order, "K" for row-major like,
                                 or another value for column-major like.
+        tile_shape (tuple, optional): Tile size per axis of ``x``. Required when
+                                      any dimension of ``x`` is not a multiple of
+                                      its tile size (partial final tile) so each
+                                      scale covers its exact tile before slicing
+                                      to ``x.shape``.
 
     Returns:
-        tuple: A tuple containing the quantized FP8 tensor and the
-               calculated float32 scales.
+        torch.Tensor: The dequantized float32 tensor with the same shape as ``x``.
     """
     # 1. Assertions and Initial Setup
     ndim = x.ndim
@@ -382,6 +437,30 @@ def dequantize_fp8(x, x_scale, scale_major_mode):
     assert ndim == len(x_scale.shape)
 
     # 2. Tiling and Scale Calculation
+    if tile_shape is not None:
+        assert ndim == len(tile_shape)
+        if ndim == 2:
+            scale = x_scale if scale_major_mode == "K" else x_scale.transpose(0, 1)
+        else:
+            scale = x_scale if scale_major_mode == "K" else x_scale.transpose(1, 2)
+        for dim, (d, s, t) in enumerate(
+            zip(x.shape, scale.shape, tile_shape, strict=True)
+        ):
+            if t <= 0:
+                raise ValueError(f"tile_shape[{dim}] must be positive, got {t}")
+            if s * t < d:
+                raise ValueError(
+                    f"x_scale shape {tuple(x_scale.shape)} with tile_shape {tile_shape} "
+                    f"cannot cover input shape {tuple(x.shape)} along dim {dim}"
+                )
+        scale_full = scale.to(torch.float32)
+        for dim, (d, t) in enumerate(zip(x.shape, tile_shape, strict=True)):
+            if t != 1:
+                scale_full = scale_full.repeat_interleave(t, dim=dim)
+            if scale_full.shape[dim] != d:
+                scale_full = scale_full.narrow(dim, 0, d)
+        return x.to(torch.float32) * scale_full
+
     if ndim == 2:
         if scale_major_mode == "K":
             s0, s1 = x_scale.shape

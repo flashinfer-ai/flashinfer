@@ -114,7 +114,7 @@ def _metadata(scales, group):
 # CPU: codec table and index models.
 
 
-def test_codec_table_keeps_g128_and_adds_small_groups():
+def test_codec_table_keeps_g128_and_packs_one_byte_per_scale():
     module = _block_codec_module()
     seed_bytes = {"prq2": 64, "prq1": 32, "prq3": 96}
     for family in FAMILIES:
@@ -126,7 +126,7 @@ def test_codec_table_keeps_g128_and_adds_small_groups():
         )
         assert module.prq_scale_unit(family) == (256, 2)
         assert module.prq_metadata_shape(family, 8, 512) == (2, 8, 2)
-        for group in GROUPS:
+        for group in (16, 32, 64, 256):
             name = module.prq_codec_name(family, group)
             assert name == f"{family}_g{group}"
             codec = module.PRQ_DENSE_CODECS[name]
@@ -136,11 +136,21 @@ def test_codec_table_keeps_g128_and_adds_small_groups():
             )
             assert module.prq_family(name) == family
             assert module.prq_group_size(name) == group
-            assert module.prq_scale_unit(name) == (128, 128 // group)
-            assert module.prq_metadata_shape(name, 8, 512) == (4, 8, 128 // group)
+            unit_k = 256 if group == 256 else 128
+            assert module.prq_scale_unit(name) == (unit_k, unit_k // group)
+            assert module.prq_metadata_shape(name, 8, 512) == (
+                512 // unit_k,
+                8,
+                unit_k // group,
+            )
+            if group == 256:
+                with pytest.raises(ValueError, match="divisible"):
+                    module.prq_metadata_shape(name, 8, 320)
+            else:
+                assert module.prq_metadata_shape(name, 8, 320) == (8 * (320 // group),)
     assert module.dense_block_codec("prq2") == module.PRQ_DENSE_CODECS["prq2"]
     with pytest.raises(ValueError):
-        module.prq_codec_name("prq2", 64)
+        module.prq_codec_name("prq2", 8)
     with pytest.raises(ValueError, match="unsupported"):
         module.block_codec("prq2_g32")
 

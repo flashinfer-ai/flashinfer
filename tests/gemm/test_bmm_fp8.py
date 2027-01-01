@@ -7,9 +7,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from flashinfer import autotune, bmm_fp8
+from flashinfer import autotune, bmm_fp8, mm_fp8
 from flashinfer.gemm.gemm_base import get_gemm_module
-from flashinfer.utils import get_compute_capability
+from flashinfer.utils import get_compute_capability, is_sm12x_supported
+from tests.utils.test_helpers.pdl import late_store
 from tests.utils_fp8 import to_float8
 
 
@@ -107,26 +108,30 @@ _SMOKE_CASES = [
 )
 def test_bmm_fp8(b, m, n, k, input_dtype, mat2_dtype, res_dtype, backend, auto_tuning):
     compute_capability = get_compute_capability(torch.device("cuda"))
-    if backend == "cutlass" and compute_capability[0] not in [10, 11, 12]:
+    if backend == "cutlass" and compute_capability[0] not in [8, 10, 11, 12]:
         pytest.skip(
             "bmm_fp8 with cutlass backend is only supported on SM100, SM110, and SM120/121 GPUs."
         )
     if backend == "cute-dsl":
-        if compute_capability != (10, 7):
+        if compute_capability != (10, 7) and compute_capability[0] != 8:
             pytest.skip(
                 "bmm_fp8 with cute-dsl backend is only supported on SM107 GPUs."
             )
-        # Imported here, not at module scope: on this branch the device is
-        # SM107 and the cute-dsl backend was explicitly requested, so the DSL is
-        # expected present. cute_dsl.utils imports cutlass at module scope and
-        # re-exports this probe both before and after #4753.
-        from flashinfer.cute_dsl.utils import is_rubin_cute_dsl_available
+        # SM8x runs its own FP8 GEMM, needing only the DSL package; SM107 the
+        # Rubin helpers.
+        from flashinfer.cute_dsl import (
+            is_cute_dsl_available,
+            is_rubin_cute_dsl_available,
+        )
 
-        if not is_rubin_cute_dsl_available():
+        sm107 = compute_capability == (10, 7)
+        if sm107 and not is_rubin_cute_dsl_available():
             pytest.skip(
                 "bmm_fp8 with cute-dsl backend requires CuTe DSL >= 4.8 "
                 "(cutlass.utils.rubin_helpers)."
             )
+        if not sm107 and not is_cute_dsl_available():
+            pytest.skip("bmm_fp8 with cute-dsl backend requires CuTe DSL.")
         if m % 16 != 0 or n % 16 != 0 or k % 16 != 0:
             pytest.skip(
                 "bmm_fp8 with cute-dsl backend requires m, n, k to be multiples of 16."
@@ -135,7 +140,7 @@ def test_bmm_fp8(b, m, n, k, input_dtype, mat2_dtype, res_dtype, backend, auto_t
             pytest.skip(
                 "bmm_fp8 with cute-dsl backend requires A and B to have the same dtype."
             )
-        if m < 256 or n < 128:
+        if sm107 and (m < 256 or n < 128):
             pytest.skip(
                 "bmm_fp8 with cute-dsl backend requires m >= 256 and n >= 128 "
                 "(2-CTA tile); smaller problems have no valid SM107 config."
@@ -268,9 +273,12 @@ def test_bmm_fp8_bias_rejected() -> None:
     misaligned = torch.empty(bias.numel() + 1, device="cuda", dtype=bias.dtype)[1:]
     with pytest.raises(ValueError, match="aligned"):
         bmm_fp8(*args, bias=misaligned)
-    # Under skip_check=True the binding refuses it.
-    with pytest.raises(RuntimeError, match="16-byte aligned"):
-        bmm_fp8(*args, bias=misaligned, skip_check=True)
+    # Under skip_check=True the binding refuses it. SM8x without FP8 MMA runs its
+    # own GEMM, which adds any bias.
+    major, minor = get_compute_capability(torch.device("cuda"))
+    if major != 8 or minor == 9:
+        with pytest.raises(RuntimeError, match="16-byte aligned"):
+            bmm_fp8(*args, bias=misaligned, skip_check=True)
 
 
 def test_bmm_fp8_bias_tuning_key() -> None:
@@ -297,6 +305,139 @@ def test_bmm_fp8_bias_tuning_key() -> None:
     assert runner.get_cache_key_extras(inputs + [bias]) != runner.get_cache_key_extras(
         inputs + [bias_16]
     )
+
+
+@pytest.mark.parametrize(
+    "m,n,k,dtype",
+    [
+        (1, 16, 128, torch.float16),
+        (3, 528, 256, torch.bfloat16),
+        (7, 24, 144, torch.float16),
+        (1, 2688, 10304, torch.bfloat16),
+        (8, 10304, 2688, torch.bfloat16),
+    ],
+)
+def test_bmm_fp8_sm12x_decode_replay(m, n, k, dtype):
+    """Force the warp tactic, including the single-stage drain and an odd M."""
+    from flashinfer.gemm import gemm_base
+
+    if not torch.cuda.is_available() or not is_sm12x_supported(torch.device("cuda")):
+        pytest.skip("SM12x CUTLASS only")
+    runner = gemm_base.get_gemm_sm120_module_cutlass_fp8().cutlass_fp8_gemm_runner()
+
+    def fp8(rows):
+        return torch.randint(-2, 3, (1, rows, k), device="cuda").to(torch.float8_e4m3fn)
+
+    a, w = fp8(m), fp8(n)
+    sa, sb = torch.ones(1, device="cuda"), torch.full((1,), 0.5, device="cuda")
+    out = torch.empty((1, m, n), device="cuda", dtype=dtype)
+    inputs = [a, w.mT, sa, sb, out, torch.empty(0, device="cuda")]
+    assert runner.get_valid_tactics(inputs, None) == [-1, 0]
+
+    def check():
+        ref = torch.bmm(a.float(), w.mT.float()) * (sa * sb)
+        torch.testing.assert_close(out, ref.to(dtype), rtol=0, atol=0)
+
+    runner.forward(inputs, tactic=0)
+    # Check scale visibility in stream order. The decode launch does not enable PDL.
+    late_store(sa, 0.25)
+    runner.forward(inputs, tactic=0)
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        runner.forward(inputs, tactic=0)
+    a.copy_(fp8(m))
+    w.copy_(fp8(n))
+    sb.fill_(0.25)
+    out.fill_(torch.nan)
+    graph.replay()
+    check()
+
+
+def test_bmm_fp8_sm12x_decode_revalidates_cached_tactic():
+    from flashinfer.gemm import gemm_base
+
+    if not torch.cuda.is_available() or not is_sm12x_supported(torch.device("cuda")):
+        pytest.skip("SM12x CUTLASS only")
+    runner = gemm_base.get_gemm_sm120_module_cutlass_fp8().cutlass_fp8_gemm_runner()
+    a = torch.ones((1, 9, 128), device="cuda").to(torch.float8_e4m3fn)
+    storage = torch.ones(16 * 128 + 1, device="cuda").to(a.dtype)
+    w = storage[:-1].view(1, 16, 128)
+    s = torch.ones(1, device="cuda")
+    out = torch.empty((1, 9, 16), device="cuda", dtype=torch.bfloat16)
+    work = torch.empty(
+        gemm_base.DEFAULT_WORKSPACE_SIZE, device="cuda", dtype=torch.uint8
+    )
+    for x, weight, dst in [
+        (a, w, out),
+        (a[:, :8], storage[1:].view_as(w), out[:, :8]),
+    ]:
+        inputs = [x, weight.mT, s, s, dst, work]
+        assert runner.get_valid_tactics(inputs, None) == [-1]
+        assert not runner.validate_tactic(inputs, 0)
+        dst.fill_(torch.nan)
+        runner.forward(inputs, tactic=0)
+        assert (dst == 128).all()
+
+
+# The fuzzer has no axis for a scale that the previous kernel is still writing, so
+# that case is anchored here. mm_fp8 runs the same CUTLASS GEMM with alpha as its
+# first scale.
+@pytest.mark.parametrize("api", ["bmm_fp8", "mm_fp8"])
+@pytest.mark.parametrize("m", [1, 128])
+def test_bmm_fp8_cutlass_pdl_waits_for_scale(m: int, api: str) -> None:
+    device = torch.device("cuda")
+    major, minor = get_compute_capability(device)
+    op = bmm_fp8 if api == "bmm_fp8" else mm_fp8
+    if not op.is_backend_supported("cutlass", major * 10 + minor):
+        pytest.skip(f"{api} has no cutlass backend on this GPU.")
+    if major in (8, 12):
+        # SM12x runs a different CUTLASS kernel, with copy kernels before it, and
+        # SM8x runs its own dense GEMM; the helper kernel needs griddepcontrol.
+        pytest.skip("Covers the SM100-family CUTLASS FP8 GEMM only.")
+    torch.manual_seed(0)
+    n = k = 4096
+    input_fp8, input_inv_s = to_float8(
+        torch.randn([1, m, k], device=device, dtype=torch.bfloat16)
+    )
+    mat2 = torch.randn([1, n, k], device=device, dtype=torch.bfloat16)
+    if api == "bmm_fp8":
+        mat2_fp8, mat2_inv_s = to_float8(mat2.transpose(-2, -1))
+        first_scale = input_inv_s
+        expected = torch.empty([1, m, n], device=device, dtype=torch.bfloat16)
+
+        def gemm(scale: torch.Tensor, out: torch.Tensor) -> None:
+            bmm_fp8(
+                input_fp8,
+                mat2_fp8,
+                scale,
+                mat2_inv_s,
+                torch.bfloat16,
+                out,
+                backend="cutlass",
+            )
+
+    else:
+        mat2_fp8, mat2_inv_s = to_float8(mat2[0])
+        first_scale = input_inv_s * mat2_inv_s
+        expected = torch.empty([m, n], device=device, dtype=torch.bfloat16)
+
+        def gemm(scale: torch.Tensor, out: torch.Tensor) -> None:
+            mm_fp8(
+                input_fp8[0], mat2_fp8, scale, torch.bfloat16, out, backend="cutlass"
+            )
+
+    gemm(first_scale, expected)
+
+    # The scale the previous kernel is still producing, as in a dynamic-scale pipeline.
+    # No other kernel may run between that producer and the GEMM.
+    scale_value = first_scale.item()
+    scale = torch.full_like(first_scale, scale_value * 4)
+    out = torch.empty_like(expected)
+    late_store(scale, scale_value)
+    gemm(scale, out)
+
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

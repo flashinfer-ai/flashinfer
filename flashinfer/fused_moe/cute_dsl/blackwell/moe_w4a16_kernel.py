@@ -284,7 +284,6 @@ class Sm100W4A16GroupedGemmKernel:
         gather_input: bool = False,
         gather_top_k: int = 1,
         enable_iket: bool = False,
-        pdl_wait_sched_counter: bool = True,
     ):
         """Initialize the W4A16 grouped GEMM configuration."""
         self.enable_iket = enable_iket
@@ -354,7 +353,6 @@ class Sm100W4A16GroupedGemmKernel:
             )
         self.use_fused_finalize = use_fused_finalize
         self.enable_pdl = enable_pdl
-        self.pdl_wait_sched_counter = pdl_wait_sched_counter
         self.short_k_acc = False
         # Group low-latency decode route tiles (N < 64) vs high-N prefill tiles:
         # - Low-latency tiles prune sparse 4-warp gather groups, keep predicated
@@ -1180,12 +1178,12 @@ class Sm100W4A16GroupedGemmKernel:
         group_idx = cutlass.Int32(group_count)
         distance_to_boundary = cutlass.Int32(-1)
         if is_routed_tile:
-            route_start = route_tile_idx * self.cta_tile_shape_mnk[1]
+            route_start = cutlass.Int32(route_tile_idx * self.cta_tile_shape_mnk[1])
             group_idx = tile_idx_to_expert_idx[route_tile_idx]
             distance_to_boundary = tile_idx_to_mn_limit[route_tile_idx] - route_start
         cur_sTile_info = sTile_info[(None, tile_info_producer_state.index)]
         with cute.arch.elect_one():
-            cur_sTile_info[0] = cta_tile_coord_m
+            cur_sTile_info[0] = cutlass.Int32(cta_tile_coord_m)
             cur_sTile_info[1] = route_start
             cur_sTile_info[2] = group_idx
             cur_sTile_info[3] = distance_to_boundary
@@ -2042,19 +2040,12 @@ class Sm100W4A16GroupedGemmKernel:
                             _iket.range_pop()
                     if use_dynamic_claim:
                         # Wave 0 is already published for weight TMA prefetch.
-                        # Wait before touching the counter on standalone calls
-                        # (for self-reset isolation) and prefill tiles (so early
-                        # FC2 clusters do not burst TMA weight loads during
-                        # FC1's compute-saturated tail). Low-latency FC2 inside
-                        # launch_w4a16_moe skips this wait to prefetch multiple
-                        # decode tiles during PDL overlap.
+                        # Wait before touching the self-resetting dynamic
+                        # counter so any prior kernel on the stream has finished
+                        # its counter reset (and prefill FC2 clusters do not
+                        # burst weight TMA loads during FC1's compute tail).
                         if cutlass.const_expr(
-                            self.enable_pdl
-                            and not self.gather_input
-                            and (
-                                self.pdl_wait_sched_counter
-                                or not self.is_low_latency_tile
-                            )
+                            self.enable_pdl and not self.gather_input
                         ):
                             griddepcontrol_wait()
                         # Acquire a tile_info slot before claiming from the

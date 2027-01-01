@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import socket
 from datetime import timedelta
 
 import pytest
@@ -12,6 +11,7 @@ import torch.multiprocessing as mp
 from b12x.comm.pcie.pcie_hierarchical import PCIeHierarchicalAllReduce
 from b12x.comm.pcie import _owner_preparation as preparation
 from b12x.preparation import PreparationSession
+from tests.comm.test_helpers.distributed import file_rendezvous
 
 
 pytestmark = pytest.mark.skipif(
@@ -20,12 +20,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 WORLD_SIZE = int(os.getenv("B12X_PCIE_HIERARCHICAL_TEST_WORLD_SIZE", "12"))
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _expected(elements: int, world_size: int, device: torch.device) -> torch.Tensor:
@@ -37,7 +31,7 @@ def _expected(elements: int, world_size: int, device: torch.device) -> torch.Ten
     return torch.stack(values).sum(dim=0).to(torch.bfloat16)
 
 
-def _worker(rank: int, world_size: int, port: int, mode: str) -> None:
+def _worker(rank: int, world_size: int, init_method: str, mode: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     os.environ["B12X_PCIE_HIERARCHICAL_DOUBLE_BUFFER"] = str(int(mode == "double"))
@@ -48,7 +42,7 @@ def _worker(rank: int, world_size: int, port: int, mode: str) -> None:
     os.environ["B12X_PCIE_HIERARCHICAL_BF16X2_MAX_ELEMENTS"] = "7168"
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -144,9 +138,10 @@ def test_pcie_hierarchical_eager_and_graph_correctness(mode: str) -> None:
         pytest.skip(
             f"need {WORLD_SIZE} CUDA devices, found {torch.cuda.device_count()}"
         )
-    mp.spawn(
-        _worker,
-        args=(WORLD_SIZE, _free_port(), mode),
-        nprocs=WORLD_SIZE,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _worker,
+            args=(WORLD_SIZE, init_method, mode),
+            nprocs=WORLD_SIZE,
+            join=True,
+        )

@@ -101,7 +101,7 @@ quantized as one more K sequence of `ceil(Skv / kv_block_size)` tokens;
 | Split-KV | Rejected: only the direct output store applies `sfV` and `v_mean` | No split-KV launch |
 | K transport (`SageKTransport`) | `SMEM` for every K block size: the load warp stages each K tile's scales | `GMEM` for 4-token and coarser blocks (softmax loads them before the score wait); `SMEM` for 1-token blocks |
 | Score scaling (`SageScoreScaling`) | `DEQUANTIZED` on dense Q128/KV128 tiles; on Q64/KV256 tiles and routes, `BLOCK` for 4-token and coarser blocks, `DEQUANTIZED` for 1-token blocks | `BLOCK` per 16-column block for 16-token and coarser blocks; `DEQUANTIZED` for 4- and 1-token blocks |
-| P scale `C` | `448 * 2**-h`, `h` = `softmax_rescale_threshold_log2` (0 to 8, default 8) | 1: the lazy correction lets `p` reach `2**8` |
+| P scale `C` | `448 * 2**-h`, `h` = `softmax_rescale_threshold_log2` (0 to 8, default 0) | `448 * 2**-h`, `h` = `softmax_rescale_threshold_log2` (0 to 8, default 0) |
 
 `BLOCK` keeps the scores raw and folds `sfQ * sfK` into each block's maximum and
 exp2 multiplier; `DEQUANTIZED` multiplies the scores in place in the max pass,
@@ -158,10 +158,11 @@ K scales in `SageKScalesResource` and V scales in `SageVScalesResource`.
 ## Limitations
 
 - INT8 Q/K needs SM100a/B200 (hardware/ABI): only SM100 has the INT8 tcgen05 MMA kind.
-- With the default threshold the decode kernel quantizes P at `C = 1.75`, so
-  probabilities far below the anchor round to E4M3 subnormals or zero; rows whose
-  largest scores come first, such as sinks in the leading blocks, lose the most.
-  `h = 0` keeps exact anchors and `C = 448` (hardware/ABI: E4M3 range).
+- With an explicit threshold of 8 binades, the decode kernel quantizes P at
+  `C = 1.75`, so probabilities far below the anchor round to E4M3 subnormals or
+  zero; rows whose largest scores come first, such as sinks in the leading
+  blocks, lose the most. The default `h = 0` keeps exact anchors and `C = 448`
+  (hardware/ABI: E4M3 range).
 - `head_dim=128` only; context Sage plans are dense, fixed-length and unwindowed; decode Sage plans are contiguous only (not implemented).
 - Decode: no split-KV, variable-Q, sliding-window or attention-sink plans (not implemented).
 - Context: a V mean cannot be combined with attention sinks (not implemented).

@@ -3,8 +3,6 @@
 
 import importlib
 import os
-import socket
-from datetime import timedelta
 
 import pytest
 import torch
@@ -17,7 +15,11 @@ from flashinfer.comm import (
     supports_tp_moe_finalize_rmsnorm,
     tp_moe_finalize_rmsnorm,
 )
-from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import (
+    connect_launcher_store,
+    file_rendezvous,
+    gpu_cases,
+)
 
 TOPK = 8
 HIDDEN_SIZE = 4096
@@ -35,12 +37,6 @@ def _assert_model_close(
     assert rel_l2 < 1e-3, f"{prefix}relative L2 error {rel_l2.item():.6g}"
     # One BF16 ULP for output magnitudes in [8, 16); relative L2 limits aggregate error.
     assert max_abs <= 0.0625, f"{prefix}maximum absolute error {max_abs.item():.6g}"
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
 
 
 def _reference(
@@ -171,17 +167,10 @@ def _make_permuted(
     return gemm2_permuted, physical_rows.to(torch.int32).view(num_tokens, TOPK)
 
 
-def _init_group(local_rank: int, master_port: int | None, world_size: int) -> None:
+def _init_group(local_rank: int, init_method: str | None, world_size: int) -> None:
     torch.cuda.set_device(local_rank)
-    if master_port is None:
-        store = dist.TCPStore(
-            os.environ["MASTER_ADDR"],
-            int(os.environ["MASTER_PORT"]),
-            world_size,
-            False,
-            timeout=timedelta(seconds=180),
-        )
-        store = dist.PrefixStore(os.environ["FLASHINFER_TP_TEST_CASE"], store)
+    if init_method is None:
+        store = connect_launcher_store(os.environ["FLASHINFER_TP_TEST_CASE"])
         dist.init_process_group(
             "nccl", store=store, rank=int(os.environ["RANK"]), world_size=world_size
         )
@@ -190,7 +179,7 @@ def _init_group(local_rank: int, master_port: int | None, world_size: int) -> No
             "nccl",
             rank=local_rank,
             world_size=world_size,
-            init_method=f"tcp://127.0.0.1:{master_port}",
+            init_method=init_method,
         )
 
 
@@ -212,8 +201,8 @@ def _run_env_worker(worker, args) -> None:
     assert process.exitcode == 0, f"collective worker exited with {process.exitcode}"
 
 
-def _worker(local_rank: int, master_port: int | None, world_size: int) -> None:
-    _init_group(local_rank, master_port, world_size)
+def _worker(local_rank: int, init_method: str | None, world_size: int) -> None:
+    _init_group(local_rank, init_method, world_size)
     device = torch.device("cuda", local_rank)
     finalize_module = importlib.import_module("flashinfer.comm.tp_moe_finalize_rmsnorm")
     assert not collective_support(local_rank != 0, dist.group.WORLD, device), (
@@ -653,9 +642,9 @@ def _worker(local_rank: int, master_port: int | None, world_size: int) -> None:
 
 
 def _allocation_failure_worker(
-    local_rank: int, master_port: int | None, world_size: int, site: str
+    local_rank: int, init_method: str | None, world_size: int, site: str
 ) -> None:
-    _init_group(local_rank, master_port, world_size)
+    _init_group(local_rank, init_method, world_size)
     import torch.distributed._symmetric_memory as symm_mem
 
     # Rank 0 fails either the symmetric workspace or the local FP32 scratch
@@ -679,13 +668,13 @@ def _allocation_failure_worker(
 
 def _path_worker(
     local_rank: int,
-    master_port: int | None,
+    init_method: str | None,
     world_size: int,
     path: str,
     routing_fp32: bool,
     weight_before_norm: bool,
 ) -> None:
-    _init_group(local_rank, master_port, world_size)
+    _init_group(local_rank, init_method, world_size)
     module = importlib.import_module("flashinfer.comm.tp_moe_finalize_rmsnorm")
     selector = module._select_path
     crossover_fn = module._token_crossover
@@ -867,11 +856,12 @@ def test_tp_moe_finalize_rmsnorm_paths(
     else:
         if torch.cuda.device_count() < world_size:
             pytest.skip(f"{world_size} GPUs are required")
-        mp.spawn(
-            _path_worker,
-            args=(_free_port(), world_size, path, routing_fp32, weight_before_norm),
-            nprocs=world_size,
-        )
+        with file_rendezvous() as init_method:
+            mp.spawn(
+                _path_worker,
+                args=(init_method, world_size, path, routing_fp32, weight_before_norm),
+                nprocs=world_size,
+            )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -886,7 +876,8 @@ def test_tp_moe_finalize_rmsnorm_eager_and_cudagraph(world_size: int) -> None:
         return
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"{world_size} GPUs are required")
-    mp.spawn(_worker, args=(_free_port(), world_size), nprocs=world_size)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, world_size), nprocs=world_size)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -907,11 +898,12 @@ def test_tp_moe_finalize_rmsnorm_allocation_failure_is_rank_consistent(
         return
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"{world_size} GPUs are required")
-    mp.spawn(
-        _allocation_failure_worker,
-        args=(_free_port(), world_size, site),
-        nprocs=world_size,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _allocation_failure_worker,
+            args=(init_method, world_size, site),
+            nprocs=world_size,
+        )
 
 
 # --------------------------------------------------------------------------- the Cake backend
@@ -944,13 +936,13 @@ def _warm_cake_libraries() -> None:
 
 def _cake_worker(
     local_rank: int,
-    master_port: int | None,
+    init_method: str | None,
     world_size: int,
     backend: str,
     routing_fp32: bool,
     weight_before_norm: bool,
 ) -> None:
-    _init_group(local_rank, master_port, world_size)
+    _init_group(local_rank, init_method, world_size)
     module = importlib.import_module("flashinfer.comm.tp_moe_finalize_rmsnorm")
     cake_jit = importlib.import_module(
         "flashinfer.cake_tp_moe_finalize_rmsnorm_backend.cake_jit"
@@ -1122,11 +1114,18 @@ def test_tp_moe_finalize_rmsnorm_cake_backend(
         if torch.cuda.device_count() < world_size:
             pytest.skip(f"{world_size} GPUs are required")
         _warm_cake_libraries()
-        mp.spawn(
-            _cake_worker,
-            args=(_free_port(), world_size, backend, routing_fp32, weight_before_norm),
-            nprocs=world_size,
-        )
+        with file_rendezvous() as init_method:
+            mp.spawn(
+                _cake_worker,
+                args=(
+                    init_method,
+                    world_size,
+                    backend,
+                    routing_fp32,
+                    weight_before_norm,
+                ),
+                nprocs=world_size,
+            )
 
 
 def test_tp_moe_finalize_rmsnorm_backend_keyword() -> None:
@@ -1176,12 +1175,12 @@ def test_tp_moe_finalize_rmsnorm_backend_keyword() -> None:
 
 def _per_expert_h8192_worker(
     local_rank: int,
-    master_port: int | None,
+    init_method: str | None,
     world_size: int,
     path: str,
     weight_before_norm: bool,
 ) -> None:
-    _init_group(local_rank, master_port, world_size)
+    _init_group(local_rank, init_method, world_size)
     module = importlib.import_module("flashinfer.comm.tp_moe_finalize_rmsnorm")
     selector = module._select_path
     crossover_fn = module._token_crossover
@@ -1538,8 +1537,9 @@ def test_tp_moe_finalize_rmsnorm_hidden8192_per_expert_fp32(
     else:
         if torch.cuda.device_count() < world_size:
             pytest.skip(f"{world_size} GPUs are required")
-        mp.spawn(
-            _per_expert_h8192_worker,
-            args=(_free_port(), world_size, path, weight_before_norm),
-            nprocs=world_size,
-        )
+        with file_rendezvous() as init_method:
+            mp.spawn(
+                _per_expert_h8192_worker,
+                args=(init_method, world_size, path, weight_before_norm),
+                nprocs=world_size,
+            )
