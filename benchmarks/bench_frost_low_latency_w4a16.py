@@ -700,14 +700,16 @@ def main():
 
         nw1, ns1 = native_layout(w1, s1, True)
         nw2, ns2 = native_layout(w2, s2, False)
+        # The arch checks above admit Prims-TS for MXFP4 weights only, whose
+        # GEMMs take no per-expert output scalars (a1 and a2 are 1 here).
         view = dict(
             gemm1_weights=nw1,
             gemm1_weights_scale=ns1,
             gemm2_weights=nw2,
             gemm2_weights_scale=ns2,
-            output1_scale_scalar=a1,
-            output1_scale_gate_scalar=a1,
-            output2_scale_scalar=a2,
+            output1_scale_scalar=None,
+            output1_scale_gate_scalar=None,
+            output2_scale_scalar=None,
         )
     cfg = MoEConfig(
         RoutingConfig(e, k),

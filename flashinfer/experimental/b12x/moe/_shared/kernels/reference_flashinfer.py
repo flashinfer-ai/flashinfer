@@ -337,6 +337,11 @@ def moe_reference_w4a16_fp4_e8m0_k32_flashinfer_prepared(
 
     g1_scale = _per_expert_float32(w1_alphas, num_experts=int(E), device=x.device)
     g2_scale = _per_expert_float32(w2_alphas, num_experts=int(E), device=x.device)
+    # The MXFP4 x BF16 GEMMs take no per-expert output scalars.
+    if not (bool((g1_scale == 1).all()) and bool((g2_scale == 1).all())):
+        raise NotImplementedError(
+            "FlashInfer TRT-LLM FP4 oracle does not apply per-expert alphas"
+        )
     clamp_limit = None
     if swiglu_limit is not None:
         if activation != "silu":
@@ -366,9 +371,9 @@ def moe_reference_w4a16_fp4_e8m0_k32_flashinfer_prepared(
         gemm2_weights=prepared.w2,
         gemm2_weights_scale=prepared.w2_scale,
         gemm2_bias=None,
-        output1_scale_scalar=g1_scale,
-        output1_scale_gate_scalar=g1_scale,
-        output2_scale_scalar=g2_scale,
+        output1_scale_scalar=None,
+        output1_scale_gate_scalar=None,
+        output2_scale_scalar=None,
         num_experts=int(E),
         top_k=int(topk_ids.shape[1]),
         n_group=1,

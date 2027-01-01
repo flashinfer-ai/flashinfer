@@ -983,13 +983,7 @@ def test_trtllm_fp4_mxfp4_moe_valid_dims_matches_dequant_reference(
         .view(torch.float8_e4m3fn)
         .reshape(num_experts, ho, pi // sf_vec_size)
     )
-    # mxfp4 x mxfp8: c_global_sf and all per-tensor global scales are 1.0, so the
-    # epilogue scale scalars are all 1.0 (one per expert).
-    scale_c_fc1 = (1.0 / args_pad.gemm1_scales_global) * (
-        1.0 / args_pad.hidden_states_scale_global
-    )
-    scale_gate_fc1 = scale_c_fc1
-    scale_c_fc2 = 1.0 / args_pad.gemm2_scales_global
+    # mxfp4 x mxfp8: the MXFP4 GEMMs take no per-expert output scalars.
 
     kernel_inputs = moe.quantize_inputs(
         hidden_states, args_pad.hidden_states_scale_global, is_swizzling=False
@@ -1010,9 +1004,9 @@ def test_trtllm_fp4_mxfp4_moe_valid_dims_matches_dequant_reference(
             gemm2_weights=gemm2_weights_shuffled,
             gemm2_weights_scale=gemm2_scales_shuffled,
             gemm2_bias=None,
-            output1_scale_scalar=scale_c_fc1,
-            output1_scale_gate_scalar=scale_gate_fc1,
-            output2_scale_scalar=scale_c_fc2,
+            output1_scale_scalar=None,
+            output1_scale_gate_scalar=None,
+            output2_scale_scalar=None,
             num_experts=num_experts,
             top_k=top_k,
             n_group=None,

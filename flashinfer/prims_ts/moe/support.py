@@ -441,6 +441,20 @@ def is_prims_ts_nvfp4_supported(
     return True, ""
 
 
+def _refuse_mx_output_scalars(kwargs: dict[str, Any]) -> tuple[bool, str]:
+    """The MXFP4 GEMMs do not apply the per-expert output scalars: refuse them."""
+    for name in (
+        "output1_scale_scalar",
+        "output1_scale_gate_scalar",
+        "output2_scale_scalar",
+    ):
+        if kwargs.get(name) is not None:
+            return False, (
+                f"{name} must be None with MXFP4 weights: these GEMMs do not apply it"
+            )
+    return True, ""
+
+
 def is_prims_ts_mxfp4_mxfp8_supported(
     runner: Any,
     moe_inputs: Any,
@@ -489,16 +503,12 @@ def is_prims_ts_mxfp4_mxfp8_supported(
         return False, "fused shared experts are not supported"
     if runner.intermediate_size % 128 != 0 or runner.hidden_size % 128 != 0:
         return False, "hidden_size and intermediate_size must be multiples of 128"
-    required = (
-        "gemm1_weights_scale",
-        "gemm2_weights_scale",
-        "output1_scale_scalar",
-        "output1_scale_gate_scalar",
-        "output2_scale_scalar",
-    )
-    for name in required:
+    for name in ("gemm1_weights_scale", "gemm2_weights_scale"):
         if kwargs.get(name) is None:
             return False, f"{name} is required"
+    ok, reason = _refuse_mx_output_scalars(kwargs)
+    if not ok:
+        return False, reason
 
     try:
         if pair is None:
@@ -577,16 +587,12 @@ def is_prims_ts_mxfp4_bf16_supported(
     if runner.intermediate_size % 128 != 0 or runner.hidden_size % 128 != 0:
         return False, "hidden_size and intermediate_size must be multiples of 128"
 
-    required = (
-        "gemm1_weights_scale",
-        "gemm2_weights_scale",
-        "output1_scale_scalar",
-        "output1_scale_gate_scalar",
-        "output2_scale_scalar",
-    )
-    for name in required:
+    for name in ("gemm1_weights_scale", "gemm2_weights_scale"):
         if kwargs.get(name) is None:
             return False, f"{name} is required"
+    ok, reason = _refuse_mx_output_scalars(kwargs)
+    if not ok:
+        return False, reason
 
     try:
         if pair is None:

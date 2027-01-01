@@ -1560,6 +1560,9 @@ def bench_trtllm_gen_fused_moe_autotuner_fp4(
         [hidden_states_global_scale * w2_global_scale] * local_num_experts,
         device=device,
     )
+    if quant_mode != "NvFP4xNvFP4":
+        # The MXFP4 GEMMs take no per-expert output scalars.
+        output1_scale_scalar = output1_scale_gate_scalar = output2_scale_scalar = None
     effective_clamp_limit = (
         gemm1_clamp_limit if gemm1_clamp_limit is not None else swiglu_limit
     )

@@ -1389,9 +1389,11 @@ def testTrtllmFp4BlockScaleMoe(args):
         rows, _sf_outer(hidden_size), _sf_inner(intermediate_size)
     )
 
-    # Create scale scalars using shared utility
+    # Create scale scalars using shared utility; the MXFP4 GEMMs take none.
     output1_scale_scalar, output1_scale_gate_scalar, output2_scale_scalar = (
-        create_moe_output_scale_scalars(rows, device)
+        (None, None, None)
+        if is_mxfp4
+        else create_moe_output_scale_scalars(rows, device)
     )
     gemm1_bias = gemm2_bias = None
     if args.gemm_bias:
@@ -1662,9 +1664,10 @@ def testTrtllmFp8PerTensorScaleMoe(args):
             gemm2_per_channel_weight_scale=torch.ones(
                 rows, args.hidden_size, device=device, dtype=torch.float32
             ),
-            output1_scale_scalar=output1_scales_scalar,
-            output1_scale_gate_scalar=output1_scales_gate_scalar,
-            output2_scale_scalar=output2_scales_scalar,
+            # Unit scalars: None skips folding them into the per-channel scales.
+            output1_scale_scalar=None,
+            output1_scale_gate_scalar=None,
+            output2_scale_scalar=None,
         )
     else:
         kwargs.update(

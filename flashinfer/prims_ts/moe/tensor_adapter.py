@@ -1453,9 +1453,9 @@ def build_mxfp4_mxfp8_launch_io(
     gemm1_output: torch.Tensor,
     gemm1_output_scale: torch.Tensor,
     gemm2_output: torch.Tensor,
-    output1_scale_scalar: torch.Tensor,
-    output1_scale_gate_scalar: torch.Tensor,
-    output2_scale_scalar: torch.Tensor,
+    output1_scale_scalar: torch.Tensor | None,
+    output1_scale_gate_scalar: torch.Tensor | None,
+    output2_scale_scalar: torch.Tensor | None,
     tile_idx: torch.Tensor,
     mn_limit: torch.Tensor,
     route_map: torch.Tensor,
@@ -1716,13 +1716,13 @@ def build_mxfp4_mxfp8_launch_io(
     )
     scale_c_dp = make_ptr(
         cutlass.Float32,
-        scale_c.data_ptr(),
+        scale_c.data_ptr() if scale_c is not None else dummy_data_ptr,
         cutlass.AddressSpace.gmem,
         assumed_align=16,
     )
     scale_gate_dp = make_ptr(
         cutlass.Float32,
-        scale_gate.data_ptr(),
+        scale_gate.data_ptr() if scale_gate is not None else dummy_data_ptr,
         cutlass.AddressSpace.gmem,
         assumed_align=16,
     )
@@ -2280,9 +2280,9 @@ def build_mxfp4_bf16_launch_io(
     gemm1_clamp_limit: torch.Tensor | None = None,
     gemm1_output: torch.Tensor,
     gemm2_output: torch.Tensor,
-    output1_scale_scalar: torch.Tensor,
-    output1_scale_gate_scalar: torch.Tensor,
-    output2_scale_scalar: torch.Tensor,
+    output1_scale_scalar: torch.Tensor | None,
+    output1_scale_gate_scalar: torch.Tensor | None,
+    output2_scale_scalar: torch.Tensor | None,
     tile_idx: torch.Tensor,
     mn_limit: torch.Tensor,
     route_map: torch.Tensor,
@@ -2491,13 +2491,13 @@ def build_mxfp4_bf16_launch_io(
     )
     scale_c_dp = make_ptr(
         cutlass.Float32,
-        scale_c.data_ptr(),
+        scale_c.data_ptr() if scale_c is not None else dummy_data_ptr,
         cutlass.AddressSpace.gmem,
         assumed_align=16,
     )
     scale_gate_dp = make_ptr(
         cutlass.Float32,
-        scale_gate.data_ptr(),
+        scale_gate.data_ptr() if scale_gate is not None else dummy_data_ptr,
         cutlass.AddressSpace.gmem,
         assumed_align=16,
     )
