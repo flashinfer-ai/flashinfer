@@ -251,11 +251,12 @@ __device__ __forceinline__ void write(Bf16* dst, int pack, float const (&acc)[N]
   reinterpret_cast<Pack<N>*>(dst)[pack] = output;
 }
 
-template <int N, int Threads>
+template <int N, int Threads, int Width = 2048>
 __global__ void moeFixedEight(Bf16 const* __restrict__ x, Bf16* __restrict__ out,
                               int32_t const* __restrict__ ids, float const* __restrict__ weights) {
-  static_assert(2048 % (Threads * N) == 0);
-  constexpr int packs = 2048 / N;
+  static_assert(Width % (Threads * N) == 0);
+  // Each row has gridDim.x full tiles. The host caps the stride at 8192 elements.
+  int const packs = Width ? Width / N : int(gridDim.x) * Threads;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   cudaGridDependencySynchronize();
 #endif
@@ -322,16 +323,20 @@ void moeUnpermute(InputType const* permuted_input, InputType* output,
   config.attrs = attrs;
 #ifdef ENABLE_BF16
   if constexpr (std::is_same_v<InputType, __nv_bfloat16> && std::is_same_v<TopKScaleType, float>) {
-    if (input_is_expanded && hidden_size == 2048 && top_k == 8 && num_tokens >= 1 &&
-        num_tokens <= 8 &&
+    if (input_is_expanded &&
+        (hidden_size == 2048 ||
+         (hidden_size >= 3072 && hidden_size <= 8192 && hidden_size % 512 == 0)) &&
+        top_k == 8 && num_tokens >= 1 && num_tokens <= 8 &&
         ((reinterpret_cast<uintptr_t>(permuted_input) | reinterpret_cast<uintptr_t>(output) |
           reinterpret_cast<uintptr_t>(expanded_idx_to_permuted_idx) |
           reinterpret_cast<uintptr_t>(topk_scales)) &
          15u) == 0 &&
         tensorrt_llm::common::getSMVersion() == 90) {
+      bool const fixed = hidden_size == 2048;
       config.blockDim = dim3(128);
-      config.gridDim = dim3(4, num_tokens);
-      auto fast = &small_expanded::moeFixedEight<4, 128>;
+      config.gridDim = dim3(hidden_size / 512, num_tokens);
+      auto fast = fixed ? &small_expanded::moeFixedEight<4, 128>
+                        : &small_expanded::moeFixedEight<4, 128, 0>;
       auto result = cudaLaunchKernelEx(&config, fast, permuted_input, output,
                                        expanded_idx_to_permuted_idx, topk_scales);
       TLLM_CHECK_WITH_INFO(result == cudaSuccess, "Expanded reduction failed (%s)",
