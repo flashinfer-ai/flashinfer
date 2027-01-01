@@ -27,6 +27,8 @@ _HEAD_DIM = _KV_LORA_RANK + _QK_ROPE_HEAD_DIM  # query/kv_cache trailing dim
 _PAGE_SIZE = 64
 _MAX_SEQ_LEN = 2048
 _WORKSPACE_SIZE = 128 * 1024 * 1024
+# Attribute the trtllm-gen workspace counter cache uses on the workspace tensor.
+_WORKSPACE_COUNTERS_ATTR = "_flashinfer_trtllm_gen_multi_ctas_kv_counter_buffers"
 
 
 def _skip_if_not_blackwell() -> None:
@@ -124,3 +126,6 @@ def test_autotune_dispatcher_runs_with_auto_backend_and_caller_counter():
     assert out.shape == (query.shape[0], 1, _NUM_HEADS, _KV_LORA_RANK)
     assert out.isfinite().all()
     assert torch.count_nonzero(caller_counter_buffer).item() == 0
+    # Profiling keeps its counters on the runner, so tuning caches none on
+    # the workspace.
+    assert getattr(workspace_buffer, _WORKSPACE_COUNTERS_ATTR, None) is None

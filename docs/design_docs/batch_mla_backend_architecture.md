@@ -883,7 +883,9 @@ planning phases, preserving validation order. The planned path retains the
 `plan_from_wrapper`/`run_from_wrapper` interface. `_plan` prepares persistent
 metadata; `run_from_wrapper` resolves packed inputs and delegates to `_run`,
 which validates the current tensors and lowers them to `_execute`. The backend retains
-its cache-key fields, hashing, tactics, profile-local counters and LSE preparation. TRTLLM-GEN and
+its cache-key fields, hashing, tactics, profile-local counters and LSE preparation.
+Other functional calls that pass no counter take counters from the workspace
+cache. TRTLLM-GEN and
 CuTe DSL share sequence-length bucketing from `_utils.py`. Each launch binds the
 current trial or real request tensors. Functional ragged calls invoke the same
 runner directly, bypassing the autotuner, with call-local offsets and validated

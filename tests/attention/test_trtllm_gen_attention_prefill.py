@@ -35,6 +35,7 @@ from tests.attention.test_trtllm_gen_attention_decode import (
     DTYPE_MAP,
     GPU_DEVICE,
     TRTLLM_GEN_WORKSPACE_CHECK_BYTES,
+    _WORKSPACE_COUNTERS_ATTR,
     _noncontiguous_copy,
     _skip_if_not_blackwell,
     create_kv_cache,
@@ -1109,6 +1110,95 @@ def test_trtllm_batch_prefill_default_out_is_contiguous():
     )
     torch.testing.assert_close(out, expected)
     assert out.is_contiguous()
+
+
+def test_trtllm_batch_prefill_reuses_workspace_counter(monkeypatch):
+    # Context kernels never read the multi-CTA KV counters. An omitted buffer
+    # reuses the one the workspace owns, as in decode, instead of a fresh
+    # zero-filled buffer per call, also across graph capture and replay.
+    from flashinfer.utils import (
+        get_device_sm_count,
+        get_trtllm_gen_multi_ctas_kv_counter_bytes,
+    )
+
+    _skip_if_not_blackwell()
+    inputs = _compact_io_context_inputs()
+    # A private workspace, so no other test has cached counters on it.
+    workspace = torch.empty(workspace_size, dtype=torch.int8, device=GPU_DEVICE)
+    inputs["workspace_buffer"] = workspace
+    # Record what the workspace cache hands out, to check which buffer each
+    # call gets, including the call captured into a graph.
+    served = []
+    get_counter = flashinfer.utils._get_trtllm_gen_workspace_counter_buffer
+
+    def recording_get_counter(*args, **kwargs):
+        served.append(get_counter(*args, **kwargs))
+        return served[-1]
+
+    monkeypatch.setattr(
+        flashinfer.prefill,
+        "_get_trtllm_gen_workspace_counter_buffer",
+        recording_get_counter,
+    )
+    counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+        inputs["batch_size"],
+        inputs["query"].size(1),
+        get_device_sm_count(torch.device(GPU_DEVICE)),
+    )
+    counter = torch.zeros(counter_bytes, dtype=torch.uint8, device=GPU_DEVICE)
+    expected = flashinfer.prefill.trtllm_batch_context_with_kv_cache(
+        **inputs, multi_ctas_kv_counter_buffer=counter
+    )
+    assert getattr(workspace, _WORKSPACE_COUNTERS_ATTR, None) is None
+    assert not served
+
+    cached = None
+    for _ in range(2):
+        served.clear()
+        out = flashinfer.prefill.trtllm_batch_context_with_kv_cache(**inputs)
+        torch.testing.assert_close(out, expected)
+        counters = getattr(workspace, _WORKSPACE_COUNTERS_ATTR)
+        assert len(counters) == 1
+        assert cached is None or counters[0] is cached
+        cached = counters[0]
+        assert len(served) == 1 and served[0] is cached
+
+    out = torch.full_like(expected, math.nan)
+    served.clear()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flashinfer.prefill.trtllm_batch_context_with_kv_cache(**inputs, out=out)
+    # The captured call gets the warmed buffer, not a graph-local zeroed one.
+    assert len(served) == 1 and served[0] is cached
+    counters = getattr(workspace, _WORKSPACE_COUNTERS_ATTR)
+    assert len(counters) == 1 and counters[0] is cached
+    for _ in range(2):
+        out.fill_(math.nan)
+        graph.replay()
+        torch.testing.assert_close(out, expected)
+
+    # An explicit counter bypasses the cache, and a populated cache must not
+    # bypass explicit-buffer validation.
+    served.clear()
+    out = flashinfer.prefill.trtllm_batch_context_with_kv_cache(
+        **inputs, multi_ctas_kv_counter_buffer=counter
+    )
+    torch.testing.assert_close(out, expected)
+    assert not served
+    counters = getattr(workspace, _WORKSPACE_COUNTERS_ATTR)
+    assert len(counters) == 1 and counters[0] is cached
+    for invalid, message in (
+        (torch.empty(4, device=GPU_DEVICE, dtype=torch.uint8), "too small"),
+        (torch.empty_like(counter, device="cpu"), "same device"),
+        (
+            torch.empty(counter_bytes * 2, device=GPU_DEVICE, dtype=torch.uint8)[::2],
+            "contiguous",
+        ),
+    ):
+        with pytest.raises(ValueError, match=message):
+            flashinfer.prefill.trtllm_batch_context_with_kv_cache(
+                **inputs, multi_ctas_kv_counter_buffer=invalid
+            )
 
 
 @pytest.mark.parametrize(

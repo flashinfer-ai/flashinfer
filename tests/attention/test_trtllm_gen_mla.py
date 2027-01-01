@@ -35,6 +35,8 @@ workspace_size = 128 * 1024 * 1024
 
 # Guard region we zero past the softmax slab so we can detect OOB writes.
 TRTLLM_GEN_WORKSPACE_CHECK_BYTES = 1 * 1024 * 1024
+# Attribute the trtllm-gen workspace counter cache uses on the workspace tensor.
+_WORKSPACE_COUNTERS_ATTR = "_flashinfer_trtllm_gen_multi_ctas_kv_counter_buffers"
 
 
 def test_grouped_mla_selection_is_not_a_public_option():
@@ -2051,6 +2053,141 @@ def test_trtllm_batch_decode_mla_preallocated_out(
                 backend="trtllm-gen",
                 multi_ctas_kv_counter_buffer=offset_counter_buffer,
             )
+
+
+@pytest.mark.parametrize(
+    "batch_size,max_seq_len",
+    [(1, 4096), (8, 256), (32, 2048)],
+    ids=["long_kv", "short_kv", "batched_long_kv"],
+)
+def test_trtllm_batch_decode_mla_reuses_workspace_counter(
+    batch_size: int, max_seq_len: int, monkeypatch
+):
+    """An omitted counter reuses the buffer the workspace owns instead of a
+    fresh zero-filled one per call. The kernel leaves its counters at zero, so
+    later calls and graph replays start from a clean buffer."""
+    cc = get_compute_capability(torch.device("cuda"))
+    if cc[0] != 10:
+        pytest.skip("trtllm-gen MLA requires SM100/SM103")
+
+    torch.manual_seed(0)
+    device = "cuda:0"
+    layer_dim = supported_mla_layer_dimensions[0]
+    kv_lora_rank = layer_dim.head_dimensions.kv_lora_rank
+    qk_nope_head_dim = layer_dim.head_dimensions.qk_nope_head_dim
+    qk_rope_head_dim = layer_dim.head_dimensions.qk_rope_head_dim
+    num_heads = layer_dim.num_heads
+    page_size = 64
+    num_pages_per_seq = (max_seq_len + page_size - 1) // page_size
+    kv_cache = torch.randn(
+        num_pages_per_seq * batch_size,
+        1,
+        page_size,
+        kv_lora_rank + qk_rope_head_dim,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    block_tables = torch.randperm(
+        num_pages_per_seq * batch_size, device=device, dtype=torch.int32
+    ).reshape(batch_size, num_pages_per_seq)
+    seq_lens = torch.full((batch_size,), max_seq_len, device=device, dtype=torch.int32)
+    query = torch.randn(
+        batch_size,
+        1,
+        num_heads,
+        kv_lora_rank + qk_rope_head_dim,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    # A private workspace, so no other test has cached counters on it.
+    workspace = torch.empty(workspace_size, dtype=torch.int8, device=device)
+    # Record what the workspace cache hands out, to check which buffer each
+    # call gets, including the call captured into a graph.
+    from flashinfer.mla._batch_mla._backends import trtllm_gen_backend
+
+    served = []
+    get_counter = flashinfer.utils._get_trtllm_gen_workspace_counter_buffer
+
+    def recording_get_counter(*args, **kwargs):
+        served.append(get_counter(*args, **kwargs))
+        return served[-1]
+
+    monkeypatch.setattr(
+        trtllm_gen_backend,
+        "_get_trtllm_gen_workspace_counter_buffer",
+        recording_get_counter,
+    )
+
+    def run(counter=None, out=None):
+        return flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+            query=query,
+            kv_cache=kv_cache,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=qk_nope_head_dim,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            max_seq_len=max_seq_len,
+            out=out,
+            bmm1_scale=(kv_lora_rank + qk_rope_head_dim) ** -0.5,
+            bmm2_scale=1.0,
+            backend="trtllm-gen",
+            multi_ctas_kv_counter_buffer=counter,
+        )
+
+    counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+        batch_size, num_heads, get_device_sm_count(torch.device(device))
+    )
+    expected = run(torch.zeros(counter_bytes, dtype=torch.uint8, device=device))
+    assert getattr(workspace, _WORKSPACE_COUNTERS_ATTR, None) is None
+    assert not served
+
+    cached = None
+    for _ in range(3):
+        served.clear()
+        torch.testing.assert_close(run(), expected, rtol=1e-3, atol=1e-3)
+        counters = getattr(workspace, _WORKSPACE_COUNTERS_ATTR)
+        assert len(counters) == 1
+        assert cached is None or counters[0] is cached
+        cached = counters[0]
+        assert len(served) == 1 and served[0] is cached
+        assert torch.count_nonzero(cached).item() == 0
+
+    out = torch.full_like(expected, math.nan)
+    served.clear()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(out=out)
+    # The captured call gets the warmed buffer, not a graph-local zeroed one.
+    assert len(served) == 1 and served[0] is cached
+    counters = getattr(workspace, _WORKSPACE_COUNTERS_ATTR)
+    assert len(counters) == 1 and counters[0] is cached
+    for _ in range(3):
+        out.fill_(math.nan)
+        graph.replay()
+        torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-3)
+        assert torch.count_nonzero(cached).item() == 0
+
+    # An explicit counter bypasses the cache, and a populated cache must not
+    # bypass explicit-buffer validation.
+    explicit = torch.zeros(counter_bytes, dtype=torch.uint8, device=device)
+    served.clear()
+    torch.testing.assert_close(run(explicit), expected, rtol=1e-3, atol=1e-3)
+    assert not served
+    assert torch.count_nonzero(explicit).item() == 0
+    counters = getattr(workspace, _WORKSPACE_COUNTERS_ATTR)
+    assert len(counters) == 1 and counters[0] is cached
+    for invalid, message in (
+        (torch.empty(4, device=device, dtype=torch.uint8), "too small"),
+        (torch.empty_like(explicit, device="cpu"), "same device"),
+        (
+            torch.empty(counter_bytes * 2, device=device, dtype=torch.uint8)[::2],
+            "contiguous",
+        ),
+    ):
+        with pytest.raises(ValueError, match=message):
+            run(invalid)
 
 
 @pytest.mark.arch_blackwell

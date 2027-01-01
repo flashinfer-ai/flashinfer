@@ -115,6 +115,7 @@ from .utils import (
     _get_cache_alibi_slopes_buf,
     _get_cache_buf,
     _get_trtllm_gen_multi_ctas_kv_counter_buffer,
+    _get_trtllm_gen_workspace_counter_buffer,
     get_trtllm_gen_multi_ctas_kv_counter_bytes,
     _resolve_trtllm_gen_multi_ctas_kv_counter_buffer,
     _should_use_fmha_v2_sm120,
@@ -12255,11 +12256,19 @@ def trtllm_batch_context_with_kv_cache(
     return_lse : bool = False
         Whether to return Log-Sum-Exp values. When True, returns ``(out, lse)``.
     multi_ctas_kv_counter_buffer : Optional[torch.Tensor] = None
-        Optional separate trtllm-gen multi-CTA KV counter buffer. If not provided,
-        FlashInfer creates a fresh zeroed internal buffer. When provided, it must be
-        zero-initialized at allocation (e.g. via ``torch.zeros``); the kernel
-        self-resets the counters after each launch, so it does not need to be
-        re-zeroed between calls.
+        Optional separate trtllm-gen multi-CTA KV counter buffer. With
+        ``backend="trtllm-gen"``, omitting it caches a zero-initialized buffer on
+        the supplied ``workspace_buffer`` tensor. Reuse the same workspace object
+        and warm up before CUDA graph capture with a call that needs at least as
+        much counter capacity as the captured call. This avoids a counter fill on
+        each replay. A cache miss during capture uses a graph-local buffer.
+        Serialize GPU work that shares a workspace, including graph replays. Use
+        an event or stream wait when switching streams. Keep the workspace tensor
+        alive until the last replay of every graph that uses it has completed.
+        With ``backend="cake"``, omitting it allocates a fresh zeroed buffer.
+        When provided, it must be zero-initialized at allocation (e.g. via
+        ``torch.zeros``); the kernel self-resets the counters after each launch,
+        so it does not need to be re-zeroed between calls.
     backend : str = "trtllm-gen"
         The implementation backend, either ``trtllm-gen`` or ``cake``. ``cake``
         selects the separately versioned Cake FMHA product. The default remains
@@ -12500,13 +12509,29 @@ def trtllm_batch_context_with_kv_cache(
     workspace_size = workspace_buffer.numel() * workspace_buffer.element_size()
 
     num_qo_heads = query.size(1)
-    multi_ctas_kv_counter_buffer = _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
-        multi_ctas_kv_counter_buffer,
-        batch_size,
-        num_qo_heads,
-        sm_count,
-        query.device,
-    )
+    if multi_ctas_kv_counter_buffer is None and backend == "trtllm-gen":
+        # The context launcher disables multi-CTA KV mode, so these kernels
+        # never read the counters; it still takes a buffer. Reuse the
+        # workspace-owned one, as decode does, instead of zero-filling a fresh
+        # buffer on every call: that fill is an extra launch, and under PDL it
+        # also keeps the attention kernel from overlapping its predecessor.
+        multi_ctas_kv_counter_buffer = _get_trtllm_gen_workspace_counter_buffer(
+            workspace_buffer,
+            batch_size,
+            num_qo_heads,
+            sm_count,
+            query.device,
+        )
+    else:
+        # Validate a caller's buffer. Without one, Cake keeps its fresh
+        # zeroed buffer; only trtllm-gen reuses the workspace-owned one.
+        multi_ctas_kv_counter_buffer = _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
+            multi_ctas_kv_counter_buffer,
+            batch_size,
+            num_qo_heads,
+            sm_count,
+            query.device,
+        )
     lse_shape = (query.size(0), num_qo_heads)
     if lse is not None:
         check_shape_dtype_device(lse, lse_shape, torch.float32, query.device, "lse")
