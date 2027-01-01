@@ -2398,3 +2398,35 @@ def test_gpu_balanced_graph_replays_three_length_vectors(case) -> None:
         torch.cuda.synchronize()
         expected_o, expected_lse = problem.reference(vector)
         problem.check(expected_o, expected_lse, vector)
+
+
+def test_moe_swiglu_elem_preserves_hardware_silu_and_bf16_handoff() -> None:
+    """CPU-only symbolic regression; no GPU, CUDA execution, or SFU tables required."""
+    from flashinfer.fused_moe.batch_invariant.mterm import TermAlgebra, fingerprint
+    from flashinfer.fused_moe.batch_invariant.spec import (
+        glu_elem,
+        glu_pre,
+        swiglu_elem,
+    )
+
+    algebra = TermAlgebra()
+    gate = algebra.leaf("g", 2, 3)
+    up = algebra.leaf("u", 2, 3)
+
+    exact = swiglu_elem(algebra, gate, up)
+    hardware = swiglu_elem(algebra, gate, up, hw=True)
+
+    assert fingerprint(exact) == fingerprint(
+        glu_elem(algebra, gate, up, act="silu", out_fmt="bf16", hw=False)
+    )
+    assert fingerprint(hardware) == fingerprint(
+        glu_elem(algebra, gate, up, act="silu", out_fmt="bf16", hw=True)
+    )
+    assert fingerprint(hardware) != fingerprint(exact)
+    assert fingerprint(hardware) != fingerprint(
+        glu_pre(algebra, gate, up, act="silu", hw=True)
+    )
+    assert fingerprint(hardware) != fingerprint(
+        swiglu_elem(algebra, up, gate, hw=True)
+    )
+
