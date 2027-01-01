@@ -118,6 +118,15 @@ def prepare(
     backward recv), and ``gathered_statistics`` is ``[ep_size,
     expert_count]``.
     """
+    # The kernel reads ``expert_count`` ``int32`` values without checking.
+    if expert_statistics is not None and (
+        expert_statistics.dtype != torch.int32
+        or expert_statistics.numel() != expert_count
+    ):
+        raise ValueError(
+            f"expert_statistics must be {expert_count} int32 values, got "
+            f"{expert_statistics.numel()} of {expert_statistics.dtype}"
+        )
     attrs = {"dtype": torch.int32, "device": expert_ids.device}
     recv_rows = max_token_count_per_rank * ep_size
     send_rows = max_token_count_per_rank * max(ep_size, top_k)

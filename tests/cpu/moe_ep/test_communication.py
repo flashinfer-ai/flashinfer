@@ -1427,3 +1427,16 @@ def test_nvlink_two_sided_marks_padding_rows_invalid(monkeypatch) -> None:
             _params(num_experts=6),
             "nvlink_two_sided",
         )
+
+
+@pytest.mark.parametrize(
+    "size, dtype", [(4, torch.int64), (4, torch.float32), (3, torch.int32)]
+)
+def test_nvlink_two_sided_prepare_rejects_bad_statistics(size, dtype) -> None:
+    # The kernel would reinterpret the bytes and gather wrong counts.
+    from flashinfer.moe_ep.backends.split.comm.nvlink_two_sided import kernels
+
+    ids = torch.zeros((2, 2), dtype=torch.int32)
+    stats = torch.zeros(size, dtype=dtype)
+    with pytest.raises(ValueError, match="expert_statistics must be 4 int32 values"):
+        kernels.prepare(ids, None, stats, torch.empty(0), 2, 0, 1, 4, 4, 2)
