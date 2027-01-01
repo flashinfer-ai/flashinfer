@@ -58,6 +58,8 @@ def test_nvfp4_panel_unvalidated_l2(tile_m, l2_mib):
         (4097, 8192, 24, 1, True),  # Tail retains the ordinary M walk.
         (4097, 4096, 24, 1, False),  # Tail retains the ordinary N walk.
         (4096, 8192, 0, 1, True),
+        # Same shape and N walk, but different kernel specializations.
+        (4096, 4096, 24, 32, False),
         (4096, 4096, 0, 1, False),
     ],
 )
@@ -65,6 +67,7 @@ def test_nvfp4_panel_raster_key(monkeypatch, m, n, l2_mib, group_m, along_m):
     pytest.importorskip("cutlass")
     props = SimpleNamespace(L2_cache_size=l2_mib * 1024**2)
     monkeypatch.setattr(gemm_base, "get_device_properties", lambda device: props)
+    monkeypatch.setattr(gemm_base, "get_device_index", lambda device: 0)
     calls = []
 
     def fake_compile(cache, key, make_kernel, **kwargs):
