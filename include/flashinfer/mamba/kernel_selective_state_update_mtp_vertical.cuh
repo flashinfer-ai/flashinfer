@@ -146,7 +146,7 @@ __device__ __forceinline__ void role_load(SramT& sram, int lane,
 template <typename state_t, int DSTATE, int stateValuesPerThread, int PHILOX_ROUNDS>
 __device__ __forceinline__ void convertAndStoreSRVertical(
     PackedAligned<state_t, stateValuesPerThread>& rStateOut, float const* rStateRow,
-    int64_t rand_seed, int state_ptr_offset, int dd, int lane) {
+    int64_t rand_seed, int64_t state_ptr_offset, int dd, int lane) {
   if constexpr (PHILOX_ROUNDS > 0) {
     constexpr int pairedEnd = (stateValuesPerThread / 2) * 2;
     [[maybe_unused]] uint32_t rand_ints[4];
@@ -344,9 +344,9 @@ __device__ __forceinline__ void role_epilogue(
     gsram.bar_out_ready.wait(gsram.bar_out_ready.arrive());
 
     for (int step = 0; step < NTOKENS; step++) {
-      int const base_offset =
+      int64_t const base_offset =
           batch * params.out_stride_batch + step * params.out_stride_mtp + head * DIM;
-      int const z_base_offset =
+      int64_t const z_base_offset =
           batch * params.z_stride_batch + step * params.z_stride_mtp + head * DIM;
       // The vectorized loop steps by whole vectors, so it needs each lane's elemsPerThread
       // elements to be a multiple of the vector size; otherwise its last vector runs past

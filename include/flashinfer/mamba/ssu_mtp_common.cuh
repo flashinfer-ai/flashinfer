@@ -128,8 +128,9 @@ __device__ __forceinline__ void fma_f32x2(float2& d, float2 const& a, float2 con
 template <typename state_t, int DSTATE, int PHILOX_ROUNDS>
 __device__ __forceinline__ void convertAndStoreSRHorizontal(state_t& out0, state_t& out1, float s0,
                                                             float s1, int64_t rand_seed,
-                                                            int state_ptr_offset, int dd, int col0,
-                                                            int e, uint32_t (&rand_ints)[4]) {
+                                                            int64_t state_ptr_offset, int dd,
+                                                            int col0, int e,
+                                                            uint32_t (&rand_ints)[4]) {
   using namespace conversion;
   if constexpr (PHILOX_ROUNDS > 0) {
     if (e % 4 == 0)
