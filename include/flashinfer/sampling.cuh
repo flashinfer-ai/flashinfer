@@ -22,6 +22,7 @@
 #include <curand_kernel.h>
 #include <curand_philox4x32_x.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +31,7 @@
 #include <cuda/std/functional>
 #include <cuda/std/limits>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <tuple>
 
@@ -1392,10 +1394,13 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKTopPSamplin
 // shared memory. The rounds, the Philox draws, the pivots and the accept/reject rules are the same
 // as in the single-CTA kernels; only the floating-point summation order differs.
 //
+// Min-p needs no rejection: one pass finds the row maximum, a second one sums the mass at or above
+// min_p * maximum, and the single draw is always accepted.
+//
 // Warp w of a CTA covers the contiguous segment [w * seg, (w + 1) * seg) of the CTA's chunk, so
 // the inverse-CDF search walks rank -> warp -> thread -> element prefix sums in index order.
 
-enum class SplitRowSamplingMode { kTopP, kTopK, kTopKTopP };
+enum class SplitRowSamplingMode { kTopP, kTopK, kTopKTopP, kMinP };
 
 constexpr uint32_t SPLIT_ROW_SAMPLING_THREADS = 256;
 constexpr uint32_t SPLIT_ROW_SAMPLING_MAX_CLUSTER = 8;
@@ -1523,7 +1528,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
       for (uint32_t j = 0; j < 4; ++j) {
         s0[j] += v[j] > thr0 ? v[j] : 0.f;
         s1[j] += v[j] > thr1 ? v[j] : 0.f;
-        if constexpr (MODE != SplitRowSamplingMode::kTopP) {
+        if constexpr (MODE == SplitRowSamplingMode::kTopK ||
+                      MODE == SplitRowSamplingMode::kTopKTopP) {
           c0[j] += v[j] > thr0;
           c1[j] += v[j] > thr1;
         }
@@ -1540,13 +1546,58 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
     cluster.sync();
   };
 
-  // Mass above low = 0 (threshold slot 0).
-  threshold_pass(0.f, 0.f);
   int slot = 0;
 
   float q = 1;
   float low = 0, high = 1.f;
   int sampled_id = 0;
+  if constexpr (MODE == SplitRowSamplingMode::kMinP) {
+    // Row maximum: per-warp maxima gathered into threshold slot 1 of every rank.
+    float max_val = 0.f;
+    for (uint32_t i = warp_begin + lane * 4; i < warp_end; i += 128) {
+      const float4 v4 = *reinterpret_cast<const float4*>(chunk + i);
+      max_val = fmaxf(max_val, fmaxf(fmaxf(v4.x, v4.y), fmaxf(v4.z, v4.w)));
+    }
+#pragma unroll
+    for (uint32_t offset = 16; offset >= 1; offset /= 2) {
+      max_val = fmaxf(max_val, __shfl_xor_sync(0xffffffff, max_val, offset));
+    }
+    if (lane < cluster_size) {
+      cluster.map_shared_rank(&temp_storage.part[1][rank * NUM_WARPS + warp_id], lane)->value =
+          max_val;
+    }
+    cluster.sync();
+    max_val = 0.f;
+#pragma unroll
+    for (uint32_t w = lane; w < SPLIT_ROW_SAMPLING_MAX_CLUSTER * NUM_WARPS; w += 32) {
+      if (w < cluster_size * NUM_WARPS) max_val = fmaxf(max_val, temp_storage.part[1][w].value);
+    }
+#pragma unroll
+    for (uint32_t offset = 16; offset >= 1; offset /= 2) {
+      max_val = fmaxf(max_val, __shfl_xor_sync(0xffffffff, max_val, offset));
+    }
+    // The passes below keep v > low, so step one ulp down to keep v >= pivot. A pivot <= 0 keeps
+    // every token with mass. A NaN pivot (NaN min_p, or an infinite probability with min_p = 0)
+    // passes through and keeps nothing, as in the single-CTA kernel.
+    const float pivot = max_val * p;
+    low = pivot > 0.f ? __int_as_float(__float_as_int(pivot) - 1) : (pivot <= 0.f ? 0.f : pivot);
+    // part[1] is read above and overwritten below.
+    cluster.sync();
+    threshold_pass(low, low);
+    // Row total: lane r sums rank r over its warps, then one fixed shuffle tree over ranks.
+    ValueCount<float> kept{0.f, 0};
+    if (lane < cluster_size) {
+#pragma unroll
+      for (uint32_t w = 0; w < NUM_WARPS; ++w) {
+        kept += temp_storage.part[0][lane * NUM_WARPS + w];
+      }
+    }
+    q = WarpReduceValueCount(kept).value;
+  } else {
+    // Mass above low = 0 (threshold slot 0).
+    threshold_pass(0.f, 0.f);
+  }
+
   bool is_valid = true;
   do {
     const float u = curand_uniform(&state) * q;
@@ -1621,6 +1672,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
       is_valid = false;
       break;
     }
+    if constexpr (MODE == SplitRowSamplingMode::kMinP) break;
     // IEEE-754 arithmetic (no FTZ) for pivot computation.  See #769 / #774.
     const float pivot_0 = __int_as_float(temp_storage.sample.y);
     const float pivot_1 = ieee_mul(ieee_add(pivot_0, high), 0.5f);
@@ -1676,6 +1728,46 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
 #endif
 }
 
+// Launching a split-row kernel takes several driver queries, whose cost shows in eager calls, so
+// their results are cached per device. Devices past the end of the tables are queried every time.
+constexpr int SPLIT_ROW_SAMPLING_MAX_CACHED_DEVICES = 64;
+
+inline std::mutex& SplitRowSamplingCacheMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+struct SplitRowSamplingDeviceAttrs {
+  int major, num_sms, max_smem;
+};
+
+/*!
+ * \brief Attributes of `device`, queried on its first use. A failed query is not cached.
+ */
+inline cudaError_t GetSplitRowSamplingDeviceAttrs(int device, SplitRowSamplingDeviceAttrs* attrs) {
+  static std::atomic<bool> ready[SPLIT_ROW_SAMPLING_MAX_CACHED_DEVICES] = {};
+  static SplitRowSamplingDeviceAttrs cache[SPLIT_ROW_SAMPLING_MAX_CACHED_DEVICES];
+  const bool cacheable = device >= 0 && device < SPLIT_ROW_SAMPLING_MAX_CACHED_DEVICES;
+  if (cacheable && ready[device].load(std::memory_order_acquire)) {
+    *attrs = cache[device];
+    return cudaSuccess;
+  }
+  FLASHINFER_CUDA_CALL(
+      cudaDeviceGetAttribute(&attrs->major, cudaDevAttrComputeCapabilityMajor, device));
+  FLASHINFER_CUDA_CALL(
+      cudaDeviceGetAttribute(&attrs->num_sms, cudaDevAttrMultiProcessorCount, device));
+  FLASHINFER_CUDA_CALL(
+      cudaDeviceGetAttribute(&attrs->max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+  if (cacheable) {
+    std::lock_guard<std::mutex> lock(SplitRowSamplingCacheMutex());
+    if (!ready[device].load(std::memory_order_relaxed)) {
+      cache[device] = *attrs;
+      ready[device].store(true, std::memory_order_release);
+    }
+  }
+  return cudaSuccess;
+}
+
 /*!
  * \brief Cluster size for split-row rejection sampling, or 0 to use the single-CTA kernels.
  * \note Chunks of at most 26K floats let two CTAs share an SM; small vocabularies grow the
@@ -1685,12 +1777,21 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
 template <SplitRowSamplingMode MODE>
 inline uint32_t GetSplitRowSamplingClusterSize(uint32_t batch_size, uint32_t d) {
   constexpr uint32_t kTargetChunk = 26624, kMinChunk = 4096;
-  int device, major = 0, num_sms = 0, max_smem = 0;
-  if (cudaGetDevice(&device) != cudaSuccess) return 0;
-  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-  cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device);
-  cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-  if (major != 9 || ceil_div(d, 2u) < kMinChunk) return 0;
+  int device;
+  SplitRowSamplingDeviceAttrs attrs;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      GetSplitRowSamplingDeviceAttrs(device, &attrs) != cudaSuccess) {
+    return 0;
+  }
+  const int num_sms = attrs.num_sms, max_smem = attrs.max_smem;
+  if (attrs.major != 9 || ceil_div(d, 2u) < kMinChunk) return 0;
+  if constexpr (MODE == SplitRowSamplingMode::kMinP) {
+    // Min-p has no rejection rounds to shorten, so it gains less than top-p and top-k do. Measured
+    // on H100: vocabularies under 32000 lose at small batches, and vocabularies under 96K lose once
+    // the single-CTA kernel has more than about half of the SMs busy.
+    const uint32_t max_batch = d < 98304 ? num_sms / 2 : num_sms * 2;
+    if (d < 32000 || batch_size > max_batch) return 0;
+  }
   using TempStorage = SplitRowSamplingTempStorage<SPLIT_ROW_SAMPLING_THREADS, SCAN_ALGO>;
   auto fits = [&](uint32_t c) {
     return round_up(sizeof(TempStorage), 16) + (round_up(ceil_div(d, c), 4u) + 4) * sizeof(float) <=
@@ -1717,18 +1818,50 @@ inline uint32_t GetSplitRowSamplingClusterSize(uint32_t batch_size, uint32_t d) 
 }
 
 /*!
+ * \brief Raises the shared memory limit of a split-row kernel on the current device, on its first
+ *   launch there. Returns cudaErrorNotSupported when the kernel was not compiled for SM90+.
+ * \param setup The kernel's state per device: 0 = not set up, 1 = ready, -1 = not supported.
+ */
+template <typename Kernel>
+inline cudaError_t SetUpSplitRowSamplingKernel(Kernel* kernel, std::atomic<int>* setup) {
+  int device;
+  FLASHINFER_CUDA_CALL(cudaGetDevice(&device));
+  const bool cacheable = device >= 0 && device < SPLIT_ROW_SAMPLING_MAX_CACHED_DEVICES;
+  int state = cacheable ? setup[device].load(std::memory_order_acquire) : 0;
+  if (state == 0) {
+    SplitRowSamplingDeviceAttrs attrs;
+    FLASHINFER_CUDA_CALL(GetSplitRowSamplingDeviceAttrs(device, &attrs));
+    std::lock_guard<std::mutex> lock(SplitRowSamplingCacheMutex());
+    if (cacheable) state = setup[device].load(std::memory_order_relaxed);
+    if (state == 0) {
+      cudaFuncAttributes attr;
+      FLASHINFER_CUDA_CALL(cudaFuncGetAttributes(&attr, kernel));
+      state = attr.ptxVersion < 90 ? -1 : 1;
+      if (state == 1) {
+        // The limit is per kernel, so set the largest one, which every chunk size fits.
+        FLASHINFER_CUDA_CALL(
+            cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 attrs.max_smem - static_cast<int>(attr.sharedSizeBytes)));
+      }
+      if (cacheable) setup[device].store(state, std::memory_order_release);
+    }
+  }
+  return state == 1 ? cudaSuccess : cudaErrorNotSupported;
+}
+
+/*!
  * \brief Launches split-row rejection sampling. Returns cudaErrorNotSupported, without launching,
  *   when the kernel was not compiled for SM90+ (its body is then empty) so that the caller can
  *   fall back to the single-CTA kernel.
+ * \note Internal linkage: a library must not share its setup tables with another library in the
+ *   process that has its own copy of the kernels.
  */
 template <SplitRowSamplingMode MODE, typename T, typename IdType>
-cudaError_t SplitRowRejectionSamplingFromProb(uint32_t cluster_size, T* probs, IdType* output,
-                                              bool* valid, IdType* indices, IdType* top_k_arr,
-                                              float* top_p_arr, IdType top_k_val, float top_p_val,
-                                              uint32_t batch_size, uint32_t d, uint64_t* seed_arr,
-                                              uint64_t seed_val, uint64_t* offset_arr,
-                                              uint64_t offset_val, cudaStream_t stream,
-                                              uint32_t seed_stride, uint32_t offset_stride) {
+static cudaError_t SplitRowRejectionSamplingFromProb(
+    uint32_t cluster_size, T* probs, IdType* output, bool* valid, IdType* indices,
+    IdType* top_k_arr, float* top_p_arr, IdType top_k_val, float top_p_val, uint32_t batch_size,
+    uint32_t d, uint64_t* seed_arr, uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val,
+    cudaStream_t stream, uint32_t seed_stride, uint32_t offset_stride) {
   constexpr uint32_t BLOCK_THREADS = SPLIT_ROW_SAMPLING_THREADS;
   using TempStorage = SplitRowSamplingTempStorage<BLOCK_THREADS, SCAN_ALGO>;
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
@@ -1738,16 +1871,10 @@ cudaError_t SplitRowRejectionSamplingFromProb(uint32_t cluster_size, T* probs, I
   DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
     auto kernel = SplitRowRejectionSamplingFromProbKernel<BLOCK_THREADS, SCAN_ALGO, VEC_SIZE, MODE,
                                                           T, IdType>;
-    cudaFuncAttributes attr;
-    FLASHINFER_CUDA_CALL(cudaFuncGetAttributes(&attr, kernel));
-    if (attr.ptxVersion < 90) return cudaErrorNotSupported;
-    // The limit is per kernel, so a concurrent launch with a smaller chunk must not lower it.
-    int device, max_smem;
-    FLASHINFER_CUDA_CALL(cudaGetDevice(&device));
-    FLASHINFER_CUDA_CALL(
-        cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-    FLASHINFER_CUDA_CALL(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              max_smem - static_cast<int>(attr.sharedSizeBytes)));
+    // One table per kernel: every VEC_SIZE case of the dispatch is a scope of its own.
+    static std::atomic<int> setup[SPLIT_ROW_SAMPLING_MAX_CACHED_DEVICES] = {};
+    const cudaError_t status = SetUpSplitRowSamplingKernel(kernel, setup);
+    if (status != cudaSuccess) return status;
     cudaLaunchAttribute attribute[1];
     attribute[0].id = cudaLaunchAttributeClusterDimension;
     attribute[0].val.clusterDim.x = cluster_size;
@@ -2062,6 +2189,17 @@ cudaError_t MinPSamplingFromProb(T* probs, T* min_p_arr, IdType* output, bool* v
                                  bool deterministic, uint64_t* seed_arr, uint64_t seed_val,
                                  uint64_t* offset_arr, uint64_t offset_val, cudaStream_t stream = 0,
                                  uint32_t seed_stride = 0, uint32_t offset_stride = 0) {
+  if (const uint32_t cluster_size =
+          GetSplitRowSamplingClusterSize<SplitRowSamplingMode::kMinP>(batch_size, d);
+      cluster_size > 1) {
+    // The min-p threshold travels in the top-p argument.
+    const cudaError_t status =
+        SplitRowRejectionSamplingFromProb<SplitRowSamplingMode::kMinP, T, IdType>(
+            cluster_size, probs, output, valid, indices, nullptr,
+            reinterpret_cast<float*>(min_p_arr), IdType(0), min_p_val, batch_size, d, seed_arr,
+            seed_val, offset_arr, offset_val, stream, seed_stride, offset_stride);
+    if (status != cudaErrorNotSupported) return status;
+  }
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   auto compute_capacity = GetCudaComputeCapability();

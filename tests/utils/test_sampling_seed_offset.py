@@ -35,7 +35,7 @@ SAMPLERS = [
 ]
 RNG_SHAPES = [(4, 4), (1, 4), (4, 1), (1, 1)]
 # 32000 and 151936 reach the SM90 split-row kernel with 4- and 8-CTA clusters.
-SPLIT_ROW_SAMPLERS = ["top_k", "top_p", "top_k_top_p"]
+SPLIT_ROW_SAMPLERS = ["top_k", "top_p", "top_k_top_p", "min_p"]
 SAMPLER_VOCAB_SIZES = [(name, 257) for name in SAMPLERS] + [
     (name, vocab_size) for name in SPLIT_ROW_SAMPLERS for vocab_size in [32000, 151936]
 ]
