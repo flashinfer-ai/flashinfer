@@ -15454,6 +15454,16 @@ def _check_group_gemm_fp8_nt_groupwise_problem_size(
         raise ValueError(f"k must be a multiple of 16, but got {k}")
 
     num_groups = m_indptr.shape[0] - 1
+    for name, tensor in (
+        ("a", a),
+        ("b", b),
+        ("a_scale", a_scale),
+        ("b_scale", b_scale),
+        ("m_indptr", m_indptr),
+        ("out", out),
+    ):
+        if tensor is not None and not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
 
     if is_sm12x_supported(a.device):
         if num_groups > 1:
@@ -15761,6 +15771,17 @@ def _check_group_gemm_mxfp8_mxfp4_nt_groupwise_problem_size(
         if out.dtype != out_dtype:
             raise ValueError(f"out.dtype must be {out_dtype}, but got {out.dtype}")
 
+    for name, tensor in (
+        ("a", a),
+        ("b", b),
+        ("a_scale", a_scale),
+        ("b_scale", b_scale),
+        ("m_indptr", m_indptr),
+        ("out", out),
+    ):
+        if tensor is not None and not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+
     return True
 
 
@@ -16020,6 +16041,18 @@ def _check_group_gemm_nvfp4_nt_groupwise_problem_size(
             raise ValueError(f"out.shape must be {out_shape}, but got {out.shape}")
         if out.dtype != out_dtype:
             raise ValueError(f"out.dtype must be {out_dtype}, but got {out.dtype}")
+
+    for name, tensor in (
+        ("a", a),
+        ("b", b),
+        ("a_scale", a_scale),
+        ("b_scale", b_scale),
+        ("m_indptr", m_indptr),
+        ("alpha", alpha),
+        ("out", out),
+    ):
+        if tensor is not None and not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
 
     return True
 

@@ -2044,6 +2044,90 @@ def test_deepgemm_runtime_cache_hit(monkeypatch, tmp_path):
     assert len(fetches) == 1
 
 
+@pytest.mark.parametrize("bad_arg", ["a", "b", "a_scale", "b_scale", "m_indptr", "out"])
+def test_group_gemm_fp8_rejects_non_contiguous_operands(bad_arg):
+    from flashinfer.gemm.gemm_base import (
+        _check_group_gemm_fp8_nt_groupwise_problem_size,
+    )
+
+    m, n, k = 128, 256, 256
+    tensors = {
+        "a": torch.ones((m, 2 * k), dtype=torch.uint8).view(torch.float8_e4m3fn)[:, :k],
+        "b": torch.ones((1, n, 2 * k), dtype=torch.uint8).view(torch.float8_e4m3fn)[
+            :, :, :k
+        ],
+        "a_scale": torch.ones((k // 128, 2 * m), dtype=torch.float32)[:, :m],
+        "b_scale": torch.ones((1, k // 128, 2 * (n // 128)), dtype=torch.float32)[
+            :, :, : n // 128
+        ],
+        "m_indptr": torch.tensor([0, 0, m, m], dtype=torch.int32)[::2],
+        "out": torch.empty((m, 2 * n), dtype=torch.bfloat16)[:, :n],
+    }
+    args = {
+        name: (t if name == bad_arg else t.contiguous()) for name, t in tensors.items()
+    }
+    assert not args[bad_arg].is_contiguous()
+
+    with pytest.raises(ValueError, match=f"{bad_arg} must be contiguous"):
+        _check_group_gemm_fp8_nt_groupwise_problem_size(**args)
+
+
+@pytest.mark.parametrize("bad_arg", ["a", "b", "a_scale", "b_scale", "m_indptr", "out"])
+def test_group_gemm_mxfp4_rejects_non_contiguous_operands(bad_arg, monkeypatch):
+    from flashinfer.gemm import gemm_base
+
+    monkeypatch.setattr(gemm_base, "is_sm12x_supported", lambda _dev: False)
+    m, n, k = 128, 128, 128
+    tensors = {
+        "a": torch.ones((m, 2 * k), dtype=torch.uint8).view(torch.float8_e4m3fn)[:, :k],
+        "b": torch.ones((1, n, k), dtype=torch.uint8)[:, :, : k // 2],
+        "a_scale": torch.ones((m, 2 * (k // 32)), dtype=torch.uint8)[:, : k // 32],
+        "b_scale": torch.ones((1, n, 2 * (k // 32)), dtype=torch.uint8)[
+            :, :, : k // 32
+        ],
+        "m_indptr": torch.tensor([0, 0, m, m], dtype=torch.int32)[::2],
+        "out": torch.empty((m, 2 * n), dtype=torch.bfloat16)[:, :n],
+    }
+    args = {
+        name: (t if name == bad_arg else t.contiguous()) for name, t in tensors.items()
+    }
+    assert not args[bad_arg].is_contiguous()
+
+    with pytest.raises(ValueError, match=f"{bad_arg} must be contiguous"):
+        gemm_base._check_group_gemm_mxfp8_mxfp4_nt_groupwise_problem_size(**args)
+
+
+@pytest.mark.parametrize(
+    "bad_arg", ["a", "b", "a_scale", "b_scale", "m_indptr", "alpha", "out"]
+)
+def test_group_gemm_nvfp4_rejects_non_contiguous_operands(bad_arg):
+    from flashinfer.gemm.gemm_base import (
+        _check_group_gemm_nvfp4_nt_groupwise_problem_size,
+    )
+
+    m, n, k, groups = 128, 128, 128, 2
+    tensors = {
+        "a": torch.ones((groups * m, k), dtype=torch.uint8)[:, : k // 2],
+        "b": torch.ones((groups, n, k), dtype=torch.uint8)[:, :, : k // 2],
+        "a_scale": torch.ones((groups * m, 2 * (k // 16)), dtype=torch.uint8)[
+            :, : k // 16
+        ],
+        "b_scale": torch.ones((groups, n, 2 * (k // 16)), dtype=torch.uint8)[
+            :, :, : k // 16
+        ],
+        "m_indptr": torch.tensor([0, 0, m, m, 2 * m, 2 * m], dtype=torch.int32)[::2],
+        "alpha": torch.tensor([1.0, 0.0, 2.0, 0.0], dtype=torch.float32)[::2],
+        "out": torch.empty((groups * m, 2 * n), dtype=torch.bfloat16)[:, :n],
+    }
+    args = {
+        name: (t if name == bad_arg else t.contiguous()) for name, t in tensors.items()
+    }
+    assert not args[bad_arg].is_contiguous()
+
+    with pytest.raises(ValueError, match=f"{bad_arg} must be contiguous"):
+        _check_group_gemm_nvfp4_nt_groupwise_problem_size(**args)
+
+
 if __name__ == "__main__":
     test_fp8_blockscale_gemm(8192, 8192, 8192, "MN", torch.bfloat16)
     test_fp8_groupwise_gemm(8192, 8192, 8192, "K", backend="cutlass")
