@@ -12076,6 +12076,95 @@ def _validate_trtllm_variable_window_bounds(
             )
 
 
+def _short_window_eligible(
+    query,
+    out,
+    k_cache,
+    v_cache,
+    k_scales,
+    v_scales,
+    block_tables,
+    seq_lens,
+    cum_seq_lens_q,
+    max_q_len,
+    batch_size,
+    window_left,
+    window_right,
+    bmm1_scale,
+    bmm2_scale,
+    *,
+    causal,
+    backend,
+    lse,
+    sinks,
+    kv_layout,
+    has_variable_window,
+    skip_softmax_threshold_scale_factor,
+    uses_shared_paged_kv_idx,
+) -> bool:
+    """Whether ``trtllm_batch_context_with_kv_cache`` can take the Triton
+    split-window route (``flashinfer.triton.short_window``)."""
+    # The call: non-causal, fixed two-sided 8K window, no extras.
+    if not (
+        not causal
+        and backend == "trtllm-gen"
+        and window_left == window_right == 8191
+        and not has_variable_window
+        and sinks is None
+        and skip_softmax_threshold_scale_factor is None
+        and lse is None
+        and uses_shared_paged_kv_idx
+        and kv_layout == "HND"
+        and not isinstance(bmm1_scale, torch.Tensor)
+        and not isinstance(bmm2_scale, torch.Tensor)
+    ):
+        return False
+    # Queries: FP8, 2 KV heads x 4 query heads x D256, 2-8 tokens, 1-8 requests.
+    if not (
+        query.dtype == out.dtype == torch.float8_e4m3fn
+        and query.is_contiguous()
+        and out.is_contiguous()
+        and query.shape[1:] == (8, 256)
+        and 2 <= max_q_len <= 8
+        and 0 < batch_size <= 8
+        and 0 < query.size(0) <= batch_size * max_q_len
+    ):
+        return False
+    # Metadata: int32, contiguous, one row per request.
+    if not (
+        seq_lens.shape == (batch_size,)
+        and cum_seq_lens_q.shape == (batch_size + 1,)
+        and seq_lens.dtype == cum_seq_lens_q.dtype == torch.int32
+        and seq_lens.device == cum_seq_lens_q.device == query.device
+        and seq_lens.is_contiguous()
+        and cum_seq_lens_q.is_contiguous()
+        and block_tables.dtype == torch.int32
+        and block_tables.shape[0] == batch_size
+        and block_tables.stride(1) == 1
+    ):
+        return False
+    # KV: HND NVFP4 pages with 16-wide block scales.
+    if not (
+        k_cache.dtype == v_cache.dtype == torch.uint8
+        and k_cache.device == v_cache.device == query.device
+        and k_cache.ndim == 4
+        and k_cache.shape == v_cache.shape
+        and k_cache.size(1) == 2
+        and k_cache.size(2) in (64, 128, 256, 512, 1024)
+        and k_cache.size(3) == 128
+        and k_cache.stride() == v_cache.stride()
+        and k_cache.stride()[2:] == (128, 1)
+        and k_scales.shape == v_scales.shape == (*k_cache.shape[:3], 16)
+        and k_scales.device == v_scales.device == query.device
+        and k_scales.dtype == v_scales.dtype
+        and k_scales.dtype in (torch.uint8, torch.float8_e4m3fn)
+        and k_scales.stride() == v_scales.stride()
+        and k_scales.stride()[2:] == (16, 1)
+    ):
+        return False
+    return get_compute_capability(query.device) == (10, 3)
+
+
 @flashinfer_api(trace=trtllm_batch_context_trace)
 def trtllm_batch_context_with_kv_cache(
     query: torch.Tensor,
@@ -12519,6 +12608,60 @@ def trtllm_batch_context_with_kv_cache(
     else:
         lse_stride_tokens = 0
         lse_stride_heads = 0
+
+    # A short non-causal block with a two-sided window has a distinct left edge
+    # per query, and the context kernel then runs one CTA per query head over
+    # the whole window. For few requests on SM103, split the visible NVFP4
+    # pages over CTAs instead, keeping the four query heads of a KV head
+    # together, and merge the partial softmax states.
+    if _short_window_eligible(
+        query,
+        out,
+        k_cache,
+        v_cache,
+        key_block_scales,
+        value_block_scales,
+        block_tables,
+        seq_lens,
+        cum_seq_lens_q,
+        max_q_len,
+        batch_size,
+        window_left,
+        window_right,
+        bmm1_scale,
+        bmm2_scale,
+        causal=causal,
+        backend=backend,
+        lse=lse,
+        sinks=sinks,
+        kv_layout=kv_layout,
+        has_variable_window=has_variable_window,
+        skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+        uses_shared_paged_kv_idx=uses_shared_paged_kv_idx,
+    ):
+        try:
+            from .triton.short_window import short_window
+        except ImportError:
+            # Triton ships with PyTorch's Linux CUDA wheels but is not a
+            # FlashInfer requirement; without it, keep the context kernel.
+            logger.warning_once(
+                "Triton is not installed; short NVFP4 windows use the context kernel."
+            )
+        else:
+            with torch.cuda.device(query.device):
+                return short_window(
+                    query,
+                    out,
+                    (k_cache, v_cache),
+                    (key_block_scales, value_block_scales),
+                    block_tables,
+                    seq_lens,
+                    cum_seq_lens_q,
+                    max_q_len,
+                    window_left,
+                    bmm1_scale,
+                    bmm2_scale,
+                )
 
     if backend == "cake" and (query.size(0) == 0 or max_q_len == 0 or batch_size == 0):
         # No request has a query token: there is nothing to attend or write,
