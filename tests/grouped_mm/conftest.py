@@ -1,5 +1,7 @@
 """Shared fixtures and helpers for grouped_mm tests."""
 
+import importlib.util
+
 import pytest
 import torch
 
@@ -30,14 +32,39 @@ except (ImportError, OSError):
     CUDNN_HAS_MOE_API = False
 
 
-def _requires_cudnn_moe(feature: str, min_ver: int = _CUDNN_MOE_MIN_VERSION):
+def block_scale_runs_cudnn() -> bool:
+    """Whether the block-scale grouped GEMM runs cuDNN plans on this device, as the
+    block-scale MoE runner decides (SM8x runs the plan-less SM8x GEMM, #9959)."""
+    if not torch.cuda.is_available():
+        return False
+    from flashinfer.fused_moe.runners import CudnnGroupedGemmMxfp8Runner
+
+    major, minor = get_compute_capability(torch.device("cuda"))
+    runner = CudnnGroupedGemmMxfp8Runner.__new__(CudnnGroupedGemmMxfp8Runner)
+    runner._device_arch = major * 10 + minor
+    return runner._runs_cudnn()
+
+
+# The block-scale path re-lays out the token scales with a Triton kernel where it runs
+# cuDNN plans; SM8x never reaches the re-layout.
+_BLOCK_SCALE_RELAYOUT_RUNS = block_scale_runs_cudnn()
+
+
+def _requires_cudnn_moe(
+    feature: str, min_ver: int = _CUDNN_MOE_MIN_VERSION, needs_triton: bool = False
+):
     ver = CUDNN_BACKEND_VERSION
+    no_triton = (
+        needs_triton
+        and _BLOCK_SCALE_RELAYOUT_RUNS
+        and importlib.util.find_spec("triton") is None
+    )
     return pytest.mark.skipif(
-        not CUDNN_AVAILABLE or ver < min_ver or not CUDNN_HAS_MOE_API,
+        not CUDNN_AVAILABLE or ver < min_ver or not CUDNN_HAS_MOE_API or no_triton,
         reason=(
             f"cuDNN MOE {feature} requires backend >= {min_ver // 10000}."
             f"{min_ver // 100 % 100}.{min_ver % 100} and a frontend exposing "
-            "moe_grouped_matmul_mode"
+            "moe_grouped_matmul_mode" + (" and triton" if needs_triton else "")
         ),
     )
 
@@ -48,7 +75,7 @@ if torch.cuda.is_available():
     _major, _minor = get_compute_capability(torch.device("cuda"))
     _block_scale_min_ver = _cudnn_moe_block_scale_min_version(_major * 10 + _minor)
 requires_cudnn_moe_block_scale = _requires_cudnn_moe(
-    "block-scale", _block_scale_min_ver
+    "block-scale", _block_scale_min_ver, needs_triton=True
 )
 
 
