@@ -2046,6 +2046,69 @@ struct NVFP4ExpandInputRowsKernelSelector {
   }
 };
 
+// Named helper instead of a capturing lambda: NVCC with the MSVC host compiler
+// hits an internal codegen error ("could not lookup variable in map!") on the
+// reference-captured parameters inside expandInputRowsKernelLauncher.
+template <class InputActivationsType, class ExpandedActivationsType>
+auto selectExpandInputRowsKernel(QuantParams const& quant_params, void const* prequant_scales,
+                                 float* fp8_token_dequant_scale) {
+#ifdef ENABLE_FP8
+  // Always MXFP8
+  if constexpr (std::is_same_v<ExpandedActivationsType, __nv_fp8_e4m3> &&
+                !std::is_same_v<InputActivationsType, __nv_fp8_e4m3>) {
+    bool const use_per_token_fp8_quant = fp8_token_dequant_scale != nullptr;
+    TLLM_CHECK_WITH_INFO(quant_params.mxfp8_mxfp4.fc1.weight_block_scale ||
+                             quant_params.mxfp8_mxfp8.fc1.weight_block_scale || prequant_scales ||
+                             use_per_token_fp8_quant,
+                         "MXFP8 block scaling, prequant_scales or FP8 token scale output "
+                         "parameters not provided");
+    return prequant_scales
+               ? &expandInputRowsKernel<
+                     InputActivationsType, ExpandedActivationsType,
+                     TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE, true>
+           : use_per_token_fp8_quant
+               ? &expandInputRowsKernel<
+                     InputActivationsType, ExpandedActivationsType,
+                     TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE, false>
+               : &expandInputRowsKernel<
+                     InputActivationsType, ExpandedActivationsType,
+                     TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::MXFPX, false>;
+  }
+  // Could be either regular FP8 or MXFP8
+  else if constexpr (std::is_same_v<ExpandedActivationsType, __nv_fp8_e4m3> &&
+                     std::is_same_v<InputActivationsType, __nv_fp8_e4m3>) {
+    TLLM_CHECK_WITH_INFO(!prequant_scales, "FP8 is not supported for AWQ");
+    return (quant_params.mxfp8_mxfp4.fc1.weight_block_scale ||
+            quant_params.mxfp8_mxfp8.fc1.weight_block_scale)
+               ? &expandInputRowsKernel<
+                     InputActivationsType, ExpandedActivationsType,
+                     TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::MXFPX, false>
+               : &expandInputRowsKernel<
+                     InputActivationsType, ExpandedActivationsType,
+                     TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE, false>;
+  } else
+#endif
+#ifdef ENABLE_FP4
+      if constexpr (std::is_same_v<ExpandedActivationsType, Fp4Type>) {
+    TLLM_CHECK_WITH_INFO(quant_params.fp4.fc1.weight_block_scale,
+                         "NVFP4 block scaling is expected for FP4xFP4");
+    TLLM_CHECK_WITH_INFO(!prequant_scales, "NVFP4 is not supported for AWQ");
+    static_assert(
+        !std::is_same_v<InputActivationsType, Fp4Type>,
+        "Pre-quantized NVFP4 input is expanded by expandPrequantizedFp4RowsKernelLauncher");
+    return dispatchNVFP44Over6Config(
+        quant_params.fp4.nvfp4_4over6_code,
+        NVFP4ExpandInputRowsKernelSelector<InputActivationsType, ExpandedActivationsType>{});
+  } else
+#endif
+  {
+    TLLM_CHECK_WITH_INFO(!prequant_scales, "w4afp8 Prequant scales provided for non-FP8 data type");
+    return &expandInputRowsKernel<InputActivationsType, ExpandedActivationsType,
+                                  TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE,
+                                  false>;
+  }
+}
+
 template <class InputActivationsType, class ExpandedActivationsType>
 void expandInputRowsKernelLauncher(
     InputActivationsType const* unpermuted_input, ExpandedActivationsType* permuted_output,
@@ -2082,64 +2145,8 @@ void expandInputRowsKernelLauncher(
   int64_t const blocks = std::min(smCount * 8, std::max(num_rows * k, int64_t{1}));
   int64_t const threads = EXPAND_THREADS_PER_BLOCK;
 
-  auto func = [&]() {
-#ifdef ENABLE_FP8
-    // Always MXFP8
-    if constexpr (std::is_same_v<ExpandedActivationsType, __nv_fp8_e4m3> &&
-                  !std::is_same_v<InputActivationsType, __nv_fp8_e4m3>) {
-      bool const use_per_token_fp8_quant = fp8_token_dequant_scale != nullptr;
-      TLLM_CHECK_WITH_INFO(quant_params.mxfp8_mxfp4.fc1.weight_block_scale ||
-                               quant_params.mxfp8_mxfp8.fc1.weight_block_scale || prequant_scales ||
-                               use_per_token_fp8_quant,
-                           "MXFP8 block scaling, prequant_scales or FP8 token scale output "
-                           "parameters not provided");
-      return prequant_scales
-                 ? &expandInputRowsKernel<
-                       InputActivationsType, ExpandedActivationsType,
-                       TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE, true>
-             : use_per_token_fp8_quant
-                 ? &expandInputRowsKernel<
-                       InputActivationsType, ExpandedActivationsType,
-                       TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE, false>
-                 : &expandInputRowsKernel<
-                       InputActivationsType, ExpandedActivationsType,
-                       TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::MXFPX, false>;
-    }
-    // Could be either regular FP8 or MXFP8
-    else if constexpr (std::is_same_v<ExpandedActivationsType, __nv_fp8_e4m3> &&
-                       std::is_same_v<InputActivationsType, __nv_fp8_e4m3>) {
-      TLLM_CHECK_WITH_INFO(!prequant_scales, "FP8 is not supported for AWQ");
-      return (quant_params.mxfp8_mxfp4.fc1.weight_block_scale ||
-              quant_params.mxfp8_mxfp8.fc1.weight_block_scale)
-                 ? &expandInputRowsKernel<
-                       InputActivationsType, ExpandedActivationsType,
-                       TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::MXFPX, false>
-                 : &expandInputRowsKernel<
-                       InputActivationsType, ExpandedActivationsType,
-                       TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE, false>;
-    } else
-#endif
-#ifdef ENABLE_FP4
-        if constexpr (std::is_same_v<ExpandedActivationsType, Fp4Type>) {
-      TLLM_CHECK_WITH_INFO(quant_params.fp4.fc1.weight_block_scale,
-                           "NVFP4 block scaling is expected for FP4xFP4");
-      TLLM_CHECK_WITH_INFO(!prequant_scales, "NVFP4 is not supported for AWQ");
-      static_assert(
-          !std::is_same_v<InputActivationsType, Fp4Type>,
-          "Pre-quantized NVFP4 input is expanded by expandPrequantizedFp4RowsKernelLauncher");
-      return dispatchNVFP44Over6Config(
-          quant_params.fp4.nvfp4_4over6_code,
-          NVFP4ExpandInputRowsKernelSelector<InputActivationsType, ExpandedActivationsType>{});
-    } else
-#endif
-    {
-      TLLM_CHECK_WITH_INFO(!prequant_scales,
-                           "w4afp8 Prequant scales provided for non-FP8 data type");
-      return &expandInputRowsKernel<InputActivationsType, ExpandedActivationsType,
-                                    TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE,
-                                    false>;
-    }
-  }();
+  auto func = selectExpandInputRowsKernel<InputActivationsType, ExpandedActivationsType>(
+      quant_params, prequant_scales, fp8_token_dequant_scale);
 
   cudaLaunchConfig_t config;
   config.gridDim = blocks;
