@@ -28,11 +28,26 @@ The kernel reuses rank-32 DeCo preparation. NVFP4 QK includes 64 compensation
 channels. Online softmax uses DeCo's I-ExpCast and lazy rescaling with four
 binades of headroom. The normalizer, natural-log LSE and V mean correction
 use the E4M3 probabilities of the FP8 PV product. SM100 and SM103 use
-tcgen05. For H=1 they also split the V scan over more threads, preserving
+tcgen05. Two softmax warp groups process alternating tiles of each list.
+They pass each row's anchor to the next tile and accumulate PV in list
+order. SM100 issues three K=64 QK products and SM103 issues two K=96
+products per tile. The mean correction batches up to eight tiles at a time.
+
+Each FP32 tile weight is decomposed into three BF16 components. Two K=16
+matrix products combine them with the original BF16 means, accumulating
+in FP32. If any residual remains, or a nonzero weight is below 2^-103
+after rescaling, the entire weight uses FP32 FMA instead. The denominator
+uses the unsplit FP32 weight. This changes the order of accumulation.
+For H=1 both architectures also split the V scan over more threads, preserving
 the dense token reduction order, the BF16 mean and the global V scale.
 SM120 gathers selected K, V, scale and mean tiles with TMA and
 reuses dense DeCo's warp-level MMAs. SM120 reduces each tile's probabilities
-in FP16 and rounds the 16-key sums for mean correction to BF16. Expect
+in FP16 and rounds the 16-key sums for mean correction to BF16. The
+default path preserves these partial sums and the original pairwise
+rescaling rule. It combines up to eight means, sending the high and
+middle parts of each weight to the BF16 MMA and adding the remaining
+residual with FP32 FMA. Very small weights take the FP32 path in full.
+The optional PV mask uses the original two-tile correction. Expect
 small numerical differences across backends and KV traversal orders.
 The output is BF16. Warm up each shape and option combination before graph capture.
 

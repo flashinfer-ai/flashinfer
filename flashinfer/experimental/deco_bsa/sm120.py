@@ -16,7 +16,8 @@
 
 The native FP4 MMA, FP8 softmax/PV and BF16 mean correction are shared
 with dense DeCo. Each CTA follows one independent KV list. Phase j loads
-K[j], V[j-1] and, on even phases, the two preceding tiles' means.
+K[j] and V[j-1]. The default path combines eight V means per correction.
+The optional PV mask uses the native two-tile correction.
 """
 
 import math
@@ -33,8 +34,8 @@ from ...cute_dsl.attention.deco_attention import inputs, runtime
 from ...cute_dsl.attention.deco_attention.sm120 import fp8pv
 from ...cute_dsl.attention.deco_attention.sm120.prep import chain
 from ...cute_dsl.attention.deco_attention.sm120.prep.basis import basis_cta
-from ...cute_dsl.attention.deco_attention.common.expmath import u2f
-from ...cute_dsl.attention.deco_attention.common.mem import gptr, load_invariant
+from ...cute_dsl.attention.deco_attention.common.expmath import bf16x2, u2f
+from ...cute_dsl.attention.deco_attention.common.mem import gptr, load_invariant, sptr
 from ...cute_dsl.attention.deco_attention.constants import RESCALE_THRESHOLD
 from ...cute_dsl.attention.deco_attention.runtime import (
     compiled,
@@ -46,6 +47,7 @@ from ...cute_dsl.attention.deco_attention.sm120.fp8pv.layout import (
     EP,
     K_STEPS,
     KA_BYTES,
+    K_BYTES,
     KT,
     NTHR,
     QT,
@@ -53,7 +55,12 @@ from ...cute_dsl.attention.deco_attention.sm120.fp8pv.layout import (
     SMEM_BYTES,
     STAGES,
     STAGE_BYTES,
+    VM_BYTES,
+    VMP_OFF,
+    V_BYTES,
 )
+from ...cute_dsl.attention.deco_attention.sm120.fp8pv.mma import means_pair
+from ...cute_dsl.attention.deco_attention.sm120.ptx.nvfp4pv import bulk_complete
 
 
 # Only the basis CTAs are needed. The separate uncentered V encoder
@@ -160,27 +167,119 @@ def _tile(base, j, n, nt):
     return cutlass.min(cutlass.max(t, Int32(0)), nt - 1)
 
 
+def _mean_bank(st, j):
+    # Double-buffer eight means in the space of two native pair buffers.
+    return st.smem + VMP_OFF + (((j - 1) >> 3) & 1) * VM_BYTES
+
+
+@cute.jit
+def _issue_group(st, kt, vt, j, stage, n):
+    atom_k, gk, sk, atom_v, gv, sv, atom_sf, gsf, ssf, _, _, _, _, bar = st.tma
+    if st.lane == 0:
+        cute.arch.mbarrier_arrive_and_expect_tx(
+            sptr(Int64, st.fbar + stage * 8),
+            Int32(j < n) * (K_BYTES + SF_BYTES) + Int32(j > 0) * (V_BYTES + 256),
+        )
+        if j > 0:
+            # The dense V pass repeats each mean eight times. Only the
+            # first row is needed. Put its two halves in separate 1 KiB
+            # regions so the native transposed ldmatrix can load them.
+            dst = _mean_bank(st, j) + ((j - 1) & 7) * 128
+            src = st.maddr + Int64(vt) * VM_BYTES
+            bulk_complete(dst, src, 128, st.fbar + stage * 8)
+            bulk_complete(dst + 1024, src + 128, 128, st.fbar + stage * 8)
+    if j < n:
+        cute.copy(atom_k, gk[(None, kt)], sk[(None, stage)], tma_bar_ptr=bar + stage)
+        cute.copy(atom_sf, gsf[(None, kt)], ssf[(None, stage)], tma_bar_ptr=bar + stage)
+    if j > 0:
+        cute.copy(atom_v, gv[(None, vt)], sv[(None, stage)], tma_bar_ptr=bar + stage)
+
+
+def _sum_bf16_pair(z):
+    w = Uint32(z)
+    return u2f(w << Uint32(16)) + u2f(w & Uint32(0xFFFF0000))
+
+
+def _pack_carry(st, carry):
+    # Use the two BF16 operands per tile for the high and middle parts.
+    # Keep every remaining bit in FP32 until the mean is available.
+    # For weights below 2^-103, route the whole weight to the FMA below
+    # to keep subnormal BF16 values out of the MMA.
+    for h, dst in enumerate((18, 19, 16, 17)):
+        weight = carry[h]
+        high = Float32(cutlass.BFloat16(weight))
+        mid = Float32(cutlass.BFloat16(weight - high))
+        tiny = weight.bitcast(Int32) < (24 << 23)
+        high = Float32(cutlass.select_(tiny, Float32(0.0), high))
+        mid = Float32(cutlass.select_(tiny, Float32(0.0), mid))
+        st.P[dst] = Int32(bf16x2(high, mid))
+        carry[h] = (weight - high) - mid
+
+
+@cute.jit
+def _finish_means(st, carry, j):
+    # This runs after the stage wait and before the next rescale. Each
+    # quad shares two query rows. Broadcast the residual to all channels
+    # of that query using the same row mapping as the output epilogue.
+    bank = _mean_bank(st, j)
+    active = Int32(0)
+    for h in cutlass.range_constexpr(4):
+        active = active | carry[h].bitcast(Int32)
+    output, q, g = st.O, st.q, st.g
+    if cute.arch.vote_ballot_sync(active != 0) != 0:
+        for half in cutlass.range_constexpr(2):
+            for i in cutlass.range(4, unroll=1):
+                row = cutlass.min(i + half * 4, (j - 1) & 7)
+                weights = [
+                    cute.arch.shuffle_sync(
+                        carry[(r >> 1) + half * 2], 8 * q + 4 * (r & 1) + i
+                    )
+                    for r in range(4)
+                ]
+                for ct in cutlass.range_constexpr(8):
+                    for h in cutlass.range_constexpr(2):
+                        addr = (
+                            bank
+                            + row * 128
+                            + (ct // 4) * 1024
+                            + (ct % 4) * 32
+                            + (8 * h + g) * 2
+                        )
+                        val = Float32(sptr(cutlass.BFloat16, addr).load())
+                        for r in cutlass.range_constexpr(4):
+                            idx = 8 * ct + 4 * (r >> 1) + 2 * h + (r & 1)
+                            output[idx] = cute.math.fma(
+                                weights[r],
+                                val,
+                                output[idx],
+                                rounding=cute.math.RoundingMode.NEAREST_EVEN,
+                            )
+
+
 @cute.jit
 def _issue(st, base, j, stage, n, nt, raw: cutlass.Constexpr):
     kt = _tile(base, j, n, nt)
     vt = _tile(base, j - 1, n, nt)
-    paired = ((j & 1) == 0) & (j > 0)
-    nvm = Int32(cutlass.select_(paired, Int32(2), Int32(j == n)))
-    first = _tile(base, j - 1 - Int32(paired), n, nt)
-    if cutlass.const_expr(raw):
-        nvm = Int32(0)
-    K.issue_tile(
-        st,
-        stage,
-        kt,
-        vt,
-        Int32(j < n),
-        Int32(j > 0),
-        first,
-        vt,
-        nvm,
-        ((j - 1) >> 1) & 1,
-    )
+    if cutlass.const_expr(st.grouped):
+        _issue_group(st, kt, vt, j, stage, n)
+    else:
+        paired = ((j & 1) == 0) & (j > 0)
+        nvm = Int32(cutlass.select_(paired, Int32(2), Int32(j == n)))
+        first = _tile(base, j - 1 - Int32(paired), n, nt)
+        if cutlass.const_expr(raw):
+            nvm = Int32(0)
+        K.issue_tile(
+            st,
+            stage,
+            kt,
+            vt,
+            Int32(j < n),
+            Int32(j > 0),
+            first,
+            vt,
+            nvm,
+            ((j - 1) >> 1) & 1,
+        )
 
 
 @cute.jit
@@ -250,6 +349,85 @@ def _raw_phase(st, stage, parity, sm, refill):
 
 
 @cute.jit
+def _grouped_phases(st, sm, base, n, nt):
+    carry = cute.make_rmem_tensor(cute.make_layout(4), Float32)
+    carry.fill(0.0)
+    stage, parity = Int32(1), Int32(0)
+    # Rows (2i, 2i+1) read one physical mean. A quad owns two
+    # query rows and two of the eight weights for each row.
+    st.vmoff[2] = (
+        (st.lane >> 4) * 512 + ((st.lane & 7) >> 1) * 128 + ((st.lane >> 3) & 1) * 16
+    )
+    for j in cutlass.range(1, n, unroll=1):
+        prev = sm
+        acc = [[Float32(0.0)] * 4 for _ in range(16)]
+        addr = st.smem + stage * STAGE_BYTES
+        wait = (st.fbar + stage * 8, parity)
+        if (j & 7) == 0:
+            _pack_carry(st, carry)
+            acc = K.pv_qk_phase(st, addr, wait, _mean_bank(st, j))
+            _finish_means(st, carry, j)
+            carry.fill(0.0)
+        else:
+            acc = K.pv_qk_phase(st, addr, wait)
+        sm = K.softmax_step(
+            st,
+            acc,
+            sm,
+            KT,
+            stage=stage,
+            refill=lambda old: _refill(st, base, old, j, stage, n, nt, False),
+        )
+        # Previously completed pairs are still absent from O. Any
+        # anchor change must also rescale those pending contributions.
+        for h in cutlass.range_constexpr(2):
+            if prev[h] != sm[h]:
+                alpha = cute.arch.exp2(prev[h] - sm[h])
+                carry[h] = carry[h] * alpha
+                carry[h + 2] = carry[h + 2] * alpha
+        # Retain the native BF16 rounding of an even tile if the next
+        # tile moves the anchor. Reduce only after processing both tiles.
+        if (j & 1) != 0:
+            for h in cutlass.range_constexpr(2):
+                a = _sum_bf16_pair(st.P[18 + h])
+                b = _sum_bf16_pair(st.P[16 + h])
+                x = Float32(cutlass.select_((st.q & 1) == 0, a, b))
+                y = Float32(cutlass.select_((st.q & 1) == 0, b, a))
+                tmp = x + cute.arch.shuffle_sync_bfly(y, offset=1)
+                total = tmp + cute.arch.shuffle_sync_bfly(tmp, offset=2)
+                for g in cutlass.range_constexpr(2):
+                    sel = ((st.q & 2) == (j & 2)) & ((j & 4) == g * 4)
+                    carry[h + 2 * g] = Float32(
+                        cutlass.select_(sel, total, carry[h + 2 * g])
+                    )
+        stage, parity = K.stage_next(stage, parity, STAGES)
+    K.take_turn(st, (st.fbar + stage * 8, parity))
+    K.pv_sparse_quarters(
+        st.P,
+        st.O,
+        st.smem + stage * STAGE_BYTES + K.V_OFF,
+        st.voff,
+        st.P[20] | (st.vnan * 15),
+    )
+    if (n & 1) != 0:
+        for h in cutlass.range_constexpr(2):
+            val = _sum4(_sum_bf16_pair(st.P[16 + h]))
+            for g in cutlass.range_constexpr(2):
+                carry[h + 2 * g] = Float32(
+                    cutlass.select_(
+                        st.q + 4 * g == ((n - 1) & 7), val, carry[h + 2 * g]
+                    )
+                )
+    _pack_carry(st, carry)
+    # Point the unused lanes at the last real mean, with zero weight.
+    row = (st.lane >> 4) * 4 + ((st.lane & 7) >> 1)
+    st.vmoff[2] = cutlass.min(row, (n - 1) & 7) * 128 + ((st.lane >> 3) & 1) * 16
+    means_pair(st.P, st.O, _mean_bank(st, n), st.vmoff)
+    _finish_means(st, carry, n)
+    return sm
+
+
+@cute.jit
 def _phases(
     st, ops, base, n, S, H, skip_mass: cutlass.Constexpr, raw: cutlass.Constexpr
 ):
@@ -272,21 +450,21 @@ def _phases(
         stage=0,
         refill=lambda old: _refill(st, base, old, Int32(0), 0, n, nt, raw),
     )
-    nzp, stage, parity = Int32(0), Int32(1), Int32(0)
-    for j in cutlass.range(1, n, unroll=1):
-        prev = sm
-        refill = lambda old: _refill(st, base, old, j, stage, n, nt, raw)  # noqa: E731
-        if cutlass.const_expr(raw):
-            sm = _raw_phase(st, stage, parity, sm, refill)
-        else:
-            nzp, sm = K.loop_phase(st, j, stage, parity, nzp, sm, refill)
-        if cutlass.const_expr(skip_mass):
-            _mask(st, prev, sm)
-        stage, parity = K.stage_next(stage, parity, STAGES)
-    if cutlass.const_expr(skip_mass or raw):
-        _last(st, n, nzp, raw)
+    if cutlass.const_expr(st.grouped):
+        sm = _grouped_phases(st, sm, base, n, nt)
     else:
-        K.last_pv_phase(st, n, nzp)
+        nzp, stage, parity = Int32(0), Int32(1), Int32(0)
+        for j in cutlass.range(1, n, unroll=1):
+            prev = sm
+            refill = lambda old: _refill(st, base, old, j, stage, n, nt, raw)  # noqa: E731
+            if cutlass.const_expr(raw):
+                sm = _raw_phase(st, stage, parity, sm, refill)
+            else:
+                nzp, sm = K.loop_phase(st, j, stage, parity, nzp, sm, refill)
+            if cutlass.const_expr(skip_mass):
+                _mask(st, prev, sm)
+            stage, parity = K.stage_next(stage, parity, STAGES)
+        _last(st, n, nzp, raw)
     if st.grp == 0:
         K.pass_turn(st)
     return sm
@@ -301,6 +479,7 @@ def attn_kernel(
     o_ptr: cute.Pointer,
     lse_ptr: cute.Pointer,
     flags_ptr: cute.Pointer,
+    vm_ptr: cute.Pointer,
     tma_atom_k: cute.CopyAtom,
     tma_k: cute.Tensor,
     tma_atom_v: cute.CopyAtom,
@@ -325,6 +504,8 @@ def attn_kernel(
         bid // (nt * H),
         K.DIST,
     )
+    st.grouped = not raw and not skip_mass
+    st.maddr = vm_ptr.toint() + Int64(bid // nt) * nt * VM_BYTES
     base = ids_ptr.toint() + Int64(bid) * n * 4
     bad = Int32(0)
     for i in cutlass.range(st.tidx, n, NTHR):
@@ -449,6 +630,7 @@ def attn_launch(
         o_ptr,
         lse_ptr,
         flags_ptr,
+        vm_ptr,
         tma_atom_k,
         tma_k,
         tma_atom_v,

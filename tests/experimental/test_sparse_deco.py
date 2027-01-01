@@ -296,6 +296,48 @@ class TestSparseDeco:
         torch.testing.assert_close(out.float(), expected, atol=1e-3, rtol=5e-3)
         torch.testing.assert_close(lse, z, atol=5e-5, rtol=1e-5)
 
+    @pytest.mark.parametrize("skip_mass", [False, True])
+    @pytest.mark.parametrize("tiny", [False, True])
+    def test_full_weight_cancellation(self, tiny, skip_mass):
+        from flashinfer.experimental.deco_bsa import attention, prepare
+
+        x = torch.zeros(1, 256, 1, 128, device="cuda", dtype=torch.bfloat16)
+        buf = prepare(x, x, x, None, False)
+        for name in ("q_sf", "k_sf"):
+            buf[name].fill_(0x38)
+        buf["q4"].fill_(0x22)
+        keys = buf["k4"].zero_()
+        buf["score_scale"].fill_(1)
+        buf["v8_scale"].fill_(1)
+        buf["v8"].zero_()
+        means = buf["v_mean"].zero_().unflatten(2, (2, -1))
+        if tiny:
+            # The second tile raises the anchor by 120 binades. Scaling
+            # the first tile's mass gives 2^-109. Its large mean makes
+            # the contribution visible even after BF16 output rounding.
+            keys[:, 128, :, :60] = 0x22
+            means[:, :, 0] = float(2**110)
+            value = 2.0 / 16
+        else:
+            # The masses are 1777 + 2^-9 and 1777. Each starts with
+            # 111 * 16 + 1. Opposite V means cancel the high and middle
+            # BF16 components, leaving only the third component.
+            # Keep the small value in a separate 16-key group so it
+            # is also representable by SM120's native partial sums.
+            keys[:, 111::128, :, :2] = 0xAA
+            keys[:, 112:128, :, :8] = 0xAA
+            keys[:, 240:256, :, :8] = 0xAA
+            keys[:, 112, :, 6] = 0x0A
+            keys[:, 112, :, 7] = 0
+            means[:, :, 0] = 1
+            means[:, :, 1] = -1
+            value = 2**-9 / (3554 + 2**-9)
+        ids = torch.tensor([0, 1], dtype=torch.int32, device=x.device)
+        ids = ids.expand(1, 1, 2, 2).contiguous()
+        out, lse = attention(buf, ids, skip_mass, False)
+        assert torch.equal(out, torch.full_like(out, value))
+        assert torch.isfinite(lse).all()
+
     def test_long_lists(self):
         # Stress repeated reuse of the K/V stages and the last, odd step.
         # With zero logits each complete block has equal weight.
