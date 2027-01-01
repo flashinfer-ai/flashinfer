@@ -63,9 +63,7 @@ static bool launch_decode_dsv3_2_impl(
 
   const int chunks_per_block = chunks_per_block_override;
 
-  // Launch the full Python-allocated num_splits grid. Inactive splits return
-  // early after marking LSE = -1e30f — keeps mid_out/mid_lse stride aligned
-  // with wrapper allocation.
+  // Launch only the active_splits grid (consistent with merge stride).
   dim3 grid1(num_tokens, h_blocks, num_splits);
   dim3 block1(DSV32_BLOCK_THREADS);
   kernel<<<grid1, block1, DYN_SMEM_BYTES, stream>>>(
@@ -95,7 +93,7 @@ cudaError_t dispatch_dsv32_heads(const execution::AttentionParams& p,
   return execution::visit_decode_heads<MT>(plan.specialized_heads, [&](auto head) {
     launch_decode_dsv3_2_impl<MT, decltype(head)::value>(
         p.num_heads, p.topk, p.q, p.kv, p.indices, p.mid_out, p.mid_lse, p.topk_length, p.output,
-        p.out_lse, p.attn_sink, p.num_tokens, p.allocated_splits, plan.cpb, p.sm_scale,
+        p.out_lse, p.attn_sink, p.num_tokens, plan.active_splits, plan.cpb, p.sm_scale,
         p.page_stride_bytes, p.indices_stride_elems, plan.metadata.row_stride_bytes,
         p.out_lse_stride_elems, plan.metadata.page_size, stream, p.lse_scale);
     return cudaSuccess;
