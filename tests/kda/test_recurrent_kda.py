@@ -495,7 +495,12 @@ def test_standard_decode_state_indices_update_pool():
     )
 
     assert_close("indexed output", ref_out.float(), tri_out.float())
-    assert_close("indexed returned state", ref_state.float(), tri_state.float())
+    assert tri_state is indexed_pool
+    assert_close(
+        "indexed returned state",
+        ref_state.float(),
+        tri_state[state_indices.long()].float(),
+    )
     assert_close(
         "indexed state pool",
         ref_state.float(),
@@ -2680,3 +2685,303 @@ def test_one_token_per_sequence_rejects_unsupported_state_dtype(num_seqs, D):
     with pytest.raises(TypeError, match="bfloat16 or float32 state"):
         _run_one_token_per_sequence(inputs, inputs[6], inputs[7], output=output)
     assert torch.all(output == 7.0)
+
+
+@pytest.mark.parametrize(
+    ("B", "H", "D"),
+    [
+        pytest.param(4, 8, 64, id="grouped-K64"),
+        pytest.param(4, 64, 64, id="one-warp-K64"),
+        pytest.param(2, 32, 128, id="grouped-K128"),
+        pytest.param(4, 64, 128, id="one-warp-K128"),
+    ],
+)
+def test_batched_indexed_padded_slots(B: int, H: int, D: int):
+    """Batched [B, 1] + ssm_state_indices with PAD_SLOT_ID=-1 zeroes padded outputs
+    and leaves unreferenced pool slots untouched across grouped and one-warp paths."""
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    n_slots = B + 3
+
+    q = torch.randn(B, 1, H, D, dtype=dtype, device=device)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    g = F.logsigmoid(torch.randn(B, 1, H, D, device=device)).to(dtype)
+    beta = torch.rand(B, 1, H, dtype=dtype, device=device).sigmoid()
+    pool = torch.randn(n_slots, H, D, D, dtype=dtype, device=device) * 0.1
+    state_indices = torch.full((B,), -1, dtype=torch.int32, device=device)
+    state_indices[0] = 2
+    state_indices[-1] = n_slots - 1
+
+    ref_pool = pool.clone()
+    ref_out, _ = recurrent_kda(
+        q=q.view(1, B, H, D),
+        k=k.view(1, B, H, D),
+        v=v.view(1, B, H, D),
+        g=g.view(1, B, H, D),
+        beta=beta.view(1, B, H),
+        initial_state=ref_pool,
+        cu_seqlens=torch.arange(B + 1, dtype=torch.int32, device=device),
+        ssm_state_indices=state_indices,
+    )
+
+    out_buf = torch.full((B, 1, H, D), 3.0, dtype=dtype, device=device)
+    tri_pool = pool.clone()
+    tri_out, tri_state = recurrent_kda(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=tri_pool,
+        output_final_state=True,
+        ssm_state_indices=state_indices,
+        output=out_buf,
+    )
+
+    assert tri_out is out_buf
+    assert tri_state is tri_pool
+    assert torch.equal(tri_out, ref_out.view(B, 1, H, D))
+    assert torch.equal(tri_pool, ref_pool)
+    for b in range(B):
+        if state_indices[b] < 0:
+            assert torch.equal(tri_out[b], torch.zeros_like(tri_out[b]))
+    untouched = torch.ones(n_slots, dtype=torch.bool, device=device)
+    untouched[state_indices[state_indices >= 0].long()] = False
+    assert torch.equal(tri_pool[untouched], pool[untouched])
+
+
+@pytest.mark.parametrize("H, D", [(8, 64), (32, 128)])
+def test_batched_indexed_non_contiguous_gate(H: int, D: int):
+    """Batched [B, 1] + ssm_state_indices accepts a fused-projection gate view."""
+    torch.manual_seed(1)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    B, extra = 4, 256
+    gate_dim = H * D
+    batch_stride = gate_dim + extra
+    backing = torch.zeros(B * batch_stride + extra, dtype=dtype, device=device)
+    g_vals = F.logsigmoid(torch.randn(B, 1, H, D, device=device)).to(dtype)
+    for b in range(B):
+        off = b * batch_stride + extra
+        backing[off : off + gate_dim] = g_vals[b, 0].reshape(-1)
+    g_nc = backing[extra:].as_strided((B, 1, H, D), (batch_stride, batch_stride, D, 1))
+    g_c = g_nc.contiguous()
+
+    q = torch.randn(B, 1, H, D, dtype=dtype, device=device)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    beta = torch.rand(B, 1, H, dtype=dtype, device=device).sigmoid()
+    pool_nc = torch.randn(B * 2 + 1, H, D, D, dtype=dtype, device=device) * 0.1
+    pool_c = pool_nc.clone()
+    idx = torch.randperm(pool_nc.shape[0], device=device)[:B].to(torch.int32)
+
+    out_nc, st_nc = recurrent_kda(
+        q,
+        k,
+        v,
+        g_nc,
+        beta,
+        initial_state=pool_nc,
+        output_final_state=True,
+        ssm_state_indices=idx,
+    )
+    out_c, st_c = recurrent_kda(
+        q,
+        k,
+        v,
+        g_c,
+        beta,
+        initial_state=pool_c,
+        output_final_state=True,
+        ssm_state_indices=idx,
+    )
+    assert st_nc is pool_nc
+    assert st_c is pool_c
+    assert torch.equal(out_nc, out_c)
+    assert torch.equal(pool_nc, pool_c)
+
+
+def test_batched_indexed_initial_state_source():
+    """Batched [B, 1] + ssm_state_indices reads from initial_state_source and writes pool."""
+    torch.manual_seed(2)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    B, H, D = 4, 32, 128
+    n_slots = B * 2 + 2
+
+    q = torch.randn(B, 1, H, D, dtype=dtype, device=device)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    g = F.logsigmoid(torch.randn(B, 1, H, D, device=device)).to(dtype)
+    beta = torch.rand(B, 1, H, dtype=dtype, device=device).sigmoid()
+    src_pool = torch.randn(n_slots, H, D, D, dtype=dtype, device=device) * 0.1
+    dst_pool = torch.zeros(n_slots, H, D, D, dtype=dtype, device=device)
+    ref_dst = dst_pool.clone()
+    src_idx = torch.randperm(n_slots, device=device)[:B].to(torch.int32)
+    dst_idx = torch.randperm(n_slots, device=device)[:B].to(torch.int32)
+
+    ref_out, _ = recurrent_kda(
+        q=q.view(1, B, H, D),
+        k=k.view(1, B, H, D),
+        v=v.view(1, B, H, D),
+        g=g.view(1, B, H, D),
+        beta=beta.view(1, B, H),
+        initial_state=ref_dst,
+        initial_state_source=src_pool,
+        initial_state_indices=src_idx,
+        cu_seqlens=torch.arange(B + 1, dtype=torch.int32, device=device),
+        ssm_state_indices=dst_idx,
+    )
+    tri_out, tri_state = recurrent_kda(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=dst_pool,
+        initial_state_source=src_pool,
+        initial_state_indices=src_idx,
+        output_final_state=True,
+        ssm_state_indices=dst_idx,
+    )
+    assert tri_state is dst_pool
+    assert torch.equal(tri_out, ref_out.view(B, 1, H, D))
+    assert torch.equal(dst_pool, ref_dst)
+
+
+def test_batched_indexed_cuda_graph_replay():
+    """Cached identity cu_seqlens makes batched [B, 1] + ssm_state_indices graph-safe."""
+    torch.manual_seed(3)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    B, H, D = 8, 32, 128
+    n_slots = B * 2 + 1
+
+    q = torch.randn(B, 1, H, D, dtype=dtype, device=device)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    g = F.logsigmoid(torch.randn(B, 1, H, D, device=device)).to(dtype)
+    beta = torch.rand(B, 1, H, dtype=dtype, device=device).sigmoid()
+    initial = torch.randn(n_slots, H, D, D, dtype=dtype, device=device) * 0.1
+    idx = torch.randperm(n_slots, device=device)[:B].to(torch.int32)
+
+    eager_pool = initial.clone()
+    eager_out, eager_state = recurrent_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        initial_state=eager_pool,
+        output_final_state=True,
+        ssm_state_indices=idx,
+    )
+    assert eager_state is eager_pool
+
+    graph_pool = initial.clone()
+    graph_out = torch.empty(B, 1, H, D, dtype=dtype, device=device)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        recurrent_kda(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=graph_pool,
+            output_final_state=True,
+            ssm_state_indices=idx,
+            output=graph_out,
+        )
+        graph_pool.copy_(initial)
+        graph_out.zero_()
+    stream.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        cap_out, cap_state = recurrent_kda(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=graph_pool,
+            output_final_state=True,
+            ssm_state_indices=idx,
+            output=graph_out,
+        )
+    with torch.cuda.stream(stream):
+        graph.replay()
+    stream.synchronize()
+    assert cap_out is graph_out
+    assert cap_state is graph_pool
+    assert torch.equal(graph_out, eager_out)
+    assert torch.equal(graph_pool, eager_pool)
+
+
+@pytest.mark.parametrize(
+    ("H", "HV", "state_dtype"),
+    [
+        pytest.param(16, 32, torch.bfloat16, id="gqa-bf16"),
+        pytest.param(32, 32, torch.float32, id="fp32-pool"),
+    ],
+)
+def test_batched_indexed_auto_cake_fallback(H: int, HV: int, state_dtype):
+    """Unbounded-softplus auto calls that miss Cake eligibility still match cute-dsl
+    and return the updated pool in place."""
+    torch.manual_seed(4)
+    device = torch.device("cuda")
+    B, D = 4, 128
+    n_slots = B * 2 + 1
+
+    q = torch.randn(B, 1, H, D, dtype=torch.bfloat16, device=device)
+    k = torch.randn_like(q)
+    v = torch.randn(B, 1, HV, D, dtype=torch.bfloat16, device=device)
+    g = torch.randn_like(v)
+    beta = torch.randn(B, 1, HV, dtype=torch.bfloat16, device=device)
+    A_log = torch.randn(H, dtype=torch.float32, device=device)
+    dt_bias = torch.randn(H * D, dtype=torch.float32, device=device)
+    base_pool = (torch.randn(n_slots, HV, D, D, device=device) * 0.1).to(state_dtype)
+    idx = torch.randperm(n_slots, device=device)[:B].to(torch.int32)
+
+    pool_auto = base_pool.clone()
+    out_auto, st_auto = recurrent_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        initial_state=pool_auto,
+        output_final_state=True,
+        use_gate_in_kernel=True,
+        lower_bound=None,
+        beta_is_logit=True,
+        ssm_state_indices=idx,
+        backend="auto",
+    )
+    pool_cute = base_pool.clone()
+    out_cute, st_cute = recurrent_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        initial_state=pool_cute,
+        output_final_state=True,
+        use_gate_in_kernel=True,
+        lower_bound=None,
+        beta_is_logit=True,
+        ssm_state_indices=idx,
+        backend="cute-dsl",
+    )
+    assert st_auto is pool_auto
+    assert st_cute is pool_cute
+    assert torch.equal(out_auto, out_cute)
+    assert torch.equal(pool_auto, pool_cute)

@@ -316,6 +316,7 @@ def recurrent_kda(
         cu_seqlens (Optional[torch.Tensor]):
             Cumulative sequence lengths of shape ``[N+1]``. Must be int32.
         ssm_state_indices (Optional[torch.Tensor]):
+            Indexed CUDA graph capture requires a preallocated ``initial_state``.
             State cache indices. Shape ``[N]`` int32 for standard decode, or
             ``[N, 1+S]`` int32 for spec decode (``num_spec_tokens`` must also
             be set).
