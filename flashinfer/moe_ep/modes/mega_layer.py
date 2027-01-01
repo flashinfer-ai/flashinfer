@@ -102,7 +102,7 @@ class MoEEpMegaWorkspace:
 
 
 class MoEEpMegaLayer(nn.Module):
-    """Fused EP mega kernel — no separate dispatch/combine transport.
+    """Run the full EP layer as one operator with :class:`MegaConfig`.
 
     Memory invariant: the source ``MoEWeightPack`` is released as soon as the
     kernel's transformed weights exist — the transformed tensors own the

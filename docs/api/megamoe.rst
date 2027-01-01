@@ -11,6 +11,13 @@ NVLink-connected Hopper GPUs and a symmetric buffer allocated collectively
 before CUDA graph capture. NVFP4 supports four or eight ranks; MXFP4 supports
 power-of-two rank counts from one to 32.
 
+.. note::
+
+   ``flashinfer.megamoe`` and ``flashinfer.moe_ep`` are separate APIs.
+   The user manages a :class:`MegaMoESymmBuffer` and calls the Hopper W4A8
+   kernels directly. For a layer that manages its own workspace, see
+   :ref:`Mega mode in flashinfer.moe_ep <mega>`.
+
 Buffer and execution
 --------------------
 

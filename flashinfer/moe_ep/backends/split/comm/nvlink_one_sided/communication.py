@@ -1,18 +1,10 @@
-"""NVLink one-sided MoE communication over MNNVL symmetric memory.
+"""One-sided NVLink communication for expert parallelism.
 
-The dispatch kernel writes each token directly into the receive buffers of the
-ranks that own its experts; the combine kernel reads the expert outputs back
-from those ranks and reduces them locally. A step synchronizes by one of two
-protocols (``NVLinkOneSidedConfig.sync_protocol``): the fence protocol publishes
-per-peer completion flags behind a system-scope fence; under the sentinel
-protocol (``include/flashinfer/comm/moe_alltoall_sentinel.cuh``) every pushed
-vector carries its own arrival, so neither direction waits for flags.
-
-One symmetric workspace, laid out by ``moe_a2a_get_workspace_layout``, holds
-each protocol's regions of a rank: the fence round state, dispatch receive
-region and combine input region grow with ``ep_size * max_tokens_per_rank``,
-the sentinel round state, landing rows and receive buffers with ``ep_size *
-sentinel_max_tokens``. Instances with the same layout share one workspace.
+Dispatch sends each token once to each rank that owns a selected expert.
+Combine sums the ranks' contributions on the source rank. With fence,
+the source reads peer outputs after a completion signal. With sentinel,
+peers write their outputs to the source, which checks each vector for
+arrival.
 """
 
 from __future__ import annotations
@@ -132,52 +124,52 @@ def _sentinel_unsupported_reason(
 
 @register_communication("nvlink_one_sided")
 class NVLinkOneSidedAlltoAll(MoEEpCommunication):
-    """Expert-parallel dispatch and combine over NVLink by one-sided writes.
+    """Dispatch and combine tokens over NVLink using :class:`NVLinkOneSidedConfig`.
 
-    Every rank maps the workspace of every rank of the EP group (MNNVL
-    symmetric memory). :meth:`dispatch` writes each token, with its scale
-    factors, expert ids, routing weights and any extra payloads, straight into
-    the receive rows of the ranks that own its experts; :meth:`combine` reads the expert outputs
-    back from those ranks and sums each token's results on its source rank.
-    :class:`NVLinkOneSidedConfig` selects how a rank learns that rows have
-    arrived (the fence or the sentinel protocol) and the optional features.
+    Each token travels to a destination rank once, even if several of its
+    selected experts run there. Your expert kernel applies the routing
+    weights and sums the local contributions for each token. :meth:`combine`
+    then sums the contributions from all ranks in the original token order.
 
-    .. code-block:: python
-
-        comm = create_communication(bootstrap, params, NVLinkOneSidedConfig())
-        recv = comm.dispatch(hidden_states, topk_ids, topk_weights)
-        expert_output = run_experts(recv)  # one output row per received row
-        output = comm.combine(expert_output)  # [local_num_tokens, hidden]
-        comm.destroy()
-
-    Every call is collective: each rank of the EP group constructs its
-    instances, dispatches, combines and destroys them in the same order, also
-    in steps where it has no tokens (empty ``[0, ...]`` tensors). Each
-    dispatch is followed by exactly one combine, and instances with the same
-    layout share one workspace, so their steps must not interleave. After an
-    eager step with the same shapes, dispatch and combine can be captured into
-    CUDA graphs, except with ``enable_rank_mask``.
-
-    Received rows are rank-major. A step of ``tokens_per_rank`` tokens per
-    rank returns ``ep_size * tokens_per_rank`` rows; rows ``src *
-    tokens_per_rank`` to ``(src + 1) * tokens_per_rank - 1`` hold the tokens
-    that rank ``src`` routed here, each once with its full top-k routing: in
-    an unspecified order under the fence protocol, token ``t`` at row ``src *
-    tokens_per_rank + t`` under the sentinel protocol. Rows that hold no token
-    have every expert id set to ``invalid_expert_id``. Received ``topk_ids``
-    are global expert ids; the expert computation evaluates only this rank's
-    experts, applies ``topk_weights`` and writes one output row per received
-    row for :meth:`combine`.
+    See the :ref:`dispatch and combine example <nvlink-one-sided-example>`
+    for a complete step. The `NVLinkOneSided paper <https://arxiv.org/abs/2611.13188>`_
+    describes the rank-major buffer layout and the Fence and Sentinel protocols.
 
     Parameters
     ----------
     bootstrap : BootstrapConfig
-        The EP group: ``world_size`` ranks, of which this is ``rank``.
+        The expert-parallel (EP) group and this rank's index in it.
     params : MoEEpCommParams
-        Experts, top-k, the per-rank token capacity and the token row; they
-        size the workspace.
+        Token capacity, activation format and routing dimensions. The number
+        of experts must be divisible by the EP group size. Supported
+        ``top_k`` values are 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18 and 22.
     config : NVLinkOneSidedConfig, optional
-        Backend options; ``None`` uses the defaults.
+        Protocol and workspace options. Defaults to :class:`NVLinkOneSidedConfig`
+        with ``sync_protocol="auto"``. See
+        :ref:`Sentinel requirements <moe-ep-sentinel-requirements>`
+        for supported configurations and when dispatch falls back to fence.
+
+    Note
+    ----
+    **Call order.** All ranks create, use and destroy their instances in
+    the same order. A rank with no local work still calls :meth:`dispatch`,
+    processes any tokens it receives and calls :meth:`combine`. It can pass
+    empty tensors or pad its inputs to the captured shape. Reuse the
+    instance across steps and call :meth:`destroy` after the last step.
+
+    **Shared workspaces.** Instances with the same layout share buffers
+    and routing state. Only one dispatch/combine pair can be in flight
+    per workspace. Finish the matching combine before dispatching the next
+    microbatch, even on another instance. Use CUDA events across streams.
+    Creating a second instance with the same layout does not provide a
+    separate workspace for overlap.
+
+    **CUDA Graphs.** Create the instance before capture. Capture fixes both
+    the local input shape (including padding) and ``runtime_max_tokens_per_rank``.
+    All ranks must agree on the limit, but their local token counts can
+    differ. If the local shape and the limit vary independently, match
+    both when selecting a graph. With ``sync_protocol="auto"``, replay uses
+    the protocol selected at capture. Rank masking requires eager execution.
     """
 
     # Dispatch sends a token only to the ranks owning one of its valid expert
@@ -314,7 +306,7 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             dispatch_bytes,
             combine_input_bytes,
             config.eplb_stats_num_experts,
-            self.sentinel_max_tokens,
+            self._sentinel_max_tokens,
             sentinel_format_index,
             params.hidden_size,
             metainfo,
@@ -348,14 +340,14 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             # No peer may publish into this workspace until every rank has
             # cleared its own slice.
             comm.barrier()
-            if self.sentinel_max_tokens and self.ep_rank == 0:
+            if self._sentinel_max_tokens and self.ep_rank == 0:
                 sentinel_bytes = size - int(
                     metainfo[self._index.SENTINEL_STATE_OFFSET_INDEX]
                 )
                 logger.info(
                     "NVLink one-sided sentinel protocol: steps of up to %d tokens per "
                     "rank, %.1f MiB of workspace per rank",
-                    self.sentinel_max_tokens,
+                    self._sentinel_max_tokens,
                     sentinel_bytes / (1 << 20),
                 )
             state = {
@@ -379,19 +371,25 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         return nvlink_platform_supported()
 
     def active_rank_mask(self, active_ranks: Sequence[int]) -> "torch.Tensor":
-        """The ``active_rank_mask`` argument of dispatch and combine that marks
-        ``active_ranks`` as live (see the fault tolerance notes of
-        :class:`NVLinkOneSidedConfig`).
+        """Build a mask of live ranks for experimental fault tolerance.
+
+        Set ``enable_rank_mask=True`` in :class:`NVLinkOneSidedConfig` and pass
+        the same mask to :meth:`dispatch` and :meth:`combine` on every live
+        rank. Your application must detect failures and agree on the live
+        ranks before dispatch.
+
+        Masked ranks receive no tokens and contribute nothing to the result.
+        The routing weights of the remaining experts stay unchanged.
 
         Parameters
         ----------
         active_ranks : Sequence[int]
-            EP ranks taking part in the step, this rank among them.
+            Live EP rank IDs, including this rank.
 
         Returns
         -------
         torch.Tensor
-            CPU ``uint64`` bitmask, bit ``r`` for rank ``r``.
+            CPU bitmask of type ``uint64``. Bit ``r`` marks rank ``r`` as active.
         """
         import torch
 
@@ -424,16 +422,8 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         return view
 
     @property
-    def sentinel_max_tokens(self) -> int:
-        """Largest step, in tokens per rank, that the sentinel protocol takes; 0
-        when this instance does not use it. Fixed at construction: the
-        workspace's sentinel regions are sized for it."""
-        return self._sentinel_max_tokens
-
-    @property
-    def sentinel_enabled(self) -> bool:
-        """Whether the sentinel protocol is available to this instance's steps."""
-        return self._state is not None and self.sentinel_max_tokens > 0
+    def _sentinel_enabled(self) -> bool:
+        return self._state is not None and self._sentinel_max_tokens > 0
 
     def _sentinel_carries(
         self,
@@ -450,7 +440,7 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         Depends only on values every rank passes alike, so all ranks take the
         same protocol.
         """
-        if tokens_per_rank > self.sentinel_max_tokens or eplb_local_stats is not None:
+        if tokens_per_rank > self._sentinel_max_tokens or eplb_local_stats is not None:
             return False
         row = self._sentinel_row
 
@@ -505,64 +495,96 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         extra_payloads: "Sequence[torch.Tensor]" = (),
         active_rank_mask: "torch.Tensor | None" = None,
     ) -> MoEEpDispatchResult:
-        """Send each token to the ranks that own its experts.
+        """Send tokens and their routing information to the selected experts.
 
-        A step takes the sentinel protocol if its ``runtime_max_tokens_per_rank``
-        is at most :attr:`sentinel_max_tokens` and it meets the other
-        conditions listed in :class:`NVLinkOneSidedConfig`; otherwise it takes
-        the fence protocol.
+        Each token payload must be a contiguous 2-D tensor on this rank's
+        GPU with a 16-byte aligned starting address. All ranks must agree
+        on ``runtime_max_tokens_per_rank`` and on the number, order, width
+        and dtype of the payloads. Local token counts can differ.
 
         Parameters
         ----------
         hidden_states : torch.Tensor
-            ``[local_num_tokens, *]`` token rows, as
-            ``MoEEpCommParams.dispatch_format`` describes them.
+            Activations of shape ``[local_num_tokens, cols]`` in the
+            format specified by ``MoEEpCommParams.dispatch_format``.
         topk_ids : torch.Tensor
-            ``[local_num_tokens, top_k]`` global expert ids.
+            Global expert IDs of shape ``[local_num_tokens, top_k]``.
+            Dispatch converts them to ``int32``.
         topk_weights : torch.Tensor, optional
-            ``[local_num_tokens, top_k]`` routing weights, forwarded with the
-            tokens. Every rank passes them in a step or none does; a rank
-            without tokens passes an empty ``[0, top_k]`` tensor, not ``None``.
-            A mismatch is not detected: a rank that passes weights reads, for
-            a peer that passed none, whatever an earlier step left in its
-            weight rows, and a sentinel step can also leave a stale weight row
-            for a later step or time out.
+            Routing weights of shape ``[local_num_tokens, top_k]``.
+            Use FP32 for sentinel. Fence reserves four bytes per weight.
+            For wider weights, include the excess in
+            ``extra_payload_bytes_per_token`` as described in
+            :meth:`MoEEpCommunication.dispatch`. Either all ranks supply
+            weights or all omit them. When sending weights, use shape
+            ``[0, top_k]`` for an empty input. A mismatch can return stale
+            weights or cause a timeout.
         hidden_states_scale : torch.Tensor, optional
-            ``[local_num_tokens, *]`` per-token scale factors of quantized
-            ``hidden_states``.
+            Block scales of shape ``[local_num_tokens, num_scales]`` for
+            quantized activations.
         runtime_max_tokens_per_rank : int, optional
-            Largest ``local_num_tokens`` over all ranks for this step, the
-            same on every rank, at most ``MoEEpCommParams.max_tokens_per_rank``.
-            It sets ``tokens_per_rank`` of the result and is fixed in a
-            captured CUDA graph. ``None`` uses ``max_tokens_per_rank``.
+            Positive upper bound on ``local_num_tokens`` across the EP group,
+            including input padding. Defaults to
+            ``MoEEpCommParams.max_tokens_per_rank`` and cannot exceed it.
+            In ``"auto"`` mode, dispatch uses this limit to choose the protocol.
         eplb_local_stats : torch.Tensor, optional
-            This rank's EPLB statistics, a 1-D ``int32`` tensor of at most
-            ``eplb_stats_num_experts`` values, all-gathered with the dispatch.
-        extra_payloads : Sequence[torch.Tensor]
-            Further contiguous 2-D ``[local_num_tokens, cols]`` tensors of any
-            dtype on the same device as ``hidden_states``, starting 16-byte
-            aligned, sent with the tokens bytes unchanged. Every rank passes
-            the same number of them, with the same row widths and dtypes, in a
-            step; a mismatch is not detected. Their rows need room in the
-            workspace (``extra_payload_bytes_per_token``). Only instances
-            constructed with ``sync_protocol="fence"`` take them; the others,
-            ``"auto"`` included, raise ``ValueError``. A dispatch carries up to
-            six payloads, ``hidden_states``, ``topk_ids`` and the optional
-            ``hidden_states_scale`` and ``topk_weights`` included.
+            Local statistics for expert-parallel load balancing (EPLB).
+            Pass a 1-D ``int32`` tensor of the same length on every rank,
+            or omit it everywhere. The length must be between 1 and
+            ``eplb_stats_num_experts``. Gathering statistics selects fence.
+        extra_payloads : Sequence[torch.Tensor], optional
+            Additional tensors of shape ``[local_num_tokens, cols]`` to send
+            unchanged with each token. In :class:`NVLinkOneSidedConfig`, set
+            ``extra_payload_bytes_per_token`` to at least
+            ``sum(t.shape[1] * t.element_size() for t in extra_payloads)``.
+            If payloads vary across steps, reserve the largest per-token total.
+
+            Set ``sync_protocol="fence"`` explicitly. Both ``"auto"`` and
+            ``"sentinel"`` raise ``ValueError`` for nonempty extra payloads.
+
+            Each dispatch supports six tensors in total, including
+            ``hidden_states``, ``topk_ids`` and any scales and weights.
         active_rank_mask : torch.Tensor, optional
-            Live ranks, from :meth:`active_rank_mask`; tokens routed to a
-            masked-off rank are dropped. Requires ``enable_rank_mask=True``.
+            Live ranks for experimental fault tolerance, from
+            :meth:`active_rank_mask`. Required when ``enable_rank_mask=True``
+            and disallowed otherwise.
 
         Returns
         -------
         MoEEpDispatchResult
-            Views of this rank's workspace, valid until :meth:`combine`:
-            ``hidden_states``, ``hidden_states_scale``, ``topk_ids``,
-            ``topk_weights`` and ``extra_payloads`` with ``ep_size *
-            tokens_per_rank`` rank-major rows, the step's ``tokens_per_rank``,
-            and ``eplb_gathered_stats`` (``[ep_size, n]``) when
-            ``eplb_local_stats`` was passed. Rows that hold no token are
-            unspecified apart from their expert ids.
+            Received tokens and routing information. The tensors are views
+            of the workspace, valid until the matching :meth:`combine`.
+
+        Note
+        ----
+        **Input padding.** For each padding token, set all entries in
+        ``topk_ids`` to ``MoEEpCommParams.invalid_expert_id`` (default ``-1``).
+        Both protocols still check the IDs but skip sending the token's
+        activations, scales and routing weights. Sentinel sends invalid IDs
+        to peers to signal that the slot is unused. Setting only the routing
+        weights to zero still sends the token to its selected experts.
+
+        **Receive layout.** In the result ``recv``, each source rank has a block
+        of ``recv.tokens_per_rank`` slots. This field holds the limit passed
+        as ``runtime_max_tokens_per_rank``. If you omit the limit or pass
+        ``None``, it holds ``MoEEpCommParams.max_tokens_per_rank``.
+
+        * **Fence** packs valid slots at the start of each block in
+          unspecified order.
+        * **Sentinel** places token ``t`` from rank ``src`` at slot
+          ``src * recv.tokens_per_rank + t`` if routed here. Unused slots
+          can occur anywhere in the block.
+
+        Both protocols set every expert ID in each unused slot to
+        ``invalid_expert_id``. Ignore all other data in those slots.
+        For each valid slot, evaluate the experts owned by this rank
+        and write their weighted sum to the same slot for :meth:`combine`.
+
+        **Custom kernels.** If your expert kernel uses programmatic
+        dependent launch (PDL) to overlap with dispatch, call
+        ``cudaGridDependencySynchronize()`` (PTX ``griddepcontrol.wait``)
+        before reading the received tensors. Ordinary same-stream launches
+        already enforce this ordering.
         """
         import torch
 
@@ -671,14 +693,25 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         )
 
     def get_combine_input_buffer(self, dtype: "torch.dtype") -> "torch.Tensor":
-        """``[ep_size * tokens_per_rank, hidden_size]`` view of this rank's
-        combine input region, valid between :meth:`dispatch` and
-        :meth:`combine`.
+        """Return a workspace view for writing local expert outputs.
 
-        Under the fence protocol, an expert computation that writes its output
-        here and passes this tensor to :meth:`combine` saves combine a copy
-        into the workspace; a sentinel combine reads ``expert_output`` where
-        it is.
+        Call after :meth:`dispatch`. With fence, writing directly into this
+        buffer and passing it to :meth:`combine` avoids a copy. With
+        ``use_low_precision_combine=True``, combine quantizes the buffer in
+        place. Sentinel reads expert outputs directly from any input buffer.
+
+        Parameters
+        ----------
+        dtype : torch.dtype
+            Data type of the expert outputs. It determines how many bytes
+            the view spans, independently of the dispatch format. The view
+            performs no conversion. Use BF16 for sentinel.
+
+        Returns
+        -------
+        torch.Tensor
+            Workspace view of shape ``[ep_size * recv.tokens_per_rank, hidden_size]``
+            in ``dtype``, valid until the matching :meth:`combine`.
         """
         if self._round is None:
             raise RuntimeError("get_combine_input_buffer called before dispatch")
@@ -701,26 +734,34 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         output: "torch.Tensor | None" = None,
         active_rank_mask: "torch.Tensor | None" = None,
     ) -> "torch.Tensor":
-        """Return each token's expert outputs, summed over the ranks it was
-        sent to.
+        """Sum the contributions for each token on its source rank.
 
         Parameters
         ----------
         expert_output : torch.Tensor
-            ``[ep_size * tokens_per_rank, hidden]``, or ``[ep_size,
-            tokens_per_rank, hidden]``, outputs of the expert computation, one
-            row per received row, already weighted and reduced over this
-            rank's experts. Under the fence protocol it may be the tensor from
-            :meth:`get_combine_input_buffer`.
+            Local expert outputs of shape
+            ``[ep_size * recv.tokens_per_rank, hidden_size]`` or
+            ``[ep_size, recv.tokens_per_rank, hidden_size]``. For each valid slot
+            from :meth:`dispatch`, apply the routing weights and sum over
+            local experts before calling this method.
+
+            Pass a contiguous, 16-byte aligned CUDA tensor. Fence accepts
+            FP16 and BF16. Sentinel requires BF16.
         output : torch.Tensor, optional
-            Preallocated ``[local_num_tokens, hidden]`` result.
+            Preallocated result of shape ``[local_num_tokens, hidden_size]``
+            on the same device and with the same dtype as ``expert_output``.
+            Pass this buffer to reuse it across steps. If omitted, FlashInfer
+            allocates a new tensor.
         active_rank_mask : torch.Tensor, optional
-            The mask passed to :meth:`dispatch`.
+            For experimental fault tolerance, pass the same live-rank mask
+            as in :meth:`dispatch`.
 
         Returns
         -------
         torch.Tensor
-            ``[local_num_tokens, hidden]`` in the dtype of ``expert_output``.
+            Combined outputs in the original local token order, with shape
+            ``[local_num_tokens, hidden_size]`` and the dtype of ``expert_output``.
+            If you supply ``output``, this method writes into it and returns it.
         """
         import torch
 
@@ -773,23 +814,19 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
     def checkpoint_prepare(self) -> None:
         """Release the workspace's physical memory before a process checkpoint.
 
-        A CUDA process checkpoint cannot save the workspace's MNNVL physical
-        memory, which peer processes import. This method releases it but keeps
-        the workspace's virtual addresses reserved, so CUDA graphs captured on
-        the workspace replay correctly once :meth:`checkpoint_restore` has
-        backed it with new memory:
+        Call on every EP rank between steps, after all work on the
+        workspace completes. The virtual addresses stay
+        reserved so captured CUDA graphs can reuse them after
+        :meth:`checkpoint_restore`.
 
         .. code-block:: python
 
-            communication.checkpoint_prepare()
-            # checkpoint and restore the process
-            communication.checkpoint_restore(comm_backend)
+            comm.checkpoint_prepare()
+            # Checkpoint the process, then restore it.
+            comm.checkpoint_restore(comm_backend)
 
-        Collective over the EP group: every rank calls it in the same order,
-        after all work on the workspace has completed and only between
-        rounds. Instances sharing the workspace may call it again, which does
-        nothing. If it raises once unmapping has begun, the workspace cannot be
-        reused: restart the rank rather than retry.
+        Repeated calls on a shared workspace have no effect. If unmapping
+        fails partway through, restart the rank.
         """
         state = self._state
         if state is None:
@@ -799,14 +836,18 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         unmap_mnnvl_memory(state["mnnvl_mem"])
 
     def checkpoint_restore(self, comm_backend: "CommBackend") -> None:
-        """Back the workspace with new memory after :meth:`checkpoint_prepare`
-        and fill its sentinel regions with their sentinels again.
+        """Restore the workspace after resuming from a process checkpoint.
 
-        Collective over ``comm_backend``, a fresh backend that must span the
-        EP group with the original ranks and world size. Every rank calls it
-        in the same order. Does nothing when the workspace is mapped. If it
-        raises once remapping has begun, the workspace cannot be reused:
-        restart the rank rather than retry.
+        Call on every EP rank in the same order after :meth:`checkpoint_prepare`.
+        If the workspace is already mapped, this call has no effect. If
+        remapping fails partway through, restart the rank.
+
+        Parameters
+        ----------
+        comm_backend : CommBackend
+            A fresh communicator for the original EP group. Each peer must
+            retain its original EP rank. FlashInfer checks only the local
+            rank and group size.
         """
         state = self._state
         if state is None:
@@ -822,11 +863,16 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         self._round = None
 
     def destroy(self) -> None:
-        """Release this instance's share of the workspace.
+        """Release this instance's reference to the workspace.
 
-        The last instance on a workspace frees it, unless CFT endpoints are
-        still bound to it; every rank must have finished its last combine on
-        it.
+        If you created the instance with :func:`create_communication`, call
+        ``destroy()`` on every rank before tearing down the process group.
+        First complete the final combine on all ranks, retire any CUDA graphs
+        that use the workspace and wait for outstanding GPU work to finish.
+        For a split layer, ``layer.destroy()`` handles this cleanup.
+
+        The last reference releases the shared workspace. Repeated calls
+        have no effect.
         """
         state = self._state
         if state is None:
@@ -853,30 +899,53 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         state.clear()
 
     @property
-    def lamport_enabled(self) -> bool:
-        """Alias of :attr:`sentinel_enabled`.
+    def sentinel_enabled(self) -> bool:
+        """Deprecated. Whether sentinel is available to this instance.
 
-        .. deprecated:: 0.7.5
-            Use :attr:`sentinel_enabled`. Scheduled for removal in v0.9.0.
+        Dispatch selects the protocol per step. This property is scheduled
+        for removal no earlier than v0.9.0.
         """
         warnings.warn(
-            "NVLinkOneSidedAlltoAll.lamport_enabled is deprecated; use sentinel_enabled.",
+            "NVLinkOneSidedAlltoAll.sentinel_enabled is deprecated. "
+            "Dispatch selects the protocol for each step.",
             DeprecationWarning,
             stacklevel=2,
         )
-        return self.sentinel_enabled
+        return self._sentinel_enabled
+
+    @property
+    def sentinel_max_tokens(self) -> int:
+        """Deprecated. Sentinel workspace capacity in tokens per rank.
+
+        Dispatch selects the protocol per step. This property is scheduled
+        for removal no earlier than v0.9.0.
+        """
+        warnings.warn(
+            "NVLinkOneSidedAlltoAll.sentinel_max_tokens is deprecated. "
+            "Dispatch selects the protocol for each step.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self._sentinel_max_tokens
+
+    @property
+    def lamport_enabled(self) -> bool:
+        """Deprecated since v0.7.5. Scheduled for removal in v0.9.0."""
+        warnings.warn(
+            "NVLinkOneSidedAlltoAll.lamport_enabled is deprecated and will be "
+            "removed in v0.9.0.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self._sentinel_enabled
 
     @property
     def lamport_max_tokens(self) -> int:
-        """Alias of :attr:`sentinel_max_tokens`.
-
-        .. deprecated:: 0.7.5
-            Use :attr:`sentinel_max_tokens`. Scheduled for removal in v0.9.0.
-        """
+        """Deprecated since v0.7.5. Scheduled for removal in v0.9.0."""
         warnings.warn(
-            "NVLinkOneSidedAlltoAll.lamport_max_tokens is deprecated; use "
-            "sentinel_max_tokens.",
+            "NVLinkOneSidedAlltoAll.lamport_max_tokens is deprecated and will be "
+            "removed in v0.9.0.",
             DeprecationWarning,
             stacklevel=2,
         )
-        return self.sentinel_max_tokens
+        return self._sentinel_max_tokens

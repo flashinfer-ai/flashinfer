@@ -207,7 +207,7 @@ class MoEEpAutoWorkspace:
 
 
 class MoEEpAutoLayer(nn.Module):
-    """Tune explicit Mega and split candidates over the complete EP forward.
+    """Select among the Split and Mega candidates in :class:`AutoConfig`.
 
     Construct with canonical BF16 weights and candidates implementing the same
     quantization, activation and expert geometry. Inputs and routing tensors

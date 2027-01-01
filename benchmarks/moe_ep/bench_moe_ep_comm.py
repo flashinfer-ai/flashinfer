@@ -549,7 +549,7 @@ def main() -> None:
                 comm.destroy()
             continue
         if backend_name == "nvlink_one_sided":
-            metadata["sentinel_max_tokens"] = comm.sentinel_max_tokens
+            metadata["sentinel_max_tokens"] = comm._sentinel_max_tokens
         use_cuda_graph = not args.no_cuda_graph and comm.supports_cuda_graph
         if not args.no_cuda_graph and not use_cuda_graph:
             print_rank0(

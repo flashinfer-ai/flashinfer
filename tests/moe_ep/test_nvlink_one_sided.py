@@ -365,7 +365,7 @@ def _run_case(case: Case, rank: int) -> dict:
         BootstrapConfig(world_size=case.ep_size, rank=rank), params, config
     )
     try:
-        if case.mode == "sentinel" and not comm.sentinel_enabled:
+        if case.mode == "sentinel" and not comm._sentinel_enabled:
             return {"skip": "the sentinel protocol is unavailable here"}
         launches: list = []
         combine_offsets: list = []
@@ -452,7 +452,7 @@ def _run_case(case: Case, rank: int) -> dict:
                 for o in outputs
             ],
             "launches": launches,
-            "sentinel_max_tokens": comm.sentinel_max_tokens if one_sided else 0,
+            "sentinel_max_tokens": comm._sentinel_max_tokens if one_sided else 0,
         }
         dist.barrier()
         return result

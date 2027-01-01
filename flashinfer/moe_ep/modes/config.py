@@ -17,12 +17,11 @@ __all__ = [
 
 @dataclass
 class SplitConfig:
-    """Dispatch → inner kernel → combine.
+    """Configure communication and expert computation for :class:`MoEEpSplitLayer`.
 
-    ``comm`` selects a Fleet transport (``NcclEpConfig``, ``NvepConfig``) or a
-    :class:`~flashinfer.moe_ep.core.comm.communication.MoEEpCommunication`
-    backend (``NVLinkOneSidedConfig``, ``CakeAlltoAllConfig``,
-    ``NVLinkTwoSidedConfig``).
+    Set ``comm`` to a :ref:`communication backend <nvlink-backends>` configuration
+    or a Fleet transport configuration (``NcclEpConfig`` or ``NvepConfig``).
+    Set ``kernel`` to the expert kernel to run between dispatch and combine.
     """
 
     comm: object = field(default_factory=NcclEpConfig)
