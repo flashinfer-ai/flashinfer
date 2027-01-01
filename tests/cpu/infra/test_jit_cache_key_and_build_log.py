@@ -18,6 +18,8 @@ CPU-only tests for the strict CuTe-DSL cache key
 (FLASHINFER_JIT_BUILD_LOG) that CI's persistent compile cache relies on.
 """
 
+import base64
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -137,10 +139,13 @@ def test_strict_key_tracks_package_export_shadowing_a_submodule(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("for_autotune", [False, True])
 @pytest.mark.parametrize(
     "dependency", ["apache-tvm-ffi", "torch", "nvidia-cutlass-dsl-libs-cu13"]
 )
-def test_compiler_fingerprint_tracks_resolved_dependencies(monkeypatch, dependency):
+def test_compiler_fingerprint_tracks_resolved_dependencies(
+    monkeypatch, dependency, for_autotune
+):
     import importlib.metadata
 
     class Distribution:
@@ -157,7 +162,7 @@ def test_compiler_fingerprint_tracks_resolved_dependencies(monkeypatch, dependen
 
     def fingerprint():
         cute_dsl_core._get_cute_dsl_version.cache_clear()
-        return cute_dsl_core._get_cute_dsl_version()
+        return cute_dsl_core._get_cute_dsl_version(for_autotune=for_autotune)
 
     try:
         first = fingerprint()
@@ -172,13 +177,166 @@ def test_compiler_fingerprint_tracks_resolved_dependencies(monkeypatch, dependen
 
 
 @pytest.mark.cpu_only
-def test_compiler_fingerprint_tracks_extension_abi(monkeypatch):
+@pytest.mark.parametrize("local_wheel", [False, True])
+@pytest.mark.parametrize("interpreter", ["python", "python3", "python3.11"])
+def test_compiler_fingerprint_relocated_wheel(
+    tmp_path, monkeypatch, local_wheel, interpreter
+):
+    from importlib import metadata
+
+    from flashinfer.autotuner import _collect_metadata
+
+    site = tmp_path / "lib/python3/site-packages"
+    info = "torch-1.0.dist-info"
+    dist = metadata.PathDistribution(site / info)
+    monkeypatch.setattr(metadata, "distributions", lambda: [dist])
+    fingerprint = cute_dsl_core._get_cute_dsl_version
+
+    def install(
+        prefix,
+        *,
+        payload="binary",
+        command="main()",
+        source=None,
+        extra="",
+        shebang=None,
+        args="",
+        wrapper=False,
+        script=None,
+    ):
+        exe = f"/{prefix}/bin/{shebang or interpreter}"
+        if script is None:
+            if wrapper:
+                # distlib's shell launcher for spaced or overlong interpreter paths.
+                if " " in exe:
+                    exe = f'"{exe}"'
+                script = (
+                    f"#!/bin/sh\n'''exec' {exe}{args} \"$0\" \"$@\"\n' '''\n{command}\n"
+                )
+            else:
+                script = f"#!{exe}{args}\n{command}\n"
+        files = {
+            "torch/lib.so": payload,
+            "../../../bin/torchrun": script,
+            f"{info}/METADATA": "Name: torch\nVersion: 1.0\n",
+            f"{info}/WHEEL": "Wheel-Version: 1.0\n",
+            f"{info}/entry_points.txt": "[console_scripts]\ntorchrun = torch:main\n",
+        }
+        if local_wheel:
+            files[f"{info}/direct_url.json"] = json.dumps(
+                source or {"url": f"file:///{prefix}/torch.whl", "archive_info": {}}
+            )
+            files[f"{info}/uv_cache.json"] = json.dumps(
+                {"timestamp": {"nanos_since_epoch": len(prefix)}, "commit": None}
+            )
+        record = []
+        for path, text in files.items():
+            target = site / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+            digest = hashlib.sha256(text.encode()).digest()
+            encoded = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+            record.append(f"{path},sha256={encoded},{len(text)}\n")
+        (site / info / "RECORD").write_text(
+            "".join(record) + f"{info}/RECORD,,\n" + extra
+        )
+        fingerprint.cache_clear()
+        return fingerprint(), fingerprint(for_autotune=True)
+
+    try:
+        strict, portable = install("a")
+        other, relocated = install("different")
+        assert strict != other and portable == relocated
+        assert _collect_metadata()["cutlass_dsl_version"] == portable
+        assert install("a", payload="rebuilt")[1] != portable
+        assert install("a", command="other()")[1] != portable
+        if interpreter == "python3":
+            assert install("a", shebang="python")[1] != portable
+            assert install("a", shebang="python3 -u")[1] != portable
+        # distlib's /bin/sh launcher for spaced and overlong interpreter paths.
+        long_prefix = "p" * 200
+        strict, launcher = install("a", wrapper=True, args=" -u")
+        assert launcher == install("a", args=" -u")[1]
+        for prefix in (long_prefix, "prefix with space"):
+            relocated_strict, relocated = install(prefix, wrapper=True, args=" -u")
+            assert relocated == launcher and relocated_strict != relocated
+        # Inside the double quotes the shell treats these as literal path
+        # characters, so the launcher still normalizes across prefixes.
+        quoted_launcher = (
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/"
+            + interpreter
+            + '" "$0" "$@"\n\' \'\'\'\nmain()\n'
+        )
+        quoted_base = install("a", script=quoted_launcher.format(prefix="a"))[1]
+        for prefix in ("a (x)", "a;b", "a&b", "a|b", "a<b>c"):
+            relocated_strict, relocated = install(
+                prefix, script=quoted_launcher.format(prefix=prefix)
+            )
+            assert relocated == quoted_base and relocated_strict != relocated
+        # An overlong plain shebang normalizes to the same fingerprint.
+        assert install(long_prefix)[1] == portable
+        # distlib quotes the executable only when its path contains spaces.
+        assert install("a", wrapper=True)[1] != launcher
+        if interpreter == "python3":
+            assert (
+                install("a", wrapper=True, args=" -u", shebang="python")[1] != launcher
+            )
+        for script in (
+            "#!/bin/sh\necho {prefix}\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/pypy3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"{prefix}/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/python3\" \"$0\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/python3 -u\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}\"b/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/python3\" \"$0\" \"$@\"\n' '''",
+            "#!/bin/bash\n'''exec' \"/{prefix}/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/python3\" \"$0\" \"$@\"\n' ''\nmain()\n",
+            # Shell operators and substitutions must stay in the raw record.
+            "#!/bin/sh\n'''exec' /{prefix}/bin/python3;#/bin/python3 \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' /{prefix}/bin/python3&x \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/$(printf marker >&2)/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/`id`/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/python3\" -u$(id) \"$0\" \"$@\"\n' '''\nmain()\n",
+            # Inside double quotes '"' and '\' still end or escape the path.
+            "#!/bin/sh\n'''exec' \"/{prefix}/a\\b/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/a\"b/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+        ):
+            strict_a, first = install("a", script=script.format(prefix="a"))
+            strict_d, second = install(
+                "different", script=script.format(prefix="different")
+            )
+            if not local_wheel:
+                assert first == strict_a and second == strict_d
+                assert first != portable
+            assert first != second
+        for extra in ("malformed\n", "torch/missing.so,,\n"):
+            strict, fallback = install("a", extra=extra)
+            assert strict == fallback
+        if local_wheel:
+            archive = {
+                "url": "file:///a/torch.whl",
+                "archive_info": {"hash": "changed"},
+            }
+            assert install("a", source=archive)[1] != portable
+            for source in (
+                {"url": "file:///repo", "vcs_info": {"commit_id": "one"}},
+                {"url": "file:///src", "dir_info": {"editable": True}},
+            ):
+                strict, fallback = install("a", source=source)
+                assert strict == fallback
+    finally:
+        fingerprint.cache_clear()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("for_autotune", [False, True])
+def test_compiler_fingerprint_tracks_extension_abi(monkeypatch, for_autotune):
     import sysconfig
 
     def fingerprint(abi):
         monkeypatch.setattr(sysconfig, "get_config_var", lambda name: abi)
         cute_dsl_core._get_cute_dsl_version.cache_clear()
-        return cute_dsl_core._get_cute_dsl_version()
+        return cute_dsl_core._get_cute_dsl_version(for_autotune=for_autotune)
 
     try:
         assert fingerprint("cpython-310-x86_64") != fingerprint("cpython-310d-x86_64")

@@ -107,7 +107,9 @@ def tuning_contract(cfg, execution):
         device = [props.name, props.major, props.minor, props.multi_processor_count]
     return {
         "backend_revision": knob_cache.backend_revision(provider),
-        "environment": _collect_metadata(),
+        # The native writer replaces records by workload, but replay compares
+        # this entire contract. Keep files shared with older readers usable.
+        "environment": _collect_metadata(relocatable=False),
         "config": config,
         "device": device,
         **({"execution": execution} if execution is not None else {}),
