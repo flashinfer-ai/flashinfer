@@ -62,6 +62,19 @@ RUN if [ "${PYTORCH_INDEX}" = "cu129" ] && [ "$(uname -m)" = "x86_64" ]; then \
     && python3 -c "import flash_attn_interface"; \
     fi
 
+# Optional stacks whose tests otherwise only skip. fla-core holds the KDA
+# reference kernels (fla.ops.kda, Triton only); --no-deps leaves out
+# flash-linear-attention's transformers dependency. The TIRx KDA backend needs
+# CUDA 13 (docs/api/kda.rst, whose validated pins these are). tirx_lite imports
+# only tvm, so --no-deps leaves out tirx-kernels' benchmark client (kcoral).
+RUN pip3 install --no-cache-dir --no-deps "fla-core==0.6.1" \
+    && case "${PYTORCH_INDEX##*/}" in \
+    cu13*) \
+        pip3 install --no-cache-dir "apache-tvm==0.27.0" \
+        && pip3 install --no-cache-dir --no-deps \
+            "tirx-kernels @ git+https://github.com/mlc-ai/tirx-kernels.git@c4b700e7e8c390f069b369b588ecfe20215e5850" ;; \
+    esac
+
 RUN conda install -n "$FLASHINFER_PYTHON_ENV" -y mpi4py mpich
 
 FROM base AS dev
