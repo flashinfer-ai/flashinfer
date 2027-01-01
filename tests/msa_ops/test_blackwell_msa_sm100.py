@@ -2281,17 +2281,11 @@ def test_uniform_fp8_prefill_box_is_the_bf16_q_call_bitwise(
 
 @pytest.mark.parametrize("shift", [1, 2, 3])
 def test_unaligned_q2k_indices_raises_value_error(shift: int) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
+    device = _require_supported_gpu()
     from flashinfer.msa_ops import (
-        is_blackwell_msa_device,
         msa_sparse_attention,
         msa_sparse_decode_attention,
     )
-
-    device = torch.device("cuda")
-    if not is_blackwell_msa_device(device):
-        pytest.skip("requires Blackwell SM100/SM103 MSA device")
 
     total_q, total_k, heads = 256, 128, 4
     q = torch.zeros((total_q, heads, HEAD_DIM), dtype=torch.bfloat16, device=device)
