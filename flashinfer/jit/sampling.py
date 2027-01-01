@@ -15,7 +15,7 @@ limitations under the License.
 """
 
 from . import env as jit_env
-from .core import JitSpec, gen_jit_spec
+from .core import JitSpec, current_compilation_context, gen_jit_spec
 
 
 def gen_sampling_module() -> JitSpec:
@@ -26,4 +26,18 @@ def gen_sampling_module() -> JitSpec:
             jit_env.FLASHINFER_CSRC_DIR / "renorm.cu",
             jit_env.FLASHINFER_CSRC_DIR / "flashinfer_sampling_binding.cu",
         ],
+    )
+
+
+def gen_cluster_top_p_sampling_module() -> JitSpec:
+    nvcc_flags = current_compilation_context.get_nvcc_flags_list(
+        supported_major_versions=[9, 10, 11, 12]
+    )
+    return gen_jit_spec(
+        "cluster_top_p_sampling",
+        [
+            jit_env.FLASHINFER_CSRC_DIR / "sampling_topp_chain.cu",
+        ],
+        extra_cuda_cflags=nvcc_flags,
+        use_fast_math=False,
     )
