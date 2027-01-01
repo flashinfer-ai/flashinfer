@@ -91,14 +91,14 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     if ((unsigned int)eid_5 < (unsigned int)(world * 12)) {
         live = live | 1 << eid_5 / 12;
     }
-    unsigned int held_0[112];
+    alignas(8) unsigned int held_0[112];
     int vec0_0 = tid;
     held_0[0] = 0;
     held_0[1] = 0;
     held_0[2] = 0;
     held_0[3] = 0;
     if ((live & 1) != 0) {
-        unsigned int row_0[4];
+        alignas(8) unsigned int row_0[4];
         {
             uint4 _uv4_0 = *reinterpret_cast<const uint4*>(slot_rows + (t * 8 * 3584 + vec0_0 * 4) + 0);
             row_0[0 + 0] = _uv4_0.x;
@@ -116,7 +116,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[6] = 0;
     held_0[7] = 0;
     if ((live >> 1 & 1) != 0) {
-        unsigned int row_1[4];
+        alignas(8) unsigned int row_1[4];
         {
             uint4 _uv4_1 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 1) * 3584 + vec0_0 * 4) + 0);
             row_1[0 + 0] = _uv4_1.x;
@@ -134,7 +134,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[10] = 0;
     held_0[11] = 0;
     if ((live >> 2 & 1) != 0) {
-        unsigned int row_2[4];
+        alignas(8) unsigned int row_2[4];
         {
             uint4 _uv4_2 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 2) * 3584 + vec0_0 * 4) + 0);
             row_2[0 + 0] = _uv4_2.x;
@@ -152,7 +152,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[14] = 0;
     held_0[15] = 0;
     if ((live >> 3 & 1) != 0) {
-        unsigned int row_3[4];
+        alignas(8) unsigned int row_3[4];
         {
             uint4 _uv4_3 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 3) * 3584 + vec0_0 * 4) + 0);
             row_3[0 + 0] = _uv4_3.x;
@@ -171,7 +171,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[18] = 0;
     held_0[19] = 0;
     if ((live & 1) != 0) {
-        unsigned int row_4[4];
+        alignas(8) unsigned int row_4[4];
         {
             uint4 _uv4_4 = *reinterpret_cast<const uint4*>(slot_rows + (t * 8 * 3584 + vec0_1 * 4) + 0);
             row_4[0 + 0] = _uv4_4.x;
@@ -189,7 +189,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[22] = 0;
     held_0[23] = 0;
     if ((live >> 1 & 1) != 0) {
-        unsigned int row_5[4];
+        alignas(8) unsigned int row_5[4];
         {
             uint4 _uv4_5 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 1) * 3584 + vec0_1 * 4) + 0);
             row_5[0 + 0] = _uv4_5.x;
@@ -207,7 +207,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[26] = 0;
     held_0[27] = 0;
     if ((live >> 2 & 1) != 0) {
-        unsigned int row_6[4];
+        alignas(8) unsigned int row_6[4];
         {
             uint4 _uv4_6 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 2) * 3584 + vec0_1 * 4) + 0);
             row_6[0 + 0] = _uv4_6.x;
@@ -225,7 +225,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[30] = 0;
     held_0[31] = 0;
     if ((live >> 3 & 1) != 0) {
-        unsigned int row_7[4];
+        alignas(8) unsigned int row_7[4];
         {
             uint4 _uv4_7 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 3) * 3584 + vec0_1 * 4) + 0);
             row_7[0 + 0] = _uv4_7.x;
@@ -244,7 +244,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[34] = 0;
     held_0[35] = 0;
     if ((live & 1) != 0) {
-        unsigned int row_8[4];
+        alignas(8) unsigned int row_8[4];
         {
             uint4 _uv4_8 = *reinterpret_cast<const uint4*>(slot_rows + (t * 8 * 3584 + vec0_2 * 4) + 0);
             row_8[0 + 0] = _uv4_8.x;
@@ -262,7 +262,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[38] = 0;
     held_0[39] = 0;
     if ((live >> 1 & 1) != 0) {
-        unsigned int row_9[4];
+        alignas(8) unsigned int row_9[4];
         {
             uint4 _uv4_9 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 1) * 3584 + vec0_2 * 4) + 0);
             row_9[0 + 0] = _uv4_9.x;
@@ -280,7 +280,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[42] = 0;
     held_0[43] = 0;
     if ((live >> 2 & 1) != 0) {
-        unsigned int row_10[4];
+        alignas(8) unsigned int row_10[4];
         {
             uint4 _uv4_10 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 2) * 3584 + vec0_2 * 4) + 0);
             row_10[0 + 0] = _uv4_10.x;
@@ -298,7 +298,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[46] = 0;
     held_0[47] = 0;
     if ((live >> 3 & 1) != 0) {
-        unsigned int row_11[4];
+        alignas(8) unsigned int row_11[4];
         {
             uint4 _uv4_11 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 3) * 3584 + vec0_2 * 4) + 0);
             row_11[0 + 0] = _uv4_11.x;
@@ -317,7 +317,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[50] = 0;
     held_0[51] = 0;
     if ((live & 1) != 0) {
-        unsigned int row_12[4];
+        alignas(8) unsigned int row_12[4];
         {
             uint4 _uv4_12 = *reinterpret_cast<const uint4*>(slot_rows + (t * 8 * 3584 + vec0_3 * 4) + 0);
             row_12[0 + 0] = _uv4_12.x;
@@ -335,7 +335,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[54] = 0;
     held_0[55] = 0;
     if ((live >> 1 & 1) != 0) {
-        unsigned int row_13[4];
+        alignas(8) unsigned int row_13[4];
         {
             uint4 _uv4_13 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 1) * 3584 + vec0_3 * 4) + 0);
             row_13[0 + 0] = _uv4_13.x;
@@ -353,7 +353,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[58] = 0;
     held_0[59] = 0;
     if ((live >> 2 & 1) != 0) {
-        unsigned int row_14[4];
+        alignas(8) unsigned int row_14[4];
         {
             uint4 _uv4_14 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 2) * 3584 + vec0_3 * 4) + 0);
             row_14[0 + 0] = _uv4_14.x;
@@ -371,7 +371,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[62] = 0;
     held_0[63] = 0;
     if ((live >> 3 & 1) != 0) {
-        unsigned int row_15[4];
+        alignas(8) unsigned int row_15[4];
         {
             uint4 _uv4_15 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 3) * 3584 + vec0_3 * 4) + 0);
             row_15[0 + 0] = _uv4_15.x;
@@ -390,7 +390,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[66] = 0;
     held_0[67] = 0;
     if ((live & 1) != 0) {
-        unsigned int row_16[4];
+        alignas(8) unsigned int row_16[4];
         {
             uint4 _uv4_16 = *reinterpret_cast<const uint4*>(slot_rows + (t * 8 * 3584 + vec0_4 * 4) + 0);
             row_16[0 + 0] = _uv4_16.x;
@@ -408,7 +408,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[70] = 0;
     held_0[71] = 0;
     if ((live >> 1 & 1) != 0) {
-        unsigned int row_17[4];
+        alignas(8) unsigned int row_17[4];
         {
             uint4 _uv4_17 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 1) * 3584 + vec0_4 * 4) + 0);
             row_17[0 + 0] = _uv4_17.x;
@@ -426,7 +426,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[74] = 0;
     held_0[75] = 0;
     if ((live >> 2 & 1) != 0) {
-        unsigned int row_18[4];
+        alignas(8) unsigned int row_18[4];
         {
             uint4 _uv4_18 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 2) * 3584 + vec0_4 * 4) + 0);
             row_18[0 + 0] = _uv4_18.x;
@@ -444,7 +444,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[78] = 0;
     held_0[79] = 0;
     if ((live >> 3 & 1) != 0) {
-        unsigned int row_19[4];
+        alignas(8) unsigned int row_19[4];
         {
             uint4 _uv4_19 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 3) * 3584 + vec0_4 * 4) + 0);
             row_19[0 + 0] = _uv4_19.x;
@@ -463,7 +463,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[82] = 0;
     held_0[83] = 0;
     if ((live & 1) != 0) {
-        unsigned int row_20[4];
+        alignas(8) unsigned int row_20[4];
         {
             uint4 _uv4_20 = *reinterpret_cast<const uint4*>(slot_rows + (t * 8 * 3584 + vec0_5 * 4) + 0);
             row_20[0 + 0] = _uv4_20.x;
@@ -481,7 +481,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[86] = 0;
     held_0[87] = 0;
     if ((live >> 1 & 1) != 0) {
-        unsigned int row_21[4];
+        alignas(8) unsigned int row_21[4];
         {
             uint4 _uv4_21 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 1) * 3584 + vec0_5 * 4) + 0);
             row_21[0 + 0] = _uv4_21.x;
@@ -499,7 +499,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[90] = 0;
     held_0[91] = 0;
     if ((live >> 2 & 1) != 0) {
-        unsigned int row_22[4];
+        alignas(8) unsigned int row_22[4];
         {
             uint4 _uv4_22 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 2) * 3584 + vec0_5 * 4) + 0);
             row_22[0 + 0] = _uv4_22.x;
@@ -517,7 +517,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[94] = 0;
     held_0[95] = 0;
     if ((live >> 3 & 1) != 0) {
-        unsigned int row_23[4];
+        alignas(8) unsigned int row_23[4];
         {
             uint4 _uv4_23 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 3) * 3584 + vec0_5 * 4) + 0);
             row_23[0 + 0] = _uv4_23.x;
@@ -536,7 +536,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[98] = 0;
     held_0[99] = 0;
     if ((live & 1) != 0) {
-        unsigned int row_24[4];
+        alignas(8) unsigned int row_24[4];
         {
             uint4 _uv4_24 = *reinterpret_cast<const uint4*>(slot_rows + (t * 8 * 3584 + vec0_6 * 4) + 0);
             row_24[0 + 0] = _uv4_24.x;
@@ -554,7 +554,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[102] = 0;
     held_0[103] = 0;
     if ((live >> 1 & 1) != 0) {
-        unsigned int row_25[4];
+        alignas(8) unsigned int row_25[4];
         {
             uint4 _uv4_25 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 1) * 3584 + vec0_6 * 4) + 0);
             row_25[0 + 0] = _uv4_25.x;
@@ -572,7 +572,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[106] = 0;
     held_0[107] = 0;
     if ((live >> 2 & 1) != 0) {
-        unsigned int row_26[4];
+        alignas(8) unsigned int row_26[4];
         {
             uint4 _uv4_26 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 2) * 3584 + vec0_6 * 4) + 0);
             row_26[0 + 0] = _uv4_26.x;
@@ -590,7 +590,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     held_0[110] = 0;
     held_0[111] = 0;
     if ((live >> 3 & 1) != 0) {
-        unsigned int row_27[4];
+        alignas(8) unsigned int row_27[4];
         {
             uint4 _uv4_27 = *reinterpret_cast<const uint4*>(slot_rows + ((t * 8 + 3) * 3584 + vec0_6 * 4) + 0);
             row_27[0 + 0] = _uv4_27.x;
@@ -604,7 +604,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         held_0[111] = row_27[3];
     }
     int vec_0 = tid;
-    float acc_0[8];
+    alignas(8) float acc_0[8];
     acc_0[0] = 0.0f;
     acc_0[1] = 0.0f;
     acc_0[2] = 0.0f;
@@ -614,12 +614,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     acc_0[6] = 0.0f;
     acc_0[7] = 0.0f;
     if ((live & 1) != 0) {
-        unsigned int words_0[4];
+        alignas(8) unsigned int words_0[4];
         words_0[0] = held_0[0];
         words_0[1] = held_0[1];
         words_0[2] = held_0[2];
         words_0[3] = held_0[3];
-        float vals_0[8];
+        alignas(8) float vals_0[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_0[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_0[_pair]) << 16);
@@ -635,12 +635,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_0[7] = acc_0[7] + vals_0[7];
     }
     if ((live >> 1 & 1) != 0) {
-        unsigned int words_1[4];
+        alignas(8) unsigned int words_1[4];
         words_1[0] = held_0[4];
         words_1[1] = held_0[5];
         words_1[2] = held_0[6];
         words_1[3] = held_0[7];
-        float vals_1[8];
+        alignas(8) float vals_1[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_1[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_1[_pair]) << 16);
@@ -656,12 +656,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_0[7] = acc_0[7] + vals_1[7];
     }
     if ((live >> 2 & 1) != 0) {
-        unsigned int words_2[4];
+        alignas(8) unsigned int words_2[4];
         words_2[0] = held_0[8];
         words_2[1] = held_0[9];
         words_2[2] = held_0[10];
         words_2[3] = held_0[11];
-        float vals_2[8];
+        alignas(8) float vals_2[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_2[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_2[_pair]) << 16);
@@ -677,12 +677,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_0[7] = acc_0[7] + vals_2[7];
     }
     if ((live >> 3 & 1) != 0) {
-        unsigned int words_3[4];
+        alignas(8) unsigned int words_3[4];
         words_3[0] = held_0[12];
         words_3[1] = held_0[13];
         words_3[2] = held_0[14];
         words_3[3] = held_0[15];
-        float vals_3[8];
+        alignas(8) float vals_3[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_3[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_3[_pair]) << 16);
@@ -697,7 +697,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_0[6] = acc_0[6] + vals_3[6];
         acc_0[7] = acc_0[7] + vals_3[7];
     }
-    unsigned int packed_0[4];
+    alignas(8) unsigned int packed_0[4];
     #pragma unroll
     for (int _lp = 0; _lp < 4; _lp++) {
         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(acc_0[_lp*2 + 0], acc_0[_lp*2+1 + 0]));
@@ -705,7 +705,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     }
     reinterpret_cast<int4*>(out + (t * 3584 + vec_0 * 4))[0] = reinterpret_cast<int4*>(packed_0)[0];
     int vec_1 = 128 + tid;
-    float acc_1[8];
+    alignas(8) float acc_1[8];
     acc_1[0] = 0.0f;
     acc_1[1] = 0.0f;
     acc_1[2] = 0.0f;
@@ -715,12 +715,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     acc_1[6] = 0.0f;
     acc_1[7] = 0.0f;
     if ((live & 1) != 0) {
-        unsigned int words_4[4];
+        alignas(8) unsigned int words_4[4];
         words_4[0] = held_0[16];
         words_4[1] = held_0[17];
         words_4[2] = held_0[18];
         words_4[3] = held_0[19];
-        float vals_4[8];
+        alignas(8) float vals_4[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_4[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_4[_pair]) << 16);
@@ -736,12 +736,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_1[7] = acc_1[7] + vals_4[7];
     }
     if ((live >> 1 & 1) != 0) {
-        unsigned int words_5[4];
+        alignas(8) unsigned int words_5[4];
         words_5[0] = held_0[20];
         words_5[1] = held_0[21];
         words_5[2] = held_0[22];
         words_5[3] = held_0[23];
-        float vals_5[8];
+        alignas(8) float vals_5[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_5[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_5[_pair]) << 16);
@@ -757,12 +757,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_1[7] = acc_1[7] + vals_5[7];
     }
     if ((live >> 2 & 1) != 0) {
-        unsigned int words_6[4];
+        alignas(8) unsigned int words_6[4];
         words_6[0] = held_0[24];
         words_6[1] = held_0[25];
         words_6[2] = held_0[26];
         words_6[3] = held_0[27];
-        float vals_6[8];
+        alignas(8) float vals_6[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_6[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_6[_pair]) << 16);
@@ -778,12 +778,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_1[7] = acc_1[7] + vals_6[7];
     }
     if ((live >> 3 & 1) != 0) {
-        unsigned int words_7[4];
+        alignas(8) unsigned int words_7[4];
         words_7[0] = held_0[28];
         words_7[1] = held_0[29];
         words_7[2] = held_0[30];
         words_7[3] = held_0[31];
-        float vals_7[8];
+        alignas(8) float vals_7[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_7[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_7[_pair]) << 16);
@@ -798,7 +798,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_1[6] = acc_1[6] + vals_7[6];
         acc_1[7] = acc_1[7] + vals_7[7];
     }
-    unsigned int packed_1[4];
+    alignas(8) unsigned int packed_1[4];
     #pragma unroll
     for (int _lp = 0; _lp < 4; _lp++) {
         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(acc_1[_lp*2 + 0], acc_1[_lp*2+1 + 0]));
@@ -806,7 +806,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     }
     reinterpret_cast<int4*>(out + (t * 3584 + vec_1 * 4))[0] = reinterpret_cast<int4*>(packed_1)[0];
     int vec_2 = 256 + tid;
-    float acc_2[8];
+    alignas(8) float acc_2[8];
     acc_2[0] = 0.0f;
     acc_2[1] = 0.0f;
     acc_2[2] = 0.0f;
@@ -816,12 +816,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     acc_2[6] = 0.0f;
     acc_2[7] = 0.0f;
     if ((live & 1) != 0) {
-        unsigned int words_8[4];
+        alignas(8) unsigned int words_8[4];
         words_8[0] = held_0[32];
         words_8[1] = held_0[33];
         words_8[2] = held_0[34];
         words_8[3] = held_0[35];
-        float vals_8[8];
+        alignas(8) float vals_8[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_8[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_8[_pair]) << 16);
@@ -837,12 +837,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_2[7] = acc_2[7] + vals_8[7];
     }
     if ((live >> 1 & 1) != 0) {
-        unsigned int words_9[4];
+        alignas(8) unsigned int words_9[4];
         words_9[0] = held_0[36];
         words_9[1] = held_0[37];
         words_9[2] = held_0[38];
         words_9[3] = held_0[39];
-        float vals_9[8];
+        alignas(8) float vals_9[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_9[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_9[_pair]) << 16);
@@ -858,12 +858,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_2[7] = acc_2[7] + vals_9[7];
     }
     if ((live >> 2 & 1) != 0) {
-        unsigned int words_10[4];
+        alignas(8) unsigned int words_10[4];
         words_10[0] = held_0[40];
         words_10[1] = held_0[41];
         words_10[2] = held_0[42];
         words_10[3] = held_0[43];
-        float vals_10[8];
+        alignas(8) float vals_10[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_10[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_10[_pair]) << 16);
@@ -879,12 +879,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_2[7] = acc_2[7] + vals_10[7];
     }
     if ((live >> 3 & 1) != 0) {
-        unsigned int words_11[4];
+        alignas(8) unsigned int words_11[4];
         words_11[0] = held_0[44];
         words_11[1] = held_0[45];
         words_11[2] = held_0[46];
         words_11[3] = held_0[47];
-        float vals_11[8];
+        alignas(8) float vals_11[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_11[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_11[_pair]) << 16);
@@ -899,7 +899,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_2[6] = acc_2[6] + vals_11[6];
         acc_2[7] = acc_2[7] + vals_11[7];
     }
-    unsigned int packed_2[4];
+    alignas(8) unsigned int packed_2[4];
     #pragma unroll
     for (int _lp = 0; _lp < 4; _lp++) {
         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(acc_2[_lp*2 + 0], acc_2[_lp*2+1 + 0]));
@@ -907,7 +907,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     }
     reinterpret_cast<int4*>(out + (t * 3584 + vec_2 * 4))[0] = reinterpret_cast<int4*>(packed_2)[0];
     int vec_3 = 384 + tid;
-    float acc_3[8];
+    alignas(8) float acc_3[8];
     acc_3[0] = 0.0f;
     acc_3[1] = 0.0f;
     acc_3[2] = 0.0f;
@@ -917,12 +917,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     acc_3[6] = 0.0f;
     acc_3[7] = 0.0f;
     if ((live & 1) != 0) {
-        unsigned int words_12[4];
+        alignas(8) unsigned int words_12[4];
         words_12[0] = held_0[48];
         words_12[1] = held_0[49];
         words_12[2] = held_0[50];
         words_12[3] = held_0[51];
-        float vals_12[8];
+        alignas(8) float vals_12[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_12[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_12[_pair]) << 16);
@@ -938,12 +938,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_3[7] = acc_3[7] + vals_12[7];
     }
     if ((live >> 1 & 1) != 0) {
-        unsigned int words_13[4];
+        alignas(8) unsigned int words_13[4];
         words_13[0] = held_0[52];
         words_13[1] = held_0[53];
         words_13[2] = held_0[54];
         words_13[3] = held_0[55];
-        float vals_13[8];
+        alignas(8) float vals_13[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_13[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_13[_pair]) << 16);
@@ -959,12 +959,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_3[7] = acc_3[7] + vals_13[7];
     }
     if ((live >> 2 & 1) != 0) {
-        unsigned int words_14[4];
+        alignas(8) unsigned int words_14[4];
         words_14[0] = held_0[56];
         words_14[1] = held_0[57];
         words_14[2] = held_0[58];
         words_14[3] = held_0[59];
-        float vals_14[8];
+        alignas(8) float vals_14[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_14[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_14[_pair]) << 16);
@@ -980,12 +980,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_3[7] = acc_3[7] + vals_14[7];
     }
     if ((live >> 3 & 1) != 0) {
-        unsigned int words_15[4];
+        alignas(8) unsigned int words_15[4];
         words_15[0] = held_0[60];
         words_15[1] = held_0[61];
         words_15[2] = held_0[62];
         words_15[3] = held_0[63];
-        float vals_15[8];
+        alignas(8) float vals_15[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_15[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_15[_pair]) << 16);
@@ -1000,7 +1000,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_3[6] = acc_3[6] + vals_15[6];
         acc_3[7] = acc_3[7] + vals_15[7];
     }
-    unsigned int packed_3[4];
+    alignas(8) unsigned int packed_3[4];
     #pragma unroll
     for (int _lp = 0; _lp < 4; _lp++) {
         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(acc_3[_lp*2 + 0], acc_3[_lp*2+1 + 0]));
@@ -1008,7 +1008,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     }
     reinterpret_cast<int4*>(out + (t * 3584 + vec_3 * 4))[0] = reinterpret_cast<int4*>(packed_3)[0];
     int vec_4 = 512 + tid;
-    float acc_4[8];
+    alignas(8) float acc_4[8];
     acc_4[0] = 0.0f;
     acc_4[1] = 0.0f;
     acc_4[2] = 0.0f;
@@ -1018,12 +1018,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     acc_4[6] = 0.0f;
     acc_4[7] = 0.0f;
     if ((live & 1) != 0) {
-        unsigned int words_16[4];
+        alignas(8) unsigned int words_16[4];
         words_16[0] = held_0[64];
         words_16[1] = held_0[65];
         words_16[2] = held_0[66];
         words_16[3] = held_0[67];
-        float vals_16[8];
+        alignas(8) float vals_16[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_16[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_16[_pair]) << 16);
@@ -1039,12 +1039,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_4[7] = acc_4[7] + vals_16[7];
     }
     if ((live >> 1 & 1) != 0) {
-        unsigned int words_17[4];
+        alignas(8) unsigned int words_17[4];
         words_17[0] = held_0[68];
         words_17[1] = held_0[69];
         words_17[2] = held_0[70];
         words_17[3] = held_0[71];
-        float vals_17[8];
+        alignas(8) float vals_17[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_17[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_17[_pair]) << 16);
@@ -1060,12 +1060,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_4[7] = acc_4[7] + vals_17[7];
     }
     if ((live >> 2 & 1) != 0) {
-        unsigned int words_18[4];
+        alignas(8) unsigned int words_18[4];
         words_18[0] = held_0[72];
         words_18[1] = held_0[73];
         words_18[2] = held_0[74];
         words_18[3] = held_0[75];
-        float vals_18[8];
+        alignas(8) float vals_18[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_18[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_18[_pair]) << 16);
@@ -1081,12 +1081,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_4[7] = acc_4[7] + vals_18[7];
     }
     if ((live >> 3 & 1) != 0) {
-        unsigned int words_19[4];
+        alignas(8) unsigned int words_19[4];
         words_19[0] = held_0[76];
         words_19[1] = held_0[77];
         words_19[2] = held_0[78];
         words_19[3] = held_0[79];
-        float vals_19[8];
+        alignas(8) float vals_19[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_19[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_19[_pair]) << 16);
@@ -1101,7 +1101,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_4[6] = acc_4[6] + vals_19[6];
         acc_4[7] = acc_4[7] + vals_19[7];
     }
-    unsigned int packed_4[4];
+    alignas(8) unsigned int packed_4[4];
     #pragma unroll
     for (int _lp = 0; _lp < 4; _lp++) {
         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(acc_4[_lp*2 + 0], acc_4[_lp*2+1 + 0]));
@@ -1109,7 +1109,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     }
     reinterpret_cast<int4*>(out + (t * 3584 + vec_4 * 4))[0] = reinterpret_cast<int4*>(packed_4)[0];
     int vec_5 = 640 + tid;
-    float acc_5[8];
+    alignas(8) float acc_5[8];
     acc_5[0] = 0.0f;
     acc_5[1] = 0.0f;
     acc_5[2] = 0.0f;
@@ -1119,12 +1119,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     acc_5[6] = 0.0f;
     acc_5[7] = 0.0f;
     if ((live & 1) != 0) {
-        unsigned int words_20[4];
+        alignas(8) unsigned int words_20[4];
         words_20[0] = held_0[80];
         words_20[1] = held_0[81];
         words_20[2] = held_0[82];
         words_20[3] = held_0[83];
-        float vals_20[8];
+        alignas(8) float vals_20[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_20[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_20[_pair]) << 16);
@@ -1140,12 +1140,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_5[7] = acc_5[7] + vals_20[7];
     }
     if ((live >> 1 & 1) != 0) {
-        unsigned int words_21[4];
+        alignas(8) unsigned int words_21[4];
         words_21[0] = held_0[84];
         words_21[1] = held_0[85];
         words_21[2] = held_0[86];
         words_21[3] = held_0[87];
-        float vals_21[8];
+        alignas(8) float vals_21[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_21[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_21[_pair]) << 16);
@@ -1161,12 +1161,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_5[7] = acc_5[7] + vals_21[7];
     }
     if ((live >> 2 & 1) != 0) {
-        unsigned int words_22[4];
+        alignas(8) unsigned int words_22[4];
         words_22[0] = held_0[88];
         words_22[1] = held_0[89];
         words_22[2] = held_0[90];
         words_22[3] = held_0[91];
-        float vals_22[8];
+        alignas(8) float vals_22[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_22[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_22[_pair]) << 16);
@@ -1182,12 +1182,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_5[7] = acc_5[7] + vals_22[7];
     }
     if ((live >> 3 & 1) != 0) {
-        unsigned int words_23[4];
+        alignas(8) unsigned int words_23[4];
         words_23[0] = held_0[92];
         words_23[1] = held_0[93];
         words_23[2] = held_0[94];
         words_23[3] = held_0[95];
-        float vals_23[8];
+        alignas(8) float vals_23[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_23[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_23[_pair]) << 16);
@@ -1202,7 +1202,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_5[6] = acc_5[6] + vals_23[6];
         acc_5[7] = acc_5[7] + vals_23[7];
     }
-    unsigned int packed_5[4];
+    alignas(8) unsigned int packed_5[4];
     #pragma unroll
     for (int _lp = 0; _lp < 4; _lp++) {
         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(acc_5[_lp*2 + 0], acc_5[_lp*2+1 + 0]));
@@ -1210,7 +1210,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     }
     reinterpret_cast<int4*>(out + (t * 3584 + vec_5 * 4))[0] = reinterpret_cast<int4*>(packed_5)[0];
     int vec_6 = 768 + tid;
-    float acc_6[8];
+    alignas(8) float acc_6[8];
     acc_6[0] = 0.0f;
     acc_6[1] = 0.0f;
     acc_6[2] = 0.0f;
@@ -1220,12 +1220,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
     acc_6[6] = 0.0f;
     acc_6[7] = 0.0f;
     if ((live & 1) != 0) {
-        unsigned int words_24[4];
+        alignas(8) unsigned int words_24[4];
         words_24[0] = held_0[96];
         words_24[1] = held_0[97];
         words_24[2] = held_0[98];
         words_24[3] = held_0[99];
-        float vals_24[8];
+        alignas(8) float vals_24[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_24[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_24[_pair]) << 16);
@@ -1241,12 +1241,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_6[7] = acc_6[7] + vals_24[7];
     }
     if ((live >> 1 & 1) != 0) {
-        unsigned int words_25[4];
+        alignas(8) unsigned int words_25[4];
         words_25[0] = held_0[100];
         words_25[1] = held_0[101];
         words_25[2] = held_0[102];
         words_25[3] = held_0[103];
-        float vals_25[8];
+        alignas(8) float vals_25[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_25[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_25[_pair]) << 16);
@@ -1262,12 +1262,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_6[7] = acc_6[7] + vals_25[7];
     }
     if ((live >> 2 & 1) != 0) {
-        unsigned int words_26[4];
+        alignas(8) unsigned int words_26[4];
         words_26[0] = held_0[104];
         words_26[1] = held_0[105];
         words_26[2] = held_0[106];
         words_26[3] = held_0[107];
-        float vals_26[8];
+        alignas(8) float vals_26[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_26[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_26[_pair]) << 16);
@@ -1283,12 +1283,12 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_6[7] = acc_6[7] + vals_26[7];
     }
     if ((live >> 3 & 1) != 0) {
-        unsigned int words_27[4];
+        alignas(8) unsigned int words_27[4];
         words_27[0] = held_0[108];
         words_27[1] = held_0[109];
         words_27[2] = held_0[110];
         words_27[3] = held_0[111];
-        float vals_27[8];
+        alignas(8) float vals_27[8];
         #pragma unroll
         for (int _pair = 0; _pair < 4; _pair++) {
             (&vals_27[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_27[_pair]) << 16);
@@ -1303,7 +1303,7 @@ kernel_cake_mega_moe_nvfp4_329085c326b4fc170d5c(unsigned int* __restrict__ slot_
         acc_6[6] = acc_6[6] + vals_27[6];
         acc_6[7] = acc_6[7] + vals_27[7];
     }
-    unsigned int packed_6[4];
+    alignas(8) unsigned int packed_6[4];
     #pragma unroll
     for (int _lp = 0; _lp < 4; _lp++) {
         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(acc_6[_lp*2 + 0], acc_6[_lp*2+1 + 0]));
