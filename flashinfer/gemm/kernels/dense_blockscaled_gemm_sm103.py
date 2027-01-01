@@ -47,6 +47,7 @@ from cutlass.cute.arch import griddepcontrol_launch_dependents, griddepcontrol_w
 from flashinfer.gemm.kernels.epilogue_utils import (
     epilogue_tma_store_with_alpha,
     epilogue_with_alpha,
+    tcgen05_fence,
 )
 
 
@@ -1316,6 +1317,9 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
                         # delay the acc acquire to ublock tmem
                         if is_first_iteration:
                             acc_pipeline.producer_acquire(acc_producer_state)
+                            # The epilogue released this stage after its tcgen05.ld:
+                            # order the next tcgen05.mma after the wait.
+                            tcgen05_fence(before=False)
                             is_first_iteration = False
 
                         # MMA0
@@ -1688,6 +1692,11 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
                 # Wait for C store complete
                 c_pipeline.producer_tail()
             else:
+                if cutlass.const_expr(self.overlapping_accum):
+                    # Early release protects only the shared columns. Order the
+                    # remaining subtile loads before the warp that frees TMEM.
+                    cute.arch.fence_view_async_tmem_load()
+                    tcgen05_fence(before=True)
                 # Synchronize before TMEM dealloc (done by the caller)
                 tmem_dealloc_barrier.arrive_and_wait()
 
