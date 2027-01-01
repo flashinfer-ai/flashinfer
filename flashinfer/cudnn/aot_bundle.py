@@ -26,6 +26,8 @@ from typing import Iterable, Optional, Tuple
 import torch
 
 BUNDLE_DIR_NAME = "cudnn_frontend"
+# Set in the bundle builder's child process: no installed bundle may stand in for a compile.
+_NO_SEED_ENV = "FLASHINFER_CUDNN_BUNDLE_BUILD"
 
 # (num_qo_heads, num_kv_heads, head_dim, page_size) of the paged-prefill configs a bundle covers by default.
 DEFAULT_PAGED_PREFILL_CONFIGS: Tuple[Tuple[int, int, int, int], ...] = (
@@ -33,15 +35,31 @@ DEFAULT_PAGED_PREFILL_CONFIGS: Tuple[Tuple[int, int, int, int], ...] = (
     (32, 8, 128, 64),
     (64, 8, 128, 16),
     (64, 8, 128, 64),
+    (32, 8, 64, 16),
+    (32, 8, 64, 64),
+    (64, 8, 64, 16),
+    (64, 8, 64, 64),
 )
+
+# (num_qo_heads, num_kv_heads, head_dim) of the ragged-prefill configs a bundle covers by default.
+DEFAULT_RAGGED_PREFILL_CONFIGS: Tuple[Tuple[int, int, int], ...] = (
+    (32, 8, 128),
+    (64, 8, 128),
+    (64, 8, 64),
+)
+
+DEFAULT_DTYPES: Tuple[torch.dtype, ...] = (torch.bfloat16, torch.float16)
 
 
 def build_cudnn_frontend_bundle(
     out_dir,
     configs: Iterable[Tuple[int, int, int, int]] = DEFAULT_PAGED_PREFILL_CONFIGS,
-    dtype: torch.dtype = torch.bfloat16,
+    dtypes: Iterable[torch.dtype] = DEFAULT_DTYPES,
+    ragged_configs: Iterable[Tuple[int, int, int]] = DEFAULT_RAGGED_PREFILL_CONFIGS,
 ) -> int:
-    """Compile every paged-prefill kernel of ``configs`` and copy the portable entries to ``out_dir``.
+    """Compile every paged-prefill and paged-decode kernel of ``configs`` and every ragged-prefill
+    kernel of ``ragged_configs``, in each of ``dtypes``, both for what ``backend="auto"`` routes to
+    cuDNN and for ``backend="cudnn"``, and copy the portable entries to ``out_dir``.
 
     Runs on a GPU of the target architecture. The compiles run in a fresh child
     process: graphs this process already built would otherwise be served from
@@ -49,20 +67,28 @@ def build_cudnn_frontend_bundle(
     """
     code = (
         "import json, sys, torch\n"
-        "from flashinfer.cudnn.warmup import precompile_cudnn_paged_prefill\n"
-        "for config in json.loads(sys.argv[1]):\n"
-        "    precompile_cudnn_paged_prefill(*config, dtype=getattr(torch, sys.argv[2]))\n"
+        "from flashinfer.cudnn.warmup import precompile_cudnn_decode, precompile_cudnn_paged_prefill, precompile_cudnn_ragged_prefill\n"
+        "paged, ragged, dtypes = json.loads(sys.argv[1])\n"
+        "for backend in ('auto', 'cudnn'):\n"
+        "    for name in dtypes:\n"
+        "        for config in paged:\n"
+        "            precompile_cudnn_paged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
+        "            precompile_cudnn_decode(*config, dtype=getattr(torch, name), backend=backend)\n"
+        "        for config in ragged:\n"
+        "            precompile_cudnn_ragged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
     )
+    plan = [
+        [list(c) for c in configs],
+        [list(c) for c in ragged_configs],
+        [str(d).rsplit(".", 1)[-1] for d in dtypes],
+    ]
     with tempfile.TemporaryDirectory() as scratch:
-        env = dict(os.environ, CUDNN_FRONTEND_COMPILED_CACHE=scratch)
+        # An installed bundle would serve kernels in place, so they would never reach the scratch cache.
+        env = dict(
+            os.environ, CUDNN_FRONTEND_COMPILED_CACHE=scratch, **{_NO_SEED_ENV: "1"}
+        )
         subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                code,
-                json.dumps([list(c) for c in configs]),
-                str(dtype).rsplit(".", 1)[-1],
-            ],
+            [sys.executable, "-c", code, json.dumps(plan)],
             env=env,
             check=True,
         )
@@ -79,10 +105,15 @@ def build_cudnn_frontend_bundle(
 
 @functools.cache
 def seed_cudnn_frontend_bundles(device: Optional[int] = None) -> int:
-    """Install every bundled entry cuDNN-FE accepts for ``device`` (default: current); returns how many.
+    """Make the bundled entries reachable by cuDNN-FE's compiled cache for ``device`` (default: current).
 
-    Seeding is best effort: a cache that cannot be written leaves the kernels to compile as usual.
+    A cuDNN-FE that reads lookup roots loads them in place, and this returns the number of bundle
+    directories registered. An older one gets every entry it accepts copied into its cache, and this
+    returns how many were installed. Seeding is best effort: a cache that cannot be written leaves the
+    kernels to compile as usual.
     """
+    if os.environ.get(_NO_SEED_ENV) == "1":
+        return 0
     try:
         from cudnn.frost import compiled_cache
     except ImportError:
@@ -97,11 +128,25 @@ def seed_cudnn_frontend_bundles(device: Optional[int] = None) -> int:
 
     # Seeding writes into the cache directory; it must be the one the handles will use.
     _configure_cudnn_compiled_cache()
+    roots = []
+    for d in FLASHINFER_AOT_DIRS:
+        root = Path(d) / BUNDLE_DIR_NAME
+        try:
+            if root.is_dir():
+                roots.append(root)
+        except OSError as e:  # an unreadable parent: skip the root, compile as usual
+            logger.warning("cuDNN-FE bundle root %s skipped: %s", root, e)
+    if hasattr(compiled_cache, "add_lookup_root"):
+        registered = 0
+        for root in roots:
+            try:
+                compiled_cache.add_lookup_root(root)
+                registered += 1
+            except OSError as e:
+                logger.warning("cuDNN-FE bundle root %s skipped: %s", root, e)
+        return registered
     accepted = 0
-    for aot_dir in FLASHINFER_AOT_DIRS:
-        root = Path(aot_dir) / BUNDLE_DIR_NAME
-        if not root.is_dir():
-            continue
+    for root in roots:
         for record in root.rglob("entry.json"):
             entry = compiled_cache.read_entry(record.parent)
             if entry is None:
@@ -112,3 +157,13 @@ def seed_cudnn_frontend_bundles(device: Optional[int] = None) -> int:
                 logger.warning("cuDNN-FE bundle seeding stopped: %s", e)
                 return accepted
     return accepted
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Build the default cuDNN-FE bundle for this GPU's architecture."
+    )
+    parser.add_argument("out_dir", help="directory that receives cudnn_frontend/")
+    print(build_cudnn_frontend_bundle(parser.parse_args().out_dir), "entries")
