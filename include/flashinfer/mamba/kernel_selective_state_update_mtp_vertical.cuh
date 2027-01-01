@@ -443,6 +443,8 @@ __global__ void __launch_bounds__(vertical_constants::NUM_WARPS * 32, 2)
       init(&gsram.bar_out_ready, (NUM_COMPUTE_WARPS_PER_GROUP + 1) * warpSize);
       init(&gsram.bar_epilogue_done, (1 + NUM_COMPUTE_WARPS_PER_GROUP) * warpSize);
     }
+    // Make the initialized barriers visible to the async proxy, as the STP kernels do
+    cuda::device::experimental::fence_proxy_async_shared_cta();
   }
   __syncthreads();
 
