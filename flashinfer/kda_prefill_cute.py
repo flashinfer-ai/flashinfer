@@ -239,7 +239,7 @@ def _is_cute_dsl_kda_prefill_eligible(
         if (
             not isinstance(initial_state, torch.Tensor)
             or initial_state.device != q.device
-            or initial_state.dtype not in (torch.bfloat16, torch.float32)
+            or initial_state.dtype not in (torch.bfloat16, torch.float16, torch.float32)
             or initial_state.ndim != 4
             or initial_state.shape[0] <= 0
             or tuple(initial_state.shape[1:]) != (num_heads, _HEAD_DIM, _HEAD_DIM)
@@ -280,11 +280,13 @@ def _is_cute_dsl_kda_prefill_eligible(
         if state_checkpoints is not None and (
             not isinstance(state_checkpoints, torch.Tensor)
             or state_checkpoints.device != q.device
-            or state_checkpoints.dtype not in (torch.bfloat16, torch.float32)
+            or state_checkpoints.dtype
+            not in (torch.bfloat16, torch.float16, torch.float32)
             or state_checkpoints.ndim != 4
             or tuple(state_checkpoints.shape[1:]) != (num_heads, _HEAD_DIM, _HEAD_DIM)
             or state_checkpoints.shape[0] > torch.iinfo(torch.int32).max
             or not state_checkpoints.is_contiguous()
+            or state_checkpoints.data_ptr() % 16 != 0
         ):
             return False
         if checkpoint_state_indices is not None and (
@@ -331,6 +333,17 @@ def force_route(mode: Optional[str]) -> Iterator[None]:
         _ROUTE_MODE.reset(token)
 
 
+def _state_tensors_32b_aligned(*tensors: Optional[torch.Tensor]) -> bool:
+    for tensor in tensors:
+        if tensor is None:
+            continue
+        if tensor.data_ptr() % 32 != 0:
+            return False
+        if (tensor.stride(0) * tensor.element_size()) % 32 != 0:
+            return False
+    return True
+
+
 def _get_compiled_cute_dsl_kda(
     *,
     mode: Optional[str] = None,
@@ -342,6 +355,7 @@ def _get_compiled_cute_dsl_kda(
     has_state_indices: bool,
     has_checkpoint_state_indices: bool,
     strided_beta: bool,
+    state_align_32: bool = True,
 ):
     # Keep the large CuTe DSL module lazy so normal Cake and decode imports do
     # not initialize its compilation stack.
@@ -351,6 +365,7 @@ def _get_compiled_cute_dsl_kda(
 
     cutlass_state_dtype = {
         torch.bfloat16: cutlass.BFloat16,
+        torch.float16: cutlass.Float16,
         torch.float32: cutlass.Float32,
     }[state_dtype]
     return compile(
@@ -366,6 +381,7 @@ def _get_compiled_cute_dsl_kda(
         has_checkpoint_state_indices=has_checkpoint_state_indices,
         mode=mode,
         strided_beta=strided_beta,
+        state_align_32=state_align_32,
     )
 
 
@@ -492,6 +508,9 @@ def _run_cute_dsl_kda_prefill(
         register_cu_seqlens_cast(cu_seqlens, source)
 
     route = _ROUTE_MODE.get()
+    state_align_32 = state_dtype != torch.float16 or _state_tensors_32b_aligned(
+        initial_state, final_state, state_checkpoints
+    )
     compiled = _get_compiled_cute_dsl_kda(
         **({} if route is None else {"mode": route}),
         lower_bound=float(lower_bound),
@@ -502,6 +521,7 @@ def _run_cute_dsl_kda_prefill(
         has_state_indices=state_indices is not None,
         has_checkpoint_state_indices=checkpoint_state_indices is not None,
         strided_beta=not beta.is_contiguous(),
+        state_align_32=state_align_32,
     )
     planned_cu_chunks = (
         getattr(prefill_workspace, "_cute_dsl_cu_chunks", None)

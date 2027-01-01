@@ -80,7 +80,7 @@ def _select_kda_prefill_backend(q, initial_state, cu_seqlens, *, allow_cudnn=Tru
         and cu_seqlens is not None
         and cu_seqlens.numel() == 2
         and initial_state is not None
-        and initial_state.dtype in (torch.bfloat16, torch.float32)
+        and initial_state.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and not initial_state.requires_grad
         and (not initial_state.is_inference() or torch.is_inference_mode_enabled())
     ):
@@ -89,6 +89,11 @@ def _select_kda_prefill_backend(q, initial_state, cu_seqlens, *, allow_cudnn=Tru
     if cc not in ((10, 0), (10, 3)):
         return None
     tokens, heads = q.shape[1:3]
+    if initial_state.dtype == torch.float16:
+        # Cake, small-bh, and persistent KDA do not support FP16 state; route
+        # FP16 state directly to the CuTe-DSL BT=16 kernel (with FP32 internal
+        # recurrence / TMEM accumulation).
+        return "cute-dsl"
     if initial_state.dtype == torch.float32:
         if heads <= 16:
             return "cudnn" if allow_cudnn and tokens >= 4096 else "cute-dsl"
@@ -1304,7 +1309,7 @@ def recurrent_kda(
     use_flash_kda_prefill = (
         not (
             isinstance(initial_state, torch.Tensor)
-            and initial_state.dtype == torch.float32
+            and initial_state.dtype in (torch.float32, torch.float16)
             and (
                 checkpoint_every_n_tokens != 0
                 or state_checkpoints is not None
@@ -1319,14 +1324,16 @@ def recurrent_kda(
         backend in ("auto", "cake")
         and is_plain_prefill
         and isinstance(initial_state, torch.Tensor)
-        and initial_state.dtype == torch.float32
+        and initial_state.dtype in (torch.float32, torch.float16)
         and (
             checkpoint_every_n_tokens != 0
             or state_checkpoints is not None
             or checkpoint_cu_starts is not None
         )
     ):
-        raise ValueError("FP32 state checkpoints are not supported by Cake prefill")
+        raise ValueError(
+            "FP32/FP16 state checkpoints are not supported by Cake prefill"
+        )
     if use_flash_kda_prefill:
         assert A_log is not None
         assert dt_bias is not None
