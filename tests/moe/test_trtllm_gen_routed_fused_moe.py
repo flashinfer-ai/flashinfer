@@ -84,6 +84,9 @@ def _run_trtllm_gen_routed_fused_moe_case(
     gemm1_alpha: torch.Tensor | None = None,
     gemm1_beta: torch.Tensor | None = None,
     gemm1_clamp_limit: torch.Tensor | None = None,
+    with_bias: bool = False,
+    local_expert_offset: int = 0,
+    local_num_experts: int | None = None,
 ):
     compute_capability = get_compute_capability(torch.device(device="cuda"))
     if compute_capability[0] not in [10]:
@@ -119,18 +122,25 @@ def _run_trtllm_gen_routed_fused_moe_case(
         hidden_states_scale = None
         hidden_states_global_scale = 1.0
 
+    num_local = num_experts if local_num_experts is None else local_num_experts
     w13 = (
-        torch.randn(num_experts, intermediate_size * 2, hidden_size, device=device).to(
+        torch.randn(num_local, intermediate_size * 2, hidden_size, device=device).to(
             torch.bfloat16
         )
         * 0.1
     )
     w2 = (
-        torch.randn(num_experts, hidden_size, intermediate_size, device=device).to(
+        torch.randn(num_local, hidden_size, intermediate_size, device=device).to(
             torch.bfloat16
         )
         * 0.1
     )
+    w13_bias = w2_bias = None
+    if with_bias:
+        w13_bias = (
+            torch.randn(num_local, intermediate_size * 2, device=device).float() * 0.1
+        )
+        w2_bias = torch.randn(num_local, hidden_size, device=device).float() * 0.1
     if quant_mode == "NvFP4xNvFP4":
         w13, w13_scale = fp4_quantize(
             w13,
@@ -139,7 +149,7 @@ def _run_trtllm_gen_routed_fused_moe_case(
             sf_use_ue8m0=False,
         )
         w13_scale = w13_scale.view(torch.float8_e4m3fn).reshape(
-            num_experts, intermediate_size * 2, -1
+            num_local, intermediate_size * 2, -1
         )
         w2, w2_scale = fp4_quantize(
             w2,
@@ -148,7 +158,7 @@ def _run_trtllm_gen_routed_fused_moe_case(
             sf_use_ue8m0=False,
         )
         w2_scale = w2_scale.view(torch.float8_e4m3fn).reshape(
-            num_experts, hidden_size, -1
+            num_local, hidden_size, -1
         )
         w13_global_scale = 1.0 / 448.0 / 6.0
         w2_global_scale = 1.0 / 448.0 / 6.0
@@ -157,25 +167,25 @@ def _run_trtllm_gen_routed_fused_moe_case(
             w13, torch.tensor([1.0], device=device), sf_vec_size=32, sf_use_ue8m0=True
         )
         w13_scale = w13_scale.view(torch.float8_e4m3fn).reshape(
-            num_experts, intermediate_size * 2, -1
+            num_local, intermediate_size * 2, -1
         )
         w2, w2_scale = fp4_quantize(
             w2, torch.tensor([1.0], device=device), sf_vec_size=32, sf_use_ue8m0=True
         )
         w2_scale = w2_scale.view(torch.float8_e4m3fn).reshape(
-            num_experts, hidden_size, -1
+            num_local, hidden_size, -1
         )
         w13_global_scale = 1.0
         w2_global_scale = 1.0
 
     output1_scale_scalar = torch.tensor(
-        [hidden_states_global_scale * w13_global_scale] * num_experts, device=device
+        [hidden_states_global_scale * w13_global_scale] * num_local, device=device
     )
     output1_scale_gate_scalar = torch.tensor(
-        [hidden_states_global_scale * w13_global_scale] * num_experts, device=device
+        [hidden_states_global_scale * w13_global_scale] * num_local, device=device
     )
     output2_scale_scalar = torch.tensor(
-        [hidden_states_global_scale * w2_global_scale] * num_experts, device=device
+        [hidden_states_global_scale * w2_global_scale] * num_local, device=device
     )
 
     reference_output = trtllm_fp4_block_scale_moe(
@@ -185,13 +195,13 @@ def _run_trtllm_gen_routed_fused_moe_case(
         hidden_states_scale,
         w13,
         w13_scale,
-        None,  # w13_bias
+        w13_bias,
         gemm1_alpha,  # gemm1_alpha
         gemm1_beta,  # gemm1_beta
         gemm1_clamp_limit,  # gemm1_clamp_limit
         w2,
         w2_scale,
-        None,  # w2_bias
+        w2_bias,
         output1_scale_scalar,
         output1_scale_gate_scalar,
         output2_scale_scalar,
@@ -200,8 +210,8 @@ def _run_trtllm_gen_routed_fused_moe_case(
         None,  # n_group
         None,  # topk_group
         intermediate_size,
-        0,  # local_expert_offset
-        num_experts,
+        local_expert_offset,
+        num_local,
         None,  # routed_scaling_factor
         routing_method_type.value,
         True,  # do_finalize
@@ -241,20 +251,20 @@ def _run_trtllm_gen_routed_fused_moe_case(
         # Unpacked format: (topk_ids, topk_weights) tuple, bfloat16 weights.
         routing_input = (topk_ids, topk_weights.to(torch.bfloat16))
 
-    output = trtllm_fp4_block_scale_routed_moe(
+    routed_args = [
         routing_input,
         None,  # routing_bias
         hidden_states,
         hidden_states_scale,
         w13,
         w13_scale,
-        None,  # w13_bias
+        w13_bias,
         gemm1_alpha,  # gemm1_alpha
         gemm1_beta,  # gemm1_beta
         gemm1_clamp_limit,  # gemm1_clamp_limit
         w2,
         w2_scale,
-        None,  # w2_bias
+        w2_bias,
         output1_scale_scalar,
         output1_scale_gate_scalar,
         output2_scale_scalar,
@@ -263,17 +273,29 @@ def _run_trtllm_gen_routed_fused_moe_case(
         None,  # n_group
         None,  # topk_group
         intermediate_size,
-        0,  # local_expert_offset
-        num_experts,
+        local_expert_offset,
+        num_local,
         None,  # routed_scaling_factor
         routing_method_type.value,
         True,  # do_finalize
         enable_pdl,
         activation_type.value,  # act_type
         None,
-    )[0].to(torch.float)
+    ]
+    output = trtllm_fp4_block_scale_routed_moe(*routed_args)[0].to(torch.float)
 
-    mask = torch.isclose(output, reference_output, rtol=1e-3, atol=1e-3)
+    if with_bias:
+        # Parity alone would pass if both entry points dropped the bias.
+        routed_args[6] = routed_args[12] = None
+        no_bias = trtllm_fp4_block_scale_routed_moe(*routed_args)[0].to(torch.float)
+        assert not torch.allclose(output, no_bias, rtol=1e-2, atol=1e-2)
+
+    # NvFP4 outputs here are ~1e-5, so an absolute atol would accept anything.
+    ref_max = reference_output.abs().max()
+    assert ref_max > 0
+    mask = torch.isclose(
+        output / ref_max, reference_output / ref_max, rtol=1e-3, atol=1e-3
+    )
 
     # mismatch percentage
     mismatch_pct = (~mask).float().mean().item() * 100
@@ -309,6 +331,44 @@ def test_trtllm_gen_routed_fused_moe_format_parity(
         routing_method_type=routing_method_type,
         quant_mode=quant_mode,
         routing_format=routing_format,
+    )
+
+
+# The routed entry as vLLM calls it: one EP shard (nonzero local_expert_offset)
+# and, for the MXFP4 GPT-OSS path, per-expert FC1/FC2 bias with SwiGLU
+# alpha/beta/clamp. The dense grid above runs with every expert local and no bias.
+@pytest.mark.parametrize(
+    "quant_mode,with_bias",
+    [("NvFP4xNvFP4", False), ("MxFP4xMxFP8", True), ("MxFP4xBf16", True)],
+)
+def test_trtllm_gen_routed_fused_moe_ep_shard(
+    quant_mode: Literal["NvFP4xNvFP4", "MxFP4xMxFP8", "MxFP4xBf16"],
+    with_bias: bool,
+):
+    num_experts, local_num_experts, local_expert_offset = 128, 32, 64
+    swiglu = {}
+    if with_bias:
+        swiglu = {
+            name: torch.full((local_num_experts,), value, device="cuda")
+            for name, value in [
+                ("gemm1_alpha", 1.702),
+                ("gemm1_beta", 1.0),
+                ("gemm1_clamp_limit", 7.0),
+            ]
+        }
+    _run_trtllm_gen_routed_fused_moe_case(
+        num_tokens=64,
+        hidden_size=1024,
+        intermediate_size=1024,
+        top_k=4,
+        num_experts=num_experts,
+        routing_method_type=RoutingMethodType.Renormalize,
+        quant_mode=quant_mode,
+        routing_format="unpacked",
+        with_bias=with_bias,
+        local_expert_offset=local_expert_offset,
+        local_num_experts=local_num_experts,
+        **swiglu,
     )
 
 
