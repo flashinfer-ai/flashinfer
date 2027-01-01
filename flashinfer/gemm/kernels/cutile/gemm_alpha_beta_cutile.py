@@ -213,8 +213,12 @@ def _gemm_alpha_beta_autotune_configs(device=None):
             (256, 128, 2),
             (256, 256, 2),
         ]:
+            # Occupancy 4 or 8 can poison the CUDA context on SM103 two-CTA tiles.
+            occupancies = (
+                [1, 2] if gpu_capability == (10, 3) and nc == 2 else [1, 2, 4, 8]
+            )
             for BK in [64]:
-                for occupancy in [1, 2, 4, 8]:
+                for occupancy in occupancies:
                     for subtile in subtile_options:
                         yield SimpleNamespace(
                             BLOCK_M=BM,

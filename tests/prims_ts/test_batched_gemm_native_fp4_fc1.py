@@ -159,7 +159,8 @@ def test_native_fp4_fc1_ragged_routing_gpu():
 
 
 @pytest.mark.arch_rubin
-@pytest.mark.timeout(240)
+# Cold runs compile both the optimized kernel and the uncached zero-fill reference.
+@pytest.mark.timeout(600)
 @pytest.mark.parametrize(
     "tile_m,cga,load_warps,automatic_width",
     [

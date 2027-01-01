@@ -83,12 +83,15 @@ from ..fused_moe.utils import (
 )
 from .gemm_mm_fp4_cute_dsl import (
     _SM100_SPLITK_KERNEL_TYPE,
+    _blockscaled_fp4_sm120_cache_key_files,
     _blockscaled_mxfp8_gemm_cache_key_files,
     _compile_block_scaled_gemm,
     _blockscaled_mxfp8_sm107_cache_key_files,
     _mm_mxfp8_sm107_cache_key,
+    _mm_mxfp8_sm120_cache_key,
     _mxfp8_blockscaled_kernel_disk_name,
     _mxfp8_sm107_kernel_disk_name,
+    _mxfp8_sm120_kernel_disk_name,
     _mm_fp4_cache_key,
     make_mm_fp4_kernel,
     mm_fp4_l2_policy,
@@ -132,6 +135,7 @@ from .kernels.utils import (
 from ..utils import (
     device_support_pdl,
     get_device_index,
+    get_device_properties,
     get_device_sm_count,
     get_native_fp4_dtype,
     get_sm_budget,
@@ -712,6 +716,24 @@ def _require_cutlass_bf16_alignment(k: int, n: int, out_dtype: torch.dtype) -> N
         )
 
 
+def _cublaslt_bf16_compute_dtype(out_dtype: torch.dtype) -> torch.dtype:
+    """cuBLASLt writes FP16 output through an FP32 buffer and casts afterward."""
+    return torch.float32 if out_dtype == torch.float16 else out_dtype
+
+
+def _require_cublaslt_bf16_n_alignment(n: int, out_dtype: torch.dtype) -> None:
+    # cuBLASLt's heuristic can return a miscomputing algorithm when the rows of
+    # the buffer it writes are not 16-byte aligned (e.g. N=12 with bf16 output).
+    # FP16 output is computed into an FP32 buffer, so check that buffer's dtype.
+    buffer_dtype = _cublaslt_bf16_compute_dtype(out_dtype)
+    alignment = 16 // buffer_dtype.itemsize
+    if n % alignment != 0:
+        raise ValueError(
+            "The cuBLASLt backend requires N divisible by "
+            f"{alignment} for {out_dtype} output, got N={n}."
+        )
+
+
 @supported_compute_capability([100, 103, 107])
 def _cutlass_mm_bf16_requirement(
     a: torch.Tensor,
@@ -778,6 +800,9 @@ def _cublaslt_mm_bf16_requirement(
         )
     _require_contiguous_a_column_major_b(a, b, "cuBLASLt")
     _validate_bf16_output_dtype(out_dtype)
+    _require_cublaslt_bf16_n_alignment(
+        b.shape[1], out.dtype if out is not None else out_dtype
+    )
 
     return True
 
@@ -3438,16 +3463,55 @@ def get_gemm_sm120_module_cutlass_fp8():
     """Get CUTLASS FP8 runner for SM120/SM121 using the groupwise scaling kernel."""
     module = get_gemm_sm120_module()
 
+    @functools.cache
+    def _decode_for_device(device: torch.device):
+        # Older AOT providers may lack fp8_decode. A mixed-GPU wrapper can
+        # expose it for a different GPU, so resolve the input's provider first.
+        resolve = getattr(module, "_resolve_for_current_device", None)
+        if resolve is None:
+            return getattr(module, "fp8_decode", None)
+        with torch.cuda.device(device):
+            return getattr(resolve(), "fp8_decode", None)
+
     def cutlass_fp8_gemm_runner():
         class CutlassFp8GemmRunner(TunableRunner):
+            def _decode_kernel(self, inputs: List[torch.Tensor]):
+                a, b, _, _, out, _ = inputs
+                if a.ndim != 3 or b.ndim != 3:
+                    return None
+                batch, m, k = a.shape
+                n = b.shape[-1]
+                if not (
+                    batch == 1
+                    and 0 < m <= 8
+                    and 0 < n < 2**31
+                    and n % 8 == 0
+                    and 0 < k < 2**31
+                    and k % 16 == 0
+                    and b.shape == (1, k, n)
+                    and out.shape == (1, m, n)
+                    and a.dtype == b.dtype == torch.float8_e4m3fn
+                    and out.dtype in (torch.float16, torch.bfloat16)
+                    and a.is_contiguous()
+                    and b.mT.is_contiguous()
+                    and out.is_contiguous()
+                    and a.data_ptr() % 4 == 0
+                    and b.data_ptr() % 16 == 0
+                ):
+                    return None
+                return _decode_for_device(a.device)
+
+            def validate_tactic(self, inputs: List[torch.Tensor], tactic: int) -> bool:
+                return tactic == -1 or (
+                    tactic == 0 and self._decode_kernel(inputs) is not None
+                )
+
             def get_valid_tactics(
                 self,
                 inputs: List[torch.Tensor],
                 profile: OptimizationProfile,
             ) -> List[int]:
-                # TODO: add multi-tactic support when PingPong 64x128x128 schedule
-                # is implemented (see gemm_groupwise_sm120.cuh)
-                return [-1]
+                return [-1, 0] if self.validate_tactic(inputs, 0) else [-1]
 
             def forward(
                 self,
@@ -3458,6 +3522,13 @@ def get_gemm_sm120_module_cutlass_fp8():
             ) -> torch.Tensor:
                 a, b, scale_a, scale_b, out, workspace_buffer = inputs
                 _validate_bmm_fp8_scales(a, b, scale_a, scale_b)
+
+                # A profile can cover other row counts or storage offsets. The
+                # default groupwise path remains valid for the whole bucket.
+                decode = self._decode_kernel(inputs) if tactic == 0 else None
+                if decode is not None:
+                    decode(a, b.mT, scale_a, scale_b, out)
+                    return out
 
                 # Handle both 2D (MM) and 3D (BMM) cases
                 # SM120/SM121 kernel now supports batch operations natively
@@ -3613,6 +3684,10 @@ def get_gemm_sm100_module_cutlass_fp8():
 
     def cutlass_fp8_gemm_runner():
         class CutlassFp8GemmRunner(TunableRunner):
+            def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+                # inputs: a, b, scale_a, scale_b, out, workspace
+                return (inputs[4].dtype,)
+
             def get_valid_tactics(
                 self,
                 inputs: List[torch.Tensor],
@@ -3679,6 +3754,10 @@ def get_gemm_sm100_module_cutlass_bf16():
 
     def cutlass_bf16_gemm_runner():
         class CutlassBf16GemmRunner(TunableRunner):
+            def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+                # inputs: a, b, bias, pdl, out, workspace
+                return (inputs[4].dtype,)
+
             def get_valid_tactics(
                 self,
                 inputs: List[torch.Tensor],
@@ -3749,9 +3828,7 @@ def get_mm_bf16_cublaslt_module():
                 # cuBLASLt with BF16 inputs supports BF16 or FP32 output natively.
                 # FP16 output is achieved via FP32 compute + cast (FP32→FP16
                 # preserves more precision than BF16→FP16).
-                if out_dtype == torch.float16:
-                    return torch.float32
-                return out_dtype
+                return _cublaslt_bf16_compute_dtype(out_dtype)
 
             def _get_algo_identity_status(
                 self,
@@ -5723,6 +5800,37 @@ class SegmentGEMMWrapper:
         self._float_workspace_buffer = float_workspace_buffer
         self._int_workspace_buffer = int_workspace_buffer
 
+    @staticmethod
+    def _check_operands(
+        x: torch.Tensor, weights: torch.Tensor, out: torch.Tensor, backend: str
+    ) -> None:
+        """Reject operands that the kernels would misread.
+
+        The kernels get only the dtype of ``x``, the sizes and the data pointers, so
+        other dtypes and strides give wrong results without an error.
+        """
+        if weights.dtype != x.dtype:
+            raise ValueError(
+                f"weights must have the dtype of x ({x.dtype}), got {weights.dtype}"
+            )
+        out_dtypes = (torch.bfloat16, torch.float16) if is_float8(x) else (x.dtype,)
+        if out.dtype not in out_dtypes:
+            raise ValueError(
+                f"out must have dtype {' or '.join(map(str, out_dtypes))} for {x.dtype} inputs, got {out.dtype}"
+            )
+        for name, tensor in (("x", x), ("weights", weights), ("out", out)):
+            if not tensor.is_contiguous():
+                raise ValueError(f"{name} must be contiguous")
+            # The SM90 epilogue stores single elements, every other access is 16 bytes wide.
+            if name == "out" and backend == "sm90":
+                continue
+            row_bytes = tensor.size(-1) * tensor.element_size()
+            if row_bytes % 16 != 0 or tensor.data_ptr() % 16 != 0:
+                raise ValueError(
+                    f"the {backend} backend needs every row of {name} to start on a 16-byte "
+                    f"boundary, got rows of {row_bytes} bytes at address {tensor.data_ptr():#x}"
+                )
+
     @flashinfer_api(trace=segment_gemm_run_trace)
     def run(
         self,
@@ -5769,17 +5877,22 @@ class SegmentGEMMWrapper:
         Parameters
         ----------
         x : torch.Tensor
-            The input tensor with shape ``(sum(seg_lens), d_in)``.
+            The input tensor with shape ``(sum(seg_lens), d_in)``. ``x``, :attr:`weights` and :attr:`out` must
+            be contiguous. The kernels access memory in units of 16 bytes, so ``d_in`` must be a multiple of
+            16 bytes (8 elements for fp16 and bf16). ``d_out`` must be one too, except on the SM90 backend
+            with column-major weights.
         weights : torch.Tensor
             The 3D weight tensor with shape ``(num_weights, d_in, d_out)`` if :attr:`weight_column_major` is ``False``,
-            or ``(num_weights, d_out, d_in)`` if :attr:`weight_column_major` is ``True``.
+            or ``(num_weights, d_out, d_in)`` if :attr:`weight_column_major` is ``True``. It must have the
+            dtype of :attr:`x`.
         batch_size : int
             The number of segments.
         weight_column_major : bool
             Whether the weight tensor is column major.
         out : Optional[torch.Tensor]
             The output tensor, with shape ``(sum(seg_lens), d_out)``.
-            If not provided, a new tensor will be created internally.
+            If not provided, a new tensor will be created internally. Otherwise its content is overwritten,
+            and it must have the dtype of :attr:`x`, or bf16 or fp16 for FP8 inputs.
         seg_lens : Optional[torch.Tensor]
             The length of each segment, with shape ``(batch_size,)``, expects a 1D tensor of dtype ``torch.int64``.
         seg_indptr : Optional[torch.Tensor]
@@ -5818,13 +5931,14 @@ class SegmentGEMMWrapper:
                 raise ValueError(
                     f"Output tensor shape mismatch, expected {cumulative_batch_size, d_out}, got {out.shape}"
                 )
-        empty_x_data = torch.empty(0, dtype=x.dtype, device=x.device)
-        empty_y_data = torch.empty(0, dtype=out.dtype, device=out.device)
-
         if self.backend == "auto":
             backend = determine_gemm_backend(x.device)
         else:
             backend = self.backend
+        self._check_operands(x, weights, out, backend)
+
+        empty_x_data = torch.empty(0, dtype=x.dtype, device=x.device)
+        empty_y_data = torch.empty(0, dtype=out.dtype, device=out.device)
 
         if backend == "sm90":
             (
@@ -10442,6 +10556,10 @@ def _cake_mm_mxfp8_requirement(
     return backend == "cake"
 
 
+_MM_MXFP8_SM12X_B12X_MAX_M = 1024
+_MM_MXFP8_SM12X_CUDNN_N_ALIGNMENT = 8
+
+
 def _heuristic_func_mm_mxfp8(
     suitable_backends: List[str],
     a: torch.Tensor,
@@ -10471,9 +10589,16 @@ def _heuristic_func_mm_mxfp8(
         is None
     ):
         specialized_first = ["specialized"]
-    # Prefer b12x where eligible.
     if "b12x" in suitable_backends:
-        order = ["b12x", "cutlass"] + (["cudnn"] if CUDNN_AVAILABLE else [])
+        if (
+            CUDNN_AVAILABLE
+            and "cudnn" in suitable_backends
+            and a.shape[0] > _MM_MXFP8_SM12X_B12X_MAX_M
+            and b.shape[1] % _MM_MXFP8_SM12X_CUDNN_N_ALIGNMENT == 0
+        ):
+            order = ["cudnn", "b12x", "cutlass"]
+        else:
+            order = ["b12x", "cutlass"] + (["cudnn"] if CUDNN_AVAILABLE else [])
         return specialized_first + [c for c in order if c in suitable_backends]
     # don't select trtllm since it requires weight shuffling
     if "cutlass" in suitable_backends:
@@ -10614,9 +10739,12 @@ def mm_mxfp8(
         ``"auto"`` selects the CUTLASS backend when available and otherwise
         falls back to the cuDNN backend. On SM107, with CUTLASS available, the
         autotuner also ranks the CuTe-DSL and cuDNN backends where they are
-        suitable; untuned calls run CUTLASS. On SM120/SM121 it prefers the b12x
-        backend when its requirements are met. Eligible ``"cutedsl_low_latency"``
-        problems include it as the last heuristic candidate.
+        suitable; untuned calls run CUTLASS. On SM120/SM121, when the b12x
+        backend's requirements are met, ``"auto"`` prefers b12x for ``M <= 1024``
+        or when ``N % 8 != 0``, and prefers cuDNN over b12x when ``M > 1024``,
+        ``N % 8 == 0``, and cuDNN is available and suitable. Eligible
+        ``"cutedsl_low_latency"`` problems include it as the last heuristic
+        candidate.
         - The ``"b12x"`` backend (SM120/SM121) is a warp-level MMA kernel with
           small-M decode tiles. It requires CUDA 13+, nvidia-cutlass-dsl >=
           4.6.0, 1D swizzled 128x4 scales, and K divisible by 128.
@@ -13020,6 +13148,32 @@ def _cute_dsl_gemm_fp4_runner(
 _B12X_MM_FP4_KERNEL_CACHE: dict[tuple, tuple] = {}
 
 
+def _sm12x_nvfp4_group_m(m: int, n: int, k: int, tile_m: int, l2_bytes: int) -> int:
+    # NVFP4 uses 8 data bytes and one scale byte per 16 elements.
+    # Narrow outputs regressed with some 64-row prefetch tactics.
+    if n < 4096 or not 4096 <= k <= 28672:
+        return 1
+    # The crossover and panel budget were measured only at these L2 sizes.
+    if l2_bytes not in (24 * 1024**2, 128 * 1024**2):
+        return 1
+    row_bytes = k * 9 // 16
+    # The ordinary N walk can reuse a small B even for very tall inputs, so
+    # group only when neither operand fits comfortably in L2. Grouping pays
+    # from 3/4 of L2 on GB10 (24 MiB) and 7/8 on RTX PRO 6000 (128 MiB).
+    eighths = 6 if l2_bytes == 24 * 1024**2 else 7
+    if min(m, n) * row_bytes < l2_bytes * eighths // 8:
+        return 1
+
+    # Cap the panel at 15.75 MiB on a 24 MiB GB10. Rounding up to 16 MiB
+    # regressed K=7200 and K=14400. Scale the budget with the device's L2.
+    # Preserve the original order for tails to avoid padding the grid.
+    panel_bytes = l2_bytes * 21 // 32
+    for rows in (4096, 2048, 1024):
+        if rows * row_bytes <= panel_bytes:
+            return rows // tile_m if m % rows == 0 else 1
+    return 1
+
+
 def _b12x_gemm_fp4_runner(
     sm_major: int,
     sm_minor: int,
@@ -13176,9 +13330,20 @@ def _b12x_gemm_fp4_runner(
             sf_n = (n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
-            raster_along_m = _default_raster_along_m(m, n)
+            group_m = 1
+            if (
+                m >= 4096
+                and (sm_major, sm_minor) in ((12, 0), (12, 1))
+                and use_nvfp4
+                and out_dtype == torch.bfloat16
+                and mma_tiler_mn in ((128, 128), (64, 128), (128, 64), (64, 64))
+                and not swap_ab
+            ):
+                l2_bytes = getattr(get_device_properties(a.device), "L2_cache_size", 0)
+                group_m = _sm12x_nvfp4_group_m(m, n, real_k, mma_tiler_mn[0], l2_bytes)
+            raster_along_m = group_m == 1 and _default_raster_along_m(m, n)
 
-            cache_key = (
+            cache_key = _mm_mxfp8_sm120_cache_key(
                 sf_vec_size,
                 mma_tiler_mn,
                 cluster_shape_mn,
@@ -13188,6 +13353,7 @@ def _b12x_gemm_fp4_runner(
                 use_tma_store,
                 enable_pdl,
                 out_dtype,
+                group_m,
                 raster_along_m,
             )
 
@@ -13202,6 +13368,7 @@ def _b12x_gemm_fp4_runner(
                 swap_ab=swap_ab,
                 use_tma_store=use_tma_store,
                 raster_along_m=raster_along_m,
+                group_m=group_m,
             )
 
             # swap_ab is device-internal (applied in the kernel ctor); public C
@@ -13221,6 +13388,10 @@ def _b12x_gemm_fp4_runner(
                 sf_n=sf_n,
                 sf_k=sf_k,
                 batch_size=batch_size,
+                cache_module_name="mm_fp4_sm120_b12x",
+                device_index=get_device_index(a.device),
+                disk_kernel_name_fn=_mxfp8_sm120_kernel_disk_name,
+                cache_key_files_fn=_blockscaled_fp4_sm120_cache_key_files,
             )
 
             alpha_for_launch = _prepare_alpha_for_launch(alpha_tensor, a.device)
@@ -13236,6 +13407,11 @@ def _b12x_gemm_fp4_runner(
                 kernel_a_sf.data_ptr(),
                 kernel_b_sf.data_ptr(),
                 alpha_for_launch,
+                # Optional SVDQuant operands: a kernel reloaded from the disk
+                # cache has no Python defaults, so pass them explicitly.
+                None,
+                None,
+                None,
             )
             return out
 
@@ -13768,6 +13944,13 @@ def mm_fp4(
     SM89, for an FP16 output of unshuffled NVFP4 operands with 128x4 scales, the autotuner may
     instead pick the candidate that sums each k128 in FP16, which loses products below FP16's
     subnormal range; untuned calls keep FP32.
+
+    On SM120 and SM121 devices with 24 or 128 MiB of L2, b12x can group
+    output tiles for large NVFP4 prefills with BF16 output. Each worker
+    compiles and caches a kernel in memory on first use of each tactic and
+    group size. A short warmup can miss these variants and add compilation
+    latency to the first long request. To avoid this, warm each worker with
+    the tactics and long-prefill shapes expected in production.
 
     Returns
     -------
