@@ -79,6 +79,10 @@ __global__ void plan_kernel(int* qo_segment_offsets, int* kv_segment_offsets, in
     thread_local_cost_index.cost = cuda::std::numeric_limits<float>::infinity();
   }
 
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
   for (int head_idx = 0; head_idx < num_heads; ++head_idx) {
     for (int batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
       int qo_len = qo_lens ? qo_lens[batch_idx]
@@ -142,7 +146,7 @@ __global__ void plan_kernel(int* qo_segment_offsets, int* kv_segment_offsets, in
     }
   }
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  asm volatile("griddepcontrol.launch_dependents;");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
 
