@@ -713,6 +713,24 @@ def _require_cutlass_bf16_alignment(k: int, n: int, out_dtype: torch.dtype) -> N
         )
 
 
+def _cublaslt_bf16_compute_dtype(out_dtype: torch.dtype) -> torch.dtype:
+    """cuBLASLt writes FP16 output through an FP32 buffer and casts afterward."""
+    return torch.float32 if out_dtype == torch.float16 else out_dtype
+
+
+def _require_cublaslt_bf16_n_alignment(n: int, out_dtype: torch.dtype) -> None:
+    # cuBLASLt's heuristic can return a miscomputing algorithm when the rows of
+    # the buffer it writes are not 16-byte aligned (e.g. N=12 with bf16 output).
+    # FP16 output is computed into an FP32 buffer, so check that buffer's dtype.
+    buffer_dtype = _cublaslt_bf16_compute_dtype(out_dtype)
+    alignment = 16 // buffer_dtype.itemsize
+    if n % alignment != 0:
+        raise ValueError(
+            "The cuBLASLt backend requires N divisible by "
+            f"{alignment} for {out_dtype} output, got N={n}."
+        )
+
+
 @supported_compute_capability([100, 103, 107])
 def _cutlass_mm_bf16_requirement(
     a: torch.Tensor,
@@ -779,6 +797,9 @@ def _cublaslt_mm_bf16_requirement(
         )
     _require_contiguous_a_column_major_b(a, b, "cuBLASLt")
     _validate_bf16_output_dtype(out_dtype)
+    _require_cublaslt_bf16_n_alignment(
+        b.shape[1], out.dtype if out is not None else out_dtype
+    )
 
     return True
 
@@ -3804,9 +3825,7 @@ def get_mm_bf16_cublaslt_module():
                 # cuBLASLt with BF16 inputs supports BF16 or FP32 output natively.
                 # FP16 output is achieved via FP32 compute + cast (FP32→FP16
                 # preserves more precision than BF16→FP16).
-                if out_dtype == torch.float16:
-                    return torch.float32
-                return out_dtype
+                return _cublaslt_bf16_compute_dtype(out_dtype)
 
             def _get_algo_identity_status(
                 self,
