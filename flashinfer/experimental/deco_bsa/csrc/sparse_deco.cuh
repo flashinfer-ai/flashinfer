@@ -47,8 +47,8 @@ struct Shared {
   alignas(1024) bf16 amean[2][128][16];
   float weights[8][128];
   unsigned mask[kStages];
-  uint64_t drained[2], qk_ready[2], anchor_ready[8], pv_ready[1], p_ready[2], ready[kStages],
-      free_slot[kStages];
+  uint64_t p_free[2], drained[2], qk_ready[2], anchor_ready[8], pv_ready[1], p_ready[2],
+      ready[kStages], free_slot[kStages];
   unsigned base;
   int idx[kCachedIds];
   float anchor[2][128], mass[128];
@@ -186,8 +186,23 @@ __device__ inline void apply_mean(unsigned base, Shared& sm) {
   }
 }
 
-__device__ inline void wait_stage(uint64_t* barrier, unsigned phase) {
-  while (!ptx::mbarrier_try_wait_parity(barrier, phase)) {
+// A successful test already acquires this phase. A miss must still
+// wait before reading data. The producer cannot wrap the phase again
+// until this consumer releases the corresponding tile or row anchor.
+__device__ inline unsigned probe_stage(uint64_t* bar, unsigned phase) {
+  unsigned res;
+  asm volatile(
+      "{.reg .pred done; mbarrier.test_wait.parity.shared::cta.b64 done, [%1], %2; "
+      "selp.u32 %0, 1, 0, done;}"
+      : "=r"(res)
+      : "r"(addr(bar)), "r"(phase)
+      : "memory");
+  return res;
+}
+__device__ inline void wait_stage(uint64_t* barrier, unsigned phase, unsigned ready = 0) {
+  if (!ready) {
+    while (!ptx::mbarrier_try_wait_parity(barrier, phase)) {
+    }
   }
   ptx::tcgen05_fence_after_thread_sync();
 }
@@ -317,9 +332,13 @@ __device__ __forceinline__ void stage_means(Shared& sm, int r, unsigned pv, int 
 
 template <bool SkipMass, bool SkipMean>
 __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int r, float scale,
-                                        float& anchor, float& mass, int step) {
+                                        float& anchor, float& mass, int step,
+                                        unsigned& scores_ready) {
   const unsigned start = source;
   source += 128 * wg;
+  // The previous group can publish its anchor while we load scores.
+  unsigned anchor_ready =
+      step >= 1 ? probe_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1) : 0;
   unsigned scores[4][32];
 #if __CUDA_ARCH__ == 1030
   // Use one reduction per 32 scores and drain each TMEM tile in four loads.
@@ -360,7 +379,7 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
   for (int i = 1; i < 8; i++) peak = fmaxf(peak, peaks[i]);
 #endif
   if (step > 0) {
-    wait_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1);
+    wait_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1, anchor_ready);
     anchor = sm.anchor[1 - wg][r];
   }
   float next = peak * scale > anchor + 4.f ? peak * scale : anchor;
@@ -403,8 +422,10 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
   // The score and probability buffers have different lifetimes. The QK
   // issuer can start the next score tile as soon as the loads finish.
   // Wait only here, just before reusing the corresponding probability tile.
-  if (step >= 2) wait_stage(sm.free_slot + (step - 2) % kStages, ((step - 2) / kStages) & 1);
+  if (step >= 2) wait_stage(sm.p_free + wg, ((step >> 1) - 1) & 1);
   ptx::tcgen05_st_32x32b(start + kP + wg * kPStride, packed);
+  // Probe the next score tile while the current probability store drains.
+  scores_ready = probe_stage(sm.qk_ready + wg, 1 ^ ((step >> 1) & 1));
   // Updating the output in place also depends on PV(step-1) on anchor
   // changes and at the end of each group of eight tile sums.
   if (step > 0 && (__any_sync(0xffffffff, next != anchor) || !(step & 7))) {
@@ -482,6 +503,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
     ptx::tcgen05_relinquish_alloc_permit(ptx::cta_group_1);
   }
   if (t < 2) {
+    ptx::mbarrier_init(sm.p_free + t, 1);
     ptx::mbarrier_init(sm.drained + t, 4);
     ptx::mbarrier_init(sm.qk_ready + t, 1);
     ptx::mbarrier_init(sm.p_ready + t, 4);
@@ -572,6 +594,9 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
         unsigned mask = 15u;
         if constexpr (SkipMass) mask = atomicExch(sm.mask + i % kStages, 0u);
         issue_pv<SkipMass>(base, sm.stages[i % kStages], sm.ones, i & 1, i, mask);
+        // Mean correction still writes the output but no longer reads P.
+        // Release P on its two-slot ring independently of the KV stages.
+        ptx::tcgen05_commit(ptx::cta_group_1, sm.p_free + (i & 1));
         if (!SkipMean && i > 0 && !(i & 7)) apply_mean(base, sm);
         ptx::tcgen05_commit(ptx::cta_group_1, sm.free_slot + i % kStages);
       }
@@ -586,9 +611,10 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
     }
   } else if (warp < 8) {
     float anchor = -CUDART_INF_F, mass = 0;
+    unsigned scores_ready = 0;
     for (int i = wg; i < p.keep; i += 2) {
-      wait_stage(sm.qk_ready + wg, (i >> 1) & 1);
-      softmax<SkipMass, SkipMean>(row, sm, wg, r, *p.score_scale, anchor, mass, i);
+      wait_stage(sm.qk_ready + wg, (i >> 1) & 1, scores_ready);
+      softmax<SkipMass, SkipMean>(row, sm, wg, r, *p.score_scale, anchor, mass, i, scores_ready);
       release_warp(sm.p_ready + wg);
     }
     if (!wg) {
