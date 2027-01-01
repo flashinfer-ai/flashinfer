@@ -96,9 +96,9 @@ void BatchPagedAttentionRun(TensorView float_workspace_buffer, TensorView int_wo
   [[maybe_unused]] const bool equal_kv_strides = k_cache.stride(0) == v_cache.stride(0) &&
                                                  k_cache.stride(1) == v_cache.stride(1) &&
                                                  k_cache.stride(2) == v_cache.stride(2);
-  unsigned int k_stride_page = k_cache.stride(0);
-  unsigned int v_stride_page = v_cache.stride(0);
-  unsigned int k_stride_n, k_stride_h, v_stride_n, v_stride_h;
+  int64_t k_stride_page = k_cache.stride(0);
+  int64_t v_stride_page = v_cache.stride(0);
+  int64_t k_stride_n, k_stride_h, v_stride_n, v_stride_h;
   if (kv_layout == QKVLayout::kNHD) {
     k_stride_h = k_cache.stride(2);
     k_stride_n = k_cache.stride(1);
