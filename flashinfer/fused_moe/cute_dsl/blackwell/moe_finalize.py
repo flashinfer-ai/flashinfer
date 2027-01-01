@@ -818,9 +818,7 @@ def _select_finalize_config(
             return threads, 1, slot_batch, 64, compact
         tiles_128_w2 = (hidden_size + 511) // 512
         threads = (
-            64
-            if num_tokens > 16 and num_tokens * tiles_128_w2 >= sm_count
-            else 32
+            64 if num_tokens > 16 and num_tokens * tiles_128_w2 >= sm_count else 32
         )
         return threads, 1, slot_batch, 128, compact
 
@@ -849,7 +847,9 @@ def _select_finalize_config(
         if (
             can_256
             and hidden_size % 1024 == 0
-            and (num_tokens >= 512 or num_tokens * (hidden_size // 1024) >= sm_count * 10)
+            and (
+                num_tokens >= 512 or num_tokens * (hidden_size // 1024) >= sm_count * 10
+            )
         ):
             slot_batch = min(top_k, 4) if top_k <= 32 else 1
             return 64, 1, slot_batch, 256, is_sparse and slot_batch < top_k

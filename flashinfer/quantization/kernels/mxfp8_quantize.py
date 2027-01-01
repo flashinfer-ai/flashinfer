@@ -340,7 +340,9 @@ class MXFP8QuantizeLinearKernel:
                         float_max_abs_8(v8, v9, v10, v11, v12, v13, v14, v15),
                     )
                 else:
-                    v0, v1, v2, v3, v4, v5, v6, v7 = ld_global_v8_u32(get_ptr_as_int64(row_input, elem_idx))
+                    v0, v1, v2, v3, v4, v5, v6, v7 = ld_global_v8_u32(
+                        get_ptr_as_int64(row_input, elem_idx)
+                    )
 
                     if cutlass.const_expr(self.is_bfloat16):
                         max_all = bfloat2_max_abs_8(v0, v1, v2, v3, v4, v5, v6, v7)
@@ -665,7 +667,9 @@ class MXFP8QuantizeSwizzledKernel:
                                     ),
                                 )
                             else:
-                                v0, v1, v2, v3, v4, v5, v6, v7 = ld_global_v8_u32(get_ptr_as_int64(row_input, elem_idx))
+                                v0, v1, v2, v3, v4, v5, v6, v7 = ld_global_v8_u32(
+                                    get_ptr_as_int64(row_input, elem_idx)
+                                )
                                 if cutlass.const_expr(self.is_bfloat16):
                                     local_max = bfloat2_hmax_reduce_to_f32(
                                         bfloat2_max_abs_8(
@@ -846,7 +850,9 @@ class MXFP8QuantizeSwizzledKernel:
                                         ),
                                     )
                                 else:
-                                    v0, v1, v2, v3, v4, v5, v6, v7 = ld_global_v8_u32(get_ptr_as_int64(row_input, elem_idx))
+                                    v0, v1, v2, v3, v4, v5, v6, v7 = ld_global_v8_u32(
+                                        get_ptr_as_int64(row_input, elem_idx)
+                                    )
                                     if cutlass.const_expr(self.is_bfloat16):
                                         local_max = bfloat2_hmax_reduce_to_f32(
                                             bfloat2_max_abs_8(

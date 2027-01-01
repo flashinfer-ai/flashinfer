@@ -16,6 +16,7 @@ limitations under the License.
 
 """Tactics for Blackwell MoE with weights on A and routed activations on B."""
 
+import contextlib
 import itertools
 from typing import Any, List, Tuple
 
@@ -100,10 +101,8 @@ def canonicalize_swap_ab_tactic(tactic: Any) -> Tuple:
         raise ValueError("Blackwell K-step depths must be None (automatic), 4, or 8")
     canonical = (tile_size, gemm1, gemm2, k_steps, use_dynamic)
     if type(tactic) is tuple and len(_CANONICAL_SWAP_AB_TACTIC_CACHE) < 4096:
-        try:
+        with contextlib.suppress(TypeError):
             _CANONICAL_SWAP_AB_TACTIC_CACHE[tactic] = canonical
-        except TypeError:
-            pass
     return canonical
 
 

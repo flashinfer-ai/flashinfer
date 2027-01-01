@@ -13,7 +13,6 @@ import cutlass.cute as cute
 import torch
 
 from flashinfer.cute_dsl.utils import (
-    current_cuda_stream,
     get_max_active_clusters,
     make_ptr,
 )
@@ -257,9 +256,7 @@ def _get_compiled_kernel(
             if kernel.threads_per_cta > 512
             else "--enable-tvm-ffi"
         )
-        compile_stream = (
-            cuda.CUstream(stream) if isinstance(stream, int) else stream
-        )
+        compile_stream = cuda.CUstream(stream) if isinstance(stream, int) else stream
         compile_fn = partial(
             cute.compile,
             kernel.wrapper,
@@ -415,7 +412,9 @@ def _run_grouped_gemm(
         | (token_final_scales_ptr or 0)
     )
     if align16_bits % 16:
-        raise ValueError("scale, activation, and metadata tensors must be 16-byte aligned")
+        raise ValueError(
+            "scale, activation, and metadata tensors must be 16-byte aligned"
+        )
     if sched_counter_ptr is not None and sched_counter_ptr % 8:
         raise ValueError("scheduler counter must be 8-byte aligned")
     num_tokens = (

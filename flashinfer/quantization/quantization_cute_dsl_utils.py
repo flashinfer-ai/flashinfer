@@ -184,7 +184,9 @@ def float_to_ue8m0_fast(value: Float32, *, loc=None, ip=None) -> Uint32:
                 min.u32 out_u32, out_u32, 254;
                 selp.u32 $0, 0, out_u32, p_zero;
             }
-            """ if target_arch() >= (10, 0) else """
+            """
+            if target_arch() >= (10, 0)
+            else """
             {
                 .reg .pred p_zero, p_has_mant, p_exp_zero, p_tiny_sub, p_ovf;
                 .reg .u32 bits, exp_biased, mantissa, bump, result;
@@ -338,7 +340,9 @@ def bfloat2_to_fp8x2_scaled(
                 cvt.rn.satfinite.e4m3x2.f32 fp8_pair, f1, f0;
                 cvt.u32.u16 $0, fp8_pair;
             }
-            """ if target_arch() >= (10, 0) else """
+            """
+            if target_arch() >= (10, 0)
+            else """
             {
                 .reg .b32 lo, hi;
                 .reg .f32 f0, f1;
