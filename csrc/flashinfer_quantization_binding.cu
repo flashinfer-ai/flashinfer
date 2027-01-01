@@ -19,6 +19,8 @@ using tvm::ffi::Optional;
 
 void packbits(TensorView x, const std::string& bitorder, TensorView y);
 
+void segment_packbits_indptr(TensorView input, TensorView output);
+
 void segment_packbits(TensorView x, TensorView input_indptr, TensorView output_indptr,
                       const std::string& bitorder, TensorView y);
 
@@ -37,6 +39,7 @@ void csf_expand(TensorView fixed, TensorView exceptions, TensorView exc_offsets,
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(packbits, packbits);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(segment_packbits, segment_packbits);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(segment_packbits_indptr, segment_packbits_indptr);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(per_token_group_quant_8bit, per_token_group_quant_8bit);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(csf_encode_rows, csf_encode_rows);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(csf_encode_exceptions, csf_encode_exceptions);
