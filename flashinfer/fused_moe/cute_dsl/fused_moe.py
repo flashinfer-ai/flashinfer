@@ -2216,6 +2216,8 @@ def _cute_dsl_recipe_kwargs(
     return {"nvfp4_4over6": nvfp4_4over6} if quant_mode == "w4a4" else {}
 
 
+_DEFAULT_CUTE_DSL_MOE_RUNNER = CuteDslFusedMoERunner
+_DEFAULT_CUTE_DSL_W4A16_RUNNER = CuteDslFusedMoEW4A16Runner
 _SWAP_AB_RUNNER_CACHE: Dict[Tuple, CuteDslFusedMoERunner] = {}
 _W4A16_RUNNER_CACHE: Dict[Tuple, CuteDslFusedMoEW4A16Runner] = {}
 
@@ -2686,7 +2688,10 @@ def cute_dsl_fused_moe(
             swap_ab=swap_ab,
         )
         if localized_weights is None:
-            if clamped_relu2_limit is None:
+            if (
+                clamped_relu2_limit is None
+                and CuteDslFusedMoERunner is _DEFAULT_CUTE_DSL_MOE_RUNNER
+            ):
                 runner_key = (
                     _cute_dsl_fused_moe_impl,
                     num_experts,
@@ -2769,25 +2774,45 @@ def cute_dsl_fused_moe(
                 "x_sf, fc2_input_scale, and per_token_scale must be None "
                 "when quant_mode='w4a16'"
             )
-        w4a16_runner_key = (
-            num_experts,
-            top_k,
-            num_local_experts,
-            local_expert_offset,
-            use_fused_finalize,
-            output_dtype,
-            enable_pdl,
-            activation.value,
-            swiglu_alpha,
-            swiglu_beta,
-            swiglu_limit,
-            situ_beta,
-            situ_linear_beta,
-            swap_ab,
-            autotune_use_cuda_graph or swap_ab,
-        )
-        runner = _W4A16_RUNNER_CACHE.get(w4a16_runner_key)
-        if runner is None:
+        if CuteDslFusedMoEW4A16Runner is _DEFAULT_CUTE_DSL_W4A16_RUNNER:
+            w4a16_runner_key = (
+                num_experts,
+                top_k,
+                num_local_experts,
+                local_expert_offset,
+                use_fused_finalize,
+                output_dtype,
+                enable_pdl,
+                activation.value,
+                swiglu_alpha,
+                swiglu_beta,
+                swiglu_limit,
+                situ_beta,
+                situ_linear_beta,
+                swap_ab,
+                autotune_use_cuda_graph or swap_ab,
+            )
+            runner = _W4A16_RUNNER_CACHE.get(w4a16_runner_key)
+            if runner is None:
+                runner = CuteDslFusedMoEW4A16Runner(
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    num_local_experts=num_local_experts,
+                    local_expert_offset=local_expert_offset,
+                    use_fused_finalize=use_fused_finalize,
+                    output_dtype=output_dtype,
+                    enable_pdl=enable_pdl,
+                    activation_type=activation.value,
+                    swiglu_alpha=swiglu_alpha,
+                    swiglu_beta=swiglu_beta,
+                    swiglu_limit=swiglu_limit,
+                    situ_beta=situ_beta,
+                    situ_linear_beta=situ_linear_beta,
+                    swap_ab=swap_ab,
+                    use_cuda_graph=autotune_use_cuda_graph or swap_ab,
+                )
+                _W4A16_RUNNER_CACHE[w4a16_runner_key] = runner
+        else:
             runner = CuteDslFusedMoEW4A16Runner(
                 num_experts=num_experts,
                 top_k=top_k,
@@ -2805,7 +2830,6 @@ def cute_dsl_fused_moe(
                 swap_ab=swap_ab,
                 use_cuda_graph=autotune_use_cuda_graph or swap_ab,
             )
-            _W4A16_RUNNER_CACHE[w4a16_runner_key] = runner
         runners = [runner]
         inputs = [
             x,
