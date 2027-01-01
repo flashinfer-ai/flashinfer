@@ -300,17 +300,29 @@ __device__ __forceinline__ void p_t16_release_barrier(unsigned long long* bars) 
   unsigned* generation = count + 1;
   __syncthreads();
   if (threadIdx.x == 0) {
-    __threadfence();
-    const unsigned gen = *reinterpret_cast<volatile unsigned*>(generation);
-    if (atomicAdd(count, 1u) == gridDim.x - 1u) {
-      atomicAdd(generation, 1u);
-      atomicExch(count, 0u);
+    unsigned gen;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n" : "=r"(gen) : "l"(generation) : "memory");
+    unsigned old_count;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;\n"
+                 : "=r"(old_count)
+                 : "l"(count)
+                 : "memory");
+    if (old_count == gridDim.x - 1u) {
+      asm volatile("st.relaxed.gpu.global.u32 [%0], 0;\n" : : "l"(count) : "memory");
+      asm volatile("st.release.gpu.global.u32 [%0], %1;\n"
+                   :
+                   : "l"(generation), "r"(gen + 1u)
+                   : "memory");
     } else {
-      volatile unsigned* observed = generation;
+      unsigned observed;
       int spin = 0;
-      while (*observed == gen) {
-        if (++spin > 4) __nanosleep(192);
-      }
+      do {
+        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n"
+                     : "=r"(observed)
+                     : "l"(generation)
+                     : "memory");
+        if (observed == gen && ++spin > 4) __nanosleep(192);
+      } while (observed == gen);
     }
   }
   __syncthreads();
