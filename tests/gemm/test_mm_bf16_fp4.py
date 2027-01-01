@@ -20,6 +20,24 @@ from tests.moe_ep.test_helpers.w4a16_reference import (
 )
 
 
+@pytest.mark.parametrize("n,k_sf", [(128, 4), (256, 12), (129, 7), (31, 1)])
+def test_unswizzle_sf_128x4(n, k_sf):
+    k_tiles = (k_sf + 3) // 4
+    size = ((n + 127) // 128) * k_tiles * 512
+    # Weight preparation accepts a backing buffer larger than the padded tiles.
+    sf = torch.randint(256, (size + 16,), dtype=torch.uint8)
+    row, col = torch.arange(n)[:, None], torch.arange(k_sf)[None, :]
+    offsets = (
+        (row // 128 * k_tiles + col // 4) * 512
+        + row % 32 * 16
+        + row % 128 // 32 * 4
+        + col % 4
+    )
+    result = _unswizzle_sf_128x4(sf, n, k_sf)
+    assert result.is_contiguous()
+    torch.testing.assert_close(result, sf[offsets])
+
+
 # E2M1 (FP4) value table, signed (codes 0-7 positive, 8-15 negative), matching
 # ``flashinfer.nvfp4_quantize``.
 _E2M1_VALUES_FP32 = (
