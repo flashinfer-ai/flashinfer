@@ -23,9 +23,17 @@ import torch
 from ...common.paged_kv import validate_native_hnd_tma_strides
 from ...common.quant_output import quant_output_format
 from ...common.scales import GlobalScale
-from ...common.tensors import compact_strides, cuda_device_index
+from ...common.tensors import (
+    SUPPORTED_COMPUTE_CAPABILITIES as TCGEN05_COMPUTE_CAPABILITIES,
+    compact_strides,
+    cuda_device_index,
+)
 from ..sage.config import SageAttentionConfig, validate_sage_recipe
-from ..vc_attention import VCAttentionConfig, vc_repair_kv_len
+from ..vc_attention import (
+    VC_COMPUTE_CAPABILITIES,
+    VCAttentionConfig,
+    vc_repair_kv_len,
+)
 from typing import Optional
 from typing import TYPE_CHECKING
 
@@ -49,7 +57,7 @@ SUPPORTED_DTYPES = (
     torch.bfloat16,
     torch.float8_e4m3fn,
 )
-SUPPORTED_COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
+SUPPORTED_COMPUTE_CAPABILITIES = TCGEN05_COMPUTE_CAPABILITIES
 INT32_MAX = 2**31 - 1
 CUDA_GRID_YZ_MAX = 65_535
 CONTEXT_KV_TILE_N = 128
@@ -179,6 +187,8 @@ def refresh_variable_window_cta_starts(
 
 def resolve_context_device(
     device: int | str | torch.device,
+    *,
+    vc: Optional[VCAttentionConfig] = None,
 ) -> tuple[torch.device, int]:
     """Resolve one explicit CUDA plan device and validate its architecture."""
 
@@ -194,7 +204,9 @@ def resolve_context_device(
         raise TypeError("device must identify a CUDA device") from error
     if resolved.type != "cuda":
         raise ValueError(f"device must be a CUDA device, got {resolved}")
-    device_index = validate_device(resolved)
+    device_index = (
+        validate_device(resolved) if vc is None else validate_device(resolved, vc=vc)
+    )
     return torch.device("cuda", device_index), device_index
 
 
@@ -435,16 +447,44 @@ def validate_context_window_left(window_left: int, mask_type: str) -> int:
     return window_left
 
 
-def validate_device(device: torch.device) -> int:
-    device_index = cuda_device_index(device)
-    with torch.cuda.device(device_index):
-        capability = torch.cuda.get_device_capability(device_index)
-    if capability not in SUPPORTED_COMPUTE_CAPABILITIES:
+def validate_context_device_capability(
+    device_index: int,
+    *,
+    vc: Optional[VCAttentionConfig] = None,
+) -> None:
+    """Check CUDA compute capability against the active context recipe."""
+    capability = torch.cuda.get_device_capability(device_index)
+    if vc is not None:
+        if capability == (10, 7):
+            raise ValueError(
+                "vc_config is not supported on SM107, where the dense fp8 kernel runs "
+                "the softmax exp2 natively"
+            )
+        if capability not in VC_COMPUTE_CAPABILITIES:
+            raise NotImplementedError(
+                "VC-Attention requires an SM90a, SM100a/B200, SM103a/B300 or "
+                "SM120a GPU; "
+                f"device cuda:{device_index} has compute capability {capability}"
+            )
+        return
+    if capability not in TCGEN05_COMPUTE_CAPABILITIES:
         raise NotImplementedError(
             "attention-ts context requires an SM100a/B200, SM103a/B300 or "
-            "SM107a/Rubin GPU; "
+            "SM107a/Rubin GPU (SM90 and SM120 require a VC-Attention recipe "
+            "vc_config=VCAttentionConfig(...)); "
             f"device cuda:{device_index} has compute capability {capability}"
         )
+
+
+def validate_device(
+    device: torch.device,
+    *,
+    vc: Optional[VCAttentionConfig] = None,
+) -> int:
+    device_index = cuda_device_index(device)
+    with torch.cuda.device(device_index):
+        validate_context_device_capability(device_index, vc=vc)
+        capability = torch.cuda.get_device_capability(device_index)
     # Rubin runs through the sm_100f family target; a CuTe DSL older than 4.8
     # cannot emit for it unless CUTE_DSL_ARCH=sm_100f is set before import.
     if capability == (10, 7):

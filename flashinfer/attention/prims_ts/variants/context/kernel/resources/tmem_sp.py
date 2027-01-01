@@ -287,7 +287,7 @@ class TmemSPResource(MemoryResource):
         smem_p: Optional[SmemPResource] = None,
         vc_q_scale: cute.Tensor | None = None,
         vc_k_scale: cute.Tensor | None = None,
-        vc_repair_tiles: int = 0,
+        vc_repair_tokens: int = 0,
         sage_scales: cute.Pointer | None = None,
         num_kv_heads: int | Int32 = 0,
         score_seed_owner: Optional["TmemSPResource"] = None,
@@ -296,16 +296,16 @@ class TmemSPResource(MemoryResource):
     ) -> None:
         """Bind S/P TMEM offsets, Q peer index, and optional varlen metadata.
 
-        The repair tile count is a compile-time constant. It says how many
-        K/V tiles at the end of the loop are VC-Attention outlier tiles. It is
-        zero on plans that restore the tile means. VC-Attention-QK8 plans carry
-        the fixed Q and K/V lengths on ``cfg``, which address the scale tables.
-        ``smem_k`` is the K staging resource whose scale atoms an MXFP8 QK step
-        copies.
+        ``vc_repair_tokens`` is a compile-time constant giving the valid
+        VC-Attention outlier token count (0 on plans that restore tile means).
+        VC-Attention-QK8 plans carry the fixed Q and K/V lengths on ``cfg``,
+        which address the scale tables. ``smem_k`` is the K staging resource
+        whose scale atoms an MXFP8 QK step copies.
         """
         super().__init__(pipeline_config=pipeline_config, **kwargs)
         self.cfg = cfg
-        self.vc_repair_tiles = vc_repair_tiles
+        self.vc_repair_tiles = (vc_repair_tokens + 127) // 128
+        self.vc_repair_tail_rows = vc_repair_tokens % 128
         self.score_seed_owner = score_seed_owner
         if smem_k is not None:
             self.smem_k_alloc = smem_k.alloc
@@ -3558,11 +3558,76 @@ class TmemSPResource(MemoryResource):
             tile_scale = vc_row_scale * vc_k_scale_next
         if cutlass.const_expr(self.cfg.uses_ldtm_stat):
             old_row_max, new_row_max = self.load_s_chunks_and_reduce_row_max(
-                stage_info, row_max, tile_scale=tile_scale
+                stage_info,
+                row_max,
+                tile_scale=tile_scale,
             )
         else:
             s_data = self.load_s_chunks(stage_info)
             old_row_max, new_row_max = self.reduce_row_max(s_data, row_max, tile_scale)
+        return old_row_max, new_row_max, k_scale_after
+
+    @consumer_work(returns=(old_row_max, row_max, vc_k_scale_next))
+    @cute.jit
+    def vc_repair_tail_masked_row_max(
+        self,
+        stage_info: StageInfo,
+        *,
+        row_max: SoftmaxScalar,
+        vc_row_scale: SoftmaxScalar,
+        vc_k_scale_next: SoftmaxScalar,
+    ) -> tuple[SoftmaxScalar, SoftmaxScalar, Float32]:
+        """Peeled final partial VC-Attention repair tile: mask unused slots to -inf
+        before the row max and, when a sequence tail tile follows under QK8,
+        prefetch its ``sfK``."""
+        tile_scale = vc_row_scale
+        k_scale_after = vc_k_scale_next
+        if cutlass.const_expr(self.cfg.vc_qk8):
+            tile_scale = vc_row_scale * vc_k_scale_next
+            if cutlass.const_expr(self.uses_fixed_dense_k_tail_mask):
+                num_tiles = (
+                    self.cfg.uniform_seq_len_k + self.cfg.kv_tile_n - 1
+                ) // self.cfg.kv_tile_n
+                cur_tile = Int32(stage_info.loop_end)
+                if cutlass.const_expr(num_tiles > self.vc_k_scales.words):
+                    next_tile = cur_tile + Int32(1)
+                    wraps = (next_tile & Int32(self.vc_k_scales.words - 1)) == Int32(0)
+                    if wraps and next_tile < Int32(num_tiles):
+                        batch_coord, head, _ = self.vc_coords(stage_info)
+                        k_base = vc_flat_k_base(
+                            batch_coord,
+                            self.cfg.uniform_seq_len_k,
+                            self.cfg.kv_tile_n,
+                        )
+                        self.vc_k_scales.fill(
+                            stage_info,
+                            self.vc_k_scale,
+                            head // self.cfg.h_r,
+                            k_base,
+                            num_tiles,
+                            next_tile,
+                        )
+                k_scale_after = self.vc_k_scales.next_scale(
+                    stage_info, cur_tile, num_tiles
+                )
+        tmem_x = self.cfg.tmem_x_load_s
+        num_chunks = self.cfg.qk_mma_tiler[1] // tmem_x
+        s_data = self.load_s_chunks(stage_info)
+        neg_inf = cutlass.vector.full(
+            [tmem_x],
+            self.cfg.qk_acc_dtype(-Float32.inf),
+            dtype=self.cfg.qk_acc_dtype,
+        )
+        for chunk_idx in cutlass.range_constexpr(num_chunks):
+            valid = min(max(self.vc_repair_tail_rows - chunk_idx * tmem_x, 0), tmem_x)
+            if cutlass.const_expr(valid == 0):
+                s_data[chunk_idx] = neg_inf
+            elif cutlass.const_expr(valid < tmem_x):
+                mask = cutlass.vector.create_mask([tmem_x], [Int32(valid)])
+                s_data[chunk_idx] = cutlass.vector.where(
+                    mask, s_data[chunk_idx], neg_inf
+                )
+        old_row_max, new_row_max = self.reduce_row_max(s_data, row_max, tile_scale)
         return old_row_max, new_row_max, k_scale_after
 
     @cute.jit
@@ -3762,11 +3827,39 @@ class TmemSPResource(MemoryResource):
         acc_scale = cute.math.exp2(old_row_max - row_max, fastmath=True)
         kept_chunk = p_chunk
         if cutlass.const_expr(not is_tail):
-            first_repair = Int32(stage_info.loop_end) - Int32(self.vc_repair_tiles)
-            if Int32(stage_info.loop_offset) >= first_repair:
-                kept_chunk = Float32(0.0)
+            loop_repair_tiles = self.vc_repair_tiles - (
+                1 if self.vc_repair_tail_rows > 0 else 0
+            )
+            if cutlass.const_expr(loop_repair_tiles > 0):
+                first_repair = Int32(stage_info.loop_end) - Int32(loop_repair_tiles)
+                if Int32(stage_info.loop_offset) >= first_repair:
+                    kept_chunk = Float32(0.0)
         return (
             vc_kept_row_sum * acc_scale + kept_chunk,
+            row_sum * acc_scale + p_chunk,
+        )
+
+    @consumer_work(returns=(vc_kept_row_sum, row_sum))
+    @cute.jit
+    def vc_store_p_repair_tail(
+        self,
+        stage_info: StageInfo,
+        *,
+        old_row_max: SoftmaxScalar,
+        row_max: SoftmaxScalar,
+        row_sum: SoftmaxScalar,
+        vc_kept_row_sum: SoftmaxScalar,
+        p_chunk: SoftmaxRowSumContribution,
+    ) -> tuple[Float32, Float32]:
+        """Peeled final partial VC-Attention repair tile P store: excluded from kept row sum."""
+        self.store_p_row_smem(stage_info, tmem_sp_pwords.pop(id(self)))
+        prims.fence_proxy(
+            kind=prims.Proxy.ASYNC_SHARED,
+            space=prims.SharedSpace.shared_cta,
+        )
+        acc_scale = cute.math.exp2(old_row_max - row_max, fastmath=True)
+        return (
+            vc_kept_row_sum * acc_scale,
             row_sum * acc_scale + p_chunk,
         )
 

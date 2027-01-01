@@ -24,8 +24,8 @@ expose only opt-in compile-time numerical tuning via `AttentionTuning`
 - **Import cost.** `import flashinfer.attention.prims_ts` does not need the
   CuTe DSL. The family `__init__.py` modules are host-only; the `kernel/`
   subpackages load the CuTe DSL when a plan first compiles or loads a kernel.
-- **DSL versions.** The kernels support CuTe DSL 4.7 and 4.8
-  ([`device/task.py`](device/task.py) adapts to either task API).
+- **DSL versions.** The kernels require CuTe DSL 4.8.0 or newer
+  ([`device/task.py`](device/task.py) adapts to the 4.8 and 4.9 task APIs).
 
 The rules every family shares (workspace ownership, `validate=False`, CUDA
 graphs, global scales, LSE and sinks, split-KV, the compile cache) are in the

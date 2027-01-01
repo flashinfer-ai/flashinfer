@@ -748,17 +748,20 @@ def select_fmha_domain_policy(
     # peers traverse the full static K/V domain.
     domain_n_kwargs = {"domain": num_kv_tiles}
     domain_n_minus_1_kwargs = {"domain": num_kv_tiles - 1}
-    # Query-paired softmax handles the partial last K/V tile after its loop:
-    # N-1 unmasked iterations, then a masked tail. The single-QKV schedules
-    # mask the last tile inside the loop instead, so they keep the full N domain.
-    softmax_uses_dense_k_tail = (
-        not cfg.single_qkv_instance
-        and not cfg.is_causal
-        and not cfg.has_varlen
-        and cfg.fixed_dense_k_tail > 0
-    )
+    # Query-paired softmax handles partial tail tiles after its loop so the hot
+    # loop stays unmasked: the partial last VC repair tile (if any) and the
+    # partial last dense K/V tile (if any). The single-QKV schedules mask the
+    # last tile inside the loop instead, so they keep the full N domain.
+    softmax_tail_tiles = 0
+    if not cfg.single_qkv_instance and not cfg.is_causal and not cfg.has_varlen:
+        if cfg.fixed_dense_k_tail > 0:
+            softmax_tail_tiles += 1
+        if cfg.vc_repair_tail_rows > 0:
+            softmax_tail_tiles += 1
     softmax_domain_kwargs = (
-        domain_n_minus_1_kwargs if softmax_uses_dense_k_tail else domain_n_kwargs
+        {"domain": num_kv_tiles - softmax_tail_tiles}
+        if softmax_tail_tiles > 0
+        else domain_n_kwargs
     )
     return FmhaDomainPolicy(
         domain_n_kwargs=domain_n_kwargs,

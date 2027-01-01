@@ -32,13 +32,13 @@ matrix and quantizes them to E4M3 with one scale per 128-token Q block and per
   residuals per channel to E4M3 and packs the kernel operands with the CuTe
   DSL kernels of ``prepare``.
 * ``vc_quantize_fp8`` does the same plus the E4M3 Q/K operands and scales;
-  ``vc_quantize_int8`` writes INT8 Q/K codes instead, for the INT8 tensor core
-  of SM100 (B200).
+  ``vc_quantize_int8`` writes INT8 Q/K codes instead, for GPUs with INT8 tensor
+  cores (SM90, SM100, SM120).
 * ``vc_quantize_repair`` writes V repair rows instead of tile means, for
   either recipe; ``vc_quantize_repair_int8`` with INT8 Q/K codes.
 * ``VCAttentionPreprocessor`` applies the paper's V-Smooth schedule over the
   denoising steps on top of them, with the Q/K code type of the device
-  (``vc_qk8_dtype``: INT8 on B200, E4M3 elsewhere, as the paper configures).
+  (``vc_qk8_dtype``: INT8 on SM90, SM100, and SM120; E4M3 elsewhere).
 
 The operand contract the kernel consumes is defined in
 ``flashinfer.attention.prims_ts.variants.vc_attention``.
@@ -57,8 +57,8 @@ from . import (
     VC_HEAD_DIM,
     VC_K_BLOCK_SIZE,
     VCAttentionParams,
+    blocks,
     vc_qk8_dtype,
-    vc_repair_tiles,
 )
 
 # V-Smooth schedule. The paper groups and demeans on the first quarter of the
@@ -103,11 +103,16 @@ class VCAttentionOperands:
     )  # [B, H, ceil(num_kv_tiles / 16), 16, 256] bf16 packed kernel operands
     perm: torch.Tensor | None  # [B, H, S_k] int32/int64 token permutation
     demean: bool = True  # whether the means were subtracted (else zero)
-    repair_tiles: int = 0
+    repair_tokens: int = 0
     seq_len_kv: int | None = None  # K/V tokens before the repair tiles and padding
     q: torch.Tensor | None = None  # [B, S_q, H, D] E4M3 rotated Q (QK8)
     q_scale: torch.Tensor | None = None  # [H, B, ceil(S_q / 128)] fp32
     k_scale: torch.Tensor | None = None  # [H, B, ceil(S_k / 128)] fp32
+
+    @property
+    def repair_tiles(self) -> int:
+        """Number of 128-row repair tiles holding ``repair_tokens``."""
+        return blocks(self.repair_tokens, VC_K_BLOCK_SIZE)
 
     @property
     def params(self) -> "VCAttentionParams":
@@ -274,7 +279,7 @@ class VCAttentionPreprocessor:
             perm = torch.arange(k.shape[1], device=k.device, dtype=torch.int32)
             perm = perm.view(1, 1, -1).expand(k.shape[0], k.shape[2], -1).contiguous()
         if q is not None:
-            # The paper's Q/K code type of the device: INT8 on B200, E4M3 elsewhere.
+            # Device Q/K code type: INT8 on SM90, SM100, and SM120; E4M3 elsewhere.
             quantize = (
                 vc_quantize_int8
                 if vc_qk8_dtype(k.device) is torch.int8
@@ -411,13 +416,13 @@ def quantize_repair(
         )
     validate_prepare_inputs(k)
     s_k = k.shape[1]
-    repair_tiles = vc_repair_tiles(s_k, budget)
+    if not (0.0 < budget < 1.0):
+        raise ValueError(f"budget must be in (0, 1), got {budget}")
     repair_tokens = max(1, round(budget * s_k))
     q8, k_all, v_all, q_scale, k_scale, v_scale = prepare_fn(
         None if q is None else q.contiguous(),
         k.contiguous(),
         v.contiguous(),
-        repair_tiles=repair_tiles,
         repair_tokens=repair_tokens,
         enable_pdl=enable_pdl,
     )
@@ -429,7 +434,7 @@ def quantize_repair(
         mu=None,
         perm=None,
         demean=False,
-        repair_tiles=repair_tiles,
+        repair_tokens=repair_tokens,
         seq_len_kv=s_k,
         q=q8,
         q_scale=q_scale,
@@ -541,7 +546,7 @@ def vc_quantize_int8(
     demean: bool = True,
     enable_pdl: Optional[bool] = None,
 ) -> VCAttentionOperands:
-    """``quantize_qk8`` with INT8 Q/K codes, for the INT8 tensor core of SM100."""
+    """``quantize_qk8`` with INT8 Q/K codes, for GPUs with INT8 tensor cores."""
     from .kernel.prepare import vc_prepare_int8
 
     return quantize_qk8(
@@ -581,7 +586,7 @@ def vc_quantize_repair_int8(
     q: torch.Tensor,
     enable_pdl: Optional[bool] = None,
 ) -> VCAttentionOperands:
-    """``quantize_repair`` with INT8 Q/K codes, for the INT8 tensor core of SM100."""
+    """``quantize_repair`` with INT8 Q/K codes, for GPUs with INT8 tensor cores."""
     from .kernel.prepare import vc_prepare_repair_int8
 
     return quantize_repair(

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import math
 from dataclasses import dataclass, replace
@@ -25,12 +26,13 @@ import torch
 
 pytest.importorskip(
     "cutlass",
-    minversion="4.7.0a0",
-    reason="PrimTS attention tests require nvidia-cutlass-dsl>=4.7.0a0",
+    minversion="4.8.0",
+    reason="PrimTS attention tests require nvidia-cutlass-dsl>=4.8.0",
 )
 
 from flashinfer.attention.prims_ts import (
     BatchPrefillTSWrapper,
+    SageAttentionConfig,
     VCAttentionConfig,
     batch_prefill,
 )
@@ -48,12 +50,11 @@ from flashinfer.attention.prims_ts.variants.vc_attention.quantization import (
     vc_token_permutation,
 )
 
-from tests.attention.test_attention_ts_context import _REQUIRES_CONTEXT_GPU
-
-# The SM107 plan rejects VC-Attention, so tests that need a VC plan skip there.
-_VC_PLAN_GPU = pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7),
-    reason="VC-Attention is off on SM107",
+# VC-Attention runs on SM90, SM100, SM103, and SM120.
+_REQUIRES_VC_GPU = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in vca.VC_COMPUTE_CAPABILITIES,
+    reason="PrimTS VC-Attention requires SM90, SM100, SM103, or SM120",
 )
 
 _FP8 = torch.float8_e4m3fn
@@ -63,12 +64,13 @@ _QK8_QUANTIZERS = {
     _FP8: (vc_quantize_fp8, vc_quantize_repair),
     _INT8: (vc_quantize_int8, vc_quantize_repair_int8),
 }
-# INT8 Q/K needs the INT8 tensor core of SM100 (B200).
+# INT8 Q/K needs INT8 tensor cores (SM90, SM100, or SM120).
 _INT8_QK_GPU = pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() != (10, 0),
-    reason="INT8 Q/K needs the INT8 tcgen05 MMA of SM100",
+    torch.cuda.is_available()
+    and torch.cuda.get_device_capability() not in vca.VC_INT8_QK_COMPUTE_CAPABILITIES,
+    reason="INT8 Q/K needs INT8 tensor cores (SM90, SM100, or SM120)",
 )
-# The code type VCAttentionPreprocessor picks on this GPU: INT8 on B200, E4M3 elsewhere.
+# The code type VCAttentionPreprocessor picks on this GPU: INT8 on SM90/SM100/SM120, E4M3 elsewhere.
 _QK8 = vca.vc_qk8_dtype("cuda") if torch.cuda.is_available() else _FP8
 _HEAD_DIM = 128
 
@@ -288,6 +290,11 @@ _CASES = (
     _VCCase("one-shot", 1, 2000, 2, one_shot=True),
     _VCCase("qk8", 2, 2048, 2, qk_dtype=_FP8),
     _VCCase("qk8-partial-tile", 1, 2000, 2, qk_dtype=_FP8),
+    # Exceeds one resident wave on SM90 and SM120 to exercise static_persistent.
+    _VCCase("persistent-multi-wave", 2, 4096, 8, qk_dtype=_FP8),
+    # BF16 Q/K with tile means, >4096 K/V tokens (>32 tiles, SM90 o_acc flush +
+    # 2x loop unroll), partial K/V tail, and >1 work tile per CTA.
+    _VCCase("bf16-means-persistent-long-kv", 2, 4200, 8),
     # V repair. 2000 tokens place one repair tile before the masked partial tail,
     # 4096 two tiles with no tail, 35 a repair tile ahead of a tail whose zero
     # padding outnumbers the tokens.
@@ -304,6 +311,18 @@ _CASES = (
     # tile 2048. The tile gains make a stale table scale the keys wrongly.
     _VCCase(
         "qk8-long-kv", 1, 393216, 1, seq_len_q=256, qk_dtype=_FP8, k_tile_gain=0.25
+    ),
+    pytest.param(
+        _VCCase(
+            "qk8-int8-long-kv",
+            1,
+            262273,
+            1,
+            seq_len_q=256,
+            qk_dtype=_INT8,
+            k_tile_gain=0.25,
+        ),
+        marks=_INT8_QK_GPU,
     ),
     # INT8 Q/K, the paper's B200 recipe: INT32 scores on the float bias.
     pytest.param(
@@ -446,7 +465,7 @@ def _run_case(case: _VCCase):
             vc=ops.params,
             vc_config=VCAttentionConfig(
                 demean=ops.demean,
-                repair_tiles=ops.repair_tiles,
+                repair_tokens=ops.repair_tokens,
             ),
         )
     else:
@@ -461,7 +480,7 @@ def _run_case(case: _VCCase):
             seq_len_q=case.seq_len_q,
             vc_config=VCAttentionConfig(
                 demean=ops.demean,
-                repair_tiles=ops.repair_tiles,
+                repair_tokens=ops.repair_tokens,
             ),
         )
         out = wrapper.run(q_run, ops.k, ops.v, vc=ops.params)
@@ -505,8 +524,7 @@ def _relative_error(out: torch.Tensor, reference: torch.Tensor) -> float:
     )
 
 
-@_REQUIRES_CONTEXT_GPU
-@pytest.mark.arch_blackwell
+@_REQUIRES_VC_GPU
 @pytest.mark.parametrize("case", _CASES, ids=lambda case: case.name)
 def test_vc_attention_matches_dequantized_reference(case: _VCCase):
     out, reference, exact = _run_case(case)
@@ -519,8 +537,7 @@ def test_vc_attention_matches_dequantized_reference(case: _VCCase):
     assert _relative_error(out, exact) < 1e-1
 
 
-@_REQUIRES_CONTEXT_GPU
-@pytest.mark.arch_blackwell
+@_REQUIRES_VC_GPU
 def test_vc_mean_step():
     """A constant tile mean shifts every output by exactly that constant. A plan
     with demean off equals the means plan fed zero tile means and differs from a
@@ -550,7 +567,7 @@ def test_vc_mean_step():
         num_heads=2,
         vc_config=VCAttentionConfig(
             demean=plain.demean,
-            repair_tiles=plain.repair_tiles,
+            repair_tokens=plain.repair_tokens,
         ),
     )
     out_off = wrapper_off.run(q, plain.k, plain.v, vc=plain.params)
@@ -562,7 +579,7 @@ def test_vc_mean_step():
     assert not torch.equal(wrapper.run(q, ops.k, ops.v, vc=ops.params), outs["zero"])
 
 
-@_REQUIRES_CONTEXT_GPU
+@_REQUIRES_VC_GPU
 @pytest.mark.parametrize(
     ("overrides", "error", "match"),
     (
@@ -591,6 +608,12 @@ def test_vc_mean_step():
             TypeError,
             "VCAttentionConfig instance",
             id="dict-config",
+        ),
+        pytest.param(
+            {"qk_dtype": _FP8, "v_dtype": _FP8, "sage": SageAttentionConfig},
+            ValueError,
+            "cannot be combined with sage",
+            id="sage-and-vc",
         ),
     ),
 )
@@ -632,8 +655,7 @@ def test_vc_kernel_config_rejects_invalid_profiles():
         FmhaTs(**arguments, vc_attention="repair")
 
 
-@_REQUIRES_CONTEXT_GPU
-@_VC_PLAN_GPU
+@_REQUIRES_VC_GPU
 def test_vc_run_rejects_mismatched_operands():
     q, k, v = _random_inputs(1, 1024, 2)
     ops = vc_quantize(k, v)
@@ -658,9 +680,13 @@ def test_vc_run_rejects_mismatched_operands():
     with pytest.raises(ValueError, match="required by a VC plan"):
         wrapper.run(q, ops.k, ops.v)
     plain = BatchPrefillTSWrapper()
-    _plan(plain, batch_size=1, seq_len=1024, num_heads=2, vc_config=None)
-    with pytest.raises(ValueError, match="rejected by a plan without"):
-        plain.run(q, ops.k, ops.v, vc=good)
+    if torch.cuda.get_device_capability() in vca.VC_NON_TCGEN05_COMPUTE_CAPABILITIES:
+        with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
+            _plan(plain, batch_size=1, seq_len=1024, num_heads=2, vc_config=None)
+    else:
+        _plan(plain, batch_size=1, seq_len=1024, num_heads=2, vc_config=None)
+        with pytest.raises(ValueError, match="rejected by a plan without"):
+            plain.run(q, ops.k, ops.v, vc=good)
     ops8 = vc_quantize_fp8(q, k, v)
     with pytest.raises(ValueError, match="belong to VC-Attention-QK8"):
         wrapper.run(q, ops.k, ops.v, vc=replace(good, k_scale=ops8.k_scale))
@@ -691,7 +717,7 @@ def test_vc_run_rejects_mismatched_operands():
         qk8.run(ops8.q, ops8.k, ops8.v, vc=good, validate=False)
 
 
-@_REQUIRES_CONTEXT_GPU
+@_REQUIRES_VC_GPU
 def test_one_shot_vc_config_requires_the_operands():
     """A one-shot recipe without operands has nothing to run."""
     q = torch.empty((1, 256, 1, _HEAD_DIM), dtype=torch.bfloat16)
@@ -709,7 +735,7 @@ def test_one_shot_vc_config_requires_the_operands():
             vc=repair.params,
             vc_config=VCAttentionConfig(
                 demean=repair.demean,
-                repair_tiles=repair.repair_tiles,
+                repair_tokens=repair.repair_tokens,
             ),
         )
 
@@ -733,7 +759,7 @@ def test_vc_prepare_compiles_enable_pdl_into_every_pass(
     monkeypatch.setattr(prepare.cute, "compile", lambda kernel, *a, **kw: kernel)
     # QK8 with repair builds all five passes.
     prepare.compiled.__wrapped__(
-        torch.bfloat16, qk8_dtype, False, 1, 1000, 2, 2, 500, 100, enable_pdl
+        torch.bfloat16, qk8_dtype, False, 1, 1000, 2, 500, 100, enable_pdl
     )
     assert set(builds) == {"p1", "p2", "select", "rows", "qk"}
     for spec, compile_fn in builds.values():
@@ -764,7 +790,7 @@ def test_vc_quantize_entry_points_take_enable_pdl():
         assert last.default is None
 
 
-@_REQUIRES_CONTEXT_GPU
+@_REQUIRES_VC_GPU
 @pytest.mark.parametrize("batch,seq_len,heads", [(1, 2000, 2), (2, 4096, 4)])
 def test_vc_quantize_fused_matches_reference(batch, seq_len, heads):
     _, k, v = _random_inputs(batch, seq_len, heads)
@@ -780,7 +806,7 @@ def test_vc_quantize_fused_matches_reference(batch, seq_len, heads):
     assert mismatch < 1e-3
 
 
-@_REQUIRES_CONTEXT_GPU
+@_REQUIRES_VC_GPU
 @pytest.mark.parametrize(
     "qk_dtype", [_FP8, pytest.param(_INT8, marks=_INT8_QK_GPU)], ids=["e4m3", "int8"]
 )
@@ -804,7 +830,7 @@ def test_vc_quantize_fp8_fused_matches_reference(batch, seq_len, heads, qk_dtype
         assert mismatch.item() < 1e-3, name
 
 
-@_REQUIRES_CONTEXT_GPU
+@_REQUIRES_VC_GPU
 @pytest.mark.parametrize("batch,seq_len,heads", [(1, 2000, 2), (2, 4096, 4)])
 def test_vc_quantize_repair_matches_torch_selection(batch, seq_len, heads):
     """Whole tiles and the shifted tail hold the input (K) and its per-channel
@@ -876,8 +902,7 @@ def test_vc_quantize_repair_matches_torch_selection(batch, seq_len, heads):
             assert torch.equal(tied.k[b, whole : whole + selected, h], k[b, toks, h])
 
 
-@_REQUIRES_CONTEXT_GPU
-@pytest.mark.arch_blackwell
+@_REQUIRES_VC_GPU
 def test_vc_preprocessor_step_schedule():
     """First 25% of steps: grouping + demeaning (refreshed every 4 steps); afterwards demeaning
     is off and the permutation the window left behind is kept (paper Section 3.4)."""
@@ -1001,7 +1026,7 @@ def test_vc_preprocessor_step_schedule():
         sm_scale=sm_scale,
         vc_config=VCAttentionConfig(
             demean=late.demean,
-            repair_tiles=late.repair_tiles,
+            repair_tokens=late.repair_tokens,
         ),
     )
     out_late = wrapper_late.run(q, late.k, late.v, vc=late.params)
@@ -1034,3 +1059,693 @@ def test_vc_preprocessor_step_schedule():
         ranged_prep.prepare(k, v, grouped_tokens=(200, 900), denoise_step=(1, 40)).perm,
         ranged,
     )
+
+
+@pytest.mark.parametrize(
+    "capability", list(vca.VC_NON_TCGEN05_COMPUTE_CAPABILITIES), ids=["sm90", "sm120"]
+)
+def test_vc_non_tcgen05_dispatch_and_validation(monkeypatch, capability):
+    """SM90 and SM120 route VC plans for bf16, E4M3 and INT8 Q/K, select
+    persistent scheduling above one wave, and reject non-VC and Sage+VC plans
+    before workspace sizing or compilation."""
+    from flashinfer.attention.prims_ts.variants.context import (
+        BatchPrefillPagedTSWrapper,
+        compile as context_compile,
+        geometry as context_geometry,
+        get_prims_ts_batch_prefill_workspace_size,
+    )
+    from flashinfer.attention.prims_ts.variants.sage.config import SageAttentionConfig
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel import attention
+
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda *_a, **_k: capability
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "device", lambda *_a, **_k: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        context_geometry, "get_max_active_clusters", lambda *_a, **_k: 132
+    )
+    assert vca.vc_qk8_dtype("cuda") is _INT8
+
+    dispatched = []
+
+    def record(spec):
+        dispatched.append((spec.qk_dtype, spec.scheduler, spec.vc))
+        attention._validate_vc_spec(spec)
+        return (lambda *a, **kw: None, (("vc_attention", True),))
+
+    monkeypatch.setattr(attention, "compile_vc_context", record)
+    context_compile.get_compiled_context.cache_clear()
+    context_compile.context_compile_spec.cache_clear()
+
+    try:
+        for qk_dtype in (torch.bfloat16, _FP8, _INT8):
+            geom = context_geometry.resolve_context_plan_geometry(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                qk_dtype=qk_dtype,
+                pv_dtype=_FP8,
+                packed_query=False,
+                mask_type="dense",
+                window_left=-1,
+                out_dtype=torch.bfloat16,
+                vc=_MEAN_CONFIG,
+            )
+            spec = context_compile.context_compile_spec(geom)
+            context_compile.get_compiled_context(spec)
+        assert [dt for dt, _, _ in dispatched] == [torch.bfloat16, _FP8, _INT8]
+        assert all(sched == "nonpersistent" for _, sched, _ in dispatched)
+
+        # Oversized work exceeding one wave selects static_persistent.
+        large_geom = context_geometry.resolve_context_plan_geometry(
+            device="cuda",
+            batch_size=2,
+            max_q_len=4096,
+            max_kv_len=4096,
+            num_qo_heads=8,
+            num_kv_heads=8,
+            head_dim=_HEAD_DIM,
+            qk_dtype=torch.bfloat16,
+            pv_dtype=_FP8,
+            packed_query=False,
+            mask_type="dense",
+            window_left=-1,
+            out_dtype=torch.bfloat16,
+            vc=_MEAN_CONFIG,
+        )
+        large_spec = context_compile.context_compile_spec(large_geom)
+        assert large_spec.scheduler == "static_persistent"
+
+        # Workspace sizing succeeds for VC plans and rejects non-VC plans
+        # before sizing or allocation.
+        assert (
+            get_prims_ts_batch_prefill_workspace_size(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=_FP8,
+                out_dtype=torch.bfloat16,
+                vc_config=_MEAN_CONFIG,
+            )
+            > 0
+        )
+        with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
+            get_prims_ts_batch_prefill_workspace_size(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+            )
+        with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
+            BatchPrefillTSWrapper().plan(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+            )
+        with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
+            BatchPrefillPagedTSWrapper().plan(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                page_size=32,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+            )
+        # Combined Sage + VC recipe is rejected at workspace sizing and plan time.
+        with pytest.raises(ValueError, match="cannot be combined with sage"):
+            get_prims_ts_batch_prefill_workspace_size(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=_FP8,
+                k_dtype=_FP8,
+                v_dtype=_FP8,
+                out_dtype=torch.bfloat16,
+                sage=SageAttentionConfig(),
+                vc_config=_MEAN_CONFIG,
+            )
+        with pytest.raises(ValueError, match="cannot be combined with sage"):
+            BatchPrefillTSWrapper().plan(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=_FP8,
+                k_dtype=_FP8,
+                v_dtype=_FP8,
+                out_dtype=torch.bfloat16,
+                sage=SageAttentionConfig(),
+                vc_config=_MEAN_CONFIG,
+            )
+        # SM107 rejects VC plans before workspace sizing.
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda *_a, **_k: (10, 7)
+        )
+        with pytest.raises(ValueError, match="SM107"):
+            get_prims_ts_batch_prefill_workspace_size(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=_FP8,
+                out_dtype=torch.bfloat16,
+                vc_config=_MEAN_CONFIG,
+            )
+    finally:
+        context_compile.get_compiled_context.cache_clear()
+        context_compile.context_compile_spec.cache_clear()
+
+    # VCAttentionConfig derives repair_tiles and repair_tail_len from repair_tokens.
+    cfg_partial = VCAttentionConfig(demean=False, repair_tokens=3)
+    assert cfg_partial.repair_tiles == 1 and cfg_partial.repair_tail_len == 3
+    cfg_full = VCAttentionConfig(demean=False, repair_tokens=128)
+    assert cfg_full.repair_tiles == 1 and cfg_full.repair_tail_len == 0
+    cfg_multi = VCAttentionConfig(demean=False, repair_tokens=200)
+    assert cfg_multi.repair_tiles == 2 and cfg_multi.repair_tail_len == 72
+    with pytest.raises(ValueError, match="repair_tokens must be >= 0"):
+        VCAttentionConfig(demean=False, repair_tokens=-1)
+    with pytest.raises(ValueError, match="repair_tokens requires demean=False"):
+        VCAttentionConfig(demean=True, repair_tokens=3)
+    with pytest.raises(TypeError, match="repair_tokens must be an integer"):
+        VCAttentionConfig(demean=False, repair_tokens=True)
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        VCAttentionConfig(demean=False, repair_tiles=1)
+    # Legacy positional (demean, repair_tiles) calls fail visibly instead of
+    # silently interpreting tiles as tokens.
+    with pytest.raises(TypeError, match="positional argument"):
+        VCAttentionConfig(False, 1)
+
+
+@_REQUIRES_VC_GPU
+def test_vc_long_kv_fp22_and_int64_prepare():
+    """Verify >262k KV accuracy under biased and correlated V and 64-bit prepare extents."""
+    import cutlass
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel import prepare
+
+    assert prepare.fake1d(cutlass.BFloat16).shape[0].width == 64
+
+    seq_kv, seq_q = 270000, 256
+    sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
+    q, k, v = _random_inputs(1, seq_kv, 1, seq_len_q=seq_q)
+    perm = torch.arange(seq_kv, device=k.device, dtype=torch.int32).view(1, 1, -1)
+
+    # Biased V with demean=False catches Hopper FP22 under-accumulation.
+    v_bias = (v.float() + 2.0).to(torch.bfloat16)
+    ops_plain = vc_quantize_fp8(q, k, v_bias, perm=perm, demean=False)
+    w_plain = BatchPrefillTSWrapper()
+    _plan(
+        w_plain,
+        batch_size=1,
+        seq_len=seq_kv,
+        num_heads=1,
+        sm_scale=sm_scale,
+        qk_dtype=_FP8,
+        seq_len_q=seq_q,
+        vc_config=VCAttentionConfig(demean=False),
+    )
+    out_plain = w_plain.run(ops_plain.q, ops_plain.k, ops_plain.v, vc=ops_plain.params)
+    ref_plain = vca.vc_reference(q, ops_plain, sm_scale=sm_scale)
+    assert torch.isfinite(out_plain).all()
+    assert _relative_error(out_plain.float(), ref_plain) < 3e-2
+
+    # Correlated Q/K/V with demean=True catches FP22 drift on non-zero-mean weighted residuals.
+    sign = (torch.arange(seq_kv, device=k.device) % 2 * 2 - 1).view(1, seq_kv, 1, 1)
+    q_corr = (q.float() + 0.5).to(torch.bfloat16)
+    k_corr = (k.float() + 0.5 * sign).to(torch.bfloat16)
+    v_corr = (v.float() * 0.2 + 2.0 * sign).to(torch.bfloat16)
+    ops_corr = vc_quantize_fp8(q_corr, k_corr, v_corr, perm=perm, demean=True)
+    w_corr = BatchPrefillTSWrapper()
+    _plan(
+        w_corr,
+        batch_size=1,
+        seq_len=seq_kv,
+        num_heads=1,
+        sm_scale=sm_scale,
+        qk_dtype=_FP8,
+        seq_len_q=seq_q,
+        vc_config=VCAttentionConfig(demean=True),
+    )
+    out_corr = w_corr.run(ops_corr.q, ops_corr.k, ops_corr.v, vc=ops_corr.params)
+    ref_corr = vca.vc_reference(q_corr, ops_corr, sm_scale=sm_scale)
+    assert torch.isfinite(out_corr).all()
+    assert _relative_error(out_corr.float(), ref_corr) < 3e-2
+
+
+@_REQUIRES_VC_GPU
+def test_vc_expcast_large_logits():
+    """FP32 ExpCast affine stays finite and accurate under large uniform and spike logits."""
+    device = torch.device("cuda")
+    # Uniform large logits (s = 32768, softmax_scale = 1.0): BF16 affine rounding would
+    # cancel every probability to 0 and divide 0 / 0 -> NaN.
+    q = torch.full((1, 1, 1, _HEAD_DIM), 16.0, device=device, dtype=torch.bfloat16)
+    k = torch.full((1, 128, 1, _HEAD_DIM), 16.0, device=device, dtype=torch.bfloat16)
+    v = torch.ones((1, 128, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
+    perm = torch.arange(128, device=device, dtype=torch.int32).view(1, 1, -1)
+    ops = vc_quantize(k, v, perm=perm, demean=False)
+    w = BatchPrefillTSWrapper()
+    _plan(
+        w,
+        batch_size=1,
+        seq_len=128,
+        num_heads=1,
+        sm_scale=1.0,
+        qk_dtype=torch.bfloat16,
+        seq_len_q=1,
+        vc_config=VCAttentionConfig(demean=False),
+    )
+    out = w.run(q, ops.k, ops.v, vc=ops.params)
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(
+        out.float(), torch.ones_like(out, dtype=torch.float32), rtol=0, atol=2e-2
+    )
+
+    # Huge uniform finite BF16 logits (Q=K=8192, default scale -> s = 2^33):
+    # -8*m + VC_EXPCAST_CODE_BIAS would round away the bias in FP32 without row-max shift.
+    if torch.cuda.get_device_capability() in vca.VC_NON_TCGEN05_COMPUTE_CAPABILITIES:
+        q_huge = torch.full(
+            (1, 1, 1, _HEAD_DIM), 8192.0, device=device, dtype=torch.bfloat16
+        )
+        k_huge = torch.full(
+            (1, 128, 1, _HEAD_DIM), 8192.0, device=device, dtype=torch.bfloat16
+        )
+        ops_huge = vc_quantize(k_huge, v, perm=perm, demean=False)
+        w_huge = BatchPrefillTSWrapper()
+        _plan(
+            w_huge,
+            batch_size=1,
+            seq_len=128,
+            num_heads=1,
+            sm_scale=1.0 / math.sqrt(_HEAD_DIM),
+            qk_dtype=torch.bfloat16,
+            seq_len_q=1,
+            vc_config=VCAttentionConfig(demean=False),
+        )
+        out_huge = w_huge.run(q_huge, ops_huge.k, ops_huge.v, vc=ops_huge.params)
+        assert torch.isfinite(out_huge).all()
+        torch.testing.assert_close(
+            out_huge.float(),
+            torch.ones_like(out_huge, dtype=torch.float32),
+            rtol=0,
+            atol=2e-2,
+        )
+
+    # Default 1/sqrt(128) scale with differing logits near 116 (where BF16 affine rounding
+    # overflows magic-128 +128 -> 0x437f into E4M3 NaN) and varying V across keys so
+    # incorrect finite weights change the output.
+    sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
+    q_s = torch.full(
+        (1, 16, 1, _HEAD_DIM), 3.203125, device=device, dtype=torch.bfloat16
+    )
+    k_s = torch.empty((1, 128, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
+    k_s[:, :16] = 3.203125
+    k_s[:, 16:48] = 3.171875
+    k_s[:, 48:] = 3.125
+    v_s = torch.empty((1, 128, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
+    v_s[:, :16] = 2.0
+    v_s[:, 16:48] = 0.5
+    v_s[:, 48:] = 0.125
+    ops_s = vc_quantize(k_s, v_s, perm=perm, demean=False)
+    w_s = BatchPrefillTSWrapper()
+    _plan(
+        w_s,
+        batch_size=1,
+        seq_len=128,
+        num_heads=1,
+        sm_scale=sm_scale,
+        qk_dtype=torch.bfloat16,
+        seq_len_q=16,
+        vc_config=VCAttentionConfig(demean=False),
+    )
+    out_s = w_s.run(q_s, ops_s.k, ops_s.v, vc=ops_s.params)
+    ref_s = vca.vc_reference(q_s, ops_s, sm_scale=sm_scale)
+    assert torch.isfinite(out_s).all()
+    assert _relative_error(out_s.float(), ref_s) < 6e-2
+
+    # Tiny-scale INT8 Q/K on partial final tiles (both even and odd tail lengths):
+    # padded tail positions must emit exact zero probability even when
+    # INT32_MIN * tile_scale is close to zero.
+    if torch.cuda.get_device_capability() in vca.VC_INT8_QK_COMPUTE_CAPABILITIES:
+        for sk_tail in (130, 131):
+            perm_tail = torch.arange(sk_tail, device=device, dtype=torch.int32).view(
+                1, 1, -1
+            )
+            q_tiny = torch.full(
+                (1, 16, 1, _HEAD_DIM), 1e-6, device=device, dtype=torch.bfloat16
+            )
+            k_tiny = torch.full(
+                (1, sk_tail, 1, _HEAD_DIM), 1e-6, device=device, dtype=torch.bfloat16
+            )
+            v_tiny = torch.ones(
+                (1, sk_tail, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16
+            )
+            ops_tiny = vc_quantize_int8(
+                q_tiny, k_tiny, v_tiny, perm=perm_tail, demean=False
+            )
+            w_tiny = BatchPrefillTSWrapper()
+            _plan(
+                w_tiny,
+                batch_size=1,
+                seq_len=sk_tail,
+                num_heads=1,
+                sm_scale=sm_scale,
+                qk_dtype=_INT8,
+                seq_len_q=16,
+                vc_config=VCAttentionConfig(demean=False),
+            )
+            out_tiny = w_tiny.run(
+                ops_tiny.q, ops_tiny.k, ops_tiny.v, vc=ops_tiny.params
+            )
+            ref_tiny = vca.vc_reference(q_tiny, ops_tiny, sm_scale=sm_scale)
+            assert torch.isfinite(out_tiny).all()
+            assert _relative_error(out_tiny.float(), ref_tiny) < 3e-2
+
+
+@_REQUIRES_VC_GPU
+@pytest.mark.parametrize("seq_kv", [64, 128, 200], ids=["short", "exact", "partial"])
+def test_vc_repair_unused_slots_masked(seq_kv):
+    """Unused zero-key repair slots must not raise the softmax max and underflow
+    the original-token denominator when all valid logits are strongly negative."""
+    device = torch.device("cuda")
+    sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
+    q = torch.full((1, 16, 1, _HEAD_DIM), 4.0, device=device, dtype=torch.bfloat16)
+    k = torch.full((1, seq_kv, 1, _HEAD_DIM), -4.0, device=device, dtype=torch.bfloat16)
+    v = torch.ones((1, seq_kv, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
+
+    ops = vc_quantize_repair(k, v, budget=0.02)
+    assert 0 < ops.repair_tokens < ops.repair_tiles * vca.VC_K_BLOCK_SIZE
+    wrapper = BatchPrefillTSWrapper()
+    _plan(
+        wrapper,
+        batch_size=1,
+        seq_len=seq_kv,
+        num_heads=1,
+        sm_scale=sm_scale,
+        qk_dtype=torch.bfloat16,
+        seq_len_q=16,
+        vc_config=VCAttentionConfig(
+            demean=False,
+            repair_tokens=ops.repair_tokens,
+        ),
+    )
+    out = wrapper.run(q, ops.k, ops.v, vc=ops.params)
+    ref = vca.vc_reference(q, ops, sm_scale=sm_scale)
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(ref).all()
+    torch.testing.assert_close(out.float(), ref, rtol=0, atol=2e-2)
+    torch.testing.assert_close(
+        out.float(), torch.ones_like(out, dtype=torch.float32), rtol=0, atol=2e-2
+    )
+
+
+import cutlass.cute as cute
+from cutlass import Float32, Int32
+from cutlass.cute.runtime import from_dlpack
+
+from flashinfer.attention.prims_ts.device import packing as _packing
+from flashinfer.attention.prims_ts.variants.context.kernel.device import (
+    expcast as _expcast,
+)
+
+
+@cute.kernel
+def _common_packing_kernel(
+    x_in: cute.Tensor,
+    x_out: cute.Tensor,
+    bf16_out: cute.Tensor,
+    pack_out: cute.Tensor,
+):
+    tid, _, _ = cute.arch.thread_idx()
+    bid, _, _ = cute.arch.block_idx()
+    idx = bid * 256 + tid
+    if idx < x_in.shape[0]:
+        x_out[idx] = _expcast.ceil_eighth(Float32(x_in[idx]))
+    if idx < 256:
+        pair = Int32(idx) | (Int32((idx ^ 0x55) & 0xFF) << Int32(8))
+        bf16_out[idx] = _packing.e4m3x2_to_bf16x2(pair)
+    if idx < 65536:
+        w0 = Int32(idx) | (Int32(idx ^ 0x8000) << Int32(16))
+        w1 = Int32(idx ^ 0x0155) | (Int32(idx ^ 0x82AA) << Int32(16))
+        pack_out[idx] = _expcast.pack_f16x2x2_to_fp8_e4m3(w0, w1)
+
+
+@cute.jit
+def _run_common_packing(x_in, x_out, bf16_out, pack_out):
+    _common_packing_kernel(x_in, x_out, bf16_out, pack_out).launch(
+        grid=(256, 1, 1), block=(256, 1, 1)
+    )
+
+
+@cute.kernel
+def _fp4_packing_kernel(
+    words_in: cute.Tensor,
+    sfs_in: cute.Tensor,
+    cvt0_out: cute.Tensor,
+    cvt1_out: cute.Tensor,
+    mul_out: cute.Tensor,
+    sc0_out: cute.Tensor,
+    sc1_out: cute.Tensor,
+):
+    tid, _, _ = cute.arch.thread_idx()
+    bid, _, _ = cute.arch.block_idx()
+    idx = bid * 256 + tid
+    if idx < words_in.shape[0]:
+        w = Int32(words_in[idx])
+        sf = Int32(sfs_in[idx])
+        # Dirty upper bytes (including 0x7F NaN) must be ignored by cvt_e2m1_word_to_e4m3_words.
+        w0, w1 = _packing.cvt_e2m1_word_to_e4m3_words(
+            w, (sf & Int32(0xFF)) | Int32(0xFF7F7F00)
+        )
+        cvt0_out[idx] = w0
+        cvt1_out[idx] = w1
+        mul_out[idx] = _packing.mul_e2m1x4_e4m3x4(w, sf)
+        sf_bcast = (sf & Int32(0xFF)) * Int32(0x01010101)
+        s0, s1 = _packing.scale_e2m1x8_to_e4m3x8(w, sf_bcast)
+        sc0_out[idx] = s0
+        sc1_out[idx] = s1
+
+
+@cute.jit
+def _run_fp4_packing(wi, si, c0, c1, mo, s0, s1):
+    _fp4_packing_kernel(wi, si, c0, c1, mo, s0, s1).launch(
+        grid=(16, 1, 1), block=(256, 1, 1)
+    )
+
+
+@_REQUIRES_VC_GPU
+def test_vc_packing_and_expcast_helpers(monkeypatch):
+    """Verify shared packing.py and expcast.py CuTe DSL helpers against exact references."""
+    device = torch.device("cuda")
+    cap = torch.cuda.get_device_capability(device)
+
+    # Check fallback path of e4m3x2_to_bf16x2 alongside ceil_eighth and pack_f16x2x2_to_fp8_e4m3.
+    monkeypatch.setattr(_packing, "has_direct_bf16_fp4_fp8_cvt", lambda: False)
+    ceil_vals = torch.tensor(
+        [
+            -1024.0,
+            -3.1,
+            -0.125,
+            0.0,
+            0.001,
+            0.125,
+            1.3,
+            65536.0,
+            float("inf"),
+            float("-inf"),
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    ceil_out = torch.empty_like(ceil_vals)
+    bf16_out = torch.empty(256, dtype=torch.int32, device=device)
+    pack_out = torch.empty(65536, dtype=torch.int32, device=device)
+    fn_common = cute.compile(
+        _run_common_packing,
+        from_dlpack(ceil_vals),
+        from_dlpack(ceil_out),
+        from_dlpack(bf16_out),
+        from_dlpack(pack_out),
+    )
+    fn_common(
+        from_dlpack(ceil_vals),
+        from_dlpack(ceil_out),
+        from_dlpack(bf16_out),
+        from_dlpack(pack_out),
+    )
+    torch.cuda.synchronize()
+
+    expected_ceil = torch.tensor(
+        [
+            v if not math.isfinite(v) else math.ceil(v * 8.0) * 0.125
+            for v in ceil_vals.tolist()
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    assert torch.equal(ceil_out, expected_ceil)
+
+    # e4m3x2_to_bf16x2 across all 256 byte values (low & high halves).
+    e4_bytes = torch.arange(256, dtype=torch.uint8, device=device)
+    e4_lo = e4_bytes.view(torch.float8_e4m3fn)
+    e4_hi = (e4_bytes ^ 0x55).view(torch.float8_e4m3fn)
+    got_bf16 = bf16_out.view(torch.bfloat16).view(256, 2)
+    ref_bf16 = torch.stack((e4_lo.to(torch.bfloat16), e4_hi.to(torch.bfloat16)), dim=1)
+    finite_mask = ~ref_bf16.isnan()
+    assert torch.equal(
+        got_bf16.view(torch.int16)[finite_mask],
+        ref_bf16.view(torch.int16)[finite_mask],
+    )
+    assert got_bf16[~finite_mask].isnan().all()
+
+    # pack_f16x2x2_to_fp8_e4m3 across all 65536 FP16 bit patterns (satfinite)
+    # with distinct w0 and w1 words verifying all four packed bytes.
+    idx_bits = torch.arange(65536, dtype=torch.int32, device=device)
+    got_e4 = pack_out.view(torch.uint8).view(65536, 4)
+    for byte_idx, xor_mask in enumerate((0x0000, 0x8000, 0x0155, 0x82AA)):
+        f16_lane = (idx_bits ^ xor_mask).to(torch.int16).view(torch.float16)
+        f16_sat = torch.where(f16_lane.isnan(), f16_lane, f16_lane.clamp(-448.0, 448.0))
+        ref_e4 = f16_sat.to(torch.float8_e4m3fn).view(torch.uint8)
+        non_nan = ~f16_lane.isnan()
+        assert torch.equal(got_e4[non_nan, byte_idx], ref_e4[non_nan])
+        assert got_e4[~non_nan, byte_idx].view(torch.float8_e4m3fn).isnan().all()
+
+    # FP4 -> FP8 shared decode/MLA conversion helpers require Blackwell (SM100+).
+    if cap < (10, 0):
+        return
+
+    monkeypatch.setattr(_packing, "has_packed_e4m3_e2m1_mul", lambda: False)
+
+    # All 16*256 = 4096 (e2m1 nibble, e4m3 scale) combinations plus distinct nibble words.
+    nibs = torch.arange(4096, dtype=torch.int32, device=device) & 15
+    sfs = (torch.arange(4096, dtype=torch.int32, device=device) >> 4) & 255
+    words = torch.zeros(4096, dtype=torch.int32, device=device)
+    for k_nib in range(8):
+        words = words | (((nibs + k_nib) & 15) << (4 * k_nib))
+    sf_words = (
+        sfs
+        | (((sfs + 1) & 255) << 8)
+        | (((sfs + 2) & 255) << 16)
+        | (((sfs + 3) & 255) << 24)
+    )
+    c0, c1 = torch.empty_like(words), torch.empty_like(words)
+    mo = torch.empty_like(words)
+    s0, s1 = torch.empty_like(words), torch.empty_like(words)
+    fn_fp4 = cute.compile(
+        _run_fp4_packing,
+        from_dlpack(words),
+        from_dlpack(sf_words),
+        from_dlpack(c0),
+        from_dlpack(c1),
+        from_dlpack(mo),
+        from_dlpack(s0),
+        from_dlpack(s1),
+    )
+    fn_fp4(
+        from_dlpack(words),
+        from_dlpack(sf_words),
+        from_dlpack(c0),
+        from_dlpack(c1),
+        from_dlpack(mo),
+        from_dlpack(s0),
+        from_dlpack(s1),
+    )
+    torch.cuda.synchronize()
+
+    # scale_e2m1x8_to_e4m3x8 with broadcast sf must match cvt_e2m1_word_to_e4m3_words bit-for-bit.
+    assert torch.equal(s0, c0)
+    assert torch.equal(s1, c1)
+
+    # Exact FP16-multiply + satfinite-E4M3 reference for all 8 nibbles and mul_e2m1x4_e4m3x4.
+    e2m1_lut = torch.tensor(
+        [
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            6.0,
+            -0.0,
+            -0.5,
+            -1.0,
+            -1.5,
+            -2.0,
+            -3.0,
+            -4.0,
+            -6.0,
+        ],
+        dtype=torch.float16,
+        device=device,
+    )
+    sf0_f16 = sfs.to(torch.uint8).view(torch.float8_e4m3fn).to(torch.float16)
+    got_c_bytes = torch.cat(
+        (c0.view(torch.uint8).view(4096, 4), c1.view(torch.uint8).view(4096, 4)), dim=1
+    )
+    for k_nib in range(8):
+        prod = e2m1_lut[(nibs + k_nib) & 15] * sf0_f16
+        sat = torch.where(prod.isnan(), prod, prod.clamp(-448.0, 448.0))
+        ref_b = sat.to(torch.float8_e4m3fn).view(torch.uint8)
+        ok = ~prod.isnan()
+        assert torch.equal(got_c_bytes[ok, k_nib], ref_b[ok])
+        assert got_c_bytes[~ok, k_nib].view(torch.float8_e4m3fn).isnan().all()
+
+    got_m_bytes = mo.view(torch.uint8).view(4096, 4)
+    for k_lane in range(4):
+        sf_lane = (
+            ((sfs + k_lane) & 255)
+            .to(torch.uint8)
+            .view(torch.float8_e4m3fn)
+            .to(torch.float16)
+        )
+        prod = e2m1_lut[(nibs + 2 * k_lane) & 15] * sf_lane
+        sat = torch.where(prod.isnan(), prod, prod.clamp(-448.0, 448.0))
+        ref_b = sat.to(torch.float8_e4m3fn).view(torch.uint8)
+        ok = ~prod.isnan()
+        assert torch.equal(got_m_bytes[ok, k_lane], ref_b[ok])
+        assert got_m_bytes[~ok, k_lane].view(torch.float8_e4m3fn).isnan().all()
