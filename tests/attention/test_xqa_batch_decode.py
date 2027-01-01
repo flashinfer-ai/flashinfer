@@ -1,5 +1,9 @@
+import importlib
+from unittest.mock import Mock
+
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 from tests.attention.test_helpers.sink_attention_reference import sink_attention_unified
 from tests.infra.test_helpers.parametrize import (
     parametrize_product,
@@ -1244,9 +1248,11 @@ def test_xqa_batch_decode_nvfp4_kv(
 @pytest.mark.parametrize(
     "num_kv_heads,head_grp_size",
     [
-        # q_len * head_grp_size <= 32: falls back to the generic kernel on SM90 fp8
+        # q_len(4) * head_grp_size = 16 <= 32: SM90 fp8 takes the SWAP_AB
+        # specialization of mha_sm90.cu
         (2, 4),
-        # q_len * head_grp_size > 32: stays on the SM90 fp8 kernel (mha_sm90.cu)
+        # q_len(4) * head_grp_size = 64 > 32: SM90 fp8 takes the non-SWAP_AB
+        # path of mha_sm90.cu
         (2, 16),
     ],
 )
@@ -1328,6 +1334,62 @@ def test_xqa_batch_decode_mask_mode_deterministic(
         rtol=2e-2,
         atol=5e-2,
     )
+
+
+def test_pdl_device_scales_fall_back_for_ordinary_decode(monkeypatch):
+    """PDL cannot read producer-owned device scales before the kernel acquire."""
+    xqa_api = importlib.import_module("flashinfer.xqa")
+
+    for q_seq_len, device_scales, expected in (
+        (1, False, True),
+        (1, True, False),
+        (3, False, True),
+        (3, True, False),
+    ):
+        with FakeTensorMode():
+            q = torch.empty((1, 4, 128), device="cuda", dtype=torch.bfloat16)
+            k_cache = torch.empty(
+                (1, 16, 2, 128), device="cuda", dtype=torch.float8_e4m3fn
+            )
+            v_cache = torch.empty_like(k_cache)
+            output = torch.empty_like(q)
+            page_table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+            seq_lens = torch.ones((1,), device="cuda", dtype=torch.int32)
+            workspace = torch.empty((1,), device="cuda", dtype=torch.uint8)
+            mask = (
+                torch.ones((1, q_seq_len, 2), device="cuda", dtype=torch.uint16)
+                if q_seq_len > 1
+                else None
+            )
+            scale = (
+                torch.ones((), device="cuda", dtype=torch.float32)
+                if device_scales
+                else 1.0
+            )
+            native = Mock()
+            monkeypatch.setattr(
+                xqa_api, "get_compute_capability", lambda device: (9, 0)
+            )
+            monkeypatch.setattr(xqa_api, "get_xqa_module", lambda *args: native)
+            xqa_api.xqa(
+                q=q,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                page_table=page_table,
+                seq_lens=seq_lens,
+                output=output,
+                workspace_buffer=workspace,
+                semaphores=workspace,
+                num_kv_heads=2,
+                page_size=16,
+                sm_count=78,
+                q_scale=scale,
+                kv_scale=scale,
+                enable_pdl=True,
+                q_seq_len=q_seq_len,
+                mask=mask,
+            )
+            assert native.xqa.call_args.args[0] is expected
 
 
 if __name__ == "__main__":
