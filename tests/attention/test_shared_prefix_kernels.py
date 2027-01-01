@@ -319,3 +319,88 @@ if __name__ == "__main__":
     test_batch_attention_with_shared_prefix_paged_kv_cache(
         "append", 12, 37, 128, 8, True, 128, 16
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_merge_state_in_place_rejects_invalid_s_and_mask():
+    seq_len, num_heads, head_dim = 4, 4, 128
+    v = torch.ones((seq_len, num_heads, head_dim), dtype=torch.float16, device="cuda")
+    s_fp16 = torch.zeros((seq_len, num_heads), dtype=torch.float16, device="cuda")
+    v_other = torch.full(
+        (seq_len, num_heads, head_dim), 3.0, dtype=torch.float16, device="cuda"
+    )
+    s_other = torch.full((seq_len, num_heads), 2.0, dtype=torch.float32, device="cuda")
+    s_fp32 = torch.zeros((seq_len, num_heads), dtype=torch.float32, device="cuda")
+    mask_table = torch.tensor(
+        [[True, False], [True, False], [True, False], [True, False]],
+        dtype=torch.bool,
+        device="cuda",
+    )
+    bad_mask = torch.ones((seq_len,), dtype=torch.int32, device="cuda")
+
+    with pytest.raises(ValueError, match="float32"):
+        flashinfer.merge_state_in_place(v, s_fp16, v_other, s_other)
+    with pytest.raises(ValueError, match="contiguous"):
+        flashinfer.merge_state_in_place(
+            v, s_fp32, v_other, s_other, mask=mask_table[:, 0]
+        )
+    with pytest.raises(ValueError, match="bool or torch.uint8"):
+        flashinfer.merge_state_in_place(v, s_fp32, v_other, s_other, mask=bad_mask)
+
+    # Bypass the Python wrapper so the checks in csrc/cascade.cu are exercised too.
+    module = flashinfer.cascade.get_cascade_module()
+    with pytest.raises(Exception, match="Inconsistency of Tensor type"):
+        module.merge_state_in_place(v, s_fp16, v_other, s_other, None)
+    with pytest.raises(Exception, match="contiguous"):
+        module.merge_state_in_place(v, s_fp32, v_other, s_other, mask_table[:, 0])
+    with pytest.raises(Exception, match="Inconsistency of Tensor type"):
+        module.merge_state_in_place(v, s_fp32, v_other, s_other, bad_mask)
+    torch.cuda.synchronize()
+    assert torch.equal(v, torch.ones_like(v))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("mask_dtype", [torch.bool, torch.uint8])
+def test_merge_state_in_place_contiguous_mask_merges_all_rows(mask_dtype):
+    # Regression for #10455: an all-True/non-zero mask (here a contiguous copy of a
+    # strided column) must merge every row, and float32 s must be updated in place.
+    seq_len, num_heads, head_dim = 4, 4, 128
+    v = torch.zeros((seq_len, num_heads, head_dim), dtype=torch.float16, device="cuda")
+    s = torch.full((seq_len, num_heads), -10.0, dtype=torch.float32, device="cuda")
+    v_other = torch.ones(
+        (seq_len, num_heads, head_dim), dtype=torch.float16, device="cuda"
+    )
+    s_other = torch.zeros((seq_len, num_heads), dtype=torch.float32, device="cuda")
+    mask_table = torch.tensor(
+        [[1, 0], [1, 0], [1, 0], [1, 0]],
+        dtype=mask_dtype,
+        device="cuda",
+    )
+    mask = mask_table[:, 0].contiguous()
+
+    v_ref, s_ref = flashinfer.merge_state(v, s, v_other, s_other)
+    flashinfer.merge_state_in_place(v, s, v_other, s_other, mask=mask)
+    torch.testing.assert_close(v, v_ref, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(s, s_ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_merge_state_in_place_native_binding_uint8_mask():
+    seq_len, num_heads, head_dim = 4, 4, 128
+    v = torch.zeros((seq_len, num_heads, head_dim), dtype=torch.float16, device="cuda")
+    s = torch.full((seq_len, num_heads), -10.0, dtype=torch.float32, device="cuda")
+    v_orig = v.clone()
+    s_orig = s.clone()
+    v_other = torch.ones(
+        (seq_len, num_heads, head_dim), dtype=torch.float16, device="cuda"
+    )
+    s_other = torch.zeros((seq_len, num_heads), dtype=torch.float32, device="cuda")
+    mask = torch.tensor([1, 0, 1, 0], dtype=torch.uint8, device="cuda")
+
+    v_ref, s_ref = flashinfer.merge_state(v, s, v_other, s_other)
+    module = flashinfer.cascade.get_cascade_module()
+    module.merge_state_in_place(v, s, v_other, s_other, mask)
+    torch.testing.assert_close(v[0::2], v_ref[0::2], rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(s[0::2], s_ref[0::2], rtol=1e-3, atol=1e-3)
+    assert torch.equal(v[1::2], v_orig[1::2])
+    assert torch.equal(s[1::2], s_orig[1::2])
