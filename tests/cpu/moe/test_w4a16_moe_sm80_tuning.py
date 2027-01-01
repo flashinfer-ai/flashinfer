@@ -36,3 +36,28 @@ def test_profile_cache_hits_on_repeated_calls(codes, slots):
     info = AutoTuner._find_nearest_profile_cached.cache_info()
     AutoTuner._find_nearest_profile_cached.cache_clear()
     assert (info.misses, info.hits) == (1, 9)
+
+
+def test_configs_are_shared_only_within_one_kind_and_bucket():
+    def tuning(
+        codes=False, slots=False, given=(), experts=8, tokens=TOKENS, cap=1024, **kwargs
+    ):
+        inputs = _inputs(codes, slots)
+        for i in given:
+            inputs[i] = torch.empty(TOKENS)
+        return _w4a16_moe_sm80_tuning(experts, tokens, cap, inputs, **kwargs)
+
+    assert tuning(tokens=TOKENS - 1) is tuning()  # one bucket
+    configs = [
+        tuning(),
+        tuning(codes=True),
+        tuning(codes=True, sf_swizzled=True),
+        tuning(slots=True),
+        tuning(given=(7,)),
+        tuning(given=(12,)),
+        tuning(codes=True, sf_swizzled=True, x_fmt=1),
+        tuning(experts=16),
+        tuning(tokens=1000),
+        tuning(cap=2048),
+    ]
+    assert len({id(config) for config in configs}) == len(configs)
