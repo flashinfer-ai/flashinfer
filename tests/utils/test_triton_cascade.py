@@ -123,3 +123,18 @@ def test_merge_states_kernel_large_offset():
         s_merged[-1],
         torch.ones_like(s_merged[-1]),  # log2-domain lse of two equal states
     )
+
+
+@pytest.mark.parametrize("s_dtype", [torch.float16, torch.bfloat16])
+def test_merge_state_in_place_rejects_non_fp32_lse(s_dtype):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    v = torch.ones((2, 4, 64), dtype=torch.bfloat16, device="cuda")
+    s = torch.zeros((2, 4), dtype=s_dtype, device="cuda")
+    v_other = torch.full_like(v, 3.0)
+    s_other = torch.zeros((2, 4), dtype=torch.float32, device="cuda")
+
+    with pytest.raises(ValueError, match="s must have dtype torch.float32"):
+        flashinfer.merge_state_in_place(v, s, v_other, s_other)
+    assert torch.all(v == 1.0)
+    assert torch.all(s == 0.0)
