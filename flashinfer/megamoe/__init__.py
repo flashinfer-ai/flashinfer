@@ -46,6 +46,16 @@ from .weights import (
 )
 
 __all__ = [
+    "SM120_FUSED_TP_ACT_FP8",
+    "SM120_FUSED_TP_ACT_MXFP4",
+    "Sm120FusedTpActDtype",
+    "Sm120FusedTpMoELayer",
+    "Sm120FusedTpReturnCodec",
+    "Sm120FusedTpTopologyInfo",
+    "TpMoELayer",
+    "probe_sm120_fused_tp_topology",
+    "select_sm120_fused_tp_mode",
+    "sm120_fused_tp_split",
     "MegaMoESymmBuffer",
     "nvfp4_mega_moe",
     "mxfp4_mega_moe",
@@ -723,3 +733,17 @@ def _run_split(y, l1_weights, l2_weights, b, m, stats, gs1, gs2):
         gs1,
         gs2,
     )
+
+
+from .sm120_fused_tp import (
+    ACT_FP8 as SM120_FUSED_TP_ACT_FP8,
+    ACT_MXFP4 as SM120_FUSED_TP_ACT_MXFP4,
+    ActDtype as Sm120FusedTpActDtype,
+    ReturnCodec as Sm120FusedTpReturnCodec,
+    Sm120FusedTpMoELayer,
+    TpMoELayer,
+    TopologyInfo as Sm120FusedTpTopologyInfo,
+    probe_topology as probe_sm120_fused_tp_topology,
+    select_tp_mode as select_sm120_fused_tp_mode,
+    tp_split as sm120_fused_tp_split,
+)

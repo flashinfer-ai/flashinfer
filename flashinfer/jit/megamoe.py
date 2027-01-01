@@ -449,3 +449,13 @@ def gen_megamoe_sm120_gin_session_module(wide: bool = False) -> JitSpec:
         extra_ldflags=[str(library), f"-Wl,-rpath,{library.parent}"],
         extra_include_paths=[include, jit_env.FLASHINFER_CSRC_DIR],
     )
+
+
+from .megamoe_sm120_fused_ep import (
+    gen_megamoe_sm120_fused_ep_module as gen_megamoe_sm120_fused_ep_module,
+)
+from .megamoe_sm120_fused_tp import (
+    gen_megamoe_sm120_fused_tp_hier_8g_module as gen_megamoe_sm120_fused_tp_hier_8g_module,
+    gen_megamoe_sm120_fused_tp_lsa_module as gen_megamoe_sm120_fused_tp_lsa_module,
+    gen_megamoe_sm120_fused_tp_w4a8_lsa_module as gen_megamoe_sm120_fused_tp_w4a8_lsa_module,
+)
