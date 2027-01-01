@@ -398,6 +398,7 @@ ROW_DOUBLINGS = 1  # ... at most once for the per-tensor class (one pass: more l
 ROW_DOUBLINGS_PER_TOKEN = 2  # ... twice for the per-token class (two passes over the row: the fragment stays in registers)
 TILE_MIN_CTAS_PER_SM = 1
 TILE_WARPS = 16
+MAX_TILE_GRID_Y = 65535  # CUDA's y-grid hardware limit; above this row-tile count, fall back to the row tier (64-bit grid.x)
 
 
 def _row_cfg(
@@ -439,17 +440,23 @@ def closed_form_config(
     Kbp = padded_blocks(K)
     if not per_token and layout == "128x4":
         row_tiles = -(-M // SF_ROW_TILE)
-        for bpt in (2, 1):
-            cfg = QuantConfig(
-                LANES, SF_ROW_TILE, 16, mode="tile", tile_warps=TILE_WARPS, tile_bpt=bpt
-            )
-            if not cfg.is_valid(K, elem_bytes) or num_blocks(K) % cfg.tile_blocks:
-                continue  # only exact column tiles: a partial tile (K = 384, 768, 1536 at 64 blocks) idles lanes
-            if (
-                row_tiles * (num_blocks(K) // cfg.tile_blocks)
-                >= TILE_MIN_CTAS_PER_SM * sm_count
-            ):
-                return cfg
+        if row_tiles <= MAX_TILE_GRID_Y:
+            for bpt in (2, 1):
+                cfg = QuantConfig(
+                    LANES,
+                    SF_ROW_TILE,
+                    16,
+                    mode="tile",
+                    tile_warps=TILE_WARPS,
+                    tile_bpt=bpt,
+                )
+                if not cfg.is_valid(K, elem_bytes) or num_blocks(K) % cfg.tile_blocks:
+                    continue  # only exact column tiles: a partial tile (K = 384, 768, 1536 at 64 blocks) idles lanes
+                if (
+                    row_tiles * (num_blocks(K) // cfg.tile_blocks)
+                    >= TILE_MIN_CTAS_PER_SM * sm_count
+                ):
+                    return cfg
     # row tier: one block per lane with as many lanes as the row has blocks (the bytes in flight of the latency-bound regime),
     # then blocks per thread doubled while the halved grid still fills the SMs (and the fragment stays small)
     lanes_max = ROW_LANES_MAX_PER_TOKEN if per_token else ROW_LANES_MAX
@@ -498,13 +505,15 @@ def closed_form_config_4over6(
     CTAs. The tile tier writes the 128x4 layout: the other layouts take the row tier."""
     Kbp = padded_blocks(K)
     if not per_token and layout == "128x4" and M * K >= TILE46_MIN_ELEMS:
+        row_tiles = -(-M // SF_ROW_TILE)
         cfg = QuantConfig(
             LANES, SF_ROW_TILE, 16, mode="tile", tile_warps=TILE_WARPS, tile_bpt=1
         )
         if (
-            cfg.is_valid(K, elem_bytes)
+            row_tiles <= MAX_TILE_GRID_Y
+            and cfg.is_valid(K, elem_bytes)
             and num_blocks(K) % cfg.tile_blocks == 0
-            and -(-M // SF_ROW_TILE) * (num_blocks(K) // cfg.tile_blocks)
+            and row_tiles * (num_blocks(K) // cfg.tile_blocks)
             >= TILE_MIN_CTAS_PER_SM * sm_count
         ):
             return cfg

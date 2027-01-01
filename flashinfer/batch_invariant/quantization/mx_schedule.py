@@ -354,6 +354,7 @@ ROW_LANES_MAX = 512  # latency-bound rows (fewer CTAs than SMs): the most lanes 
 CTA_THREADS_TARGET = (
     128  # rows per CTA fill a 128-thread CTA where the row has fewer lanes
 )
+MAX_TILE_GRID_Y = 65535  # CUDA's y-grid hardware limit; above this row-tile count, fall back to the row tier (64-bit grid.x)
 
 
 def _row_cfg(K: int, elem_bytes: int, V: int, bpt: int, swizzled: bool):
@@ -418,6 +419,8 @@ def default_config(
     if swizzled == "128x4" and TILE_MIN_CTAS_PER_SM is not None:
         row_tiles = -(-M // SF_ROW_TILE)
         for V, bpt in TILE_TIERS:
+            if row_tiles > MAX_TILE_GRID_Y:
+                break
             tb = V * bpt
             if (
                 tb * BLOCK * elem_bytes > TILE_MAX_BYTES_PER_ROW

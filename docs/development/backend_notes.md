@@ -4,6 +4,7 @@ Read the relevant contract before changing dispatch, captured-buffer lifetimes,
 or dtypes. General workflow rules are in [AGENTS.md](../../AGENTS.md).
 
 - [cuDNN linear attention](#cudnn-linear-attention)
+- [Batch-invariant quantization](#batch-invariant-quantization)
 - [cuDNN query sparse attention](#cudnn-query-sparse-attention)
 - [Autotuner cache changes](#autotuner-cache-changes)
 - [Attention plans and CUDA graphs](#attention-plan-and-cuda-graph-lifetime)
@@ -16,7 +17,7 @@ or dtypes. General workflow rules are in [AGENTS.md](../../AGENTS.md).
 
 ## cuDNN linear attention
 
-Use `nvidia-cudnn-frontend>=1.34.0`; automatic selection also requires CuTe DSL
+Use `nvidia-cudnn-frontend>=1.36.0`; automatic selection also requires CuTe DSL
 4.7+. KDA/GDN normalization adds `1e-6`, without an epsilon argument. KDA's
 SM100/SM103 policies live in `flashinfer/kda.py`; GDN's SM100 policy lives in
 `flashinfer/gdn_prefill.py`. See [KDA shape regions](../api/kda.rst).
@@ -30,6 +31,32 @@ Use `benchmarks/bench_cudnn_linear_attention.py` for public-call comparisons.
 Its raw-gate GDN baseline includes Torch transforms, unlike a vLLM fused-producer
 baseline. Report host CPU, completed wall, and reset-inclusive CUDA graph times
 separately.
+
+## Batch-invariant quantization
+
+MXFP8, MXFP4 and NVFP4 use `nvidia-cudnn-frontend>=1.36.0`. A successful
+cuDNN forward checks the device and compiler for each class. Subsequent
+nonempty contiguous matrices that need no padding or shuffling can use the
+same cuDNN row API directly. Input validation and kernel selection still run
+on every call. `CUDNN_FRONTEND_DISABLE_PDL=1` overrides even `enable_pdl=True`.
+
+cuDNN owns the dense quantizer's compiled plans. Set
+`CUDNN_FRONTEND_COMPILED_CACHE` to choose their directory. The default is
+`$XDG_CACHE_HOME/cudnn_frontend/compiled_plans` (normally
+`~/.cache/cudnn_frontend/compiled_plans`). An application's
+`cudnn.frost.compiled_cache.set_cache_dir()` takes precedence. FlashInfer
+leaves that process-wide setting alone.
+
+- `CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1` disables the compiled cache.
+- `CUDNN_FRONTEND_COMPILED_CACHE_MAX_BYTES` sets the pruning limit (4 GiB by
+  default, 0 disables pruning).
+- `CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO=0` disables in-process memoization.
+
+`FLASHINFER_WORKSPACE_BASE`, `flashinfer clear-cache`, `FLASHINFER_DISABLE_JIT`
+and `FLASHINFER_CUTE_DSL_DISABLE_CACHE` do not control these cuDNN plans.
+The fused NVFP4 MoE row-map and scatter kernels still use FlashInfer's
+CuTe DSL cache. They depend on private cuDNN helpers verified for 1.36.x.
+Revalidate both against the dense quantizer before widening that range.
 
 ## cuDNN query sparse attention
 

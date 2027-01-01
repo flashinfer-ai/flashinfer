@@ -7,7 +7,7 @@ import BIKernels.MoE
 /-! # The MXFP8 x MXFP8 MoE classes `moe.mxfp8.<act>` (`flashinfer/fused_moe/batch_invariant/spec_mxfp8.py`)
 
 The experts and the activations are MXFP8 (e4m3 values, one UE8M0 scale per 32-element block, both by the `mxfp8.quant`
-class of `MXQuant.lean`); the block scales are operands of the block-scaled step, so the class has no software scale:
+class of `quantization/mx_spec.py`); the block scales are operands of the block-scaled step, so the class has no software scale:
 GEMM1 is the bf16 classes' chain on the accumulators (`MoE.gluT` / `MoE.actElemT`) and GEMM2 the plain conversion. The
 grouped kernel is a placement of the dense MXFP8 class of the part -- the SM107 K = 64 step (`GEMM.kfoldMX8K64`) or the
 SM100 / SM103 K = 32 step (`GEMM.kfoldMX8`) -- as `MoE.groupedRow` is of the bf16 class. The generated `MoEMxfp8Cases.lean`
@@ -99,7 +99,7 @@ its operands and folds the same K sequence per output element whichever carries 
 MX class's fold of the row's data and the expert's column (`grouped_eq_dense_*`), and the dispatcher ranks the swapped records
 with the grouped ones. The fused requantization in the transposed orientation is the quantizer's term on the same bf16-rounded
 value (`requant_input_is_rounded_chain`), its block amax gathered across lanes: the max of non-negative values is exact in every
-association (`MXQuant.lean`), so the bytes are the standalone quantizer's. The predicate mirrors
+association (`quantization/mx_spec.py`), so the bytes are the standalone quantizer's. The predicate mirrors
 `blocks/swap.is_swapped_record` at the MX format; the space is the three token tiles, a member of both dense MX classes' predicates. -/
 def groupedSwapOK (cfg : GEMM.Config) : Bool :=
   GEMM.ConfigOKMx8 cfg && GEMM.ConfigOKMx8K64 cfg && cfg.swizzle == 1 && cfg.clusterK == 1 && cfg.swapAb && cfg.tm == 128 &&

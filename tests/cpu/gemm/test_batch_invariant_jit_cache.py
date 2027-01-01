@@ -7,6 +7,9 @@ sampling, GDN, KDA, quantization or attention classes, or to the GEMM dispatcher
 valid).
 """
 
+import ast
+import importlib.util
+
 import pytest
 
 import flashinfer.batch_invariant.jit as J
@@ -282,18 +285,16 @@ OTHER_MODULES = {
             "fused_moe/",
         ),
     ),
-    # the NVFP4 MoE classes' row-mapped quantizer: the quantization kernel sources and nothing of the GEMM or MoE bodies
+    # The row-mapped quantizer now uses the provider's engine and fp primitives.
     "batch_invariant_moe_nvfp4_quant": (
         {
             "fused_moe/batch_invariant/blocks/quant_nvfp4.py",
-            "batch_invariant/quantization/nvfp4_kernel.py",
-            "batch_invariant/quantization/nvfp4_spec.py",
-            "batch_invariant/quantization/blocks.py",
-            "batch_invariant/canon.py",
-            "batch_invariant/fp_interface/cute.py",
+            "fused_moe/batch_invariant/pdl.py",
             "batch_invariant/jit.py",
         },
         (
+            "batch_invariant/canon.py",
+            "batch_invariant/fp_interface/",
             "batch_invariant/gdn/",
             "batch_invariant/kda/",
             "batch_invariant/sampling/",
@@ -406,3 +407,101 @@ def test_kda_settle_kernel_is_built_for_the_pool_devices_arch(monkeypatch):
     assert len(seen) == 2
     assert "--gpu-arch sm_100a" in seen[0] and "--gpu-arch sm_103a" in seen[1]
     assert not current
+
+
+def test_missing_provider_source_raises(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("cudnn", tmp_path / "__init__.py")
+    monkeypatch.setattr(importlib.util, "find_spec", lambda pkg: spec)
+    with pytest.raises(FileNotFoundError, match="cudnn/frost/pdl.py"):
+        J._resolve_external_source("cudnn", "frost/pdl.py")
+
+
+def test_moe_nvfp4_quant_key_covers_provider_imports():
+    """Check provider imports, including local imports inside kernel helpers.
+
+    Package initializers enter the key without following their re-exports.
+    """
+    pytest.importorskip("cudnn")
+    root = J._resolve_external_source("cudnn", "__init__.py").parent
+    sources = set(J.module_sources("batch_invariant_moe_nvfp4_quant"))
+    for path in sources:
+        if path.name == "__init__.py":
+            continue
+        package = "cudnn"
+        if path.is_relative_to(root):
+            package = ".".join(("cudnn", *path.parent.relative_to(root).parts))
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom):
+                if node.level and not path.is_relative_to(root):
+                    continue
+                name = importlib.util.resolve_name(
+                    "." * node.level + (node.module or ""), package
+                )
+                names = [name, *(f"{name}.{alias.name}" for alias in node.names)]
+            elif isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            else:
+                continue
+            for name in names:
+                if name.startswith("cudnn."):
+                    dep = root.joinpath(*name.split(".")[1:]).with_suffix(".py")
+                    if dep.is_file():
+                        assert dep in sources, (path, dep)
+
+
+def test_moe_nvfp4_quant_key_includes_cudnn_provider_sources_and_invalidates_on_edit(
+    tmp_path, monkeypatch
+):
+    """``batch_invariant_moe_nvfp4_quant`` compiles subclasses of cuDNN's ``NvFP4QuantKernel``: its cache key includes
+    the resolved ``cudnn.quantize.batch_invariant`` kernel, schedule, spec and conversion sources, and editing a provider
+    source file changes ``module_source_sha256``."""
+    pytest.importorskip("cudnn")
+    srcs = set(J.relative_sources("batch_invariant_moe_nvfp4_quant"))
+    required_ext = {
+        "cudnn/quantize/batch_invariant/nvfp4_kernel.py",
+        "cudnn/quantize/batch_invariant/nvfp4_schedule.py",
+        "cudnn/quantize/batch_invariant/nvfp4_spec.py",
+        "cudnn/quantize/batch_invariant/blocks.py",
+        "cudnn/quantize/batch_invariant/cvt_fp8.py",
+    }
+    assert required_ext <= srcs
+
+    fake_cudnn = tmp_path / "cudnn"
+    for _, rel in J.MODULE_EXTERNAL_SOURCES["batch_invariant_moe_nvfp4_quant"]:
+        orig = J._resolve_external_source("cudnn", rel)
+        assert orig is not None, rel
+        dst = fake_cudnn / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(orig.read_bytes())
+
+    monkeypatch.setattr(
+        J,
+        "_resolve_external_source",
+        lambda pkg, rel: (fake_cudnn / rel).resolve() if pkg == "cudnn" else None,
+    )
+    J.module_sources.cache_clear()
+    J.module_source_sha256.cache_clear()
+    try:
+
+        def version(dist):
+            assert dist == "nvidia-cudnn-frontend"
+            return provider_version
+
+        monkeypatch.setattr(J.importlib.metadata, "version", version)
+        provider_version = "1.36.0"
+        gemm = J.module_source_sha256("batch_invariant_gemm")
+        h_original = J.module_source_sha256("batch_invariant_moe_nvfp4_quant")
+        provider_version = "1.36.1"
+        J.module_source_sha256.cache_clear()
+        assert gemm == J.module_source_sha256("batch_invariant_gemm")
+        h_before = J.module_source_sha256("batch_invariant_moe_nvfp4_quant")
+        assert h_original != h_before
+        target = fake_cudnn / "quantize/batch_invariant/nvfp4_kernel.py"
+        target.write_text(target.read_text() + "\n# provider edit\n")
+        J.module_sources.cache_clear()
+        J.module_source_sha256.cache_clear()
+        h_after = J.module_source_sha256("batch_invariant_moe_nvfp4_quant")
+        assert h_after != h_before
+    finally:
+        J.module_sources.cache_clear()
+        J.module_source_sha256.cache_clear()
