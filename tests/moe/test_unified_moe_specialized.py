@@ -318,7 +318,7 @@ def test_kill_switch_through_layer(spec, monkeypatch):
     monkeypatch.setenv(KILL_SWITCH_ENV, "1")
     assert _KEY not in _eligible_keys(layer, pack, weights)
     layer(pack, weights)
-    assert layer.winner_backend == spec.sibling
+    assert layer.winner_backend in spec.stock_backends
     # the specialized backend alone has no eligible runner left
     with pytest.raises(NotImplementedError, match="none of the usable backends"):
         only(pack, weights)
@@ -344,9 +344,9 @@ def test_lazy_build_and_range(spec):
     k = spec.kernel_module
     _, weights = spec.weights()
     layer = MoELayer(spec.config())
-    # outside the allowlist: the reference backend only, nothing built
+    # outside the allowlist: a stock backend, nothing built
     layer(spec.pack(*spec.inputs(spec.lazy_rejected_tokens)), weights)
-    assert layer.winner_backend == spec.sibling
+    assert layer.winner_backend in spec.stock_backends
     st = k.stats()
     assert st["rejects"] == {"num_tokens": 1} and st["precompiled"] == []
     # the first admitted eager call builds the kernel for the device
@@ -474,7 +474,7 @@ def test_cuda_graph(spec, monkeypatch, case):
         monkeypatch.setenv(KILL_SWITCH_ENV, "1")
     eager = layer(spec.pack(*new), weights)
     torch.cuda.synchronize()
-    assert layer.winner_backend == (_KEY if on_kernel else spec.sibling)
+    assert layer.winner_backend in ((_KEY,) if on_kernel else spec.stock_backends)
     spec.check_replay(new, replayed, eager, on_kernel)
 
 

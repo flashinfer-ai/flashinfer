@@ -1,0 +1,11 @@
+{
+  "op": "MoELayer specialized backend, kernel bf16_prefill_sm120_qwen4",
+  "path": "BF16 MoE prefill on SM120 (CuTe DSL); geometry fixed in kernel.py",
+  "compute_capability": [12, 0],
+  "num_tokens": {
+    "min": 512,
+    "max": 8192,
+    "exclude": []
+  },
+  "note": "Calls with min <= num_tokens <= max (and not in exclude) are admitted; the compiled programs take the token count at run time, so the range costs no extra compilation. min is the smallest token count timed where the kernel beats every other BF16 backend (autotuned) beyond noise, on even and on uneven routing; max is what the kernel supports."
+}
