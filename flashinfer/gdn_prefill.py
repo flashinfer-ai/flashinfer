@@ -1707,10 +1707,16 @@ def chunk_gated_delta_rule(
     use_cp : Literal["auto"] | bool, optional:
         Whether to use the architecture-specific context-parallel DSL
         implementation on SM8x, SM90, SM100/SM103/SM107, SM110 or SM120, where
-        it is supported and low-parallelism heuristics match. SM110 uses the
-        SM100 CuTe-DSL implementation, and its ``"auto"`` rule takes CP only
-        for at most 4 parallel states on a long enough longest sequence: at
-        least 2048 tokens for 1, 3072 for 2-3 and 4096 for 4 (see
+        it is supported and low-parallelism heuristics match. On SM90 (Hopper),
+        ``use_cp="auto"`` routes to ``cp_delta_rule_dsl_sm90`` when
+        ``2 * num_seqs * max(num_q_heads, num_v_heads) < num_sms`` and to
+        ``chunk_gated_delta_rule_sm90`` otherwise; both routes accept
+        ``checkpoint_every_n_tokens > 0`` with slot-offset
+        ``checkpoint_cu_starts``, and ``use_cp=True`` / ``use_cp=False`` select
+        either route explicitly.
+        SM110 uses the SM100 CuTe-DSL implementation, and its ``"auto"`` rule
+        takes CP only for at most 4 parallel states on a long enough longest
+        sequence: at least 2048 tokens for 1, 3072 for 2-3 and 4096 for 4 (see
         ``max_seqlen``). SM100/SM103/SM107 uses
         the generated GDN CP-only four-stage implementation for structurally
         supported shapes; other legal configurations retain the CuTe-DSL
@@ -1749,7 +1755,10 @@ def chunk_gated_delta_rule(
         tuning. ``None`` lets the CP backend select the length automatically;
         an explicit value must be a multiple of 64.
     backend : {"auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute", "qla_cute"}
-        ``auto`` uses the native SM90/SM100/SM120 kernels and context-parallel
+        On SM90 (Hopper), ``flashinfer`` supports checkpointing with both
+        ``use_cp=False`` and ``use_cp=True``. ``cake_gdn`` is unavailable on
+        SM90 and ``cudnn`` rejects ``checkpoint_every_n_tokens > 0``.
+        ``auto`` uses the native SM8x/SM90/SM100/SM110/SM120 kernels and context-parallel
         routing, and may select cuDNN for measured SM100 raw-gate inference
         workloads. Automatic cuDNN selection requires both gate-fusion flags,
         BF16 inputs/gates, caller-normalized Q/K, separate compact float32
@@ -1820,8 +1829,11 @@ def chunk_gated_delta_rule(
         grid does not depend on the bound: it follows the per-sequence lengths
         of ``cu_seqlens_cpu`` when given (see below), else the residency rule.
     gate_domain : {"linear", "log"}
-        Domain of precomputed ``g``: linear alpha (default) or natural-log
-        alpha. ``None`` still means no decay. Ignored when use_gate_in_kernel
+        Domain of precomputed ``g``: linear alpha in ``(0, 1]`` (default) or
+        natural-log alpha ``<= 0`` (converted via ``exp(g)`` before launch).
+        Passing negative log-decay values with the default
+        ``gate_domain="linear"`` can produce non-finite outputs. ``None`` still
+        means no decay. Ignored when use_gate_in_kernel
         is set, since that flag makes ``g`` a raw gate input.
     use_gate_in_kernel : bool
         Interpret ``g`` as raw logits and compute
