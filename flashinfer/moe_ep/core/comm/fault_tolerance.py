@@ -124,13 +124,18 @@ def reconcile_masks_via_store(
             dead by its peers and may compute a decision of its own.
         timeout_s: budget for the gather phase. A rank whose key has not
             appeared by then is presumed dead.
-        takeover_s: budget for waiting on the coordinator's decision before
-            presuming the coordinator itself is dead.
+        takeover_s: budget per coordinator. If the initial intersection
+            is empty, allow one such interval for a peer to publish.
         clock: injectable monotonic clock (tests).
 
     Returns:
         The agreed mask, ``1 = active``, length ``world_size``. Identical on
         every rank that returns.
+
+    Raises:
+        MoEEpRankEvictedError: the committed mask excludes this rank.
+        RuntimeError: the epoch aborted without a coordinator. Stop the
+            whole EP group and rebuild it with a fresh store namespace.
 
     The protocol, and why each step is there:
 
@@ -195,34 +200,42 @@ def reconcile_masks_via_store(
         ]
     for r in pending:  # believed alive, never reported -> gone
         agreed[r] = MASKED
-    agreed[rank] = ACTIVE
+    # Only the local vote forces our own bit active. A peer may have
+    # timed out on us; in that case we must not elect ourselves, even
+    # during takeover, or we could publish our own re-admission.
 
     # 4. single-source the decision through the lowest-numbered survivor
     decision = _decision_key(epoch)
-    for _ in range(world_size + 1):
-        coord = min(r for r in range(world_size) if agreed[r] == ACTIVE)
+    if not any(agreed):
+        # We have no candidate to wait on below, but peers with different
+        # views may still elect one. Give them one takeover window.
+        published = _wait_for_key(store, decision, clock() + takeover_s, clock)
+        if published is not None:
+            return _adopt(published, world_size, rank, epoch)
+
+    for coord in range(world_size):
+        if agreed[coord] != ACTIVE:
+            continue
         if coord == rank:
             # compare_set is set-if-absent: if a takeover peer already
             # published, we adopt theirs instead of overwriting it.
             winner = store.compare_set(decision, b"", bytes(agreed))
-            return _adopt(winner, world_size, agreed, rank, epoch)
+            return _adopt(winner, world_size, rank, epoch)
         published = _wait_for_key(store, decision, clock() + takeover_s, clock)
         if published is not None:
-            return _adopt(published, world_size, agreed, rank, epoch)
+            return _adopt(published, world_size, rank, epoch)
         # The coordinator never published: presume it died mid-round, drop it
         # and re-elect. Bounded by world_size iterations.
         agreed[coord] = MASKED
 
-    raise RuntimeError(
-        f"active-mask reconciliation for epoch {epoch} exhausted "
-        f"{world_size + 1} coordinator elections without a decision; the "
-        "rendezvous store may be unreachable."
-    )
+    # A local exit alone would let a late coordinator keep us active. Race
+    # its publication on the same key. No coordinator can propose all zeros
+    # (it must include itself). Abort only if our all-zero decision wins.
+    winner = store.compare_set(decision, b"", bytes(world_size))
+    return _adopt(winner, world_size, rank, epoch)
 
 
-def _adopt(
-    raw, world_size: int, fallback: list[int], rank: int, epoch: int
-) -> list[int]:
+def _adopt(raw, world_size: int, rank: int, epoch: int) -> list[int]:
     """Decode a published decision, refusing one that masks us.
 
     A decision that masks the local rank means the survivors gave up on us
@@ -233,7 +246,16 @@ def _adopt(
     """
     out = [int(v) for v in bytes(raw)]
     if len(out) != world_size:
-        return fallback
+        # Local proposals can disagree or even mask the caller.
+        raise RuntimeError(
+            f"active-mask decision for epoch {epoch} has {len(out)} entries, "
+            f"expected {world_size}"
+        )
+    if not any(out):
+        raise RuntimeError(
+            f"no coordinator published an active mask for epoch {epoch}; "
+            "stop the EP group and rebuild it with a fresh store namespace"
+        )
     decided = [ACTIVE if v == ACTIVE else MASKED for v in out]
     if decided[rank] != ACTIVE:
         from ...errors import MoEEpRankEvictedError
