@@ -3,6 +3,10 @@
 """Tests for the specialized CuTe-DSL sm90 backend of per_token_group_quant_8bit."""
 
 import logging
+import math
+import re
+import shlex
+from pathlib import Path
 
 import pytest
 import torch
@@ -88,42 +92,171 @@ def test_specialized_matches_reference(shape, backend):
     torch.testing.assert_close(deq, deq_ref, rtol=0.07, atol=1e-3)
 
 
+_TINY = 2.0**-133  # least positive BF16
+_LIMIT = 448 * 2.0**-128  # BF16 0x03e0, last maximum needing prescaling
+_BF16_MAX = torch.finfo(torch.bfloat16).max
+
+
+def _check_group(q, s, expected, scale):
+    # Each row is one group. Compare bytes to distinguish signed zeros.
+    if math.isnan(scale):
+        assert torch.isnan(s).all()
+        # E4M3 NaNs can have either sign.
+        assert ((q.view(torch.uint8) & 0x7F) == 0x7F).all()
+        return
+    expected_s = torch.full_like(s, scale)
+    assert torch.equal(s.view(torch.int32), expected_s.view(torch.int32))
+    row = torch.zeros(128)
+    row[: len(expected)] = torch.tensor(expected)
+    expected_bytes = row.to(torch.float8_e4m3fn).view(torch.uint8).to(q.device)
+    assert torch.equal(q.view(torch.uint8), expected_bytes.expand_as(q))
+
+
 @requires_fast_path
 @pytest.mark.parametrize("groups", [1, 16384], ids=["16-lane", "8-lane"])
-@pytest.mark.parametrize("case", ["zero_scale", "mixed_nan"])
-def test_specialized_exceptional_products_match_cutile(groups, case):
-    _skip_unless_stock_cutile_usable()
+@pytest.mark.parametrize("backend", ["auto", "specialized"])
+@pytest.mark.parametrize(
+    "values, eps, expected, scale",
+    [
+        pytest.param([1.0], 1e-10, [448], 1 / 448, id="control"),
+        pytest.param([0.0], 0.0, [0], 0.0, id="zero"),
+        pytest.param([math.inf, 1.0], 1e-10, [448, 0], math.inf, id="inf"),
+        pytest.param([math.nan, 2.0], 1e-10, [], math.nan, id="mixed-nan"),
+        pytest.param([-0.0], 0.0, [-0.0], 0.0, id="negative-zero"),
+        pytest.param(
+            [_LIMIT, _LIMIT / 2], 0.0, [448, 224], 2.0**-128, id="rcp-overflow"
+        ),
+        pytest.param([_TINY], 0.0, [448], 146 * 2.0**-149, id="min-bf16"),
+        pytest.param([-math.inf], 1e-10, [-448], math.inf, id="negative-inf"),
+        pytest.param(
+            [math.inf, -math.inf, _BF16_MAX, -_BF16_MAX, 1.0, -0.0, 0.0],
+            1e-10,
+            [448, -448, 0.0, -0.0, 0.0, -0.0, 0.0],
+            math.inf,
+            id="both-infinities",
+        ),
+        pytest.param([math.nan] * 128, 1e-10, [], math.nan, id="all-nan"),
+        pytest.param([math.nan, math.inf, 1.0], 1e-10, [], math.nan, id="nan-and-inf"),
+        pytest.param([1.0], math.nan, [], math.nan, id="nan-eps"),
+        pytest.param([1.0, -1.0], math.inf, [0.0, -0.0], math.inf, id="inf-eps"),
+        pytest.param([_TINY], 1e-40, [416], 159 * 2.0**-149, id="subnormal-eps"),
+        pytest.param([0.0], -1.0, [0], 0.0, id="negative-eps"),
+    ],
+)
+def test_specialized_exceptional_groups(groups, backend, values, eps, expected, scale):
     x = torch.zeros((groups, 128), device="cuda", dtype=torch.bfloat16)
-    kwargs = {}
-    if case == "zero_scale":
-        kwargs["eps"] = 0.0
-    else:
-        # One NaN among finite values; scale = 448 / 448 exactly.
-        x.fill_(448.0)
-        x[0, 7] = float("nan")
+    x[:, : len(values)] = torch.tensor(values, dtype=x.dtype, device=x.device)
+    _reset_per_token_group_quant_stats()
+    q, s = per_token_group_quant_8bit(x, 128, eps=eps, backend=backend)
+    assert _ptgq_stats["backend_dispatches"] == {"specialized": 1, "stock": 0}
+    _check_group(q, s, expected, scale)
 
-    stock_q, stock_s = per_token_group_quant_8bit(x, 128, backend="cutile", **kwargs)
-    stock_deq = stock_q.float() * stock_s  # one group per row
-    if case == "zero_scale":
-        assert (stock_s == 0).all() and (stock_deq == 0).all()
-        # Check the reported dequantization on the other stock backend;
-        # cuTile, not CUDA, is the compatibility oracle for auto.
-        cuda_q, cuda_s = per_token_group_quant_8bit(x, 128, backend="cuda", **kwargs)
-        assert (cuda_s == 0).all() and (cuda_q.float() * cuda_s == 0).all()
-    else:
-        assert (stock_s == 1).all()
-        assert stock_q.float()[0, 7].item() == -448.0
 
-    for backend in ("auto", "specialized"):
-        _reset_per_token_group_quant_stats()
-        q, s = per_token_group_quant_8bit(x, 128, backend=backend, **kwargs)
-        assert _ptgq_stats["backend_dispatches"] == {"specialized": 1, "stock": 0}
-        assert torch.equal(s.view(torch.int32), stock_s.view(torch.int32))
-        assert torch.equal(q.view(torch.uint8), stock_q.view(torch.uint8))
-        # Numeric equality alone cannot distinguish the signs of zero.
-        assert torch.equal(
-            (q.float() * s).view(torch.int32), stock_deq.view(torch.int32)
+@requires_fast_path
+@pytest.mark.parametrize("backend", ["auto", "specialized"])
+def test_specialized_all_finite_bf16_maxima(backend):
+    # Interleave small and large maxima so adjacent groups in a warp can
+    # disagree on the overflow branch. Include both halves of the group.
+    bits = torch.arange(0x7F80, dtype=torch.int16)
+    maxima = bits.view(2, -1).T.flatten().view(torch.bfloat16)
+    x = torch.zeros((maxima.numel(), 128), dtype=torch.bfloat16)
+    x[:, 0], x[:, 1] = maxima, -maxima
+    x[:, 65], x[:, -1] = maxima / 2, -maxima / 2
+    # Use a direct FP64 quotient with the rounded scale, independent of
+    # the kernel's reciprocal, prescaling and saturation.
+    scale = (maxima.double() / 448).float().unsqueeze(1)
+    scaled = x.double() / scale.masked_fill(scale == 0, 1).double()
+    expected = scaled.float().clamp(-448, 448).to(torch.float8_e4m3fn)
+    x = x.cuda()
+    expected_q = expected.view(torch.uint8).cuda()
+    expected_s = scale.view(torch.int32).cuda()
+
+    # One full sweep uses 8 lanes, two half sweeps use 16 lanes.
+    for size in (len(x), len(x) // 2):
+        for start in range(0, len(x), size):
+            rows = slice(start, start + size)
+            _reset_per_token_group_quant_stats()
+            q, s = per_token_group_quant_8bit(x[rows], 128, eps=0.0, backend=backend)
+            assert _ptgq_stats["backend_dispatches"] == {"specialized": 1, "stock": 0}
+            assert torch.equal(s.view(torch.int32), expected_s[rows])
+            assert torch.equal(q.view(torch.uint8), expected_q[rows])
+
+
+@requires_fast_path
+@pytest.mark.parametrize("groups", [1, 16384], ids=["16-lane", "8-lane"])
+@pytest.mark.parametrize("backend", ["auto", "specialized"])
+def test_specialized_exceptional_graph_replay(groups, backend):
+    x = torch.ones((groups, 128), device="cuda", dtype=torch.bfloat16)
+    _reset_per_token_group_quant_stats()
+    per_token_group_quant_8bit(x, 128, eps=0.0, backend=backend)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        q, s = per_token_group_quant_8bit(x, 128, eps=0.0, backend=backend)
+    assert _ptgq_stats["backend_dispatches"] == {"specialized": 2, "stock": 0}
+
+    for value, expected, scale in [
+        (1.0, 448, 1 / 448),
+        (0.0, 0, 0.0),
+        (-0.0, -0.0, 0.0),
+        (_LIMIT, 448, 2.0**-128),
+        (math.inf, 448, math.inf),
+        (-math.inf, -448, math.inf),
+        (math.nan, 0, math.nan),
+        (-1.0, -448, 1 / 448),
+    ]:
+        x.zero_()
+        x[:, -1] = value
+        graph.replay()
+        _check_group(q, s, [0] * 127 + [expected], scale)
+
+
+def _read_emitted_ptx(compiled, tmp_path):
+    # CuTe-DSL may expose the text, a file name, or only the dump directory.
+    ptx = getattr(compiled, "__ptx__", None)
+    if isinstance(ptx, (str, Path)) and "\n" not in str(ptx):
+        path = Path(ptx)
+        try:
+            is_file = path.is_file()
+        except OSError:
+            # Single-line PTX can exceed the filesystem's name length limit.
+            is_file = False
+        if is_file:
+            return path.read_text()
+        if path.is_absolute() or path.suffix == ".ptx":
+            ptx = None  # Look for the missing artifact in the dump directory.
+    if isinstance(ptx, str) and ptx.strip():
+        return ptx
+
+    ptx_files = sorted(tmp_path.glob("*.ptx"))
+    assert ptx_files, "CuTe-DSL did not emit PTX"
+    return "\n".join(path.read_text() for path in ptx_files)
+
+
+@requires_fast_path
+@pytest.mark.parametrize("groups", [1, 16384], ids=["16-lane", "8-lane"])
+def test_specialized_emitted_ptx(groups, monkeypatch, tmp_path):
+    from flashinfer.quantization.kernels.cute_dsl import (
+        per_token_group_quant_8bit_cute_dsl as kernel,
+    )
+
+    compile_kernel = kernel.cute.compile
+
+    def keep_ptx(*args, options="", **kwargs):
+        options = (
+            f"{options} --keep-ptx --dump-dir {shlex.quote(str(tmp_path))}".strip()
         )
+        return compile_kernel(*args, options=options, **kwargs)
+
+    monkeypatch.setattr(kernel, "_CACHE", {})
+    monkeypatch.setattr(kernel.cute, "compile", keep_ptx)
+    x = torch.ones((groups, 128), device="cuda", dtype=torch.bfloat16)
+    _reset_per_token_group_quant_stats()
+    per_token_group_quant_8bit(x, 128, backend="specialized")
+    (compiled,) = kernel._CACHE.values()
+    ptx = _read_emitted_ptx(compiled, tmp_path)
+    assert "max.NaN.bf16x2" in ptx and "max.NaN.f32" in ptx
+    assert not re.search(r"\b(?:mul|rcp|div|max)\.[\w.]*ftz\b", ptx)
 
 
 @requires_fast_path

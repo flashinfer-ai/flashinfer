@@ -21,6 +21,9 @@ This kernel implements exactly the default form of
   per group of 128 consecutive elements along the last (contiguous) dimension,
   ``scale = max(absmax, eps) / 448``; ``q = clamp(x / scale, -448, 448)`` cast
   to ``float8_e4m3fn``; scales are fp32, row-major ``(*x.shape[:-1], H // 128)``.
+  NaNs propagate to the whole group. A zero scale preserves signed zeros.
+  With an infinite scale, infinities saturate with their sign and finite
+  values round to signed zero.
 
 Because the input is contiguous and the last dimension is a multiple of 128,
 the whole problem is a flat 1-D stream of 128-element groups: group ``g``
@@ -28,7 +31,7 @@ covers ``x.view(-1)[128 g : 128 g + 128)`` and writes ``s.view(-1)[g]``. The
 kernel is a pure HBM stream (2 B read + 1 B write per element + 4 B per
 group): each group is owned by 8 or 16 lanes of a warp, which read the group
 as 16 B ``ld.global.nc.v4`` vectors, reduce the bf16 absmax with packed
-``max.bf16x2`` and a butterfly shuffle, and write the quantized group back as
+``max.NaN.bf16x2`` and a butterfly shuffle, and write the quantized group back as
 8 B stores.
 
 Requires the optional ``nvidia-cutlass-dsl`` runtime (``import cutlass``);
@@ -116,9 +119,9 @@ def _absmax8(
             and.b32 x1, $2, 0x7fff7fff;
             and.b32 x2, $3, 0x7fff7fff;
             and.b32 x3, $4, 0x7fff7fff;
-            max.bf16x2 x0, x0, x1;
-            max.bf16x2 x2, x2, x3;
-            max.bf16x2 $0, x0, x2;
+            max.NaN.bf16x2 x0, x0, x1;
+            max.NaN.bf16x2 x2, x2, x3;
+            max.NaN.bf16x2 $0, x0, x2;
             }
             """,
             "=r,r,r,r,r",
@@ -137,7 +140,7 @@ def _max_bf16x2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
         llvm.inline_asm(
             T.i32(),
             [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-            "max.bf16x2 $0, $1, $2;",
+            "max.NaN.bf16x2 $0, $1, $2;",
             "=r,r,r",
             has_side_effects=False,
             is_align_stack=False,
@@ -162,7 +165,7 @@ def _hmax_bf16x2(a: Uint32, *, loc=None, ip=None) -> Float32:
             and.b32 hi, $1, 0xffff0000;
             mov.b32 f0, lo;
             mov.b32 f1, hi;
-            max.f32 $0, f0, f1;
+            max.NaN.f32 $0, f0, f1;
             }
             """,
             "=f,r",
@@ -181,7 +184,7 @@ def _fmax(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
         llvm.inline_asm(
             T.f32(),
             [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
-            "max.f32 $0, $1, $2;",
+            "max.NaN.f32 $0, $1, $2;",
             "=f,f,f",
             has_side_effects=False,
             is_align_stack=False,
@@ -210,12 +213,57 @@ def _div_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def _rcp(a: Float32, *, loc=None, ip=None) -> Float32:
+def _safe_rcp_and_flag(scale: Float32, *, loc=None, ip=None) -> Tuple[Float32, Int32]:
+    # Zero groups need a zero multiplier. For infinite scale, the smallest
+    # positive f32 preserves infinities while even bf16_max * 2^-149 is
+    # below 2^-21, well under half the smallest E4M3 subnormal (2^-10).
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.i32()]),
+        [Float32(scale).ir_value(loc=loc, ip=ip)],
+        """
+        {
+        .reg .f32 r;
+        .reg .pred p_zero, p_inf_r, p_pos, p_sub, p_inf_s;
+        rcp.rn.f32 r, $2;
+        setp.eq.f32 p_zero, $2, 0f00000000;
+        setp.eq.f32 p_inf_r, r, 0f7F800000;
+        setp.gt.f32 p_pos, $2, 0f00000000;
+        and.pred p_sub, p_inf_r, p_pos;
+        selp.f32 r, 0f00000000, r, p_zero;
+        setp.eq.f32 p_inf_s, $2, 0f7F800000;
+        selp.f32 r, 0f00000001, r, p_inf_s;
+        mov.f32 $0, r;
+        selp.s32 $1, 1, 0, p_sub;
+        }
+        """,
+        "=f,=r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _rcp_prescaled(scale: Float32, *, loc=None, ip=None) -> Float32:
+    # For 0 < scale <= 2^-128 the reciprocal overflows. Multiplying both
+    # scale and inputs by 2^32 is exact and puts scale in [2^-117, 2^-96].
     return Float32(
         llvm.inline_asm(
             T.f32(),
-            [Float32(a).ir_value(loc=loc, ip=ip)],
-            "rcp.rn.f32 $0, $1;",
+            [Float32(scale).ir_value(loc=loc, ip=ip)],
+            """
+            {
+            .reg .f32 scaled;
+            mul.rn.f32 scaled, $1, 0f4F800000;
+            rcp.rn.f32 $0, scaled;
+            }
+            """,
             "=f,f",
             has_side_effects=False,
             is_align_stack=False,
@@ -247,24 +295,72 @@ def _quant8(
             .reg .b16 h0, h1, h2, h3;
             shl.b32 lo, $1, 16; and.b32 hi, $1, 0xffff0000;
             mov.b32 f0, lo; mov.b32 f1, hi;
-            mul.f32 f0, f0, $5; mul.f32 f1, f1, $5;
-            // Numeric max selects -448 for NaN; satfinite handles the upper bound.
-            max.f32 f0, f0, 0fC3E00000; max.f32 f1, f1, 0fC3E00000;
+            mul.rn.f32 f0, f0, $5; mul.rn.f32 f1, f1, $5;
             cvt.rn.satfinite.e4m3x2.f32 h0, f1, f0;
             shl.b32 lo, $2, 16; and.b32 hi, $2, 0xffff0000;
             mov.b32 f0, lo; mov.b32 f1, hi;
-            mul.f32 f0, f0, $5; mul.f32 f1, f1, $5;
-            max.f32 f0, f0, 0fC3E00000; max.f32 f1, f1, 0fC3E00000;
+            mul.rn.f32 f0, f0, $5; mul.rn.f32 f1, f1, $5;
             cvt.rn.satfinite.e4m3x2.f32 h1, f1, f0;
             shl.b32 lo, $3, 16; and.b32 hi, $3, 0xffff0000;
             mov.b32 f0, lo; mov.b32 f1, hi;
-            mul.f32 f0, f0, $5; mul.f32 f1, f1, $5;
-            max.f32 f0, f0, 0fC3E00000; max.f32 f1, f1, 0fC3E00000;
+            mul.rn.f32 f0, f0, $5; mul.rn.f32 f1, f1, $5;
             cvt.rn.satfinite.e4m3x2.f32 h2, f1, f0;
             shl.b32 lo, $4, 16; and.b32 hi, $4, 0xffff0000;
             mov.b32 f0, lo; mov.b32 f1, hi;
-            mul.f32 f0, f0, $5; mul.f32 f1, f1, $5;
-            max.f32 f0, f0, 0fC3E00000; max.f32 f1, f1, 0fC3E00000;
+            mul.rn.f32 f0, f0, $5; mul.rn.f32 f1, f1, $5;
+            cvt.rn.satfinite.e4m3x2.f32 h3, f1, f0;
+            mov.b32 r0, {h0, h1}; mov.b32 r1, {h2, h3};
+            mov.b64 $0, {r0, r1};
+            }
+            """,
+            "=l,r,r,r,r,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _quant8_prescaled(
+    a: Uint32, b: Uint32, c: Uint32, d: Uint32, inv_up: Float32, *, loc=None, ip=None
+) -> Uint64:
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [
+                Uint32(a).ir_value(loc=loc, ip=ip),
+                Uint32(b).ir_value(loc=loc, ip=ip),
+                Uint32(c).ir_value(loc=loc, ip=ip),
+                Uint32(d).ir_value(loc=loc, ip=ip),
+                Float32(inv_up).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+            .reg .b32 lo, hi, r0, r1;
+            .reg .f32 f0, f1;
+            .reg .b16 h0, h1, h2, h3;
+            shl.b32 lo, $1, 16; and.b32 hi, $1, 0xffff0000;
+            mov.b32 f0, lo; mov.b32 f1, hi;
+            mul.rn.f32 f0, f0, 0f4F800000; mul.rn.f32 f1, f1, 0f4F800000;
+            mul.rn.f32 f0, f0, $5; mul.rn.f32 f1, f1, $5;
+            cvt.rn.satfinite.e4m3x2.f32 h0, f1, f0;
+            shl.b32 lo, $2, 16; and.b32 hi, $2, 0xffff0000;
+            mov.b32 f0, lo; mov.b32 f1, hi;
+            mul.rn.f32 f0, f0, 0f4F800000; mul.rn.f32 f1, f1, 0f4F800000;
+            mul.rn.f32 f0, f0, $5; mul.rn.f32 f1, f1, $5;
+            cvt.rn.satfinite.e4m3x2.f32 h1, f1, f0;
+            shl.b32 lo, $3, 16; and.b32 hi, $3, 0xffff0000;
+            mov.b32 f0, lo; mov.b32 f1, hi;
+            mul.rn.f32 f0, f0, 0f4F800000; mul.rn.f32 f1, f1, 0f4F800000;
+            mul.rn.f32 f0, f0, $5; mul.rn.f32 f1, f1, $5;
+            cvt.rn.satfinite.e4m3x2.f32 h2, f1, f0;
+            shl.b32 lo, $4, 16; and.b32 hi, $4, 0xffff0000;
+            mov.b32 f0, lo; mov.b32 f1, hi;
+            mul.rn.f32 f0, f0, 0f4F800000; mul.rn.f32 f1, f1, 0f4F800000;
+            mul.rn.f32 f0, f0, $5; mul.rn.f32 f1, f1, $5;
             cvt.rn.satfinite.e4m3x2.f32 h3, f1, f0;
             mov.b32 r0, {h0, h1}; mov.b32 r1, {h2, h3};
             mov.b64 $0, {r0, r1};
@@ -344,17 +440,23 @@ def _build(lanes_per_group, threads):
 
         amax = _hmax_bf16x2(packed_max)
         scale = _div_rn(_fmax(amax, eps), Float32(448.0))
-        inv_scale = _rcp(scale)
 
-        packed_q = []
-        for i in cutlass.range_constexpr(vectors_per_lane):
-            v = values[i]
-            packed_q.append(_quant8(v[0], v[1], v[2], v[3], inv_scale))
-
+        # All butterfly shuffles are complete. Neighboring groups in the
+        # same warp can take different paths without further synchronization.
         if valid:
+            inv_scale, need_prescale = _safe_rcp_and_flag(scale)
             q_addr = _base_addr(q.iterator) + Int64(group) * 128 + Int64(lane) * 8
-            for i in cutlass.range_constexpr(vectors_per_lane):
-                _st64(q_addr + Int64(i * lanes_per_group * 8), packed_q[i])
+            if need_prescale != Int32(0):
+                inv_up = _rcp_prescaled(scale)
+                for i in cutlass.range_constexpr(vectors_per_lane):
+                    vec = values[i]
+                    packed = _quant8_prescaled(vec[0], vec[1], vec[2], vec[3], inv_up)
+                    _st64(q_addr + Int64(i * lanes_per_group * 8), packed)
+            else:
+                for i in cutlass.range_constexpr(vectors_per_lane):
+                    vec = values[i]
+                    packed = _quant8(vec[0], vec[1], vec[2], vec[3], inv_scale)
+                    _st64(q_addr + Int64(i * lanes_per_group * 8), packed)
             if lane == 0:
                 _st_scale(_base_addr(s.iterator) + Int64(group) * 4, scale)
 
