@@ -347,6 +347,33 @@ def gen_fa3(
     )
 
 
+def gen_block_extend_attention(
+    backend: str,
+    dtypes: List[torch.dtype],
+    head_dims: List[Tuple[int, int]],
+) -> Iterator[JitSpec]:
+    """Prebuild common fixed-mode kernels independently of the standard mask product."""
+    from ._block_extend import gen_block_extend_single_prefill_spec
+    from ._block_extend_batch import build_block_extend_jit_args
+    from .jit.attention.modules import gen_customize_block_extend_batch_prefill_module
+
+    for (qk, vo), dtype in product(head_dims, dtypes):
+        if (
+            qk != vo
+            or qk not in (64, 128)
+            or dtype not in (torch.float16, torch.bfloat16)
+        ):
+            continue
+        yield gen_block_extend_single_prefill_spec(qk, dtype, backend)
+        for layout in ("ragged", "paged"):
+            args, kwargs = build_block_extend_jit_args(
+                qk, dtype, torch.int32, backend, layout
+            )
+            yield gen_customize_block_extend_batch_prefill_module(
+                backend, *args, **kwargs
+            )
+
+
 def gen_attention(
     f16_dtype_: List[torch.dtype],
     f8_dtype_: List[torch.dtype],
@@ -376,6 +403,10 @@ def gen_attention(
     has_sm10_or_newer = any(
         major >= 10 for major, _ in current_compilation_context.TARGET_CUDA_ARCHS
     )
+    yield from gen_block_extend_attention("fa2", f16_dtype_, fa2_head_dim_)
+    if has_sm90:
+        yield from gen_block_extend_attention("fa3", f16_dtype_, fa3_head_dim_)
+
     # FA2 MHA / MQA / GQA
     for (
         (head_dim_qk, head_dim_vo),
