@@ -856,6 +856,7 @@ class MoEDynamicKernelBackend:
         trellis_intermediate_hadamard: bool = False,
         trellis_direct_lut: bool = False,
         w4a8_csf_inline: bool = False,
+        w4a8_compute_m128: bool = False,
     ):
         """Record the dynamic-kernel specialization and reject unsupported recipe
         combinations.
@@ -1194,6 +1195,7 @@ class MoEDynamicKernelBackend:
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
                 csf_inline=bool(w4a8_csf_inline),
+                compute_m128=w4a8_compute_m128,
                 trellis_bits=(
                     trellis_bits
                     if self.w4a8_trellis and self.w4a8_split_materialized
@@ -1220,6 +1222,7 @@ class MoEDynamicKernelBackend:
                 n64_repacked=self.w4a8_n64_repacked,
                 n64_tail=self.w4a8_n64_tail,
                 csf_inline=bool(w4a8_csf_inline),
+                compute_m128=w4a8_compute_m128,
                 trellis_bits=(
                     trellis_bits
                     if self.w4a8_trellis and self.w4a8_split_materialized
