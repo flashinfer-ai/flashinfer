@@ -1,3 +1,6 @@
+# Keep this unprivileged trigger separate from the retired privileged workflow
+# path, which can retain a pull_request_target-only Actions execution policy.
+# The display name is the workflow_run contract with the trusted reporter.
 name: PR API Compatibility
 
 on:

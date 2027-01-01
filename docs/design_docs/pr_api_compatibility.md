@@ -138,9 +138,13 @@ in workflow logs. Execution failures/incomplete scans cannot be waived.
 API checks are split into two workflows so PR code never runs with write
 credentials:
 
-1. `.github/workflows/pr-api-compatibility.yml` is a minimal unprivileged
+1. `.github/workflows/pr-api-compatibility-trigger.yml` is a minimal unprivileged
    `pull_request` trigger (`permissions: {}`, no checkout, no secrets) that
    emits a `workflow_run` event on PR open/synchronize/reopen/ready/base-edit.
+   The trigger uses a separate path from the retired privileged workflow so
+   a path-scoped `pull_request_target` execution policy cannot reject its
+   `pull_request` events. Keep its `PR API Compatibility` display name stable:
+   the trusted reporter subscribes to that name.
 2. `.github/workflows/pr-api-compatibility-report.yml` is a trusted
    default-branch `workflow_run` / `workflow_dispatch` reporter. It checks out
    only the default branch, resolves the PR from the run metadata (or manual
@@ -235,7 +239,7 @@ with maintain/admin permission who is not the PR author. The PR head cannot
 replace the ownership hints by editing its own CODEOWNERS file.
 
 API scanning and merge gating run in `pr-api-compatibility-report.yml` from
-trusted default-branch code (triggered by `pr-api-compatibility.yml` or manual
+trusted default-branch code (triggered by `pr-api-compatibility-trigger.yml` or manual
 `workflow_dispatch`). Its `trusted-public-api-report` artifact, API sticky
 marker, and inline marker are independent of documentation reports.
 Evidence-upload failures warn without replacing a completed gate decision.
