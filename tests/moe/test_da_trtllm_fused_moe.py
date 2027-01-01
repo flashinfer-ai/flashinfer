@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 
 import pytest
@@ -374,7 +375,7 @@ def test_from_logits_large_token_capture_falls_back_deliberately(
 # Public router replay outputs
 
 
-@pytest.mark.parametrize("num_tokens", (2, 32, 256))
+@pytest.mark.parametrize("num_tokens", (2, 24, 32, 256))
 def test_llama4_public_routing_replay_writes_selected_ids(num_tokens: int) -> None:
     """Llama4 must publish top-1 replay IDs through every public routing topology."""
     require_sm100()
@@ -386,12 +387,15 @@ def test_llama4_public_routing_replay_writes_selected_ids(num_tokens: int) -> No
         device=hidden.device,
         dtype=torch.bfloat16,
     )
-    replay_ids = torch.full(
-        (shape.num_tokens, 1), -1, device=hidden.device, dtype=torch.int16
-    )
+    # The 24-token launch profiles up to 32 rows. Only the live rows may be written.
+    capacity = 32 if num_tokens == 24 else num_tokens
+    replay_ids = torch.full((capacity, 1), -1, device=hidden.device, dtype=torch.int16)
 
     # Exercise the ordinary public router with DA disabled so replay-output ownership is isolated.
-    with _temporary_environment(FLASHINFER_DIST_AWARE_AUTOTUNE="0"):
+    with (
+        _temporary_environment(FLASHINFER_DIST_AWARE_AUTOTUNE="0"),
+        autotune() if capacity > num_tokens else nullcontext(),
+    ):
         output = trtllm_bf16_moe(
             routing_logits=routing_logits,
             routing_bias=None,
@@ -408,12 +412,13 @@ def test_llama4_public_routing_replay_writes_selected_ids(num_tokens: int) -> No
             routed_scaling_factor=1.0,
             routing_method_type=RoutingMethodType.Llama4.value,
             routing_replay_out=replay_ids,
-            tune_max_num_tokens=num_tokens,
+            tune_max_num_tokens=capacity,
         )
     torch.cuda.synchronize()
 
     expected = routing_logits.argmax(dim=1, keepdim=True).to(torch.int16)
-    assert torch.equal(replay_ids, expected)
+    assert torch.equal(replay_ids[:num_tokens], expected)
+    assert (replay_ids[num_tokens:] == -1).all()
     assert torch.isfinite(output).all()
 
 
