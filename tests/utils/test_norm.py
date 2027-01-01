@@ -1552,6 +1552,99 @@ def test_norm_quant_pdl_waits_for_scale(norm_quant):
     )
 
 
+def test_triton_rms_norm_add_residual_fp16_overflow():
+    """Single-tile Triton fused add+RMSNorm keeps the FP32 sum in registers so
+    FP16 overflow in the stored residual does not corrupt the normalized output."""
+    from flashinfer.triton.kernels.norm import rms_norm_kernel
+    from flashinfer.triton.norm import rms_norm_add_residual
+
+    # FP16 sum 40000 + 40000 = 80000 overflows FP16 (max 65504) in `r` but stays finite in FP32.
+    n = 256
+    x = torch.full((4, n), 40000.0, dtype=torch.float16, device="cuda")
+    r = torch.full((4, n), 40000.0, dtype=torch.float16, device="cuda")
+    w = torch.zeros((n,), dtype=torch.float16, device="cuda")
+    w[0] = 1.0
+    eps = 1e-6
+
+    x_ref, r_ref = fused_add_rms_norm(x.clone(), r.clone(), w, eps)
+    rms_norm_add_residual(x, r, w, eps)
+
+    assert torch.isfinite(x).all()
+    torch.testing.assert_close(x, x_ref, rtol=1e-3, atol=1e-3)
+    assert torch.equal(r, r_ref)
+
+    # Separate output buffer with nontrivial input/output scales under FP16 residual overflow.
+    x_sc = torch.full((4, n), -20000.0, dtype=torch.float16, device="cuda")
+    x_sc[:, : n // 2] = 50000.0
+    x_sc_orig = x_sc.clone()
+    r_sc = torch.full((4, n), 5000.0, dtype=torch.float16, device="cuda")
+    w_sc = torch.ones((n,), dtype=torch.float16, device="cuda")
+    w_sc[1::2] = -0.5
+    x_in_scale = torch.tensor(1.5, dtype=torch.float32, device="cuda")
+    x_out_scale = torch.tensor(0.5, dtype=torch.float32, device="cuda")
+    x_out = torch.empty_like(x_sc)
+
+    sum_ref = x_sc.float() * x_in_scale + r_sc.float()
+    r_sc_ref = sum_ref.to(torch.float16)
+    rms_ref = torch.rsqrt((sum_ref * sum_ref).mean(dim=-1, keepdim=True) + eps)
+    x_out_ref = torch.clamp(
+        w_sc.float() * (sum_ref * rms_ref) * x_out_scale, -65504.0, 65504.0
+    ).to(torch.float16)
+
+    rms_norm_add_residual(
+        x_sc,
+        r_sc,
+        w_sc,
+        eps,
+        x_out=x_out,
+        x_in_scale=x_in_scale,
+        x_out_scale=x_out_scale,
+    )
+    assert torch.isfinite(x_out).all()
+    torch.testing.assert_close(x_out, x_out_ref, rtol=1e-3, atol=1e-3)
+    assert torch.equal(r_sc, r_sc_ref)
+    assert torch.equal(x_sc, x_sc_orig)
+
+    # Non-power-of-two hidden size and BF16 parity against FP32 reference.
+    torch.manual_seed(0)
+    for dtype in (torch.float16, torch.bfloat16):
+        x2 = torch.randn((4, 96), dtype=dtype, device="cuda")
+        r2 = torch.randn((4, 96), dtype=dtype, device="cuda")
+        w2 = torch.randn((96,), dtype=dtype, device="cuda")
+        x2_ref, r2_ref = fused_add_rms_norm(x2.clone(), r2.clone(), w2, eps)
+        rms_norm_add_residual(x2, r2, w2, eps)
+        torch.testing.assert_close(x2, x2_ref, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(r2, r2_ref, rtol=1e-2, atol=1e-2)
+
+    # Multi-tile fallback (n > BLOCK_SIZE) keeps existing multi-tile behavior.
+    x_mt = torch.randn((2, 256), dtype=torch.float16, device="cuda")
+    r_mt = torch.randn((2, 256), dtype=torch.float16, device="cuda")
+    w_mt = torch.randn((256,), dtype=torch.float16, device="cuda")
+    x_mt_ref, r_mt_ref = fused_add_rms_norm(x_mt.clone(), r_mt.clone(), w_mt, eps)
+    rms_norm_kernel[(2,)](
+        n=256,
+        b=2,
+        x_ptr=x_mt,
+        x_stride=x_mt.stride(0),
+        x_scale_ptr=None,
+        r_ptr=r_mt,
+        r_stride=r_mt.stride(0),
+        w_ptr=w_mt,
+        o_ptr=None,
+        o_stride=0,
+        o_scale_ptr=None,
+        EPS=eps,
+        BLOCK_SIZE=128,
+        HAS_IN_SCALE=False,
+        HAS_OUT_SCALE=False,
+        HAS_OUTPUT=False,
+        HAS_RESIDUAL=True,
+        num_warps=4,
+    )
+    torch.testing.assert_close(x_mt, x_mt_ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(r_mt, r_mt_ref, rtol=1e-2, atol=1e-2)
+
+
 if __name__ == "__main__":
     # test_norm(1, 1024, torch.float16, False, True, True)
     test_norm(19, 1024, torch.float16, False, True, False)
