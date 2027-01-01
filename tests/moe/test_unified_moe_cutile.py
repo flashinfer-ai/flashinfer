@@ -25,6 +25,8 @@ from flashinfer.fused_moe import (
     CuTileMxfp4Bf16Config,
     CuTileMxfp4Bf16Runner,
     CuTileMxfp4Config,
+    CuTileMxfp4Fp8PerTensorConfig,
+    CuTileMxfp4Fp8PerTensorRunner,
     CuTileMxfp4Runner,
     CuTileMxfp4Mxfp8Config,
     CuTileMxfp4Mxfp8Runner,
@@ -1205,6 +1207,8 @@ def test_prepare_cutile_fp4_scales_uses_compact_layout_before_sm100(monkeypatch)
 def test_cutile_fp4_activation_modes_share_prepared_weight_keys():
     assert CuTileNvfp4Runner.backend_key == CuTileNvfp4Bf16Runner.backend_key
     assert CuTileMxfp4Runner.backend_key == CuTileMxfp4Bf16Runner.backend_key
+    assert CuTileMxfp4Runner.backend_key == CuTileMxfp4Mxfp8Runner.backend_key
+    assert CuTileMxfp4Runner.backend_key == CuTileMxfp4Fp8PerTensorRunner.backend_key
     for arch in (89, 90, 120, 121):
         assert CuTileNvfp4Bf16Config.supported(arch)
         assert CuTileMxfp4Bf16Config.supported(arch)
@@ -2135,6 +2139,12 @@ _CUTILE_FP8_MODES = (
         QuantFormat.MXFP4,
         QuantFormat.MXFP8,
     ),
+    (
+        CuTileMxfp4Fp8PerTensorConfig,
+        CuTileMxfp4Fp8PerTensorRunner,
+        QuantFormat.MXFP4,
+        QuantFormat.FP8PerTensor,
+    ),
 )
 
 
@@ -2184,13 +2194,14 @@ def _make_cutile_fp8_case(mode, activation, tokens=4, hidden=128, inter=128):
         * 0.08
     )
     w2 = torch.randn(experts, hidden, inter, device="cuda", dtype=torch.bfloat16) * 0.08
-    block_scaled = weight_format != QuantFormat.FP8PerTensor
+    weight_block_scaled = weight_format != QuantFormat.FP8PerTensor
+    activation_block_scaled = activation_format == QuantFormat.MXFP8
     if weight_format == QuantFormat.MXFP4:
         q1, s1, d1 = _quantize_weights(w1, scale_block_size=32)
         q2, s2, d2 = _quantize_weights(w2, scale_block_size=32)
     else:
-        q1, s1, d1 = _quantize_fp8_reference(w1, block_scaled, weight=True)
-        q2, s2, d2 = _quantize_fp8_reference(w2, block_scaled, weight=True)
+        q1, s1, d1 = _quantize_fp8_reference(w1, weight_block_scaled, weight=True)
+        q2, s2, d2 = _quantize_fp8_reference(w2, weight_block_scaled, weight=True)
     view = config_type.prepare_weights(
         q1,
         s1,
@@ -2220,7 +2231,7 @@ def _make_cutile_fp8_case(mode, activation, tokens=4, hidden=128, inter=128):
     reference_x = (
         x.float()
         if activation_format == QuantFormat.BF16
-        else _quantize_fp8_reference(x, block_scaled)[2]
+        else _quantize_fp8_reference(x, activation_block_scaled)[2]
     )
     selected_w1 = d1[ids.long().flatten()].float()
     selected_w2 = d2[ids.long().flatten()].float()
@@ -2233,7 +2244,7 @@ def _make_cutile_fp8_case(mode, activation, tokens=4, hidden=128, inter=128):
     reference_a = (
         activated.float()
         if activation_format == QuantFormat.BF16
-        else _quantize_fp8_reference(activated, block_scaled)[2]
+        else _quantize_fp8_reference(activated, activation_block_scaled)[2]
     )
     gemm2 = torch.bmm(selected_w2, reference_a.unsqueeze(-1)).squeeze(-1).bfloat16()
     expected = (
@@ -2252,6 +2263,8 @@ def _make_cutile_fp8_case(mode, activation, tokens=4, hidden=128, inter=128):
         (_CUTILE_FP8_MODES[2], ReLU2()),
         (_CUTILE_FP8_MODES[3], SwiGLU()),
         (_CUTILE_FP8_MODES[4], SwiGLU()),
+        (_CUTILE_FP8_MODES[5], SwiGLU()),
+        (_CUTILE_FP8_MODES[5], ReLU2()),
     ),
     ids=lambda value: value[0].__name__ if isinstance(value, tuple) else repr(value),
 )
@@ -2260,26 +2273,55 @@ def test_cutile_fp8_precision_pairs(mode, activation):
     torch.testing.assert_close(runner.forward(inputs), expected, atol=0.03, rtol=0.03)
 
 
-def test_cutile_fp8_tail_graph_and_int64(monkeypatch):
-    mode = _CUTILE_FP8_MODES[4]
+@pytest.mark.parametrize(
+    "mode",
+    (_CUTILE_FP8_MODES[4], _CUTILE_FP8_MODES[5]),
+    ids=lambda value: value[0].__name__,
+)
+def test_cutile_fp8_tail_graph_and_int64(monkeypatch, mode):
     runner, inputs, expected, _, _ = _make_cutile_fp8_case(
         mode, ReLU2(), tokens=33, hidden=160, inter=160
     )
     from flashinfer.fused_moe.cutile import fp8
 
-    actual = runner.forward(inputs).clone()
-    torch.testing.assert_close(actual, expected, atol=0.06, rtol=0.04)
+    fallback = runner._fallback_tactic(inputs)
+    sorted_tactic = (1, *fallback)
+
+    actual_gather = runner.forward(inputs).clone()
+    torch.testing.assert_close(actual_gather, expected, atol=0.06, rtol=0.04)
+    actual_sorted = runner.forward(inputs, sorted_tactic).clone()
+    torch.testing.assert_close(actual_sorted, expected, atol=0.06, rtol=0.04)
+
     monkeypatch.setattr(fp8, "needs_int64_indexing", lambda *_: True)
-    wide = runner.forward(inputs).clone()
-    torch.testing.assert_close(actual, wide, atol=0, rtol=0)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = runner.forward(inputs)
-    inputs[3].mul_(0.5)
-    captured.fill_(float("nan"))
-    graph.replay()
-    torch.cuda.synchronize()
-    torch.testing.assert_close(captured, wide * 0.5, atol=0, rtol=0)
+    wide_gather = runner.forward(inputs).clone()
+    torch.testing.assert_close(actual_gather, wide_gather, atol=0, rtol=0)
+    wide_sorted = runner.forward(inputs, sorted_tactic).clone()
+    torch.testing.assert_close(actual_sorted, wide_sorted, atol=0, rtol=0)
+
+    # Capture both the gather and sorted paths, mutating hidden-state magnitude,
+    # routing IDs, and routing weights on replay so stale quantization scales or
+    # routing state cannot pass undetected.
+    orig_inputs = [t.clone() for t in inputs[1:4]]
+    for seed, (graph_tactic, baseline) in enumerate(
+        ((-1, wide_gather), (sorted_tactic, wide_sorted)), start=99
+    ):
+        for dst, src in zip(inputs[1:4], orig_inputs, strict=True):
+            dst.copy_(src)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = runner.forward(inputs, graph_tactic)
+        torch.manual_seed(seed)
+        inputs[1].copy_(torch.randn_like(inputs[1]) * 3.5)
+        inputs[2].copy_((inputs[2] + 1) % runner.config.routing.num_experts)
+        inputs[3].copy_(torch.softmax(torch.randn_like(inputs[3]), dim=-1))
+        captured.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+
+        eager_inputs = [inputs[0].clone(), *inputs[1:]]
+        eager_after = runner.forward(eager_inputs, graph_tactic).clone()
+        torch.testing.assert_close(captured, eager_after, atol=0, rtol=0)
+        assert not torch.allclose(captured, baseline)
 
 
 def test_cutile_fp8_gated_tail_uses_unfused_path():
@@ -2319,17 +2361,27 @@ def test_cutile_fp8_gated_tail_rejects_fused_gemm1_quant(monkeypatch):
         runner.forward(inputs, tuple(tactic))
 
 
-@pytest.mark.parametrize("mode", (_CUTILE_FP8_MODES[1], _CUTILE_FP8_MODES[3]))
+@pytest.mark.parametrize(
+    "mode",
+    (_CUTILE_FP8_MODES[1], _CUTILE_FP8_MODES[3], _CUTILE_FP8_MODES[5]),
+    ids=lambda value: value[0].__name__,
+)
 def test_cutile_fp8_gated_activation_int64_matches_int32(monkeypatch, mode):
-    runner, inputs, _, _, _ = _make_cutile_fp8_case(mode, SwiGLU())
+    runner, inputs, _, _, _ = _make_cutile_fp8_case(
+        mode, SwiGLU(), tokens=9, hidden=160, inter=160
+    )
     from flashinfer.fused_moe.cutile import fp8
 
-    expected = runner.forward(inputs).clone()
+    sorted_tactic = (1, *runner._fallback_tactic(inputs))
+    expected_gather = runner.forward(inputs).clone()
+    expected_sorted = runner.forward(inputs, sorted_tactic).clone()
     # Materializing the natural >=2^31-element trigger is too memory-intensive
     # for CI; force dispatch to compile and execute the same int64 kernels.
     monkeypatch.setattr(fp8, "needs_int64_indexing", lambda *_: True)
-    actual = runner.forward(inputs).clone()
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    actual_gather = runner.forward(inputs).clone()
+    actual_sorted = runner.forward(inputs, sorted_tactic).clone()
+    torch.testing.assert_close(actual_gather, expected_gather, atol=0, rtol=0)
+    torch.testing.assert_close(actual_sorted, expected_sorted, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
@@ -2338,6 +2390,7 @@ def test_cutile_fp8_gated_activation_int64_matches_int32(monkeypatch, mode):
         (_CUTILE_FP8_MODES[1], ReLU2(), (1, 2, 3, 4)),
         (_CUTILE_FP8_MODES[2], SwiGLU(), (1,)),
         (_CUTILE_FP8_MODES[4], SwiGLU(), (5,)),
+        (_CUTILE_FP8_MODES[5], SwiGLU(), (0, 1, 2, 3, 4)),
     ),
 )
 def test_cutile_fp8_sorted_execution(mode, activation, execution_modes):
@@ -2360,6 +2413,20 @@ def test_cutile_fp8_capabilities_and_shortlist():
         for arch in (80, 86, 89, 90, 100, 103, 107, 110, 120, 121):
             assert config_type.supported(arch) == (arch in runner_type._supported_archs)
 
+    default_mxfp4_fp8 = MoEConfig(
+        routing=RoutingConfig(num_experts=4, top_k=2),
+        quant=QuantConfig(QuantFormat.MXFP4, QuantFormat.FP8PerTensor),
+        experts=ExpertConfig(intermediate_size=128),
+    )
+    for arch in (80, 86, 89, 90, 100, 103, 120, 121):
+        candidates = [
+            _BACKEND_RUNNERS[type(candidate)]
+            for candidate in default_mxfp4_fp8.backend.valid_for(arch)
+            if _BACKEND_RUNNERS[type(candidate)].supports_quant(default_mxfp4_fp8.quant)
+        ]
+        expected = [CuTileMxfp4Fp8PerTensorRunner] if arch in (90, 120, 121) else []
+        assert candidates == expected
+
     for arch in (89, 90, 120, 121):
         for stage in (1, 2):
             for block_size in (16, 32, 64, 128):
@@ -2375,8 +2442,12 @@ def test_cutile_fp8_capabilities_and_shortlist():
                 assert len(candidates) == len(set(candidates))
 
 
-def test_cutile_fp8_runs_through_unified_layer():
-    mode = _CUTILE_FP8_MODES[4]
+@pytest.mark.parametrize(
+    "mode",
+    (_CUTILE_FP8_MODES[4], _CUTILE_FP8_MODES[5]),
+    ids=lambda value: value[0].__name__,
+)
+def test_cutile_fp8_runs_through_unified_layer(mode):
     runner, _, expected, activations, weights = _make_cutile_fp8_case(mode, SwiGLU())
     layer = MoELayer(runner.config, torch.device("cuda"))
 
@@ -2385,12 +2456,224 @@ def test_cutile_fp8_runs_through_unified_layer():
     assert layer.winner_backend == runner.backend_key
     torch.testing.assert_close(actual, expected, atol=0.03, rtol=0.03)
 
+    if mode[0] is CuTileMxfp4Fp8PerTensorConfig:
+        default_config = MoEConfig(
+            routing=runner.config.routing,
+            quant=runner.config.quant,
+            activation=runner.config.activation,
+            experts=runner.config.experts,
+            execution=runner.config.execution,
+        )
+        default_layer = MoELayer(default_config, torch.device("cuda"))
+        default_actual = default_layer(activations, weights)
+        assert default_layer.winner_backend == runner.backend_key
+        torch.testing.assert_close(default_actual, expected, atol=0.03, rtol=0.03)
+
+
+def test_cutile_mxfp4_fp8_contracts_and_negative_cases(monkeypatch):
+    config_type, runner_type, weight_format, activation_format = _CUTILE_FP8_MODES[5]
+    _require_cutile_fp8(config_type)
+    device = torch.device("cuda")
+
+    # 1. swizzled_scale_factors=True must be rejected in check_support.
+    swizzled_cfg = MoEConfig(
+        routing=RoutingConfig(num_experts=4, top_k=2),
+        quant=QuantConfig(
+            weight_format, activation_format, swizzled_scale_factors=True
+        ),
+        activation=SwiGLU(),
+        experts=ExpertConfig(intermediate_size=128),
+        backend=BackendOptions((config_type(),)),
+        execution=ExecutionConfig(tune_max_num_tokens=128),
+    )
+    with pytest.raises(NotImplementedError, match="swizzled_scale_factors=True"):
+        runner_type(swizzled_cfg, device).check_support()
+
+    # 2. mode=5 fused GEMM1 quantization is MXFP8-only and must be rejected.
+    runner, inputs, _, activations, weights = _make_cutile_fp8_case(
+        _CUTILE_FP8_MODES[5], SwiGLU()
+    )
+    fallback = runner._fallback_tactic(inputs)
+    with pytest.raises(ValueError, match="requires MXFP8 activations"):
+        runner.forward(inputs, (5, *fallback))
+
+    # 3. SM90 vs SM120 tile_n=64 rejection and persistent mode selection.
+    problem = _CuTileGemmProblem(stage=1, arch=90, block_size=16, n=128, k=128)
+    dense_inputs = [
+        inputs[0],
+        torch.empty((128, 128), device=device, dtype=torch.bfloat16),
+        torch.zeros((128, 2), device=device, dtype=torch.int32),
+        inputs[3],
+    ]
+    monkeypatch.setattr(runner, "_device_arch", 90)
+    assert runner._fp8_rejection_reason(problem, (64, 128, 2)) is None
+    assert 3 in runner._fp8_sorted_modes(dense_inputs)
+
+    monkeypatch.setattr(runner, "_device_arch", 120)
+    reason = runner._fp8_rejection_reason(problem, (64, 128, 2))
+    assert reason is not None and "divisible by 128" in reason
+    assert all(m not in (3, 4) for m in runner._fp8_sorted_modes(dense_inputs))
+
+    # 4. pack_inputs rejects mismatched scale layouts for SM90 vs SM120.
+    view = weights.get_view(runner.backend_key)
+    wrong_arch = 120 if torch.cuda.get_device_capability(device)[0] < 10 else 90
+    monkeypatch.setattr(runner, "_device_arch", wrong_arch)
+    with pytest.raises(ValueError, match="w1_scale must have shape"):
+        runner.pack_inputs(activations, weights)
+    assert view["w1"].dtype == torch.uint8
+
+
+def test_cutile_mxfp4_fp8_extreme_scale_no_overflow_or_zero_nan():
+    config_type, runner_type, weight_format, activation_format = _CUTILE_FP8_MODES[5]
+    _require_cutile_fp8(config_type)
+    device = torch.device("cuda")
+    experts, top_k, hidden, inter = 1, 1, 128, 128
+
+    # Single nonzero lane: BF16 7.0 quantizes to Aq=448.0, XS=1/64.
+    # With W1=1.0 and WS1=2^120, an unscaled Aq*WS1=448*2^120 overflows FP32,
+    # while true x*W1*WS1 = 7*2^120 stays finite. With W2=1.0 and WS2=2^-120,
+    # the final output cancels back to 7.0 (with Identity activation).
+    x = torch.zeros((1, hidden), device=device, dtype=torch.bfloat16)
+    x[0, 0] = 7.0
+    ids = torch.zeros((1, top_k), device=device, dtype=torch.int32)
+    scores = torch.ones((1, top_k), device=device, dtype=torch.float32)
+
+    # E2M1 code 2 = +1.0 in the low nibble of byte 0 (k=0), 0 elsewhere.
+    w1_q = torch.zeros((experts, inter, hidden // 2), device=device, dtype=torch.uint8)
+    w1_q[0, 0, 0] = 0x02
+    w1_s = torch.full(
+        (experts, inter, hidden // 32), 127, device=device, dtype=torch.uint8
+    )
+    w1_s[0, 0, 0] = 247  # 2^(247 - 127) = 2^120
+    w2_q = torch.zeros((experts, hidden, inter // 2), device=device, dtype=torch.uint8)
+    w2_q[0, 0, 0] = 0x02
+    w2_s = torch.full(
+        (experts, hidden, inter // 32), 127, device=device, dtype=torch.uint8
+    )
+    w2_s[0, 0, 0] = 7  # 2^(7 - 127) = 2^-120
+
+    view = config_type.prepare_weights(
+        w1_q,
+        w1_s.view(torch.float8_e8m0fnu),
+        w2_q,
+        w2_s.view(torch.float8_e8m0fnu),
+        num_local_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        activation=Identity(),
+    )
+    weights = MoEWeightPack()
+    weights.prepare_for(runner_type.backend_key, view)
+    config = MoEConfig(
+        routing=RoutingConfig(num_experts=experts, top_k=top_k),
+        quant=QuantConfig(weight_format, activation_format),
+        activation=Identity(),
+        experts=ExpertConfig(intermediate_size=inter),
+        backend=BackendOptions((config_type(),)),
+        execution=ExecutionConfig(tune_max_num_tokens=16),
+    )
+    runner = runner_type(config, device)
+    runner.check_support()
+    runner.build()
+
+    activations = MoEActivationPack(x, None, ids, scores)
+    inputs = runner.pack_inputs(activations, weights)
+    fallback = runner._fallback_tactic(inputs)
+    expected = torch.zeros((1, hidden), device=device, dtype=torch.bfloat16)
+    expected[0, 0] = 7.0
+    for execution_mode in (0, 1, 2):
+        actual = runner.forward(inputs, (execution_mode, *fallback))
+        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(actual, expected, atol=0.125, rtol=0.02)
+
+    # Zero activations with max finite weight scale (2^127) must stay zero, not NaN.
+    w1_s_max = torch.full(
+        (experts, inter, hidden // 32), 254, device=device, dtype=torch.uint8
+    )
+    w2_s_unit = torch.full(
+        (experts, hidden, inter // 32), 127, device=device, dtype=torch.uint8
+    )
+    zero_view = config_type.prepare_weights(
+        w1_q,
+        w1_s_max.view(torch.float8_e8m0fnu),
+        w2_q,
+        w2_s_unit.view(torch.float8_e8m0fnu),
+        num_local_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        activation=Identity(),
+    )
+    zero_weights = MoEWeightPack()
+    zero_weights.prepare_for(runner_type.backend_key, zero_view)
+    zero_acts = MoEActivationPack(torch.zeros_like(x), None, ids, scores)
+    zero_inputs = runner.pack_inputs(zero_acts, zero_weights)
+    for execution_mode in (0, 1, 2):
+        zero_out = runner.forward(zero_inputs, (execution_mode, *fallback))
+        assert torch.isfinite(zero_out).all()
+        torch.testing.assert_close(zero_out, torch.zeros_like(expected), atol=0, rtol=0)
+
+    # Direct check that the SM90 MXFP4 E8M0 scale decoder matches torch and
+    # decodes 0xFF as quiet NaN rather than +inf.
+    import cuda.tile as ct
+    from flashinfer.fused_moe.cutile.fp8 import _w4_e8m0_u8_to_float32
+
+    @ct.kernel
+    def _decode_w4_e8m0(IN_U8, OUT_F32):
+        raw = ct.load(IN_U8, (0,), (256,))
+        ct.store(OUT_F32, (0,), _w4_e8m0_u8_to_float32(raw))
+
+    raw_bytes = torch.arange(256, dtype=torch.uint8, device=device)
+    decoded_f32 = torch.empty(256, dtype=torch.float32, device=device)
+    ct.launch(
+        torch.cuda.current_stream(device),
+        (1,),
+        _decode_w4_e8m0,
+        (raw_bytes, decoded_f32),
+    )
+    ref_f32 = raw_bytes.view(torch.float8_e8m0fnu).float()
+    torch.testing.assert_close(decoded_f32[:255], ref_f32[:255], atol=0, rtol=0)
+    assert torch.isnan(decoded_f32[255]) and not torch.isinf(decoded_f32[255])
+
+    # E8M0 NaN scale byte (0xFF) in GEMM2 must propagate NaN rather than +inf
+    # directly to the output without passing through inter-GEMM FP8 clamping.
+    w1_s_unit = torch.full(
+        (experts, inter, hidden // 32), 127, device=device, dtype=torch.uint8
+    )
+    w2_s_nan = w2_s_unit.clone()
+    w2_s_nan[0, 0, 0] = 255
+    nan_view = config_type.prepare_weights(
+        w1_q,
+        w1_s_unit.view(torch.float8_e8m0fnu),
+        w2_q,
+        w2_s_nan.view(torch.float8_e8m0fnu),
+        num_local_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        activation=Identity(),
+    )
+    nan_weights = MoEWeightPack()
+    nan_weights.prepare_for(runner_type.backend_key, nan_view)
+    nan_inputs = runner.pack_inputs(activations, nan_weights)
+    for execution_mode in (0, 1, 2):
+        nan_out = runner.forward(nan_inputs, (execution_mode, *fallback))
+        assert torch.isnan(nan_out[0, 0]) and not torch.isinf(nan_out[0, 0])
+        torch.testing.assert_close(nan_out[0, 1:], expected[0, 1:], atol=0, rtol=0)
+
 
 @pytest.mark.parametrize(
     ("a16", "a8"),
     (
         (_CUTILE_FP8_MODES[0], _CUTILE_FP8_MODES[1]),
         (_CUTILE_FP8_MODES[2], _CUTILE_FP8_MODES[3]),
+        (
+            (
+                CuTileMxfp4Bf16Config,
+                CuTileMxfp4Bf16Runner,
+                QuantFormat.MXFP4,
+                QuantFormat.BF16,
+            ),
+            _CUTILE_FP8_MODES[5],
+        ),
     ),
 )
 def test_cutile_fp8_shared_weight_views(a16, a8):
@@ -2405,7 +2688,12 @@ def test_cutile_fp8_shared_weight_views(a16, a8):
     other.check_support()
     other.build()
     other_inputs = other.pack_inputs(activations, weights)
-    assert all(a is b for a, b in zip(inputs[4:], other_inputs[4:], strict=True))
+    view = weights.get_view(runner.backend_key)
+    expected_tensors = tuple(view[k] for k in ("w1", "w1_scale", "w2", "w2_scale"))
+    assert all(a is b for a, b in zip(other_inputs[4:], expected_tensors, strict=True))
+    packed_ptrs = {t.data_ptr() for t in inputs[4:]}
+    assert all(t.data_ptr() in packed_ptrs for t in expected_tensors)
+    assert all(any(t is v for t in inputs[4:]) for v in expected_tensors)
 
 
 @pytest.mark.parametrize("block_scaled", (False, True), ids=("per_tensor", "mxfp8"))
