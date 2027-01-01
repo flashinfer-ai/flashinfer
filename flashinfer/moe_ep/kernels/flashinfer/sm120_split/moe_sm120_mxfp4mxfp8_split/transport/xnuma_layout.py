@@ -115,9 +115,14 @@ def select_xnuma_fuse_scatter_k3(
     ocomb: bool = False,
 ) -> bool:
     """Whether XnumaTransport compiles & runs fused scatter+K3."""
+    env = os.environ.get("MEGAMOE_XNUMA_FUSE_SCATTER_K3", "").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    if env in ("1", "true", "yes", "on"):
+        return bool((not ocomb) and (hidden % 8 == 0))
     return bool(
         (not ocomb)
-        and (tokens_per_rank >= 128 or world >= 16)
+        and (tokens_per_rank >= 32 or world >= 16)
         and (hidden % 8 == 0)
     )
 

@@ -171,7 +171,8 @@ class XnumaChunksTests(unittest.TestCase):
                 e8 = sig[3] // 8
                 self.assertEqual(select_xnuma_chunks(64, 8, 4, e8, sig, sms), 0)
                 self.assertEqual(select_xnuma_chunks(128, 8, 4, e8, sig, sms), 8)
-                self.assertEqual(select_xnuma_chunks(2048, 8, 4, e8, sig, sms), 8)
+                self.assertEqual(select_xnuma_chunks(2048, 8, 4, e8, sig, sms), 12)
+                self.assertEqual(select_xnuma_chunks(8192, 8, 4, e8, sig, sms), 16)
                 self.assertEqual(select_xnuma_chunks(128, 8, 4, e8, None, sms), 8)
                 self.assertEqual(select_xnuma_chunks(128, 8, 0, e8, sig, sms), 0)
                 e16 = sig[3] // 16
@@ -188,8 +189,12 @@ class XnumaChunksTests(unittest.TestCase):
         self.assertEqual(XNUMA_CHUNKS_MAX_TOKENS, {})
         for model, sig in self.SIGS.items():
             e = sig[3] // 8
-            for t in (128, 384, 512, 1024, 8192, 24576):
+            for t in (128, 384, 512, 1024):
                 self.assertEqual(select_xnuma_chunks(t, 8, 4, e, sig, 110), 8, (model, t))
+            for t in (2048, 4096):
+                self.assertEqual(select_xnuma_chunks(t, 8, 4, e, sig, 110), 12, (model, t))
+            for t in (8192, 24576):
+                self.assertEqual(select_xnuma_chunks(t, 8, 4, e, sig, 110), 16, (model, t))
 
     def test_overlay_default_and_override(self):
         def split_shape(tokens, ep, model="dsv41", domain=4):

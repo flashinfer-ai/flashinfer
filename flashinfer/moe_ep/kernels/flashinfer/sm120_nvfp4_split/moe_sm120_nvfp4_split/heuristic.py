@@ -166,7 +166,17 @@ def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross
         upper = XNUMA_CHUNKS_MAX_TOKENS.get(ep)
         if upper is not None and t > upper:
             return 0
-        target = (8 if t >= 1024 else 4) if nc >= 8 else entry[1]
+        if nc >= 8:
+            target = 8 if t >= 1024 else 4
+        elif ep == 8:
+            if t >= 8192:
+                target = 16
+            elif t >= 2048:
+                target = 12
+            else:
+                target = entry[1]
+        else:
+            target = entry[1]
     elif nc >= 8 and t >= 16:
         target = 8 if t >= 1024 else 4
     else:

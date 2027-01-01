@@ -131,9 +131,9 @@ def select_xnuma_fuse_scatter_k3(
         elif sv in ("1", "true", "yes", "on"):
             req = not ocomb
         else:
-            req = (not ocomb) and (tokens_per_rank >= 128 or world >= 16)
+            req = (not ocomb) and (tokens_per_rank >= 32 or world >= 16)
     else:
-        req = (not ocomb) and (tokens_per_rank >= 128 or world >= 16)
+        req = (not ocomb) and (tokens_per_rank >= 32 or world >= 16)
     return bool(req and hidden > 0 and hidden % 8 == 0)
 
 

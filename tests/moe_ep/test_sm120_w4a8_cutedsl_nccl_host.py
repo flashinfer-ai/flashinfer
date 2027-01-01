@@ -608,9 +608,12 @@ def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
     assert KERNEL_CACHE_ABI == 62
     monkeypatch.delenv("MEGAMOE_XNUMA_CHUNKS", raising=False)
     monkeypatch.delenv("MEGAMOE_XNUMA_OWNER_COMBINE", raising=False)
-    for bucket in (7, 16, 32, 64, 128, 168, 256, 320, 384, 512, 1024, 4096):
+    for bucket in (7, 16, 32, 64, 128, 168, 256, 320, 384, 512, 1024, 2048, 4096):
         chunks, owner_combine = _xnuma_options(model, bucket)
-        assert chunks == (8 if 128 <= bucket <= 16384 else 0), bucket
+        want_chunks = (
+            16 if bucket >= 4096 else (12 if bucket >= 2048 else (8 if bucket >= 64 else 0))
+        )
+        assert chunks == want_chunks, bucket
         assert owner_combine == (bucket in owner_combine_buckets), bucket
         # Measured on the 110-SM device only; the tile-cooperative pull has
         # no chunk wait, so it keeps the span dispatch.
@@ -649,22 +652,12 @@ def test_p2p_split_prefill_buckets_use_paced_chunked_dispatch() -> None:
     ):
         assert max_tokens == {}
         for experts in (36, 48):  # GLM-5.3 / DSv4.1 experts per rank at EP8
-            assert select_chunks(64, 8, 4, experts) == 0
-            for tokens in (
-                128,
-                168,
-                256,
-                320,
-                384,
-                512,
-                1024,
-                2048,
-                4096,
-                8192,
-                16384,
-                32768,
-            ):
+            assert select_chunks(48, 8, 4, experts) == 0
+            for tokens in (64, 96, 128, 168, 256, 320, 384, 512, 1024):
                 assert select_chunks(tokens, 8, 4, experts) == 8, tokens
+            assert select_chunks(2048, 8, 4, experts) == 12
+            for tokens in (4096, 8192, 16384, 32768):
+                assert select_chunks(tokens, 8, 4, experts) == 16, tokens
         for tokens in (512, 4096, 16384, 32768):
             assert select_chunks(tokens, 4, 3, 96) == 11, tokens
         assert select_chunks(4096, 16, 12, 24) == ep16_prefill_chunks
@@ -714,6 +707,7 @@ def test_p2p_split_record_flags_follow_vendored_defaults(monkeypatch) -> None:
     monkeypatch.delenv("MEGAMOE_XNUMA_RECORD_FLAGS", raising=False)
     cfg = _config(DSV41, rank=0, world_size=8)
     assert not select_xnuma_record_flags(cfg, 64, chunks=0)
+    assert select_xnuma_record_flags(cfg, 64, chunks=8)
     assert select_xnuma_record_flags(cfg, 128, chunks=8)
     assert not select_xnuma_record_flags(cfg, 128, chunks=0)
     assert not select_xnuma_record_flags(cfg, 256, chunks=8)

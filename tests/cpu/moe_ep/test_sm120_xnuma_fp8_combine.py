@@ -255,6 +255,9 @@ def test_p1_2_stage_ring_defaults_and_mixed_bucket_min_stage_stride(xl_mod, monk
 def test_p1_4_compact_same_numa_combine_k(xl_mod, monkeypatch):
     monkeypatch.delenv("MEGAMOE_XNUMA_FUSE_SCATTER_K3", raising=False)
     monkeypatch.delenv("MEGAMOE_XNUMA_COMPACT_SAME_NUMA_CO", raising=False)
+    assert xl_mod.select_xnuma_fuse_scatter_k3(16, 8, 5120, ocomb=False) is False
+    assert xl_mod.select_xnuma_fuse_scatter_k3(32, 8, 5120, ocomb=False) is True
+    assert xl_mod.select_xnuma_fuse_scatter_k3(64, 8, 5120, ocomb=False) is True
     assert xl_mod.select_xnuma_fuse_scatter_k3(8192, 8, 5120, ocomb=False) is True
     assert xl_mod.select_xnuma_fuse_scatter_k3(8192, 8, 5120, ocomb=True) is False
     # EP8 self (n_cross=7, n_same=1): combine_k shrinks 6 -> 1

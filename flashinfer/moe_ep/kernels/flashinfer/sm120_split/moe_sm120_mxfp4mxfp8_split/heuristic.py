@@ -298,7 +298,7 @@ def select_xnuma_pack(tokens_per_rank: int, expert_parallel_size: int) -> bool:
 # routed to the owner), one commit per chunk, and K1's pull waits for the
 # chunk of each cross row it reads. Per EP size: (minimum tokens per rank,
 # chunk count); EP sizes not listed keep the span / packed dispatch.
-XNUMA_CHUNKS = {4: (512, 11), 8: (128, 8), 16: (16, 4)}
+XNUMA_CHUNKS = {4: (512, 11), 8: (64, 8), 16: (16, 4)}
 # Largest tokens per rank that still defaults to the chunked dispatch (EP
 # sizes not listed: no bound). The chunked dispatch sends each cross owner
 # only its routed rows, so a source splits its NIC rate over the owners it
@@ -338,6 +338,13 @@ def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross
             return 0
         if nc >= 8:
             target = 8 if t >= 1024 else 4
+        elif ep == 8:
+            if t >= 4096:
+                target = 16
+            elif t >= 2048:
+                target = 12
+            else:
+                target = entry[1]
         else:
             target = entry[1]
     elif nc >= 8 and t >= 16:
@@ -388,13 +395,13 @@ def select_xnuma_record_flags(
         if nc >= 8:
             return 16 <= t <= 128
         if nc >= 4:
-            return 128 <= t <= 192
+            return 64 <= t <= 192
         return False
     ep = int(expert_parallel_size)
     if ep > 8:
         return 16 <= t <= 128
     if ep >= 8:
-        return 128 <= t <= 192
+        return 64 <= t <= 192
     return False
 
 
