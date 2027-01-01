@@ -3850,7 +3850,9 @@ class AutoTuner:
                             (winner_identity, cache_key),
                             default_policy if winner_identity is None else None,
                         )
-                    if check_memory_policy and cached_policy != requested_policy:
+                    if check_memory_policy and not self._policy_satisfies(
+                        cached_policy, requested_policy
+                    ):
                         if profiling_candidates is not None:
                             return False, 0, -1, None
                         if (
@@ -3954,10 +3956,9 @@ class AutoTuner:
                     ):
                         continue
                     if file_key in self._file_configs:
-                        if (
-                            self.is_tuning_mode
-                            and self._file_config_policies.get(file_key, default_policy)
-                            != requested_policy
+                        if self.is_tuning_mode and not self._policy_satisfies(
+                            self._file_config_policies.get(file_key, default_policy),
+                            requested_policy,
                         ):
                             if profiling_candidates is not None:
                                 return False, 0, -1, None
@@ -4072,9 +4073,8 @@ class AutoTuner:
                             self._managed_decoded[memo_key] = hit
                     if hit is None:
                         continue
-                    if (
-                        require_profiling_policy
-                        and hit.profiling_policy != requested_policy
+                    if require_profiling_policy and not self._policy_satisfies(
+                        hit.profiling_policy, requested_policy
                     ):
                         if profiling_candidates is not None:
                             return False, 0, -1, None
@@ -5701,14 +5701,19 @@ class AutoTuner:
             assert cache_key is not None
             # A shortlist is reused only for the same measurement policy and
             # the same declared tactic pool (see get_tactic_cache_key).
-            shortlist_identity = (self._profiling_policy(tuning_config), tactic_key)
+            requested_policy = self._profiling_policy(tuning_config)
+            shortlist_identity = (requested_policy, tactic_key)
             ranked_cache = self._ranked_cache()
             if override_hit is not None:
                 local_hit = True
                 hit_shortlist: tuple[Any, ...] = (override_hit[2],)
             else:
                 cached = ranked_cache.get(cache_key)
-                local_hit = cached is not None and cached[0] == shortlist_identity
+                local_hit = (
+                    cached is not None
+                    and cached[0][1] == tactic_key
+                    and self._policy_satisfies(cached[0][0], requested_policy)
+                )
                 hit_shortlist = (
                     cached[1][:k] if local_hit and cached is not None else ()
                 )
@@ -6720,6 +6725,20 @@ class AutoTuner:
             "l2_cache_policy",
             "hot",
         )
+
+    @staticmethod
+    def _policy_satisfies(
+        stored_policy: tuple | None, requested_policy: tuple
+    ) -> bool:
+        """Return whether a stored profiling policy satisfies a request.
+
+        An exhaustive search (trailing ``("candidate_search", "full")``) also
+        satisfies shortlisted requests with the same timing objective, while a
+        shortlisted entry does not satisfy an exhaustive request.
+        """
+        if stored_policy == requested_policy:
+            return True
+        return stored_policy == (*requested_policy, "candidate_search", "full")
 
     def _create_tensor_like(
         self,
