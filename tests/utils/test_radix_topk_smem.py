@@ -14,6 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import subprocess
+import sys
+
 import flashinfer
 import pytest
 import torch
@@ -160,3 +164,121 @@ def test_radix_top_k_transform_shared_memory(
                 )
         else:
             torch.testing.assert_close(actual.sort(-1).values, expected, atol=0, rtol=0)
+
+
+def _invoke_radix_op(op, x, deterministic):
+    device = x.device
+    vocab_size = x.shape[1]
+    if op == "renorm":
+        flashinfer.sampling.top_k_renorm_probs(x, 20, is_deterministic=deterministic)
+    elif op == "mask":
+        flashinfer.sampling.top_k_mask_logits(x, 20)
+    elif op == "basic":
+        flashinfer.top_k(x, 20, deterministic=deterministic)
+    elif op == "page_table":
+        lengths = torch.full((1,), vocab_size, device=device, dtype=torch.int32)
+        page_table = torch.arange(
+            vocab_size, device=device, dtype=torch.int32
+        ).unsqueeze(0)
+        flashinfer.top_k_page_table_transform(
+            x, page_table, lengths, 20, deterministic=deterministic
+        )
+    else:
+        lengths = torch.full((1,), vocab_size, device=device, dtype=torch.int32)
+        offsets = torch.zeros((1,), device=device, dtype=torch.int32)
+        flashinfer.top_k_ragged_transform(
+            x, offsets, lengths, 20, deterministic=deterministic
+        )
+
+
+@pytest.mark.parametrize(
+    "op,deterministic",
+    [
+        ("renorm", False),
+        ("renorm", True),
+        ("mask", False),
+        ("basic", False),
+        ("basic", True),
+        ("page_table", False),
+        ("ragged", False),
+    ],
+)
+def test_radix_top_k_rejects_oversubscribed_multi_cta(monkeypatch, op, deterministic):
+    """Multi-CTA radix kernels must return an error instead of deadlocking when
+    a single row requires more CTAs than the GPU can keep resident concurrently."""
+    if op in ("basic", "page_table", "ragged"):
+        monkeypatch.setenv("FLASHINFER_TOPK_ALGO", "multi_cta")
+    device = torch.device("cuda:0")
+    properties = torch.cuda.get_device_properties(device)
+    # Warm up the JIT module on a small single-CTA shape in the parent process
+    # so the subprocess timeout only guards the oversubscribed launch itself.
+    _invoke_radix_op(
+        op, torch.ones((1, 64), device=device, dtype=torch.float32), deterministic
+    )
+    torch.cuda.synchronize(device)
+
+    # Each CTA holds at most (optin_smem - fixed_smem) / 4 fp32 elements and uses
+    # 1024 threads + near-max dynamic shared memory.
+    max_elems_per_cta = (properties.shared_memory_per_block_optin - 2080) // 4
+    max_ctas_per_sm = max(
+        1,
+        properties.shared_memory_per_multiprocessor
+        // max(1, properties.shared_memory_per_block_optin - 4096),
+    )
+    vocab_size = (
+        properties.multi_processor_count * max_ctas_per_sm + 2
+    ) * max_elems_per_cta
+
+    # Run the oversubscribed launch in an isolated subprocess with a timeout so
+    # a regression fails this test instead of wedging the CUDA context / CI job.
+    script = """
+import sys, torch, flashinfer
+
+op = sys.argv[1]
+deterministic = sys.argv[2] == "True"
+vocab_size = int(sys.argv[3])
+device = torch.device("cuda:0")
+x = torch.ones((1, vocab_size), device=device, dtype=torch.float32)
+try:
+    if op == "renorm":
+        flashinfer.sampling.top_k_renorm_probs(x, 20, is_deterministic=deterministic)
+    elif op == "mask":
+        flashinfer.sampling.top_k_mask_logits(x, 20)
+    elif op == "basic":
+        flashinfer.top_k(x, 20, deterministic=deterministic)
+    elif op == "page_table":
+        lengths = torch.full((1,), vocab_size, device=device, dtype=torch.int32)
+        page_table = torch.arange(vocab_size, device=device, dtype=torch.int32).unsqueeze(0)
+        flashinfer.top_k_page_table_transform(
+            x, page_table, lengths, 20, deterministic=deterministic
+        )
+    else:
+        lengths = torch.full((1,), vocab_size, device=device, dtype=torch.int32)
+        offsets = torch.zeros((1,), device=device, dtype=torch.int32)
+        flashinfer.top_k_ragged_transform(
+            x, offsets, lengths, 20, deterministic=deterministic
+        )
+    torch.cuda.synchronize(device)
+except RuntimeError as exc:
+    msg = str(exc)
+    assert "multi-CTA" in msg and "software barrier" in msg, f"unexpected error: {msg}"
+    if op in ("renorm", "mask", "basic"):
+        assert "filter_apply_order" in msg, f"missing fallback hint: {msg}"
+    sys.exit(0)
+raise SystemExit("expected RuntimeError for oversubscribed multi-CTA launch")
+"""
+    env = os.environ.copy()
+    if op in ("basic", "page_table", "ragged"):
+        env["FLASHINFER_TOPK_ALGO"] = "multi_cta"
+    proc = subprocess.run(
+        [sys.executable, "-c", script, op, str(deterministic), str(vocab_size)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"oversubscribed multi-CTA check failed for op={op}, "
+        f"deterministic={deterministic}:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
