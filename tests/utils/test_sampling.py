@@ -4366,6 +4366,131 @@ def test_chain_speculative_sampling_residual_normalizer(vocab_size, deterministi
     assert (drawn.mean() - expected_mean).abs() < 6 * standard_error
 
 
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_chain_speculative_sampling_nonpositive_residual(deterministic):
+    # Regression test for #11648:
+    # 1. Identical distributions (q == p > 0) must accept even when curand_uniform
+    #    draws 1.0f (triggered at row 562952 under seed=20, offset=0).
+    p = torch.tensor([0.5, 0.5, 0.0, 0.0], device="cuda:0")
+    batch_size = 600_000
+    draft_probs = p.view(1, 1, 4).expand(batch_size, 1, 4).contiguous()
+    target_probs = p.view(1, 1, 4).expand(batch_size, 2, 4).contiguous()
+    draft_ids = torch.zeros((batch_size, 1), dtype=torch.int32, device="cuda:0")
+    out, acc, emit = flashinfer.sampling.chain_speculative_sampling(
+        draft_probs,
+        draft_ids,
+        target_probs,
+        deterministic=deterministic,
+        seed=20,
+        offset=0,
+    )
+    assert torch.all(acc == 1)
+    assert torch.all(emit == 1)
+    assert torch.all(out[:, 0] == 0)
+    assert torch.all((out[:, 1] == 0) | (out[:, 1] == 1))
+
+    # 2. When target_probs <= draft_probs everywhere and draft_id is rejected
+    #    (either q < p on unnormalized/rounded inputs or q == p == 0), pos must
+    #    fall back to target_probs rather than writing -1 or defaulting to 0.
+    #    Exclude token 0 from the target support so a naive 0 fallback fails.
+    small_b = 1024
+    support_12 = torch.tensor([0.0, 0.5, 0.5, 0.0], device="cuda:0")
+    dom_draft = support_12.view(1, 1, 4).expand(small_b, 1, 4).contiguous()
+    dom_target = (
+        torch.tensor([[0.0, 0.25, 0.45, 0.0], [0.0, 0.5, 0.5, 0.0]], device="cuda:0")
+        .unsqueeze(0)
+        .expand(small_b, 2, 4)
+        .contiguous()
+    )
+    out_dom, _, emit_dom = flashinfer.sampling.chain_speculative_sampling(
+        dom_draft,
+        torch.ones((small_b, 1), dtype=torch.int32, device="cuda:0"),
+        dom_target,
+        deterministic=deterministic,
+        seed=42,
+        offset=0,
+    )
+    assert torch.all((out_dom[:, 0] == 1) | (out_dom[:, 0] == 2))
+    assert torch.any(out_dom[:, 0] == 2)
+    assert torch.all(emit_dom + 1 == (out_dom != -1).sum(dim=1))
+
+    zero_draft_ids = torch.full((small_b, 1), 3, dtype=torch.int32, device="cuda:0")
+    out_zero, acc_zero, emit_zero = flashinfer.sampling.chain_speculative_sampling(
+        dom_draft,
+        zero_draft_ids,
+        support_12.view(1, 1, 4).expand(small_b, 2, 4).contiguous(),
+        deterministic=deterministic,
+        seed=42,
+        offset=0,
+    )
+    assert torch.all(acc_zero == 0)
+    assert torch.all(emit_zero == 0)
+    assert torch.all((out_zero[:, 0] == 1) | (out_zero[:, 0] == 2))
+    assert torch.any(out_zero[:, 0] == 1) and torch.any(out_zero[:, 0] == 2)
+    assert torch.all(out_zero[:, 1] == -1)
+
+    # 3. Multi-tile, multi-token chain (vocab_size=32000, num_speculative_tokens=3)
+    #    with target_probs <= draft_probs everywhere:
+    #    - pos 0 accepts (q == p == 0.5 at draft_id=25000),
+    #    - pos 1 rejects (q == 0 < p == 0.5 at draft_id=100) and falls back to
+    #      target support {30000, 31000} past the first tile, followed by -1 at
+    #      pos 2 and pos 3,
+    #    - pos 2 satisfies q == p == 0.5 in the second-loop acceptance counter;
+    #      seed=49098, offset=0 draws curand_uniform == 1.0f on the 4th draw at
+    #      row 73, exercising the second loop's u * p <= q check directly.
+    multi_b = 128
+    vocab_32k = 32000
+    multi_draft = torch.zeros((multi_b, 3, vocab_32k), device="cuda:0")
+    multi_target = torch.zeros((multi_b, 4, vocab_32k), device="cuda:0")
+    multi_draft[:, 0, 25000] = 0.5
+    multi_draft[:, 0, 26000] = 0.5
+    multi_target[:, 0, 25000] = 0.5
+    multi_target[:, 0, 26000] = 0.5
+    multi_draft[:, 1, 100] = 0.5
+    multi_draft[:, 1, 30000] = 0.25
+    multi_draft[:, 1, 31000] = 0.25
+    multi_target[:, 1, 30000] = 0.25
+    multi_target[:, 1, 31000] = 0.25
+    multi_draft[:, 2, 27000] = 0.5
+    multi_draft[:, 2, 28000] = 0.5
+    multi_target[:, 2, 27000] = 0.5
+    multi_target[:, 2, 28000] = 0.5
+    multi_target[:, 3, 29000] = 1.0
+    multi_draft_ids = (
+        torch.tensor([[25000, 100, 27000]], dtype=torch.int32, device="cuda:0")
+        .expand(multi_b, 3)
+        .contiguous()
+    )
+    out_multi, acc_multi, emit_multi = flashinfer.sampling.chain_speculative_sampling(
+        multi_draft,
+        multi_draft_ids,
+        multi_target,
+        deterministic=deterministic,
+        seed=49098,
+        offset=0,
+    )
+    assert torch.all(acc_multi == 2)
+    assert torch.all(emit_multi == 1)
+    assert torch.all(out_multi[:, 0] == 25000)
+    assert torch.all((out_multi[:, 1] == 30000) | (out_multi[:, 1] == 31000))
+    assert torch.any(out_multi[:, 1] == 30000) and torch.any(out_multi[:, 1] == 31000)
+    assert torch.all(out_multi[:, 2:] == -1)
+
+    # 4. Degenerate all-zero target_probs still emits token 0 rather than -1.
+    out_degenerate, acc_deg, emit_deg = flashinfer.sampling.chain_speculative_sampling(
+        torch.zeros((8, 1, 4), device="cuda:0"),
+        torch.zeros((8, 1), dtype=torch.int32, device="cuda:0"),
+        torch.zeros((8, 2, 4), device="cuda:0"),
+        deterministic=deterministic,
+        seed=42,
+        offset=0,
+    )
+    assert torch.all(acc_deg == 0)
+    assert torch.all(emit_deg == 0)
+    assert torch.all(out_degenerate[:, 0] == 0)
+    assert torch.all(out_degenerate[:, 1] == -1)
+
+
 @pytest.mark.parametrize("batch_size", [1, 99, 989])
 @pytest.mark.parametrize("vocab_size", [111, 32000, 128256])
 @pytest.mark.parametrize("p", [0.05, 0.1, 0.2, 0.7, 1])

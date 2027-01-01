@@ -3127,6 +3127,9 @@ def chain_speculative_sampling(
         Compared to input :attr:`draft_token_ids`, the output tensor has an additional
         token index at the end for the final token, if all previous tokens are accepted,
         another "bonus" token will be sampled from the target model's probability.
+        If the target distribution at the first rejected or bonus position has no
+        positive mass (e.g., all zero, negative, or NaN), token ``0`` is emitted at
+        that position.
         Shape: (batch_size, num_speculate_tokens + 1)
     output_accepted_token_num: torch.Tensor
         The number of tokens that can be accepted if each token is considered independently for each request.

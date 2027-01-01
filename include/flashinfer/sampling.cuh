@@ -2381,7 +2381,9 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     float q = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * d + draft_id],
           p = draft_probs[(row_idx * num_speculative_tokens + i) * d + draft_id];
     float u = curand_uniform(&curand_state);
-    if (u * p < q) {
+    // curand_uniform returns u in (0, 1] (including 1.0f), so use <= when q > 0
+    // to ensure q >= p > 0 accepts with probability 1 (#11648).
+    if (q > 0.0f && u * p <= q) {
       // accept the draft models output
       output_token_ids[row_idx * (num_speculative_tokens + 1) + i] = draft_id;
     } else {
@@ -2399,7 +2401,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     float u = curand_uniform(&curand_state);
     // The first rejected position was already sampled by the prefix loop. Consume this
     // draw to preserve the correction-sampling RNG sequence, but do not count it twice.
-    if (i != pos && u * p < q) {
+    if (i != pos && q > 0.0f && u * p <= q) {
       ++accepted_token_num;
     }
   }
@@ -2416,6 +2418,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   // Accumulate per thread across tiles and reduce once, as MinPSamplingFromProbKernel does.
   // Nothing in the loop reads the running total, so the per-tile reduction is not needed.
   float threadlocal_sum_relu_q_minus_p = 0;
+  float threadlocal_sum_q = 0;
 #pragma unroll 2
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     q_vec.fill(0);
@@ -2433,6 +2436,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
       relu_q_minus_p[j] = max(q_vec[j] - p_vec[j], 0.0f);
       threadlocal_sum_relu_q_minus_p += relu_q_minus_p[j];
+      threadlocal_sum_q += max(q_vec[j], 0.0f);
     }
   }
   sum_relu_q_minus_p =
@@ -2440,12 +2444,29 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
           .Sum(threadlocal_sum_relu_q_minus_p);
   if (tx == 0) {
     temp_storage.block_aggregate.value = sum_relu_q_minus_p;
+    // init the first rejected token to d
+    temp_storage.sampled_id = d;
+    temp_storage.last_valid_id = -1;
   }
-  // init the first rejected token to d
-  temp_storage.sampled_id = d;
   __syncthreads();
   sum_relu_q_minus_p = temp_storage.block_aggregate.value;
-  float u = curand_uniform(&curand_state) * sum_relu_q_minus_p;
+  // If target_probs <= draft_probs everywhere at a rejected position (e.g. due to
+  // unnormalized/rounded inputs or a zero-probability draft token), relu(q - p)
+  // has zero mass; fall back to sampling directly from target_probs so a valid
+  // token ID in [0, d) is always emitted at pos (#11648).
+  const bool fallback_to_target = !(sum_relu_q_minus_p > 0.0f);
+  float sampling_mass = sum_relu_q_minus_p;
+  if (fallback_to_target) {
+    float sum_q =
+        BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
+            .Sum(threadlocal_sum_q);
+    if (tx == 0) {
+      temp_storage.block_aggregate.value = sum_q;
+    }
+    __syncthreads();
+    sampling_mass = temp_storage.block_aggregate.value;
+  }
+  float u = curand_uniform(&curand_state) * sampling_mass;
 
   float aggregate_relu_q_minus_p(0);
   int last_valid_index = -1;
@@ -2456,7 +2477,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
       q_vec.cast_load(target_probs + (row_idx * (num_speculative_tokens + 1) + pos) * d +
                       i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-      if (pos != num_speculative_tokens) {
+      if (pos != num_speculative_tokens && !fallback_to_target) {
         // there is no draft_probs for the bonus token
         p_vec.cast_load(draft_probs + (row_idx * num_speculative_tokens + pos) * d +
                         i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
@@ -2466,7 +2487,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     vec_t<float, VEC_SIZE> relu_q_minus_p_vec;
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      relu_q_minus_p_vec[j] = max(q_vec[j] - p_vec[j], 0.0f);
+      relu_q_minus_p_vec[j] =
+          fallback_to_target ? max(q_vec[j], 0.0f) : max(q_vec[j] - p_vec[j], 0.0f);
     }
 
     DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
@@ -2484,6 +2506,9 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     // and the sum of probabilities is smaller than u
     // In this case, we use the last valid index as the sampled id
     sampled_id = temp_storage.last_valid_id;
+  }
+  if (sampled_id < 0) {
+    sampled_id = 0;
   }
   // set the first rejected token
   output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] = sampled_id;
