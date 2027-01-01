@@ -158,3 +158,75 @@ def test_aot_script_lint_switch(skip, linted):
     # The lint prefetches on its own; the skip path must do it explicitly.
     prefetched = "PYTHON /scripts/prefetch_jit_spec_headers.py" in result.stdout
     assert prefetched is not linted
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("capabilities", "add_moe", "expected_count"),
+    [
+        pytest.param(
+            {"sm107": True, "sm107a_exact": True},
+            True,
+            1,
+            id="exact-sm107a-registers-specialized-mxfp8",
+        ),
+        pytest.param(
+            {"sm107": True, "sm107a_exact": False},
+            True,
+            0,
+            id="general-sm107-does-not-register-exact-kernel",
+        ),
+        pytest.param(
+            {"sm107": True, "sm107a_exact": True},
+            False,
+            0,
+            id="exact-sm107a-with-moe-disabled",
+        ),
+    ],
+)
+def test_aot_specialized_mxfp8_registration_requires_exact_sm107a_and_moe(
+    monkeypatch, capabilities, add_moe, expected_count
+):
+    """CPU-only inventory check; no GPU or CUDA compiler is required."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from flashinfer import aot
+
+    for name in dir(aot):
+        if (
+            name.startswith("gen_")
+            and "_module" in name
+            and name != "gen_all_modules"
+        ):
+            spec = SimpleNamespace(name=name)
+            result = [spec] if name.endswith("_modules") else spec
+            monkeypatch.setattr(aot, name, Mock(return_value=result))
+    monkeypatch.setattr(aot, "gen_attention", Mock(return_value=()))
+    specialized_generator = aot.gen_mm_mxfp8_smallm_sm107_module
+
+    specs = aot.gen_all_modules(
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        capabilities,
+        add_comm=False,
+        add_gemma=False,
+        add_oai_oss=False,
+        add_moe=add_moe,
+        add_act=False,
+        add_misc=False,
+        add_xqa=False,
+    )
+
+    if expected_count:
+        specialized_generator.assert_called_once_with()
+    else:
+        specialized_generator.assert_not_called()
+    assert [spec.name for spec in specs].count(
+        specialized_generator.return_value.name
+    ) == expected_count
+
