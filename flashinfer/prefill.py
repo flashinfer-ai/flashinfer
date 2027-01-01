@@ -7281,6 +7281,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
             The calibration scale of key for fp8 or nvfp4 input, if not provided, will be set to ``1.0``.
         v_scale : Optional[Union[float, torch.Tensor]]
             The calibration scale of value for fp8 or nvfp4 input, if not provided, will be set to ``1.0``.
+            For ``backend="cute-dsl-prims"``, a contiguous CUDA float32 tensor of shape
+            ``[num_kv_heads]`` on the query device supplies one scale per KV head. Warm up
+            the tensor configuration before CUDA Graph capture and update its values
+            in place between replays.
         out : Optional[torch.Tensor]
             The output tensor, if not provided, will be allocated internally.
         lse : Optional[torch.Tensor]
@@ -9998,6 +10002,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         k: torch.Tensor,
         v: torch.Tensor,
         *args,
+        v_scale: Optional[Union[float, torch.Tensor]] = None,
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
         return_lse: Literal[False] = False,
@@ -10016,6 +10021,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         k: torch.Tensor,
         v: torch.Tensor,
         *args,
+        v_scale: Optional[Union[float, torch.Tensor]] = None,
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
         return_lse: Literal[True] = True,
@@ -10036,7 +10042,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         *args,
         q_scale: Optional[float] = None,
         k_scale: Optional[float] = None,
-        v_scale: Optional[float] = None,
+        v_scale: Optional[Union[float, torch.Tensor]] = None,
         o_scale: Optional[float] = None,
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
@@ -10070,8 +10076,12 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             The calibration scale of fp8 query, if not provided, will be set to ``1.0``.
         k_scale: Optional[float]
             The calibration scale of fp8 or nvfp4 key, if not provided, will be set to ``1.0``.
-        v_scale: Optional[float]
+        v_scale: Optional[Union[float, torch.Tensor]]
             The calibration scale of fp8 or nvfp4 value, if not provided, will be set to ``1.0``.
+            For ``backend="cute-dsl-prims"``, a contiguous CUDA float32 tensor of shape
+            ``[num_kv_heads]`` on the query device supplies one scale per KV head. Warm up
+            the tensor configuration before CUDA Graph capture and update its values
+            in place between replays.
         o_scale: Optional[float]
             The calibration scale of output, if not provided, will be set to ``1.0``.
         out : Optional[torch.Tensor]

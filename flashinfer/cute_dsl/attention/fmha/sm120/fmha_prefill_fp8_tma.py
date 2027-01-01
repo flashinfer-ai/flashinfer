@@ -2238,7 +2238,7 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         tma_k_desc: cutlass.GridConstant[cuda.TensorMap],
         tma_v_desc: cutlass.GridConstant[cuda.TensorMap],
         softmax_scale_log2: cutlass.Float32,
-        output_scale: cutlass.Float32,
+        output_scale: cutlass.Float32 | cute.Tensor,
         skip_softmax_threshold: cute.Tensor | None,
         seqlens_kv: cute.Tensor | None = None,
         cu_seqlens_q: cute.Tensor | None = None,
@@ -2256,8 +2256,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         :param tma_k_desc: Tensor map descriptor for K.
         :param tma_v_desc: Tensor map descriptor for V.
         :param softmax_scale_log2: ``softmax_scale * log2(e)``, pre-folded host-side.
-        :param output_scale: Scalar V dequantization scale folded into the
-            final normalization.
+        :param output_scale: Scalar or per-KV-head V dequantization scale
+            folded into the final normalization.
         :param skip_softmax_threshold: Optional e-based skip threshold for
             each request, shape ``[batch_size]``.
         :param seqlens_kv: Optional runtime K/V length for each request.
@@ -2916,11 +2916,15 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             # final sV tile. After that lifetime barrier, normalize O, stage an
             # stmatrix-friendly layout, and store 128b per lane to GMEM.
             sO = cutlass.Pointer(sKV.data_ptr(), dtype=o.dtype)
+            if cutlass.const_expr(isinstance(output_scale, cute.Tensor)):
+                value_scale = output_scale[kv_head_idx]
+            else:
+                value_scale = output_scale
             row_sum_inv_0 = (
-                cute.math.rcp(row_sum_0, approx=True, ftz=True) * output_scale
+                cute.math.rcp(row_sum_0, approx=True, ftz=True) * value_scale
             )
             row_sum_inv_1 = (
-                cute.math.rcp(row_sum_1, approx=True, ftz=True) * output_scale
+                cute.math.rcp(row_sum_1, approx=True, ftz=True) * value_scale
             )
             for d_frag_pair in cutlass.range_constexpr(self.pv_d_frags // 2):
                 o_off = (d_frag_pair * 2) * 4
@@ -3040,7 +3044,7 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         o: cute.Tensor,
         lse: cute.Tensor | None,
         softmax_scale_log2: cutlass.Float32,
-        output_scale: cutlass.Float32,
+        output_scale: cutlass.Float32 | cute.Tensor,
         skip_softmax_threshold: cute.Tensor | None,
         stream: cuda_driver.CUstream,
         seqlens_kv: cute.Tensor | None = None,
@@ -3062,7 +3066,7 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         :param o: Packed output ``(total_q, Hq, D)``.
         :param lse: Optional packed float32 log2 LSE ``(total_q,Hq)``.
         :param softmax_scale_log2: ``softmax_scale * log2(e)``.
-        :param output_scale: Scalar multiplier applied to normalized output.
+        :param output_scale: Scalar or per-KV-head multiplier applied to output.
         :param skip_softmax_threshold: E-based threshold for omitting tiles
             whose contribution is negligible, one float32 value per request.
             ``None`` selects the dense specialization.
