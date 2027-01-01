@@ -101,7 +101,13 @@ def _validate_cutlass_launch_tensors(
                 f"CUTLASS launch tensor {name} must be on workspace device "
                 f"{device}, got {tensor.device}."
             )
-    for name, tensor in (("query", query), ("KV cache", kv_cache), ("out", out)):
+    for name, tensor in (
+        ("query", query),
+        ("KV cache", kv_cache),
+        ("out", out),
+        ("kv_len", kv_len),
+        ("page_table", page_table),
+    ):
         if not tensor.is_contiguous():
             raise ValueError(
                 f"CUTLASS launch tensor {name} must be contiguous because "
