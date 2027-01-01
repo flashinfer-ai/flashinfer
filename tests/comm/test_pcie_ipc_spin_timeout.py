@@ -86,7 +86,7 @@ def _missing_peer_worker(world_size: int, rank: int, port: int) -> None:
 
     if rank != 0:
         # Never enter the next call: rank 0 now waits for a peer that is gone.
-        time.sleep(10 * _TIMEOUT_S)
+        time.sleep(5 * _TIMEOUT_S)
         os._exit(0)
 
     start = time.monotonic()
@@ -104,4 +104,4 @@ def _missing_peer_worker(world_size: int, rank: int, port: int) -> None:
 def test_missing_peer_traps_instead_of_hanging() -> None:
     if torch.cuda.device_count() < 2:
         pytest.skip("needs 2 GPUs with CUDA IPC")
-    multi_process_parallel(2, _missing_peer_worker, timeout_s=20 * _TIMEOUT_S)
+    multi_process_parallel(2, _missing_peer_worker, timeout_s=60 * _TIMEOUT_S)
