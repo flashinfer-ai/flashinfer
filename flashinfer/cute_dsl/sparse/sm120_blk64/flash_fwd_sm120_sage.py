@@ -166,6 +166,8 @@ class BlockSparseAttnForwardSageSm120Blk64(BatchedStaticSchedulerMixin):
         mV: cute.Tensor,
         mO: cute.Tensor,
         mLSE: Optional[cute.Tensor],
+        mSinks: Optional[cute.Tensor],
+        mSinkQOffset: Optional[cute.Tensor],
         mQScale: cute.Tensor,
         mKScale: cute.Tensor,
         mVScale: cute.Tensor,
@@ -585,27 +587,93 @@ class BlockSparseAttnForwardSageSm120Blk64(BatchedStaticSchedulerMixin):
 
             n_tile_idx = next_n_tile_idx
 
-        final_ratio = _finalize_softmax_sage(sum_m)
+        if cutlass.const_expr(mSinks is not None):
+            sink_val = mSinks[work_desc.qo_head_idx]
+            sum_m.store(kernel_utils.warp_reduce(sum_m.load(), operator.add, width=4))
+            final_ratio = cute.make_rmem_tensor_like(sum_m, cutlass.Float32)
+            sink_lse = cute.make_rmem_tensor_like(sum_m, cutlass.Float32)
+            if cutlass.const_expr(mSinkQOffset is not None):
+                mSinkOff_slice = mSinkQOffset[
+                    None, work_desc.qo_head_idx, work_desc.batch_idx
+                ]
+            for m in cutlass.range_constexpr(cute.size(sum_m)):
+                row_idx = work_desc.qo_tile_idx * self.tile_size + tScS_mn[m, 0][0]
+                eff_sink = sink_val
+                if cutlass.const_expr(mSinkQOffset is not None):
+                    if row_idx < mQ.shape[0]:
+                        eff_sink = sink_val - mSinkOff_slice[row_idx]
+                eff_sink_log2e = eff_sink * cutlass.Float32(1.44269504088896340736)
+                final_sum = sum_m[m]
+                rm = max_m[m]
+                if rm != -cutlass.Float32.inf:
+                    delta = eff_sink_log2e - (
+                        rm - cutlass.Float32(self.softmax_p_scale_log2)
+                    )
+                    if delta > cutlass.Float32(0.0):
+                        # Numerically stable dominant-sink normalization:
+                        # 1 / (final_sum + 2^delta) = 2^(-delta) / (1 + final_sum * 2^(-delta))
+                        # Preserves representable contributions through gVScale without overflow.
+                        inv_exp = cute.math.exp2(-delta, fastmath=True)
+                        denom = cutlass.Float32(1.0) + final_sum * inv_exp
+                        is_bad = denom == 0.0 or denom != denom
+                        final_ratio[m] = inv_exp * cute.arch.rcp_approx(
+                            denom if not is_bad else cutlass.Float32(1.0)
+                        )
+                        sink_lse[m] = (
+                            eff_sink
+                            if is_bad
+                            else eff_sink
+                            + cute.math.log2(denom, fastmath=True)
+                            * cutlass.Float32(0.693147180559945309417)
+                        )
+                    else:
+                        denom = final_sum + cute.math.exp2(delta, fastmath=True)
+                        is_bad = denom == 0.0 or denom != denom
+                        final_ratio[m] = cute.arch.rcp_approx(
+                            denom if not is_bad else cutlass.Float32(1.0)
+                        )
+                        sink_lse[m] = (
+                            eff_sink
+                            if is_bad
+                            else (
+                                rm
+                                + cute.math.log2(denom, fastmath=True)
+                                - cutlass.Float32(self.softmax_p_scale_log2)
+                            )
+                            * cutlass.Float32(0.693147180559945309417)
+                        )
+                else:
+                    final_ratio[m] = cutlass.Float32(0.0)
+                    sink_lse[m] = eff_sink
+        else:
+            final_ratio = _finalize_softmax_sage(sum_m)
         if cutlass.const_expr(mLSE is not None):
             mLSE_slice = mLSE[None, work_desc.qo_head_idx, work_desc.batch_idx]
             # sum_m includes the FP8 P exponent shift. max_m is already in
             # the scaled log2 score domain, unlike the BF16 kernel's max.
             for m in cutlass.range_constexpr(cute.size(sum_m)):
-                row_idx = work_desc.qo_tile_idx * self.tile_size + tScS_mn[m, 0][0]
-                if tScS_mn[m, 0][1] == 0:
-                    if row_idx < mQ.shape[0]:
-                        final_sum = sum_m[m]
-                        value = (
-                            -cutlass.Float32.inf
-                            if final_sum == 0.0 or final_sum != final_sum
-                            else (
-                                max_m[m]
-                                + cute.math.log2(final_sum, fastmath=True)
-                                - self.softmax_p_scale_log2
+                lse_row_idx = work_desc.qo_tile_idx * self.tile_size + tScS_mn[m, 0][0]
+                if cutlass.const_expr(mSinks is not None):
+                    lse_val = sink_lse[m]
+                else:
+                    lse_sum = sum_m[m]
+                    lse_is_bad = lse_sum == 0.0 or lse_sum != lse_sum
+                    lse_val = (
+                        -cutlass.Float32.inf
+                        if lse_is_bad
+                        else (
+                            max_m[m]
+                            + cute.math.log2(
+                                lse_sum if not lse_is_bad else cutlass.Float32(1.0),
+                                fastmath=True,
                             )
-                            * 0.693147180559945309417
+                            - self.softmax_p_scale_log2
                         )
-                        mLSE_slice[row_idx] = value
+                        * 0.693147180559945309417
+                    )
+                if tScS_mn[m, 0][1] == 0:
+                    if lse_row_idx < mQ.shape[0]:
+                        mLSE_slice[lse_row_idx] = lse_val
 
         _rescale_o_with_sage_v_scale_fp8(
             tOrO,
@@ -654,6 +722,10 @@ class BlockSparseAttnForwardSageSm120Blk64(BatchedStaticSchedulerMixin):
         mV: cute.Tensor,  # (value_dim, seqlen, nheads, batch)
         mO: cute.Tensor,  # (value_dim, seqlen, nheads, batch)
         mLSE: Optional[cute.Tensor],  # (seqlen, nheads, batch), centered-score LSE
+        mSinks: Optional[cute.Tensor],  # (nheads_q,) FP32 learned attention sinks
+        mSinkQOffset: Optional[
+            cute.Tensor
+        ],  # (seqlen, nheads, batch) FP32 K-centering offset
         mQScale: cute.Tensor,  # (ceil_div(seqlen_q, 128) * 4, nheads_q, batch)
         mKScale: cute.Tensor,  # (ceil_div(seqlen_k, 64), nheads_kv, batch)
         mVScale: cute.Tensor,  # (value_dim, nheads_kv, batch)
@@ -844,6 +916,8 @@ class BlockSparseAttnForwardSageSm120Blk64(BatchedStaticSchedulerMixin):
             tma_tensor_V,
             tma_tensor_O,
             mLSE,
+            mSinks,
+            mSinkQOffset,
             mQScale,
             mKScale,
             mVScale,

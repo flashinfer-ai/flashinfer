@@ -383,6 +383,8 @@ def bsa_attn_sm120_blk64_sage_fwd(
     backend: str = "cake",
     return_lse: bool = False,
     lse: Optional[torch.Tensor] = None,
+    sinks: Optional[torch.Tensor] = None,
+    sink_q_offset: Optional[torch.Tensor] = None,
 ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
     """Run prequantized SM120 Sage block-sparse attention.
 
@@ -462,13 +464,25 @@ def bsa_attn_sm120_blk64_sage_fwd(
         Backend name. ``"cake"`` (default) or ``"cute_dsl"``.
 
     return_lse : bool
-        For cute_dsl only, return (out, lse). LSE is FP32 [B,H,Sq] for
-        the prequantized centered-QK scores; callers using K centering must
-        add the corresponding per-query score offset before sink correction.
-        Rows with no valid selected keys have LSE equal to negative infinity.
+        For cute_dsl only, return (out, lse). When ``sinks`` is ``None``, LSE
+        is FP32 [B,H,Sq] for the prequantized centered-QK scores (with ``-inf``
+        for rows with no valid selected keys), so callers using K centering
+        must add the per-query score offset before external sink correction.
+        When ``sinks`` is supplied, LSE already includes the effective sink
+        term ``logaddexp(centered_lse, eff_sink)`` (equal to ``eff_sink`` on
+        empty rows); do not apply external sink correction again.
     lse : torch.Tensor, optional
         Caller-owned contiguous FP32 [B,H,Sq] LSE buffer for cute_dsl.
-        When supplied without return_lse, filled while the return stays out.
+        When supplied without return_lse, filled while the return stays out
+        (following the same ``sinks`` LSE convention as ``return_lse``).
+    sinks : torch.Tensor, optional
+        Contiguous FP32 [num_heads] per-head learned attention sinks fused
+        directly into the cute_dsl softmax epilogue. When supplied, any
+        returned or written ``lse`` already incorporates the effective sink.
+    sink_q_offset : torch.Tensor, optional
+        Contiguous FP32 [B, H, Sq] per-query score offset (e.g. ``softmax_scale *
+        (q @ k_mean)`` when K was centered during quantization). Subtracted from
+        ``sinks`` per query row so sink fusion matches uncentered attention exactly.
 
     Returns
     -------
@@ -500,6 +514,10 @@ def bsa_attn_sm120_blk64_sage_fwd(
     if backend == "cake" and (return_lse or lse is not None):
         raise ValueError("SM120 Sage LSE is supported only by backend=cute_dsl")
     if backend == "cake":
+        if sinks is not None or sink_q_offset is not None:
+            raise ValueError(
+                "sinks fusion is currently supported only with backend='cute_dsl'"
+            )
         if out is None:
             raise ValueError("backend='cake' requires a caller-owned out tensor")
         from flashinfer.cake_sage_block_sparse_attention_backend import (  # noqa: PLC0415
@@ -661,6 +679,46 @@ def bsa_attn_sm120_blk64_sage_fwd(
         if write_lse
         else None
     )
+    if sinks is not None:
+        if (
+            sinks.dtype != torch.float32
+            or sinks.ndim != 1
+            or sinks.shape[0] != num_heads
+            or sinks.device != q_int8.device
+            or not sinks.is_contiguous()
+        ):
+            raise ValueError(
+                f"sinks must be contiguous CUDA FP32 [num_heads={num_heads}] on {q_int8.device}, "
+                f"got shape={tuple(sinks.shape)} dtype={sinks.dtype} device={sinks.device}"
+            )
+    if sink_q_offset is not None:
+        if sinks is None:
+            raise ValueError("sink_q_offset requires sinks to be provided")
+        if (
+            sink_q_offset.dtype != torch.float32
+            or sink_q_offset.shape != tuple(q_int8.shape[:3])
+            or sink_q_offset.device != q_int8.device
+            or not sink_q_offset.is_contiguous()
+        ):
+            raise ValueError(
+                f"sink_q_offset must be contiguous CUDA FP32 {tuple(q_int8.shape[:3])} "
+                f"on {q_int8.device}, got shape={tuple(sink_q_offset.shape)} dtype={sink_q_offset.dtype}"
+            )
+    sinks_cute = (
+        to_cute_tensor(sinks, assumed_align=4, leading_dim=0, enable_tvm_ffi=False)
+        if sinks is not None
+        else None
+    )
+    sink_q_offset_cute = (
+        to_cute_tensor(
+            sink_q_offset.permute(2, 1, 0),
+            assumed_align=4,
+            leading_dim=0,
+            enable_tvm_ffi=False,
+        )
+        if sink_q_offset is not None
+        else None
+    )
 
     (
         has_block_nums,
@@ -740,6 +798,8 @@ def bsa_attn_sm120_blk64_sage_fwd(
         int(head_dim),
         int(gqa_ratio),
         bool(write_lse),
+        bool(sinks is not None),
+        bool(sink_q_offset is not None),
         bool(has_block_nums),
         bool(has_block_sizes),
         int(block_sizes_mode),
@@ -762,6 +822,8 @@ def bsa_attn_sm120_blk64_sage_fwd(
         v_cute,
         out_cute,
         lse_cute,
+        sinks_cute,
+        sink_q_offset_cute,
         q_scale_cute,
         k_scale_cute,
         v_scale_cute,
