@@ -493,15 +493,16 @@ __device__ __forceinline__ void softmax(unsigned source, Shared<PerLane>& sm, in
     ptx::tcgen05_wait_ld();
     commit_ready<PerLane>(sm.drained + wg);
   }
-  float peaks[8];
+  constexpr int partials = PerLane ? 2 : 8;
+  float peaks[partials];
 #pragma unroll
-  for (int i = 0; i < 8; i++) peaks[i] = -CUDART_INF_F;
+  for (int i = 0; i < partials; i++) peaks[i] = -CUDART_INF_F;
 #pragma unroll
   for (int i = 0; i < 128; i++)
-    peaks[i % 8] = fmaxf(peaks[i % 8], __uint_as_float(scores[i / 32][i % 32]));
+    peaks[i % partials] = fmaxf(peaks[i % partials], __uint_as_float(scores[i / 32][i % 32]));
   float peak = peaks[0];
 #pragma unroll
-  for (int i = 1; i < 8; i++) peak = fmaxf(peak, peaks[i]);
+  for (int i = 1; i < partials; i++) peak = fmaxf(peak, peaks[i]);
 #endif
   float next = peak * scale > anchor + 4.f ? peak * scale : anchor;
   if constexpr (!kSm103 && !SkipMass) {
