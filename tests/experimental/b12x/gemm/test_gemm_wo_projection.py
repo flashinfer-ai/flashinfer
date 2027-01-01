@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from b12x._lib import dense_gemm as dense_module
 from b12x.gemm._shared.wo_mxfp8 import (
     FP8_E4M3_MAX,
     MXFP8Rows,
@@ -23,6 +24,7 @@ from b12x.gemm._shared.wo_mxfp8 import (
     quantize_wo_projection_weights_mxfp8_torch,
     wo_a_dense_gemm_mxfp8,
     wo_b_dense_gemm_mxfp8,
+    wo_projection_mxfp8,
 )
 
 from b12x.testing.reference.helpers import require_b12x
@@ -804,6 +806,48 @@ def test_two_gemm_wo_projection_replays_under_graph(wo_session) -> None:
 
     torch.testing.assert_close(binding.output[:, :, 0], eager, rtol=0, atol=0)
     graph.reset()
+
+
+def test_wo_projection_mxfp8_captured_before_eager(
+    wo_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With the cached 1.0 alpha not yet created, a captured call must not leave
+    # its 1.0 for later eager calls: it is filled only when the graph replays.
+    require_b12x()
+    torch.manual_seed(31003)
+
+    tokens, groups, group_width, rank, hidden = 1, 2, 128, 64, 128
+    x_tgd = (
+        torch.randn((tokens, groups, group_width), device="cuda", dtype=torch.bfloat16)
+        / 4
+    )
+    wo_a_grd = (
+        torch.randn((groups, rank, group_width), device="cuda", dtype=torch.bfloat16)
+        / group_width**0.5
+    )
+    wo_b_hgr = (
+        torch.randn((hidden, groups * rank), device="cuda", dtype=torch.bfloat16)
+        / (groups * rank) ** 0.5
+    )
+    weights = quantize_wo_projection_weights_mxfp8_torch(wo_a_grd, wo_b_hgr)
+    binding = _make_wo_projection_binding(x_tgd, weights, session=wo_session)
+
+    # Compiles the kernels outside capture.
+    ref = wo_projection_mxfp8(binding=binding).clone()
+    torch.cuda.synchronize()
+    assert ref.abs().max() > 0
+    monkeypatch.setattr(dense_module, "_ALPHA_ONE_CACHE", {})
+    monkeypatch.setattr(dense_module, "_ALPHA_ONE_PENDING", {})
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wo_projection_mxfp8(binding=binding)
+    eager = wo_projection_mxfp8(binding=binding).clone()
+    torch.cuda.synchronize()
+    assert torch.equal(eager, ref)
+    binding.output.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(binding.output[:, :, 0], ref)
 
 
 def test_inv_rope_fused_wo_replays_under_graph_with_uninitialized_scale_padding(

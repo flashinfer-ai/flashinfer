@@ -264,6 +264,152 @@ def test_dense_gemm_fp4_swap_ab_small_tilen_matches_quantized_reference(
     torch.testing.assert_close(dense_out[:, :, 0], oracle, rtol=0, atol=0)
 
 
+class _GemmWithoutAlpha:
+    # A GEMM that omits alpha, and its eager result. The swap-AB epilogue
+    # multiplies by alpha even when it is omitted.
+    def __init__(self) -> None:
+        lhs, _ = _make_quantized_operand((1, 32, 128), dtype=torch.bfloat16)
+        rhs, _ = _make_quantized_operand((1, 64, 128), dtype=torch.bfloat16)
+        self.operands = lhs, rhs
+        # Compiles the kernel outside capture and tracing.
+        self.ref = self(*self.operands).clone()
+        torch.cuda.synchronize()
+        assert self.ref.abs().max() > 0
+
+    def __call__(self, lhs, rhs, out=None, stream=None) -> torch.Tensor:
+        return dense_gemm(
+            lhs,
+            rhs,
+            out=out,
+            ab_dtype="float4_e2m1fn",
+            sf_dtype="float8_e4m3fn",
+            c_dtype="bfloat16",
+            sf_vec_size=16,
+            mma_tiler_mn=(64, 32),
+            load_path="tma",
+            swap_ab=True,
+            stream=stream,
+        )
+
+
+@pytest.fixture
+def gemm_without_alpha(monkeypatch: pytest.MonkeyPatch) -> _GemmWithoutAlpha:
+    # Starts with no 1.0 alpha on the device.
+    require_b12x()
+    gemm = _GemmWithoutAlpha()
+    monkeypatch.setattr(dense_module, "_ALPHA_ONE_CACHE", {})
+    monkeypatch.setattr(dense_module, "_ALPHA_ONE_PENDING", {})
+    return gemm
+
+
+def _keep_busy(stream: torch.cuda.Stream) -> None:
+    with torch.cuda.stream(stream):
+        x = torch.ones((4096, 4096), device="cuda")
+        # A freed zero block: a fill queued on this stream reads as 0.0 until
+        # it runs.
+        zeros = torch.zeros((1,), device="cuda")
+        torch.cuda.synchronize()
+        del zeros
+        for _ in range(32):
+            torch.mm(x, x)
+
+
+def test_dense_gemm_without_alpha_captured_before_eager(gemm_without_alpha) -> None:
+    # A 1.0 filled under capture is 1.0 only after the graph replays, so an
+    # eager call before the first replay must not read it.
+    gemm = gemm_without_alpha
+    out, eager = torch.zeros_like(gemm.ref), torch.zeros_like(gemm.ref)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gemm(*gemm.operands, out)
+    gemm(*gemm.operands, eager)
+    torch.cuda.synchronize()
+    assert torch.equal(eager, gemm.ref)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, gemm.ref)
+
+
+@pytest.mark.parametrize("form", ["raw_handle", "handle_1"])
+def test_dense_gemm_without_alpha_first_call_on_another_stream(
+    gemm_without_alpha, form: str
+) -> None:
+    # The first call must fill its 1.0 on the stream it launches on. A second
+    # call on another stream must not read that 1.0 before it is filled.
+    gemm = gemm_without_alpha
+    if form == "raw_handle":
+        side = torch.cuda.Stream()
+        stream = side.cuda_stream
+    else:
+        # Handle 1 is the legacy default stream.
+        side, stream = torch.cuda.default_stream(), 1
+    current = torch.cuda.Stream()
+    out, second = torch.zeros_like(gemm.ref), torch.zeros_like(gemm.ref)
+    _keep_busy(current)
+    with torch.cuda.stream(current):
+        gemm(*gemm.operands, out, stream)
+    torch.cuda.synchronize()
+    assert torch.equal(out, gemm.ref)
+
+    dense_module._ALPHA_ONE_PENDING.clear()
+    _keep_busy(side)
+    with torch.cuda.stream(current):
+        gemm(*gemm.operands, out, stream)
+        gemm(*gemm.operands, second)
+        torch.cuda.synchronize()
+        assert torch.equal(second, gemm.ref)
+        # The first 1.0 is filled by now, so it is cached for later calls.
+        gemm(*gemm.operands, out)
+    assert len(dense_module._ALPHA_ONE_CACHE) == 1
+
+
+def test_dense_gemm_without_alpha_beside_a_global_capture(gemm_without_alpha) -> None:
+    # First calls on a stream that is not capturing must work while a
+    # global-mode capture is open, and must not break that capture.
+    gemm, side = gemm_without_alpha, torch.cuda.Stream()
+    outs = [torch.zeros_like(gemm.ref) for _ in range(2)]
+    counter = torch.zeros((1,), device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    # Makes the first call allocate instead of reusing a freed block.
+    torch.cuda.empty_cache()
+    with torch.cuda.graph(graph, capture_error_mode="global"):
+        counter.add_(1)
+        for out in outs:
+            gemm(*gemm.operands, out, side)
+    torch.cuda.synchronize()
+    assert all(torch.equal(out, gemm.ref) for out in outs)
+    graph.replay()
+    assert counter.item() == 1
+
+
+@pytest.mark.parametrize("pass_stream", [False, True])
+def test_dense_gemm_without_alpha_compiles_before_the_1_0_exists(
+    gemm_without_alpha, pass_stream: bool
+) -> None:
+    # The compiled call must fill its 1.0 on the stream the GEMM launches on.
+    gemm, side = gemm_without_alpha, torch.cuda.Stream()
+    # A raw handle: Dynamo in torch 2.13 and 2.14 cannot trace a Stream object.
+    stream = side.cuda_stream if pass_stream else None
+
+    def run(lhs, rhs):
+        return gemm(lhs, rhs, stream=stream)
+
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(run, backend="aot_eager", fullgraph=True)
+        # Traces before the stream is busy: tracing gives a late fill time.
+        compiled(*gemm.operands)
+        dense_module._ALPHA_ONE_CACHE.clear()
+        dense_module._ALPHA_ONE_PENDING.clear()
+        _keep_busy(torch.cuda.current_stream())
+        out = compiled(*gemm.operands)
+        torch.cuda.synchronize()
+    finally:
+        torch._dynamo.reset()
+    assert torch.equal(out, gemm.ref)
+
+
 def test_dense_gemm_fp4_small_tilen_support_matrix() -> None:
     base = dict(
         ab_dtype=cutlass.Float4E2M1FN,
