@@ -136,7 +136,7 @@ def test_attention_handle_binds_current_stream_by_device(monkeypatch):
     from flashinfer.cudnn import utils
 
     current = threading.local()
-    handles, bound, queries, contexts = itertools.count(1), [], [], []
+    handles, bound, queries, contexts, seeded = itertools.count(1), [], [], [], []
 
     def raw_stream(index):
         queries.append(index)
@@ -154,6 +154,7 @@ def test_attention_handle_binds_current_stream_by_device(monkeypatch):
     )
     monkeypatch.setattr(utils, "_attention_handles", threading.local())
     monkeypatch.setattr(utils, "_get_current_raw_stream", raw_stream)
+    monkeypatch.setattr(utils, "seed_cudnn_frontend_bundles", seeded.append)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.cuda, "device", device_context)
     device = torch.device("cuda", 1)
@@ -166,6 +167,8 @@ def test_attention_handle_binds_current_stream_by_device(monkeypatch):
     second = utils.get_cudnn_attention_handle(backend, device=torch.device("cuda", 0))
     assert second != first and queries[-1] == 0
     assert contexts == [device, torch.device("cuda", 0)]
+    # Each new handle seeds the bundle for the device it was requested on.
+    assert seeded == [1, 0]
 
     # An explicit Stream remains authoritative, independent of current state.
     explicit = SimpleNamespace(device=device, cuda_stream=303)
@@ -209,7 +212,7 @@ def test_attention_handle_keeps_torch_stream_fallback(monkeypatch, fallback):
     def raw_stream(index):
         raise AssertionError("fallback must retain Torch lazy-init/device resolution")
 
-    bound = []
+    bound, seeded = [], []
     backend = SimpleNamespace(
         create_handle=lambda: 17,
         destroy_handle=lambda handle: None,
@@ -222,9 +225,10 @@ def test_attention_handle_keeps_torch_stream_fallback(monkeypatch, fallback):
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: fallback != "cold")
     monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
     monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(utils, "seed_cudnn_frontend_bundles", seeded.append)
     assert utils.get_cudnn_attention_handle(backend, device=requested) == 17
     expected_index = 1 if fallback in ("cold", "missing") else None
-    assert calls == [expected_index] and bound == [(17, 515)]
+    assert calls == [expected_index] and bound == [(17, 515)] and seeded == [1]
     assert set(utils._attention_handles.handles) == {resolved}
 
 
@@ -1043,3 +1047,95 @@ def test_prefill_capacity_is_a_plan_descriptor(monkeypatch, supported, shape_ove
         assert larger.metadata.max_total_num_rows >= 384
     else:
         assert first.max_total_num_rows is None
+
+
+@pytest.mark.cpu_only
+def test_bundle_builder_compiles_what_an_installed_bundle_would_serve(
+    monkeypatch, tmp_path
+):
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from flashinfer.cudnn import aot_bundle
+    from flashinfer.jit import env as jit_env
+
+    installed = tmp_path / "installed"
+    (installed / aot_bundle.BUNDLE_DIR_NAME).mkdir(parents=True)
+    roots = []
+    cache = SimpleNamespace(
+        read_entry=None, seed_entry=None, add_lookup_root=roots.append
+    )
+    monkeypatch.setitem(
+        sys.modules, "cudnn.frost", SimpleNamespace(compiled_cache=cache)
+    )
+    monkeypatch.setattr(jit_env, "FLASHINFER_AOT_DIRS", (installed,))
+    monkeypatch.setattr(
+        "flashinfer.utils._configure_cudnn_compiled_cache", lambda: None
+    )
+
+    def child(argv, env, check):
+        # The warmups seed first; a registered bundle then serves the kernel in place,
+        # and cuDNN-FE records it only in its own inner recording.
+        monkeypatch.setattr(os, "environ", env)
+        aot_bundle.seed_cudnn_frontend_bundles.cache_clear()
+        aot_bundle.seed_cudnn_frontend_bundles()
+        if len(argv) > 4:
+            Path(argv[4]).write_text("[]")
+        if roots:
+            return
+        entry = Path(env["CUDNN_FRONTEND_COMPILED_CACHE"]) / "v2" / "env" / "compiled"
+        entry.mkdir(parents=True)
+        (entry / "entry.json").write_text("{}")
+        (entry.parent / "manifest.json").write_text(json.dumps({"tier": "portable"}))
+
+    monkeypatch.setattr(subprocess, "run", child)
+    try:
+        assert aot_bundle.build_cudnn_frontend_bundle(tmp_path / "out", (), (), ()) == 1
+        assert roots == []
+    finally:
+        aot_bundle.seed_cudnn_frontend_bundles.cache_clear()
+
+
+def test_bundle_seeding_skips_inaccessible_roots(monkeypatch, tmp_path):
+    """A bundle root whose probe or registration raises OSError is skipped; the others are registered."""
+    import pathlib
+    import sys
+
+    from flashinfer import utils
+    from flashinfer.cudnn import aot_bundle
+    from flashinfer.jit import env
+
+    dirs = [tmp_path / name for name in ("denied", "refused", "ok")]
+    for d in dirs:
+        (d / aot_bundle.BUNDLE_DIR_NAME).mkdir(parents=True)
+    denied, refused, ok = (d / aot_bundle.BUNDLE_DIR_NAME for d in dirs)
+    registered = []
+
+    def add_lookup_root(root):
+        if root == refused:
+            raise PermissionError(13, "Permission denied", str(root))
+        registered.append(root)
+
+    fake = SimpleNamespace(
+        read_entry=None, seed_entry=None, add_lookup_root=add_lookup_root
+    )
+    monkeypatch.setitem(sys.modules, "cudnn.frost.compiled_cache", fake)
+    monkeypatch.setitem(
+        sys.modules, "cudnn.frost", SimpleNamespace(compiled_cache=fake)
+    )
+    monkeypatch.delenv("FLASHINFER_CUDNN_BUNDLE_BUILD", raising=False)
+    monkeypatch.setattr(env, "FLASHINFER_AOT_DIRS", [str(d) for d in dirs])
+    monkeypatch.setattr(utils, "_configure_cudnn_compiled_cache", lambda: None)
+    is_dir = pathlib.Path.is_dir
+
+    def probe(self, *args, **kwargs):
+        if self == denied:
+            raise PermissionError(13, "Permission denied", str(self))
+        return is_dir(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "is_dir", probe)
+    assert aot_bundle.seed_cudnn_frontend_bundles() == 1
+    assert registered == [ok]

@@ -205,9 +205,13 @@ def validate_provider(
     # CuTe-DSL modules: <module>_<target>_cute_dsl/{*.o, meta.json}, where the
     # target is the provider's own tag or, for a family provider, a member's.
     targets = provider_cute_dsl_targets(provider)
+    cudnn_prefix = f"{so_prefix}cudnn_frontend/"
+    validate_cudnn_frontend_bundle(wheel, cudnn_prefix, targets, manifest)
     cute_dsl_modules: dict[str, str] = {}
     for path in wheel.contents:
         if not path.startswith(so_prefix) or not path.endswith(".o"):
+            continue
+        if path.startswith(cudnn_prefix):
             continue
         parts = path.removeprefix(so_prefix).split("/")
         target = next((t for t in targets if parts[0].endswith(f"_{t}_cute_dsl")), None)
@@ -249,6 +253,46 @@ def validate_provider(
         f"Provider entry point does not match {expected_entry_point}",
     )
     return manifest, module_paths
+
+
+def validate_cudnn_frontend_bundle(
+    wheel: Wheel, prefix: str, targets: tuple[str, ...], manifest: dict[str, Any]
+) -> None:
+    """Check the cuDNN-FE compiled-cache entries a provider ships under ``prefix``.
+
+    cuDNN-FE lays an entry out as ``<schema>/<environment>/<key>/{entry.json,kernel.o}``
+    next to ``<schema>/<environment>/manifest.json``. Only portable environments
+    compiled for one of the provider's own CuTe-DSL targets may ship.
+    """
+    paths = [path for path in wheel.contents if path.startswith(prefix)]
+    require(
+        bool(manifest.get("cudnn_frontend")) == bool(paths),
+        "Provider manifest cudnn_frontend flag does not match its cuDNN-FE entries",
+    )
+    environments: set[str] = set()
+    entries: dict[str, set[str]] = {}
+    for path in paths:
+        parts = path.removeprefix(prefix).split("/")
+        if len(parts) == 3 and parts[2] == "manifest.json":
+            environments.add("/".join(parts[:2]))
+        elif len(parts) == 4 and parts[3] in ("entry.json", "kernel.o"):
+            entries.setdefault("/".join(parts[:3]), set()).add(parts[3])
+        else:
+            require(False, f"Unexpected provider cuDNN-FE path: {path}")
+    with zipfile.ZipFile(wheel.path) as archive:
+        for environment in environments:
+            env = json.loads(archive.read(f"{prefix}{environment}/manifest.json"))
+            capability = str(env.get("compute_capability", "")).replace(".", "")
+            require(
+                env.get("tier") == "portable" and f"sm{capability}a" in targets,
+                f"cuDNN-FE environment {environment} is not portable for {targets}",
+            )
+    for entry, files in entries.items():
+        require(
+            files == {"entry.json", "kernel.o"}
+            and entry.rsplit("/", 1)[0] in environments,
+            f"Incomplete provider cuDNN-FE entry: {prefix}{entry}",
+        )
 
 
 def validate_shim(
