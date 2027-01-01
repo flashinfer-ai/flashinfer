@@ -88,6 +88,8 @@ from ...quantization.nvfp4_quantization_utils import (
 )
 from ...utils import supported_compute_capability
 from .moe_utils import (
+    _allocate_moe_sort_buffers,
+    get_max_num_tiles,
     _moe_output_memset_on_stream,
     moe_output_memset_inplace,
     moe_sort,
@@ -98,6 +100,8 @@ from .moe_utils import (
     validate_pre_fc2_routing,
     NVFP4_BLOCK_SIZE,
     NVFP4_VALUES_PER_BYTE,
+    NVFP4_SF_TILE_COLS,
+    NVFP4_SF_TILE_ROWS,
     PRE_FC2_TILE_SIZE,
     PRE_FC2_MMA_SHAPE,
     PRE_FC2_CLUSTER_SHAPE,
@@ -113,6 +117,7 @@ from .blockscaled_contiguous_grouped_gemm_finalize_fusion import (
 from .tuner import (
     ALL_W4A8_MOE_TACTICS,
     DEFAULT_BLACKWELL_MOE_TACTIC,
+    VALID_TILE_SIZES,
     CuteDslFusedMoERunner,
     CuteDslFusedMoEW4A16Runner,
     W4A16_MOE_TACTICS,
@@ -1523,6 +1528,74 @@ def _moe_core_impl(
 # =============================================================================
 
 
+class _W4A4Workspace:
+    """Fixed storage for one wrapper's routing and packed GEMM1 outputs."""
+
+    def __init__(
+        self,
+        capacity: int,
+        top_k: int,
+        local_experts: int,
+        intermediate_size: int,
+        device: str,
+    ):
+        self.capacity = capacity
+        self.top_k = top_k
+        self.local_experts = local_experts
+        # A smaller tile can need more descriptors, while a larger tile
+        # can need more padded rows. Bound each independently.
+        tiles = {
+            tile: get_max_num_tiles(capacity, top_k, local_experts, tile)
+            for tile in VALID_TILE_SIZES
+        }
+        rows = max(tile * count for tile, count in tiles.items())
+        if rows > torch.iinfo(torch.int32).max:
+            raise ValueError("Workspace padded row indices must fit in int32")
+        self.routing = _allocate_moe_sort_buffers(
+            capacity, top_k, max(tiles.values()), rows, device
+        )
+        self.packed = torch.empty(
+            (rows, intermediate_size // NVFP4_VALUES_PER_BYTE),
+            dtype=torch.uint8,
+            device=device,
+        )
+        # GEMM1 stores scales in 128-row by 4-block atoms. Slice whole
+        # atoms before viewing the active prefix in MMA layout.
+        atom_width = NVFP4_BLOCK_SIZE * NVFP4_SF_TILE_COLS
+        self.scale_cols = (intermediate_size + atom_width - 1) // atom_width
+        self.scales = torch.empty(
+            (
+                rows // NVFP4_SF_TILE_ROWS,
+                NVFP4_SF_TILE_ROWS * NVFP4_SF_TILE_COLS * self.scale_cols,
+            ),
+            dtype=torch.uint8,
+            device=device,
+        )
+
+    def views(
+        self, num_tokens: int, tile_size: int, per_token: bool
+    ) -> Tuple[Dict[str, torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if tile_size not in VALID_TILE_SIZES:
+            raise ValueError(f"Unsupported workspace tile size {tile_size}")
+        tiles = get_max_num_tiles(num_tokens, self.top_k, self.local_experts, tile_size)
+        rows = tiles * tile_size
+        # Kernel shapes depend on these extents, including for smaller
+        # replays on a wrapper shared by several graphs.
+        routing = self.routing.copy()
+        for key in ("out_tile_idx_to_expert_idx", "out_tile_idx_to_mn_limit"):
+            routing[key] = routing[key][:tiles]
+        key = "out_expanded_idx_to_permuted_idx"
+        routing[key] = routing[key][:num_tokens]
+        key = "out_permuted_idx_to_expanded_idx"
+        routing[key] = routing[key][:rows]
+        if per_token:
+            # The per-token path emits an unquantized intermediate.
+            return routing, None, None
+        m_tiles = rows // NVFP4_SF_TILE_ROWS
+        scales = self.scales[:m_tiles].view(32, 4, m_tiles, 4, self.scale_cols, 1)
+        return routing, self.packed[:rows], scales
+
+
 class CuteDslMoEWrapper:
     """Wrapper class for CuteDSL MoE with CUDA graph and auto-tuning support.
 
@@ -1600,6 +1673,7 @@ class CuteDslMoEWrapper:
         swap_ab: bool = False,
         *,
         routing_weights_before_fc2: bool = False,
+        workspace_max_tokens: Optional[int] = None,
     ):
         r"""Configure the CuTe-DSL block-scaled fused-MoE wrapper.
 
@@ -1619,6 +1693,19 @@ class CuteDslMoEWrapper:
             Defaults to ``False``.
         max_num_tokens : Optional[int]
             Deprecated; accepted for backwards compatibility but ignored.
+        workspace_max_tokens : Optional[int]
+            Opt in to persistent routing and packed GEMM1 buffers for up to
+            this many tokens per call. Supported for W4A4 on SM10x with
+            ``swap_ab=False`` and ``routing_weights_before_fc2=False``.
+            Calls with per-token scales reuse only routing buffers. The
+            returned output still has its own storage. Defaults to ``None``,
+            which keeps per-call allocation.
+
+            Each wrapper retains its own workspace. Share a wrapper across
+            compatible layers to limit memory use. Serialize calls and graph
+            replays using the same workspace, and keep the wrapper alive
+            until all work and replays have completed. Use separate wrappers
+            for overlapping executions. Larger batches require a new wrapper.
         num_local_experts : Optional[int]
             Local experts for expert parallelism.  Defaults to
             ``num_experts``.
@@ -1702,6 +1789,49 @@ class CuteDslMoEWrapper:
         ):
             raise ValueError(
                 "Pre-FC2 routing weighting requires tile_size=128 and sf_vec_size=16"
+            )
+        self._workspace = None
+        if workspace_max_tokens is not None:
+            if (
+                not isinstance(workspace_max_tokens, int)
+                or isinstance(workspace_max_tokens, bool)
+                or workspace_max_tokens <= 0
+            ):
+                raise ValueError("workspace_max_tokens must be a positive integer")
+            if quant_mode != "w4a4" or swap_ab or routing_weights_before_fc2:
+                raise ValueError(
+                    "workspace_max_tokens requires W4A4 with swap_ab=False "
+                    "and routing_weights_before_fc2=False"
+                )
+            local_experts = (
+                num_experts if num_local_experts is None else num_local_experts
+            )
+            if (
+                not 0 < top_k <= num_experts
+                or local_experts <= 0
+                or not 0 <= local_expert_offset <= num_experts - local_experts
+            ):
+                raise ValueError("Invalid expert range for W4A4 workspace")
+            if (
+                sf_vec_size != NVFP4_BLOCK_SIZE
+                or min(hidden_size, intermediate_size) <= 0
+                or hidden_size % NVFP4_VALUES_PER_BYTE
+                or intermediate_size % NVFP4_VALUES_PER_BYTE
+            ):
+                raise ValueError(
+                    "W4A4 workspace requires sf_vec_size=16 and positive even dimensions"
+                )
+            if (
+                torch.device(device).type == "cuda"
+                and torch.cuda.get_device_capability(device)[0] != 10
+            ):
+                raise ValueError("workspace_max_tokens requires SM10x")
+            self._workspace = _W4A4Workspace(
+                workspace_max_tokens,
+                top_k,
+                local_experts,
+                intermediate_size,
+                device,
             )
         self.routing_weights_before_fc2 = routing_weights_before_fc2
         self.num_experts = num_experts
@@ -1897,9 +2027,15 @@ class CuteDslMoEWrapper:
         gemm2_use_dynamic_scheduler: bool = True,
         gemm2_raster_along_m: bool = False,
         gemm2_epilogue: Optional[Tuple[int, ...]] = None,
+        workspace: Optional[_W4A4Workspace] = None,
         **kwargs,
     ) -> torch.Tensor:
         """Forward implementation called by auto-tuner."""
+        buffers = packed = scales = None
+        if workspace is not None:
+            buffers, packed, scales = workspace.views(
+                token_selected_experts.size(0), tile_size, per_token_scale is not None
+            )
         return _moe_core_impl(
             x=x,
             x_sf=x_sf,
@@ -1925,9 +2061,9 @@ class CuteDslMoEWrapper:
             gemm1_mma_inst_shape=gemm1_mma_inst_shape,
             gemm2_mma_tiler=gemm2_mma_tiler,
             gemm2_mma_inst_shape=gemm2_mma_inst_shape,
-            moe_sort_buffers=None,
-            gemm1_out=None,
-            gemm1_out_scale=None,
+            moe_sort_buffers=buffers,
+            gemm1_out=packed,
+            gemm1_out_scale=scales,
             moe_output=moe_output,
             per_token_scale=per_token_scale,
             aux_stream=self._aux_stream,
@@ -2025,6 +2161,44 @@ class CuteDslMoEWrapper:
         torch.Tensor
             Output tensor of shape ``[num_tokens, hidden_size]``.
         """
+        if self._workspace is not None:
+            n = x.size(0)
+            if n > self._workspace.capacity:
+                raise ValueError(
+                    f"{n} tokens exceed workspace_max_tokens={self._workspace.capacity}"
+                )
+            if any(
+                t.device != self._workspace.packed.device
+                for t in (
+                    x,
+                    token_selected_experts,
+                    token_final_scales,
+                    w1_weight,
+                    w2_weight,
+                )
+            ):
+                raise ValueError("Inputs and workspace must be on the same device")
+            route_shape = (n, self.top_k)
+            if (
+                token_selected_experts.shape != route_shape
+                or token_final_scales.shape != route_shape
+            ):
+                raise ValueError(
+                    "Workspace expects routing tensors of shape [num_tokens, top_k]"
+                )
+            expected_rows = self.intermediate_size * (2 if self.gated else 1)
+            packed_hidden = self.hidden_size // NVFP4_VALUES_PER_BYTE
+            packed_intermediate = self.intermediate_size // NVFP4_VALUES_PER_BYTE
+            if (
+                x.shape != (n, packed_hidden)
+                or w1_weight.shape
+                != (self.num_local_experts, expected_rows, packed_hidden)
+                or w2_weight.shape
+                != (self.num_local_experts, self.hidden_size, packed_intermediate)
+            ):
+                raise ValueError(
+                    "Input or weight dimensions do not match the W4A4 workspace"
+                )
         if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 8:
             # SM8x: the functional API's SM80 path under this configuration.
             if w2_weight.shape[1] != self.hidden_size:
@@ -2134,25 +2308,23 @@ class CuteDslMoEWrapper:
         recipe_kwargs = _cute_dsl_recipe_kwargs(
             nvfp4_4over6, self.quant_mode, per_token_scale
         )
-        if tactic is not None:
-            return runner(inputs, tactic=tactic, **recipe_kwargs)
-
-        _, best_tactic = tuner.choose_one(
-            op_name,
-            [runner],
-            runner.tuning_config,
-            inputs,
-            **recipe_kwargs,
-        )
-        if self.quant_mode in ("w4a4", "w4a8", "mxfp8"):
-            # Timed tactic runs retain the default async path; only this
-            # selected-tactic execution is single-stream while tuning.
-            runner_kwargs = {"use_async_memset": not tuner.is_tuning_mode}
-        elif self.quant_mode == "w4a16":
-            runner_kwargs = {}
-        else:
-            raise RuntimeError(f"Unexpected quant_mode {self.quant_mode!r}")
-        return runner(inputs, tactic=best_tactic, **runner_kwargs, **recipe_kwargs)
+        runner_kwargs: dict[str, Any] = {}
+        if tactic is None:
+            _, tactic = tuner.choose_one(
+                op_name,
+                [runner],
+                runner.tuning_config,
+                inputs,
+                **recipe_kwargs,
+            )
+            if self.quant_mode in ("w4a4", "w4a8", "mxfp8"):
+                # Timed tactic runs retain the default async path.
+                runner_kwargs["use_async_memset"] = not tuner.is_tuning_mode
+        # Only the selected execution uses the workspace. Profiling can
+        # synthesize buckets larger than the caller's capacity.
+        if self._workspace is not None:
+            runner_kwargs["workspace"] = self._workspace
+        return runner(inputs, tactic=tactic, **runner_kwargs, **recipe_kwargs)
 
     def get_valid_tactics(self) -> list:
         """Return list of valid tactics for this MoE configuration."""

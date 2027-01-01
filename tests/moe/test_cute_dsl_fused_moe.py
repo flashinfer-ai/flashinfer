@@ -4539,6 +4539,62 @@ class TestCuteDslMoEWrapper:
 
         _assert_moe_quant_mode_reference(results[0], ref_output, quant_mode, swap_ab)
 
+    def test_workspace_shared_by_serial_graphs(self):
+        """Replay a small graph after a larger one overwrites its scratch."""
+        from flashinfer import CuteDslMoEWrapper
+
+        config = dict(
+            num_experts=16,
+            num_local_experts=8,
+            local_expert_offset=8,
+            top_k=2,
+            hidden_size=256,
+            intermediate_size=512,
+            use_cuda_graph=True,
+        )
+        shared = CuteDslMoEWrapper(**config, workspace_max_tokens=256)
+        control = CuteDslMoEWrapper(**config)
+        captures = []
+        for n, tile in [(32, 128), (256, 256)]:
+            tensors = create_moe_tensors(n, 256, 512, 16, 8, 2)
+            inputs = {
+                key: tensors[key]
+                for key in (
+                    "x",
+                    "x_sf",
+                    "token_selected_experts",
+                    "token_final_scales",
+                    "w1_weight",
+                    "w1_weight_sf",
+                    "w1_alpha",
+                    "fc2_input_scale",
+                    "w2_weight",
+                    "w2_weight_sf",
+                    "w2_alpha",
+                )
+            }
+            tactic = next(t for t in shared.get_valid_tactics() if t[0] == tile)
+            for _ in range(3):
+                shared.run(**inputs, tactic=tactic)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = shared.run(**inputs, tactic=tactic)
+            captures.append((graph, inputs, tactic, output))
+
+        assert captures[0][-1].data_ptr() != captures[1][-1].data_ptr()
+        for index, expert in [(0, 8), (1, 10), (0, 12)]:
+            graph, inputs, tactic, output = captures[index]
+            # One local and one remote expert per token, changed after capture.
+            ids = inputs["token_selected_experts"]
+            ids[:, 0].fill_(expert)
+            ids[:, 1].fill_(0)
+            expected = control.run(**inputs, tactic=tactic)
+            assert expected.abs().max() > 0
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
     @pytest.mark.parametrize("quant_mode", _MOE_QUANT_MODES)
     @pytest.mark.parametrize(
         "activation_type,situ_beta,situ_linear_beta",
