@@ -2736,6 +2736,189 @@ def test_paged_prefill_fully_masked_rows(dtype):
     )
 
 
+def _causal_bottom_right_ref(q, k, v, qo_indptr, kv_indptr, sm_scale):
+    num_qo_heads = q.shape[1]
+    num_kv_heads = k.shape[1]
+    group = num_qo_heads // num_kv_heads
+    ref_o = torch.zeros_like(q, dtype=torch.float32)
+    ref_lse = torch.full(
+        (q.shape[0], num_qo_heads), float("-inf"), dtype=torch.float32, device=q.device
+    )
+    for b in range(len(qo_indptr) - 1):
+        qs, qe = int(qo_indptr[b]), int(qo_indptr[b + 1])
+        ks, ke = int(kv_indptr[b]), int(kv_indptr[b + 1])
+        qo_len = qe - qs
+        kv_len = ke - ks
+        qb = q[qs:qe].float()
+        kb = k[ks:ke].float().repeat_interleave(group, dim=1)
+        vb = v[ks:ke].float().repeat_interleave(group, dim=1)
+        logits = torch.einsum("qhd,khd->hqk", qb, kb) * sm_scale
+        q_pos = torch.arange(qo_len, device=q.device)[:, None]
+        k_pos = torch.arange(kv_len, device=q.device)[None, :]
+        valid = k_pos <= q_pos + (kv_len - qo_len)
+        has_valid = valid.any(dim=-1)
+        if has_valid.any():
+            valid_logits = logits[:, has_valid, :].masked_fill(
+                ~valid[has_valid].unsqueeze(0), float("-inf")
+            )
+            ref_lse[qs:qe][has_valid] = (
+                torch.logsumexp(valid_logits, dim=-1).transpose(0, 1) / math.log(2.0)
+            )
+            probs = torch.softmax(valid_logits, dim=-1)
+            ref_o[qs:qe][has_valid] = torch.einsum(
+                "hqk,khd->qhd", probs, vb
+            )
+    return ref_o, ref_lse
+
+
+@pytest.mark.parametrize("backend_kind", ["paged", "ragged"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "case_id,reqs,num_qo_heads,num_kv_heads,split_tokens,deterministic",
+    [
+        ("det_128_64", [(128, 64)], 8, 8, None, True),
+        ("multi_qtile_256_64", [(256, 64)], 8, 8, None, True),
+        ("multi_kv_256_192", [(256, 192)], 8, 8, None, False),
+        ("gqa_128_64", [(128, 64)], 32, 8, None, False),
+        ("split_kv_256_192", [(256, 192)], 8, 8, 64, False),
+        ("mixed_batch", [(128, 64), (64, 128)], 8, 8, None, False),
+    ],
+)
+def test_batch_prefill_fa2_causal_qo_gt_kv(
+    backend_kind, dtype, case_id, reqs, num_qo_heads, num_kv_heads, split_tokens, deterministic
+):
+    # Regression test for #11327: kv_len >= CTA_TILE_KV with qo_len > kv_len
+    # previously underflowed uint32 mask_iteration/num_iterations in FA2 batch
+    # prefill kernels and skipped causal masking.
+    torch.manual_seed(42)
+    head_dim = 128
+    page_size = 16
+    sm_scale = 1.0 / math.sqrt(head_dim)
+    qo_lens = [r[0] for r in reqs]
+    kv_lens = [r[1] for r in reqs]
+    total_q = sum(qo_lens)
+    total_k = sum(kv_lens)
+    qo_indptr = torch.tensor(
+        [0] + list(torch.cumsum(torch.tensor(qo_lens, dtype=torch.int32), 0).tolist()),
+        dtype=torch.int32,
+        device="cuda",
+    )
+    kv_indptr = torch.tensor(
+        [0] + list(torch.cumsum(torch.tensor(kv_lens, dtype=torch.int32), 0).tolist()),
+        dtype=torch.int32,
+        device="cuda",
+    )
+
+    if deterministic:
+        q = torch.zeros((total_q, num_qo_heads, head_dim), dtype=dtype, device="cuda")
+        k = torch.zeros((total_k, num_kv_heads, head_dim), dtype=dtype, device="cuda")
+        v = torch.full((total_k, num_kv_heads, head_dim), -1.0, dtype=dtype, device="cuda")
+        v[0].fill_(1.0)
+    else:
+        q = torch.randn((total_q, num_qo_heads, head_dim), dtype=dtype, device="cuda") * 0.25
+        k = torch.randn((total_k, num_kv_heads, head_dim), dtype=dtype, device="cuda") * 0.25
+        v = torch.randn((total_k, num_kv_heads, head_dim), dtype=dtype, device="cuda") * 0.25
+
+    workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    if backend_kind == "paged":
+        num_pages = [(kl + page_size - 1) // page_size for kl in kv_lens]
+        total_pages = sum(num_pages)
+        paged_kv_indptr = torch.tensor(
+            [0] + list(torch.cumsum(torch.tensor(num_pages, dtype=torch.int32), 0).tolist()),
+            dtype=torch.int32,
+            device="cuda",
+        )
+        paged_kv_indices = torch.arange(total_pages, dtype=torch.int32, device="cuda")
+        paged_kv_last_page_len = torch.tensor(
+            [(kl - 1) % page_size + 1 for kl in kv_lens], dtype=torch.int32, device="cuda"
+        )
+        k_cache = torch.zeros(
+            (total_pages, page_size, num_kv_heads, head_dim), dtype=dtype, device="cuda"
+        )
+        v_cache = torch.zeros_like(k_cache)
+        k_off = 0
+        page_off = 0
+        for kl, np_i in zip(kv_lens, num_pages, strict=True):
+            for ki in range(kl):
+                p = page_off + ki // page_size
+                e = ki % page_size
+                k_cache[p, e] = k[k_off + ki]
+                v_cache[p, e] = v[k_off + ki]
+            k_off += kl
+            page_off += np_i
+        wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            workspace, kv_layout="NHD", backend="fa2"
+        )
+        wrapper.plan(
+            qo_indptr=qo_indptr,
+            paged_kv_indptr=paged_kv_indptr,
+            paged_kv_indices=paged_kv_indices,
+            paged_kv_last_page_len=paged_kv_last_page_len,
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim_qk=head_dim,
+            page_size=page_size,
+            causal=True,
+            sm_scale=sm_scale,
+            q_data_type=dtype,
+            kv_data_type=dtype,
+            fixed_split_size=None if split_tokens is None else split_tokens // page_size,
+        )
+        o, lse = wrapper.run(q, (k_cache, v_cache), return_lse=True)
+    else:
+        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+            workspace, kv_layout="NHD", backend="fa2"
+        )
+        wrapper.plan(
+            qo_indptr=qo_indptr,
+            kv_indptr=kv_indptr,
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim_qk=head_dim,
+            causal=True,
+            sm_scale=sm_scale,
+            q_data_type=dtype,
+            kv_data_type=dtype,
+            fixed_split_size=split_tokens,
+        )
+        o, lse = wrapper.run(q, k, v, return_lse=True)
+
+    ref_o, ref_lse = _causal_bottom_right_ref(q, k, v, qo_indptr, kv_indptr, sm_scale)
+    assert not o.isnan().any() and not lse.isnan().any()
+
+    tol = 2e-3 if dtype == torch.float16 else 2e-2
+    for b, (ql, kl) in enumerate(reqs):
+        qs, qe = int(qo_indptr[b]), int(qo_indptr[b + 1])
+        num_masked = max(0, ql - kl)
+        if num_masked > 0:
+            torch.testing.assert_close(
+                o[qs : qs + num_masked],
+                torch.zeros_like(o[qs : qs + num_masked]),
+                rtol=0,
+                atol=0,
+            )
+            assert torch.isneginf(lse[qs : qs + num_masked]).all()
+        if deterministic and case_id == "det_128_64":
+            torch.testing.assert_close(
+                o[qs + num_masked],
+                torch.ones_like(o[qs + num_masked]),
+                rtol=0,
+                atol=0,
+            )
+        torch.testing.assert_close(
+            o[qs + num_masked : qe].float(),
+            ref_o[qs + num_masked : qe],
+            rtol=tol,
+            atol=tol,
+        )
+        torch.testing.assert_close(
+            lse[qs + num_masked : qe],
+            ref_lse[qs + num_masked : qe],
+            rtol=tol,
+            atol=tol,
+        )
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_paged_prefill_split_kv_empty_chunk(dtype):
     # Multi-token causal prefill (qo_len=2, kv_len=129) with split-KV: the

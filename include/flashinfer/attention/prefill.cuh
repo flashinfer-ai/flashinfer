@@ -3558,8 +3558,8 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
           (MASK_MODE == MaskMode::kCausal
                ? min(chunk_size,
                      sub_if_greater_or_zero(
-                         kv_len - qo_len + ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size),
-                         chunk_start))
+                         kv_len + ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size),
+                         qo_len + chunk_start))
                : chunk_size),
           CTA_TILE_KV);
 
@@ -3572,8 +3572,8 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
           (MASK_MODE == MaskMode::kCausal
                ? min(chunk_size,
                      sub_if_greater_or_zero(
-                         kv_len + ceil_div((qo_tile_idx * CTA_TILE_Q), group_size) - qo_len,
-                         chunk_start))
+                         kv_len + ceil_div((qo_tile_idx * CTA_TILE_Q), group_size),
+                         qo_len + chunk_start))
                : chunk_size) /
           CTA_TILE_KV;
 
@@ -4599,34 +4599,34 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
             (MASK_MODE == MaskMode::kCausal
                  ? min(chunk_size,
                        sub_if_greater_or_zero(
-                           kv_len - qo_len + ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size),
-                           chunk_start))
+                           kv_len + ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size),
+                           qo_len + chunk_start))
                  : chunk_size),
             CTA_TILE_KV);
       } else if constexpr (MASK_MODE == MaskMode::kMultiItemScoring) {
         num_iterations_prefix = ceil_div(
             min(min(chunk_size,
                     sub_if_greater_or_zero(
-                        kv_len - qo_len + ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size),
-                        chunk_start)),
+                        kv_len + ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size),
+                        qo_len + chunk_start)),
                 sub_if_greater_or_zero(__ldg(maybe_prefix_len_ptr + request_idx), chunk_start)),
             CTA_TILE_KV);
         num_iterations_mask =
             max(min(chunk_size,
                     sub_if_greater_or_zero(
                         sub_if_greater_or_zero(
-                            kv_len - qo_len + ceil_div((qo_tile_idx * CTA_TILE_Q), group_size),
-                            __ldg(maybe_max_item_len_ptr + request_idx)),
-                        chunk_start)) /
+                            kv_len + ceil_div((qo_tile_idx * CTA_TILE_Q), group_size),
+                            qo_len + chunk_start),
+                        __ldg(maybe_max_item_len_ptr + request_idx))) /
                     (CTA_TILE_KV),
                 num_iterations_prefix);
 
         num_iterations = max(
             num_iterations_mask,
             ceil_div(min(chunk_size, sub_if_greater_or_zero(
-                                         kv_len - qo_len +
-                                             ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size),
-                                         chunk_start)),
+                                         kv_len + ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q),
+                                                           group_size),
+                                         qo_len + chunk_start)),
                      CTA_TILE_KV));
       }
 
@@ -4639,8 +4639,8 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
           (MASK_MODE == MaskMode::kCausal || MASK_MODE == MaskMode::kMultiItemScoring
                ? min(chunk_size,
                      sub_if_greater_or_zero(
-                         kv_len + ceil_div((qo_tile_idx * CTA_TILE_Q), group_size) - qo_len,
-                         chunk_start))
+                         kv_len + ceil_div((qo_tile_idx * CTA_TILE_Q), group_size),
+                         qo_len + chunk_start))
                : chunk_size) /
           CTA_TILE_KV;
 
