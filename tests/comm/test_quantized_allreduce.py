@@ -145,11 +145,16 @@ def run_edge_cases(rank: int, world_size: int, init_method: str):
     device, group = setup(rank, world_size, init_method)
 
     edge_sizes = [
+        8,  # absolute minimum (numel % 8 == 0)
+        24,  # non-power-of-2 below scale_group
+        1536,  # non-power-of-2 between scale_group and block_size
+        3000,  # non-multiple of scale_group below block_size
+        3072,  # common hidden dim (non-power-of-2) below block_size
+        3584,  # common hidden dim (non-power-of-2) below block_size
         256 * world_size,  # minimum: SCALE_GROUP * ws (one group per stripe)
         4096,  # exactly one BLOCK_SIZE
         4096 * world_size,  # exactly one stride_per_program
         4096 * world_size + 8,  # one stride + small remainder
-        8,  # absolute minimum (numel % 8 == 0)
     ]
 
     for numel in edge_sizes:
@@ -167,6 +172,76 @@ def run_edge_cases(rank: int, world_size: int, init_method: str):
 
     if rank == 0:
         print("Edge case tests passed!")
+    dist.destroy_process_group()
+
+
+def run_back_to_back_p2p_phase3(rank: int, world_size: int, init_method: str):
+    """Regression test for the missing post-Phase-3 barrier in p2p_phase3 mode."""
+    device, group = setup(rank, world_size, init_method)
+
+    numel = 16 * 1024 * 1024  # 32MB -> exercises p2p_phase3=True by default
+    n_calls = 16
+    vals = [1.0 if i % 2 == 0 else -100.0 for i in range(n_calls)]
+    inps = [torch.full((numel,), v, dtype=torch.bfloat16, device=device) for v in vals]
+    outs = [torch.empty_like(inps[0]) for _ in range(n_calls)]
+
+    # Warmup symmetric buffer allocation and kernel compilation
+    quantized_all_reduce(inps[0], group, output=outs[0])
+    torch.cuda.synchronize()
+    dist.barrier(group)
+
+    for round_idx in range(5):
+        for i in range(n_calls):
+            quantized_all_reduce(inps[i], group, output=outs[i])
+        torch.cuda.synchronize()
+        for i in range(n_calls):
+            expected = vals[i] * world_size
+            max_err = (outs[i] - expected).abs().max().item()
+            tol = abs(expected) * 0.1 + 1.0
+            assert max_err <= tol, (
+                f"Back-to-back p2p_phase3 corruption at rank={rank}, "
+                f"round={round_idx}, call={i}: expected={expected}, max_err={max_err}"
+            )
+        dist.barrier(group)
+
+    dist.destroy_process_group()
+
+
+def run_input_validation(rank: int, world_size: int, init_method: str):
+    """Validate error paths for invalid devices, shapes, and launch params."""
+    device, group = setup(rank, world_size, init_method)
+
+    inp = torch.randn(4096, dtype=torch.bfloat16, device=device)
+    cpu_inp = torch.randn(4096, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="CUDA tensor"):
+        quantized_all_reduce(cpu_inp, group)
+
+    with pytest.raises(ValueError, match="output device"):
+        quantized_all_reduce(inp, group, output=cpu_inp)
+
+    with pytest.raises(ValueError, match="output device"):
+        quantized_all_reduce(
+            torch.empty(0, dtype=torch.bfloat16, device=device),
+            group,
+            output=torch.empty(0, dtype=torch.bfloat16),
+        )
+
+    with pytest.raises(ValueError, match="scale_group"):
+        quantized_all_reduce(inp, group, scale_group=300)
+
+    with pytest.raises(ValueError, match="block_size"):
+        quantized_all_reduce(inp, group, block_size=3000)
+
+    with pytest.raises(ValueError, match="num_warps"):
+        quantized_all_reduce(inp, group, num_warps=3)
+
+    with pytest.raises(ValueError, match="max_num_blocks"):
+        quantized_all_reduce(inp, group, max_num_blocks=0)
+
+    with pytest.raises(ValueError, match="signal pad capacity"):
+        quantized_all_reduce(inp, group, max_num_blocks=100000)
+
     dist.destroy_process_group()
 
 
@@ -263,6 +338,33 @@ def test_quantized_allreduce_scale_groups(world_size):
 def test_quantized_allreduce_edge_cases(world_size):
     """Test edge cases: small tensors, exact block boundaries."""
     _spawn_distributed_test(run_edge_cases, world_size)
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 2,
+    reason="Tests require at least 2 CUDA devices",
+)
+@pytest.mark.skipif(
+    get_compute_capability(torch.device("cuda:0"))[0] < 9,
+    reason="Requires SM90+ (Hopper or later)",
+)
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
+def test_quantized_allreduce_back_to_back_p2p_phase3(world_size):
+    """Back-to-back calls with p2p_phase3=True must not race on symmetric buffers."""
+    _spawn_distributed_test(run_back_to_back_p2p_phase3, world_size)
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 2,
+    reason="Tests require at least 2 CUDA devices",
+)
+@pytest.mark.skipif(
+    get_compute_capability(torch.device("cuda:0"))[0] < 9,
+    reason="Requires SM90+ (Hopper or later)",
+)
+def test_quantized_allreduce_input_validation():
+    """Invalid device/output/parameter inputs raise ValueError cleanly."""
+    _spawn_distributed_test(run_input_validation, 2)
 
 
 if __name__ == "__main__":
