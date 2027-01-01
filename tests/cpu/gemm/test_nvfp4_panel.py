@@ -65,6 +65,7 @@ def test_nvfp4_panel_raster_key(monkeypatch, m, n, l2_mib, group_m, along_m):
     pytest.importorskip("cutlass")
     props = SimpleNamespace(L2_cache_size=l2_mib * 1024**2)
     monkeypatch.setattr(gemm_base, "get_device_properties", lambda device: props)
+    monkeypatch.setattr(gemm_base, "get_device_index", lambda device: 0)
     calls = []
 
     def fake_compile(cache, key, make_kernel, **kwargs):
