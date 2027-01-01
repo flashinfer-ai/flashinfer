@@ -55,7 +55,7 @@ __global__ void nvfp4_dequant_vectorized_kernel(const uint8_t* __restrict__ fp4_
                                                 const float* __restrict__ global_scale_ptr,
                                                 OutType* __restrict__ output, const int M,
                                                 const int K) {
-  const int row = blockIdx.x;
+  const int64_t row = blockIdx.x;
   const int tid = threadIdx.x;
 
   if (row >= M) return;
