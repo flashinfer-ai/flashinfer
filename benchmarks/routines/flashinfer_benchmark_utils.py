@@ -770,6 +770,7 @@ routine_cc_to_supported_backends = {
             "cudnn",
             "cudnn-native",
             "trtllm-fmha-v2",
+            "cute-dsl-prims",
             "batch-attention",
         ],
     },
@@ -824,7 +825,14 @@ routine_cc_to_supported_backends = {
             "trtllm-fmha-v2",
             "cute-dsl-prims",
         ],
-        "12.1": ["fa2", "auto", "cudnn", "cudnn-native", "trtllm-fmha-v2"],
+        "12.1": [
+            "fa2",
+            "auto",
+            "cudnn",
+            "cudnn-native",
+            "trtllm-fmha-v2",
+            "cute-dsl-prims",
+        ],
     },
     "BatchMLAPagedAttentionWrapper": {
         # NOTE: trtllm-native calls trtllm_batch_decode_with_kv_cache_mla(backend="trtllm-gen")
