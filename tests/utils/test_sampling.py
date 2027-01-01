@@ -4909,22 +4909,37 @@ def test_min_p_sampling_excludes_zero_probs_when_pivot_is_zero(deterministic):
     sampled_probs = probs[torch.arange(batch_size, device=device), samples]
     assert bool((sampled_probs > 0).all()), samples[sampled_probs == 0]
 
-    # Product max_val * min_p underflowing to 0.0f (both normal and subnormal rows)
-    # must keep positive weights eligible while rejecting exact zeros under FTZ.
-    for weight, min_p in ((1e-20, 1e-20), (1e-38, 1e-8)):
-        tiny_probs = torch.zeros((16, 128), dtype=torch.float32, device=device)
-        tiny_probs[:, 3] = weight
-        tiny_probs[:, 17] = weight
-        sub_samples, sub_valid = flashinfer.sampling.min_p_sampling_from_probs(
-            tiny_probs,
-            min_p,
-            deterministic=deterministic,
-            seed=123,
-            offset=0,
-            return_valid=True,
-        )
-        assert bool(sub_valid.all())
-        assert set(sub_samples.tolist()).issubset({3, 17})
+    # Normal positive weights whose product max_val * min_p underflows to 0.0f
+    # must remain eligible while rejecting exact zeros.
+    tiny_probs = torch.zeros((16, 128), dtype=torch.float32, device=device)
+    tiny_probs[:, 3] = 1e-20
+    tiny_probs[:, 17] = 1e-20
+    underflow_samples, underflow_valid = flashinfer.sampling.min_p_sampling_from_probs(
+        tiny_probs,
+        1e-20,
+        deterministic=deterministic,
+        seed=123,
+        offset=0,
+        return_valid=True,
+    )
+    assert bool(underflow_valid.all())
+    assert set(underflow_samples.tolist()).issubset({3, 17})
+
+    # Subnormal weights (< FLT_MIN) flush to zero in sums under `-use_fast_math`,
+    # so min-p must report valid=False like the other sampling kernels.
+    subnormal_probs = torch.zeros((16, 128), dtype=torch.float32, device=device)
+    subnormal_probs[:, 3] = 1e-38
+    subnormal_probs[:, 17] = 1e-38
+    sub_samples, sub_valid = flashinfer.sampling.min_p_sampling_from_probs(
+        subnormal_probs,
+        1e-8,
+        deterministic=deterministic,
+        seed=123,
+        offset=0,
+        return_valid=True,
+    )
+    assert sub_samples.tolist() == [0] * 16
+    assert sub_valid.tolist() == [False] * 16
 
     # All-zero rows have no positive probability mass and must report valid=False.
     zero_probs = torch.zeros((4, 64), dtype=torch.float32, device=device)
