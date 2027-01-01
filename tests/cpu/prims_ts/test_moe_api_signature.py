@@ -15,6 +15,7 @@
 import inspect
 from types import SimpleNamespace
 from typing import Optional
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -252,7 +253,7 @@ def _fp8_block_scale_moe(enable_pdl):
     )
 
 
-def _fp4_block_scale_moe(enable_pdl):
+def _fp4_block_scale_moe(enable_pdl, output=None):
     weight = torch.empty((8, 256, 64), dtype=torch.uint8)
     scale = torch.empty(0, dtype=torch.uint8)
     ones = torch.ones(8)
@@ -276,7 +277,37 @@ def _fp4_block_scale_moe(enable_pdl):
         **_moe_shape_args(),
         routed_scaling_factor=None,
         enable_pdl=enable_pdl,
+        output=output,
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("padding", [0, 8])
+def test_fp4_finalize_layout_before_tuning(monkeypatch, padding):
+    from flashinfer.fused_moe.backends.prims_ts import fp4_op
+
+    runner = MagicMock()
+    runner.forward.return_value = []
+    monkeypatch.setattr(fp4_op, "_get_moe_op", lambda: None)
+    monkeypatch.setattr(fp4_op, "PrimsTsMxfp4Bf16MoERunner", lambda *a, **kw: runner)
+    monkeypatch.setattr(
+        fp4_op, "is_prims_ts_mxfp4_bf16_supported", lambda *a, **kw: (True, "")
+    )
+    monkeypatch.setattr(
+        fp4_op.AutoTuner.get(), "choose_one", lambda *a, **kw: (runner, -1)
+    )
+    output = torch.empty((4, 128 + padding), dtype=torch.bfloat16)[:, :128]
+    _fp4_block_scale_moe(False, output)
+    for call in (runner.set_cache_key_static_extras, runner.forward):
+        assert call.call_args.kwargs["use_fused_finalize"] is (padding == 0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("stride", [(120, 1), (256, 2)])
+def test_fp4_rejects_invalid_output_layout(stride):
+    output = torch.empty_strided((4, 128), stride, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="non-overlapping, contiguous rows"):
+        _fp4_block_scale_moe(False, output)
 
 
 def _fp4_block_scale_moe_partitioned(enable_pdl):

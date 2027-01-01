@@ -582,20 +582,13 @@ void Runner::setOpsData(MoERunnerArgs const& args, MoEWorkspace const& workspace
     finalizeData.hiddenDim =
         args.valid_hidden_size.value_or(args.hidden_size_output.value_or(args.hidden_size));
     finalizeData.hiddenDimPadded = getGemm2OutputHiddenSize(args);
+    finalizeData.outputRowStride = args.output_row_stride;
     FLASHINFER_CHECK(finalizeData.hiddenDim <= finalizeData.hiddenDimPadded,
                      "Finalize output width ", finalizeData.hiddenDim,
                      " exceeds the GEMM2 output row stride ", finalizeData.hiddenDimPadded, ".");
-    // finalizeKernelVecLoad reinterprets each output row as 128-bit vectors (its numElemsInCol is
-    // hiddenDim / eltsPer16B, and row `t` starts at t * hiddenDim), so a row width that is not a
-    // whole number of 16B chunks would drop the trailing columns and misalign the stores. The
-    // kernel only asserts this, which is a no-op in release builds; the aligned widths this path
-    // used to see made it unreachable, but the output width is now the caller's raw
-    // valid_hidden_size, so check it here.
-    //
-    // Scoped to the valid-dims path on purpose. Without valid dims a caller may still hand in a
-    // narrow `output` (the pre-existing #2217 contract) whose width was never constrained, and
-    // small problems there dispatch to the non-vectorized finalizeKernel, which handles any width.
-    // Applying the check unconditionally would reject widths that work today.
+    // Keep the valid-dims width contract. Without valid dims, a narrow output (#2217)
+    // can have any width. Finalize checks the width and row stride independently when
+    // selecting a vectorized kernel.
     if (args.valid_hidden_size.has_value()) {
       int32_t const outputEltBits = btg::dtypeGetNumBits(args.mDtypeOut);
       FLASHINFER_CHECK(static_cast<int64_t>(finalizeData.hiddenDim) * outputEltBits % 128 == 0,

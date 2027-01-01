@@ -1176,8 +1176,7 @@ __global__ void finalizeKernel(KernelParams params) {
         }
       }
 
-      params.outPtr[static_cast<int64_t>(tokenIdx) * params.hiddenDim + hiddenIdx] =
-          static_cast<TypeOut>(data);
+      params.outPtr[tokenIdx * params.outputRowStride + hiddenIdx] = static_cast<TypeOut>(data);
     }
   }
 }
@@ -1381,7 +1380,8 @@ __global__ void finalizeKernelVecLoad(KernelParams params) {
     }
     __syncthreads();
 
-    auto* outElemPtr = reinterpret_cast<OutputElem*>(params.outPtr + tokenIdx * params.hiddenDim);
+    auto* outElemPtr =
+        reinterpret_cast<OutputElem*>(params.outPtr + tokenIdx * params.outputRowStride);
     for (int elemIndex = startOffset; elemIndex < numElemsInCol; elemIndex += stride) {
       ComputeElem threadOutput;
       threadOutput.fill(0);
@@ -1507,7 +1507,8 @@ __device__ __forceinline__ void finalizeWarpPerToken(KernelParams const& params)
                   : 1.f;
     }
     unsigned const localMask = __ballot_sync(FullMask, permutedIdx != -1);
-    auto* outVecPtr = reinterpret_cast<OutVecElem*>(params.outPtr + tokenIdx * params.hiddenDim);
+    auto* outVecPtr =
+        reinterpret_cast<OutVecElem*>(params.outPtr + tokenIdx * params.outputRowStride);
     if constexpr (SingleExpertTokensDone) {
       int const numLocal = __popc(localMask);
       if (numLocal == 0 && params.zeroRowsWithoutLocalExpert) {
@@ -1705,8 +1706,7 @@ __global__ void __launch_bounds__(SMALL_BATCH_FINALIZE_THREADS)
         acc[e] += partialSmem[g * blockDim.x + threadIdx.x][e];
       }
     }
-    reinterpret_cast<OutVecElem*>(params.outPtr +
-                                  static_cast<int64_t>(tokenIdx) * params.hiddenDim)[vecIdx] =
+    reinterpret_cast<OutVecElem*>(params.outPtr + tokenIdx * params.outputRowStride)[vecIdx] =
         arrayConvert<ComputeElem, OutVecElem>(acc);
   }
 }
@@ -1803,8 +1803,7 @@ __global__ void __launch_bounds__(ORDERED_FINALIZE_THREADS)
       acc = acc + scale[k] * expertResult;
     }
   }
-  reinterpret_cast<OutVecElem*>(params.outPtr +
-                                static_cast<int64_t>(tokenIdx) * params.hiddenDim)[vecIdx] =
+  reinterpret_cast<OutVecElem*>(params.outPtr + tokenIdx * params.outputRowStride)[vecIdx] =
       arrayConvert<ComputeElem, OutVecElem>(acc);
 }
 
@@ -1872,7 +1871,7 @@ __global__ void finalizeDeepSeekKernel(KernelParams params) {
       __syncthreads();
       float const scaleOut = s_scaleOut;
       __syncthreads();
-      params.outPtr[static_cast<int64_t>(tokenIdx) * params.hiddenDim + hiddenIdx] =
+      params.outPtr[tokenIdx * params.outputRowStride + hiddenIdx] =
           static_cast<TypeOut>(acc / scaleOut);
     }
   }
@@ -1924,12 +1923,12 @@ void run(Data const& data, void* stream) {
                    "every token itself");
   if (data.mSingleExpertTokensDone) {
     int const elemPerVec = data.mDtypeElt == tg::Dtype::E4m3 ? 16 : 8;
-    FLASHINFER_CHECK(!data.mUseDeepSeekFp8 && data.inPtr2 == nullptr &&
-                         data.hiddenDim % elemPerVec == 0 &&
-                         data.hiddenDimPadded % elemPerVec == 0 && isAligned16(data.inPtr) &&
-                         isAligned16(data.outPtr) && data.topK <= 32,
-                     "Finalize of multi-expert tokens needs one input, 128-bit aligned rows "
-                     "and pointers, and topK <= 32");
+    FLASHINFER_CHECK(
+        !data.mUseDeepSeekFp8 && data.inPtr2 == nullptr && data.hiddenDim % elemPerVec == 0 &&
+            data.outputRowStride % elemPerVec == 0 && data.hiddenDimPadded % elemPerVec == 0 &&
+            isAligned16(data.inPtr) && isAligned16(data.outPtr) && data.topK <= 32,
+        "Finalize of multi-expert tokens needs one input, 128-bit aligned rows "
+        "and pointers, and topK <= 32");
     LAUNCH_EXPW(LAUNCH_FINALIZE_SINGLE_INPUT_PDL, data, finalizeKernelMultiExpertTokens, 1,
                 warpPerTokenGrid(data, elemPerVec),
                 /*numThreads=*/FINALIZE_WARP_THREADS, 0, stream);
@@ -1953,13 +1952,14 @@ void run(Data const& data, void* stream) {
 
     int64_t const finalizeElemsPerVector = 128 / tg::dtypeGetNumBits(data.mDtypeElt);
     // Vectorized finalize kernels issue 128-bit loads/stores (float4 / VecElem). Require both
-    // row-width divisibility and 16-byte pointer alignment so misaligned slices fall back to
-    // the scalar finalizeKernel instead of faulting with cudaErrorMisalignedAddress.
+    // aligned bases and whole vectors between rows. Even an aligned view can have a
+    // misaligned second row, in which case use the scalar finalizeKernel.
     bool const vectorPointersAligned = isAligned16(data.inPtr) && isAligned16(data.outPtr) &&
                                        (data.inPtr2 == nullptr || isAligned16(data.inPtr2));
     bool const vectorWidthAligned =
         data.hiddenDim > 0 && data.hiddenDim % finalizeElemsPerVector == 0 &&
-        data.hiddenDimPadded % finalizeElemsPerVector == 0 && vectorPointersAligned;
+        data.hiddenDimPadded % finalizeElemsPerVector == 0 &&
+        data.outputRowStride % finalizeElemsPerVector == 0 && vectorPointersAligned;
     // With topK <= SMALL_BATCH_FINALIZE_MAX_LOADS there is a single topK group, and the
     // shared-memory reduction costs more than the split saves.
     bool const useSmallBatch =
