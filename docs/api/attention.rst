@@ -297,6 +297,9 @@ PageAttention for MLA
     :toctree: ../generated
 
     trtllm_batch_decode_with_kv_cache_mla
+    CuteDslMLADecodeWorkspaceRequirement
+    get_cute_dsl_mla_decode_workspace_requirement
+    get_cute_dsl_mla_decode_workspace_size_bytes
     trtllm_prefill_with_kv_cache_mla
     trtllm_batch_decode_sparse_mla_dsv4
     nvfp4_quantize_pack_sparse_mla_cache

@@ -18,6 +18,14 @@ _SWA_LAZY_EXPORTS = frozenset(
     {"batch_decode_with_kv_cache_mla_swa", "get_mla_swa_workspace_size_bytes"}
 )
 
+_CUTE_DSL_MLA_WORKSPACE_LAZY_EXPORTS = frozenset(
+    {
+        "CuteDslMLADecodeWorkspaceRequirement",
+        "get_cute_dsl_mla_decode_workspace_requirement",
+        "get_cute_dsl_mla_decode_workspace_size_bytes",
+    }
+)
+
 _PRIMS_TS_LAZY_EXPORTS = frozenset(
     {
         "get_prims_ts_batch_mla_decode_max_workspace_size",
@@ -137,6 +145,12 @@ def __getattr__(name: str):
         value = getattr(_swa, name)
         globals()[name] = value
         return value
+    if name in _CUTE_DSL_MLA_WORKSPACE_LAZY_EXPORTS:
+        from . import _cute_dsl_workspace
+
+        value = getattr(_cute_dsl_workspace, name)
+        globals()[name] = value
+        return value
     if name in _PRIMS_TS_LAZY_EXPORTS:
         from ..attention.prims_ts.variants import mla_decode as prims_ts_mla_decode
 
@@ -211,6 +225,7 @@ def __dir__():
     return sorted(
         set(globals())
         | _SWA_LAZY_EXPORTS
+        | _CUTE_DSL_MLA_WORKSPACE_LAZY_EXPORTS
         | _PRIMS_TS_LAZY_EXPORTS
         | _SPARSE_MLA_SM90_LAZY_EXPORTS
         | _SPARSE_MLA_DECODE_FRONT_LAZY_EXPORTS
