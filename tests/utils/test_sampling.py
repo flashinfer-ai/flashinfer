@@ -103,6 +103,93 @@ def gumbel_distribution(beta):
     return gumbel_noise
 
 
+@pytest.mark.parametrize("deterministic", [False, True])
+@pytest.mark.parametrize("vocab_size", [131072, 151936, 248320])
+def test_sampling_long_rows_graph(vocab_size, deterministic):
+    # Identity indices keep the direct-load path as an exact reference for contiguous rows.
+    probs = torch.randn(32, vocab_size, device="cuda").softmax(dim=-1)
+    rows = torch.arange(len(probs), device="cuda", dtype=torch.int32)
+    positions = torch.tensor([0, 4095, 4096, 8192, vocab_size - 1], device="cuda")
+
+    def sample(indices=None):
+        return flashinfer.sampling.sampling_from_probs(
+            probs,
+            indices=indices,
+            deterministic=deterministic,
+            seed=17,
+            offset=0,
+            return_valid=True,
+        )
+
+    major, minor = torch.cuda.get_device_capability()
+    is_tma_arch = major == 10 and minor in (0, 3)
+
+    def sample_and_check_tma(run_sample):
+        if not is_tma_arch:
+            return run_sample()
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as profiler:
+            result = run_sample()
+        torch.cuda.synchronize()
+        kernel_names = [event.key for event in profiler.key_averages()]
+        assert any("SamplingFromProbTmaKernel" in name for name in kernel_names), (
+            "The long-row sampling test expected SamplingFromProbTmaKernel on "
+            f"SM{major}{minor}, but observed kernels were {kernel_names}"
+        )
+        return result
+
+    if deterministic:
+        # The deterministic scan computes the same prefix in both kernels, so the
+        # identity-index direct path is an exact reference.
+        expected = sample(rows)
+        torch.testing.assert_close(
+            sample_and_check_tma(sample), expected, atol=0, rtol=0
+        )
+    else:
+        tokens, valid = sample_and_check_tma(sample)
+        assert tokens.shape == (len(probs),)
+        assert valid.all()
+        assert torch.all(tokens >= 0) and torch.all(tokens < vocab_size)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = sample()
+    sample_and_check_tma(graph.replay)
+    if deterministic:
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+    # Exercise early exit, slot reuse, the final tile, last-valid fallback and an invalid row.
+    probs[:7].zero_()
+    probs[rows[:5], positions] = 1.0
+    probs[5, -1] = 1e-20
+    graph.replay()
+    if deterministic:
+        torch.testing.assert_close(result, sample(rows), atol=0, rtol=0)
+    tokens, valid = result
+    torch.testing.assert_close(tokens[:5], positions.int(), atol=0, rtol=0)
+    assert tokens[5].item() == vocab_size - 1
+    assert valid[:6].all() and not valid[6]
+
+
+def test_sampling_from_probs_misaligned_pointer():
+    # A four-byte offset must not select a float4 load in the direct path.
+    d = 4096
+    storage = torch.randn(8 * d + 1, device="cuda", dtype=torch.float32)
+    misaligned = storage[1:].view(8, d)
+    misaligned.abs_()
+    misaligned.div_(misaligned.sum(dim=-1, keepdim=True))
+    reference = misaligned.clone()
+
+    actual = flashinfer.sampling.sampling_from_probs(
+        misaligned, deterministic=True, seed=17, offset=0, return_valid=True
+    )
+    expected = flashinfer.sampling.sampling_from_probs(
+        reference, deterministic=True, seed=17, offset=0, return_valid=True
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("vocab_size", [4095, 4096, 4097, 16384, 16387])
 @pytest.mark.parametrize("indices_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("deterministic", [False, True])
