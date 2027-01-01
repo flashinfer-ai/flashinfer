@@ -35,6 +35,7 @@ HEADS, TOP_K = 32, 2048
         ("sm103", 2, 2, True, False, cake.MTP0),
         ("sm103", 4, 1, True, True, cake.MTP0),
         ("sm103", 4, 1, False, False, cake.MTP0),
+        ("sm90", 2, 2, True, False, ValueError),
         (None, 4, 1, True, True, ValueError),
         (None, 4, 1, True, False, cake.TRTLLM_GEN),
     ],
