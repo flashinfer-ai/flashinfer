@@ -1105,18 +1105,19 @@ __device__ inline void load_async_3d_evict_first(void* dst, const void* tensor_m
 
 #define CP_ASYNC_COMMIT_GROUP() asm volatile("cp.async.commit_group;\n" ::)
 
-#define CP_ASYNC_WAIT_GROUP(N) asm volatile("cp.async.wait_group %0;\n" ::"n"(N))
+#define CP_ASYNC_WAIT_GROUP(N) asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory")
 
 __device__ __forceinline__ void init_barrier(uint64_t* bar, int thread_count,
                                              int transaction_count) {
   uint32_t bar_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(bar_ptr),
-               "r"(thread_count + transaction_count));
+               "r"(thread_count + transaction_count)
+               : "memory");
 }
 
 __device__ __forceinline__ void cp_async_mbarrier_arrive(uint64_t* bar) {
   uint32_t bar_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-  asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" ::"r"(bar_ptr));
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" ::"r"(bar_ptr) : "memory");
 }
 
 // CTA_RANK selects one peer; -1 publishes to every CTA in the cluster.
@@ -1159,7 +1160,8 @@ __device__ __forceinline__ void expect_bytes(uint64_t* bar, uint32_t bytes) {
   uint32_t bar_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
   asm volatile(
       "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;\n" ::"r"(bar_ptr),
-      "r"(bytes));
+      "r"(bytes)
+      : "memory");
 }
 
 template <int CLUSTERS = 1>
