@@ -113,11 +113,16 @@ def make_bias(num_experts, dtype, seed):
 
 
 @pytest.mark.parametrize(
-    "num_experts,offset,count",
-    [(128, 0, 128), (128, 32, 32), (256, 0, 256), (384, 5, 259)],
+    "num_tokens,num_experts,offset,count",
+    [
+        (300, 128, 0, 128),
+        (1366, 128, 32, 32),
+        (300, 256, 0, 256),
+        (1366, 384, 5, 259),
+    ],
 )
-def test_deterministic_expert_slots(num_experts, offset, count):
-    logits = make_logits(300, num_experts, torch.float32, 42, hot_expert=37)
+def test_deterministic_expert_slots(num_tokens, num_experts, offset, count):
+    logits = make_logits(num_tokens, num_experts, torch.float32, 42, hot_expert=37)
     previous = torch.get_deterministic_debug_mode()
     try:
         torch.use_deterministic_algorithms(True)
