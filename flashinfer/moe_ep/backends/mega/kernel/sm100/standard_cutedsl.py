@@ -793,7 +793,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             or not fused_quant_stage_supported(x, quant_type=kind)
             or ids.shape[1] > 128
             or any(
-                not value.is_contiguous() or value.data_ptr() % 16
+                not value.is_contiguous() or value.data_ptr() % 4
                 for value in (ids, scores)
             )
         ):

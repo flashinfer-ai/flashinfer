@@ -24,7 +24,7 @@ def require_batch_invariant_stage_layout(hidden_states, topk_ids, topk_weights):
         or hidden_states.shape[1] % 64
         or topk_ids.shape[1] > 128
         or any(
-            not t.is_contiguous() or t.data_ptr() % 16 for t in (topk_ids, topk_weights)
+            not t.is_contiguous() or t.data_ptr() % 4 for t in (topk_ids, topk_weights)
         )
         or topk_weights.dtype not in (torch.float16, torch.bfloat16, torch.float32)
     ):

@@ -83,8 +83,8 @@ def stage_mega_moe_inputs(
         and topk_ids.shape[1] <= 128
         and topk_ids.is_contiguous()
         and topk_weights.is_contiguous()
-        and topk_ids.data_ptr() % 16 == 0
-        and topk_weights.data_ptr() % 16 == 0
+        and topk_ids.data_ptr() % 4 == 0
+        and topk_weights.data_ptr() % 4 == 0
         and topk_weights.dtype in (torch.float16, torch.bfloat16, torch.float32)
     )
     check_routes = num_experts is not None and enable_route_checks
