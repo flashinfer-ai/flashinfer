@@ -9,7 +9,7 @@
 namespace flashinfer::sparse_mla_sm120 {
 
 template <int NUM_HEADS, int D_V_VAL, int BLOCK_THREADS, int DIMS_PER_THREAD,
-          bool WarpReduction = false>
+          bool WarpReduction = false, int FixedSplits = 0>
 static __global__ void __launch_bounds__(BLOCK_THREADS, 8)
     sparse_mla_decode_dsv4_merge_kernel(const bf16* __restrict__ mid_out,
                                         const float* __restrict__ mid_lse,
@@ -21,6 +21,11 @@ static __global__ void __launch_bounds__(BLOCK_THREADS, 8)
   static_assert(BLOCK_THREADS % 32 == 0, "BLOCK_THREADS must be multiple of 32");
   static_assert(DIMS_PER_THREAD % 8 == 0, "DIMS_PER_THREAD must be multiple of 8 (uint4)");
   static_assert(BLOCK_THREADS * DIMS_PER_THREAD == D_V_VAL, "block must cover the full D_V row");
+  // Fixed counts select plain BF16 stores. The warp-only Mega path keeps
+  // its dynamic count and fused store, even for short reductions.
+  static_assert(FixedSplits >= 0 && FixedSplits <= 32);
+  static_assert(!WarpReduction || FixedSplits == 0);
+  if constexpr (FixedSplits != 0) num_splits = FixedSplits;
   constexpr int VECS_PER_THREAD = DIMS_PER_THREAD / 8;
   const int q_heads = (NUM_HEADS == 0) ? num_heads : NUM_HEADS;
   const int m_heads = (NUM_HEADS == 0) ? mid_heads : NUM_HEADS;
@@ -42,7 +47,7 @@ static __global__ void __launch_bounds__(BLOCK_THREADS, 8)
   // the shared-memory reduction and its two CTA barriers.
   float warp_lse = -1e30f;
   float global_max, inv_global_sum, global_lse;
-  if constexpr (WarpReduction) {
+  if constexpr (WarpReduction || FixedSplits != 0) {
     const int lane = tid & 31;
     if (lane < num_splits) warp_lse = lse_ptr[lane];
     float local_max = fmaxf(-1e30f, warp_lse);
@@ -120,7 +125,7 @@ static __global__ void __launch_bounds__(BLOCK_THREADS, 8)
 
   for (int sp = 0; sp < num_splits; sp++) {
     float lse_sp;
-    if constexpr (WarpReduction)
+    if constexpr (WarpReduction || FixedSplits != 0)
       lse_sp = __shfl_sync(0xffffffff, warp_lse, sp);
     else
       lse_sp = sm_lse[sp];
@@ -149,7 +154,7 @@ static __global__ void __launch_bounds__(BLOCK_THREADS, 8)
       pairs[p] = __floats2bfloat162_rn(acc[v * 8 + p * 2 + 0] * inv_global_sum,
                                        acc[v * 8 + p * 2 + 1] * inv_global_sum);
     }
-    if (WarpReduction || mega.output) {
+    if (FixedSplits == 0 && (WarpReduction || mega.output)) {
       mega_store8(packed, ((size_t)t_idx * q_heads + h) * D_V_VAL + dim_base + v * 8, t_idx, mega);
     } else {
       *reinterpret_cast<uint4*>(out_ptr + dim_base + v * 8) = packed;

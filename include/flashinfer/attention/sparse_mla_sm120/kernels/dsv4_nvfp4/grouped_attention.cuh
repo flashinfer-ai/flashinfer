@@ -31,7 +31,8 @@
 
 namespace flashinfer::sparse_mla_sm120::nvfp4 {
 
-template <int NUM_HEADS, int TOPK, int PAGE_BLOCK_SIZE, bool DUAL_CACHE = false>
+template <int NUM_HEADS, int TOPK, int PAGE_BLOCK_SIZE, bool DUAL_CACHE = false,
+          bool BULK_SCALES = false>
 __global__ void __launch_bounds__(STREAMING_BLOCK_THREADS, 1)
     sparse_mla_streaming_dsv4_nvfp4_kernel(
         const bf16* __restrict__ q, const uint8_t* __restrict__ kv_cache,
@@ -131,12 +132,13 @@ __global__ void __launch_bounds__(STREAMING_BLOCK_THREADS, 1)
   }
 
   auto issue_gather = [&](int chunk, int buf) {
-    gather_tile<PAGE_BLOCK_SIZE, DUAL_CACHE, STREAMING_KV_SMEM_STRIDE, STREAMING_GATHER_WARPS * 32>(
-        kv_cache, idx_base, chunk, topk_len, false, page_block_size, page_stride_bytes,
-        (warp_id - STREAMING_N_WARPS) * 32 + lane, sm.kv_fp4(buf), sm.kv_rope(buf), sm.kv_sc(buf),
-        sm.mbar_full(buf), num_main_chunks, extra_topk_len, extra_kv_cache,
-        DUAL_CACHE ? extra_indices + size_t(token_idx) * extra_topk : nullptr,
-        extra_page_block_size, extra_page_stride_bytes);
+    gather_tile<PAGE_BLOCK_SIZE, DUAL_CACHE, STREAMING_KV_SMEM_STRIDE, STREAMING_GATHER_WARPS * 32,
+                BULK_SCALES>(kv_cache, idx_base, chunk, topk_len, false, page_block_size,
+                             page_stride_bytes, (warp_id - STREAMING_N_WARPS) * 32 + lane,
+                             sm.kv_fp4(buf), sm.kv_rope(buf), sm.kv_sc(buf), sm.mbar_full(buf),
+                             num_main_chunks, extra_topk_len, extra_kv_cache,
+                             DUAL_CACHE ? extra_indices + size_t(token_idx) * extra_topk : nullptr,
+                             extra_page_block_size, extra_page_stride_bytes);
   };
 
   if (is_io) {
@@ -149,18 +151,42 @@ __global__ void __launch_bounds__(STREAMING_BLOCK_THREADS, 1)
 #pragma unroll
     for (int stage = 0; stage < STREAMING_VT_PIPE_STAGES; ++stage) vt_free_phase[stage] = 1;
     int raw_slot = 0;
+    static_assert(STREAMING_KV_BUF_COUNT == 2);
+    if constexpr (BULK_SCALES) {
+      if (threadIdx.x < STREAMING_MATH_THREADS + STREAMING_GATHER_WARPS * 32) {
+        RawRing::Free::wait(sm.mbar_empty(0), 1);
+        issue_gather(chunk_lo, 0);
+      }
+    }
     for (int chunk = chunk_lo; chunk < chunk_hi; ++chunk) {
       const int buf = (chunk - chunk_lo) % STREAMING_KV_BUF_COUNT;
-      RawRing::Free::wait(sm.mbar_empty(raw_slot), raw_free_phase);
-      if (threadIdx.x < STREAMING_MATH_THREADS + STREAMING_GATHER_WARPS * 32)
-        issue_gather(chunk, buf);
+      if constexpr (BULK_SCALES) {
+        // The opposite raw slot is released by the previous math iteration.
+        if (chunk + 1 < chunk_hi &&
+            threadIdx.x < STREAMING_MATH_THREADS + STREAMING_GATHER_WARPS * 32) {
+          const int next = raw_slot ^ 1;
+          RawRing::Free::wait(sm.mbar_empty(next), raw_free_phase ^ (raw_slot == 1));
+          issue_gather(chunk + 1, next);
+        }
+      } else {
+        RawRing::Free::wait(sm.mbar_empty(raw_slot), raw_free_phase);
+        if (threadIdx.x < STREAMING_MATH_THREADS + STREAMING_GATHER_WARPS * 32)
+          issue_gather(chunk, buf);
+      }
       RawRing::Ready::wait(sm.mbar_full(raw_slot), raw_ready_phase);
+      if constexpr (BULK_SCALES) asm volatile("" ::: "memory");
       const int vt_slot = chunk % STREAMING_VT_PIPE_STAGES;
       VtRing::Free::wait(sm.mbar_vt_empty(vt_slot), vt_free_phase[vt_slot]);
+      if constexpr (BULK_SCALES) asm volatile("" ::: "memory");
       prepare_nvfp4_vt_from_smem<STREAMING_IO_WARPS * 32, STREAMING_KV_SMEM_STRIDE,
                                  STREAMING_MATH_THREADS>(sm.kv_fp4(buf), sm.kv_sc(buf),
                                                          sm.vt_data(vt_slot), sm.vt_sc(vt_slot));
-      pipeline::RoleSync<Dsv4Nvfp4Sync::VT_PRODUCER, STREAMING_IO_WARPS * 32>::wait();
+      // The Vt ring counts every writer. Overlapped gathers own the named barrier.
+      if constexpr (BULK_SCALES) {
+        asm volatile("" ::: "memory");
+      } else {
+        pipeline::RoleSync<Dsv4Nvfp4Sync::VT_PRODUCER, STREAMING_IO_WARPS * 32>::wait();
+      }
       VtRing::Ready::publish(sm.mbar_vt_full(vt_slot));
       vt_free_phase[vt_slot] ^= 1;
       if (++raw_slot == STREAMING_KV_BUF_COUNT) {
@@ -213,6 +239,7 @@ __global__ void __launch_bounds__(STREAMING_BLOCK_THREADS, 1)
     const int chunk_start = section_chunk * STREAMING_CAND_WINDOW;
     const int chunk_end = min(chunk_start + STREAMING_CAND_WINDOW, section_len);
     RawRing::Ready::wait(sm.mbar_full(raw_consumer_slot), raw_ready_phase);
+    if constexpr (BULK_SCALES) asm volatile("" ::: "memory");
     uint8_t* sm_kv_fp4 = sm.kv_fp4(buf);
     uint8_t* sm_kv_sc = sm.kv_sc(buf);
     bf16* sm_kv_rope = sm.kv_rope(buf);
@@ -414,6 +441,7 @@ __global__ void __launch_bounds__(STREAMING_BLOCK_THREADS, 1)
     bar_sync_t<Dsv4Nvfp4Sync::MATH, STREAMING_MATH_THREADS>();
     const int vt_slot = chunk % STREAMING_VT_PIPE_STAGES;
     VtRing::Ready::wait(sm.mbar_vt_full(vt_slot), vt_ready_phase[vt_slot]);
+    if constexpr (BULK_SCALES) asm volatile("" ::: "memory");
 
     pv_nvfp4_vt_16x16<VALID_HEAD_GROUPS, STREAMING_W_PACKED_STRIDE, STREAMING_N_WARPS>(
         acc_nope, sm.p_fp4(0), sm.w_sc(0), sm.vt_data(vt_slot), sm.vt_sc(vt_slot), warp_id, lane);

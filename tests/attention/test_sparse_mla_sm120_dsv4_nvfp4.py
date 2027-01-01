@@ -1609,3 +1609,74 @@ def test_nvfp4_sparse_mla_lse_scale_calibration_native_calls():
     assert len(results) == 2
     torch.testing.assert_close(results[0][0], results[1][0], atol=5e-2, rtol=5e-2)
     torch.testing.assert_close(results[0][1], results[1][1], atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("cpb", [1, 2, 3, 4, 5, 9])
+@pytest.mark.parametrize("with_sink", [False, True])
+def test_nvfp4_grouped_decode_ragged_replay(cpb, with_sink):
+    """Compare valid rows to dequantized math, including masked and short final tiles."""
+    _require_sm120()
+    torch.manual_seed(873 + cpb)
+    n, h = 18, 64
+    scale = 512**-0.5
+    q = torch.randn((n, h, 512), device="cuda", dtype=torch.bfloat16) * 0.1
+    kv = torch.randn((32, 64, 512), device="cuda", dtype=torch.bfloat16) * 0.1
+    cache = nvfp4_quantize_pack_sparse_mla_cache(kv)
+    main, extra = cache.chunk(2)
+    indices = torch.randint(1024, (n, 128), device="cuda", dtype=torch.int32)
+    selected = torch.randint(1024, (n, 512), device="cuda", dtype=torch.int32)
+    lengths = torch.full((n,), 128, device="cuda", dtype=torch.int32)
+    counts = torch.full_like(lengths, 512)
+    sink = torch.linspace(-1.0, 1.0, h, device="cuda") if with_sink else None
+
+    def run():
+        return _nvfp4_sparse_mla_decode(
+            q,
+            main,
+            indices,
+            scale,
+            topk_length=lengths,
+            attn_sink=sink,
+            extra_kv_cache=extra,
+            extra_indices=selected,
+            extra_topk_length=counts,
+            chunks_per_block_override=cpb,
+            lse_scale=math.log(2),
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, lse = run()
+    for ragged in (False, True):
+        if ragged:
+            q.neg_()
+            lengths[::2] = 0
+            lengths[1::2] = 65
+            counts[::3] = 0
+            counts[1::3] = 63
+            counts[2::3] = 449
+            indices[:, ::7] = -1
+            selected[:, 1::5] = -1
+        graph.replay()
+        eager, eager_lse = run()
+        assert torch.equal(out.view(torch.uint8), eager.view(torch.uint8))
+        assert torch.equal(lse.view(torch.uint8), eager_lse.view(torch.uint8))
+        valid = torch.arange(128, device="cuda") < lengths[:, None]
+        extra_valid = torch.arange(512, device="cuda") < counts[:, None]
+        merged = torch.cat(
+            (
+                torch.where(valid, indices, -1),
+                torch.where(extra_valid & (selected >= 0), selected + 1024, -1),
+            ),
+            dim=1,
+        )
+        ref, ref_lse = _reference_sparse_attention(
+            _dequantize_nvfp4_query(q),
+            _dequantize_nvfp4_cache(cache),
+            merged,
+            scale,
+            attn_sink=sink,
+        )
+        torch.testing.assert_close(out, ref, atol=5e-2, rtol=5e-2)
+        torch.testing.assert_close(lse, ref_lse * math.log(2), atol=2e-2, rtol=2e-2)
