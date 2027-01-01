@@ -1,7 +1,29 @@
-// Shared NVFP4/MXFP4 fused SwiGLU, FP8 quantization and BF16 scatter.
+// Shared NVFP4/MXFP4 fused SwiGLU, FP8 quantization and BF16 scatter. The
+// including body provides `task_global_scale`, the L1 global scale of the task.
 if constexpr (!kBlockIsL2) {
-  const float l1_global_scale =
-      l1_global_scales == nullptr ? 1.0f : __ldg(l1_global_scales + local_expert_idx);
+  const float l1_global_scale = task_global_scale;
+#if defined(FI_MEGAMOE_SITU_BETA)
+  const auto situ = [](float g, float u) {
+    constexpr float beta = FI_MEGAMOE_SITU_BETA;
+    constexpr float linear_beta = FI_MEGAMOE_SITU_LINEAR_BETA;
+    g = __bfloat162float(__float2bfloat16_rn(g));
+    u = __bfloat162float(__float2bfloat16_rn(u));
+    const float gate = beta * tanhf(g / beta) / (1.0f + expf(-g));
+    if constexpr (linear_beta > 0.0f) u = linear_beta * tanhf(u / linear_beta);
+    return __bfloat162float(__float2bfloat16_rn(gate * u));
+  };
+#endif
+#if defined(FI_MEGAMOE_HPC_RMS_CLIP)
+#include <flashinfer/megamoe/detail/hpc_rms_clip.inl>
+#else
+  const auto get_l2_scale = [&](float2 amax, float2& sf, float2& sf_inv) {
+#if defined(FI_MEGAMOE_HPC_BLOCKWISE)
+    sf = {amax.x / 448.0f, amax.y / 448.0f};
+    sf_inv = {1.0f / (sf.x + 1e-8f), 1.0f / (sf.y + 1e-8f)};
+#else
+    math::get_e4m3_sf_and_sf_inv(amax, sf, sf_inv);
+#endif
+  };
   if constexpr (kSwapABRequested) {
     auto silu = [](float x) -> float {
       const float e = kFastMath ? __expf(-x) : expf(-x);
@@ -38,11 +60,21 @@ if constexpr (!kBlockIsL2) {
         if (token_0 < valid_m) {
           float g0 = final_accum[accum_offset + 0] * l1_global_scale;
           float u0 = final_accum[accum_offset + 2] * l1_global_scale;
+#if !defined(FI_MEGAMOE_SITU_BETA)
           clamp_gate(g0);
           clamp_up(u0);
+#endif
+#if defined(FI_MEGAMOE_HPC_BLOCKWISE)
+          v0 = situ(g0, u0);
+#else
           const float weight_0 = *l1_topk_weights_buffer.get_data_buffer(m_idx + token_0)
                                       .template get_base_ptr<float>();
+#if defined(FI_MEGAMOE_SITU_BETA)
+          v0 = situ(g0, u0) * weight_0;
+#else
           v0 = silu(g0) * u0 * weight_0;
+#endif
+#endif
           swap_v0[half][i] = v0;
           v0_amax = cute::max(v0_amax, cute::abs(v0));
         }
@@ -51,11 +83,21 @@ if constexpr (!kBlockIsL2) {
         if (token_1 < valid_m) {
           float g1 = final_accum[accum_offset + 1] * l1_global_scale;
           float u1 = final_accum[accum_offset + 3] * l1_global_scale;
+#if !defined(FI_MEGAMOE_SITU_BETA)
           clamp_gate(g1);
           clamp_up(u1);
+#endif
+#if defined(FI_MEGAMOE_HPC_BLOCKWISE)
+          v1 = situ(g1, u1);
+#else
           const float weight_1 = *l1_topk_weights_buffer.get_data_buffer(m_idx + token_1)
                                       .template get_base_ptr<float>();
+#if defined(FI_MEGAMOE_SITU_BETA)
+          v1 = situ(g1, u1) * weight_1;
+#else
           v1 = silu(g1) * u1 * weight_1;
+#endif
+#endif
           swap_v1[half][i] = v1;
           v1_amax = cute::max(v1_amax, cute::abs(v1));
         }
@@ -90,7 +132,7 @@ if constexpr (!kBlockIsL2) {
                          smem_cd_l1_shared_sf[token * kNumEpilogueWarps + reduce_warp_start + w]);
       float2 amax_pair = {amax, amax};
       float2 sf_pair, sf_inv_pair;
-      math::get_e4m3_sf_and_sf_inv(amax_pair, sf_pair, sf_inv_pair);
+      get_l2_scale(amax_pair, sf_pair, sf_inv_pair);
 
       auto sf_base_ptr = l2_sf_buffer.get_base_ptr<float>();
       const uint32_t token_idx = m_idx + token;
@@ -170,21 +212,37 @@ if constexpr (!kBlockIsL2) {
           x = cute::min(cute::max(x, -kActivationClamp), kActivationClamp);
       };
       float g_r0_c0 = final_accum[gate * 4 + 0] * l1_global_scale;
+#if !defined(FI_MEGAMOE_SITU_BETA)
       clamp_gate(g_r0_c0);
+#endif
       float g_r0_c1 = final_accum[gate * 4 + 1] * l1_global_scale;
+#if !defined(FI_MEGAMOE_SITU_BETA)
       clamp_gate(g_r0_c1);
+#endif
       float g_r1_c0 = final_accum[gate * 4 + 2] * l1_global_scale;
+#if !defined(FI_MEGAMOE_SITU_BETA)
       clamp_gate(g_r1_c0);
+#endif
       float g_r1_c1 = final_accum[gate * 4 + 3] * l1_global_scale;
+#if !defined(FI_MEGAMOE_SITU_BETA)
       clamp_gate(g_r1_c1);
+#endif
       float u_r0_c0 = final_accum[up * 4 + 0] * l1_global_scale;
+#if !defined(FI_MEGAMOE_SITU_BETA)
       clamp_up(u_r0_c0);
+#endif
       float u_r0_c1 = final_accum[up * 4 + 1] * l1_global_scale;
+#if !defined(FI_MEGAMOE_SITU_BETA)
       clamp_up(u_r0_c1);
+#endif
       float u_r1_c0 = final_accum[up * 4 + 2] * l1_global_scale;
+#if !defined(FI_MEGAMOE_SITU_BETA)
       clamp_up(u_r1_c0);
+#endif
       float u_r1_c1 = final_accum[up * 4 + 3] * l1_global_scale;
+#if !defined(FI_MEGAMOE_SITU_BETA)
       clamp_up(u_r1_c1);
+#endif
 
       auto silu = [](float x) -> float {
         const float e = kFastMath ? __expf(-x) : expf(-x);
@@ -193,8 +251,13 @@ if constexpr (!kBlockIsL2) {
       };
 
       if (valid_r0) {
+#if defined(FI_MEGAMOE_SITU_BETA)
+        swiglu_r0[p][0] = situ(g_r0_c0, u_r0_c0);
+        swiglu_r0[p][1] = situ(g_r0_c1, u_r0_c1);
+#else
         swiglu_r0[p][0] = silu(g_r0_c0) * u_r0_c0;
         swiglu_r0[p][1] = silu(g_r0_c1) * u_r0_c1;
+#endif
         amax_r0[sf_group] = cute::max(
             amax_r0[sf_group], cute::max(cute::abs(swiglu_r0[p][0]), cute::abs(swiglu_r0[p][1])));
       } else {
@@ -202,8 +265,13 @@ if constexpr (!kBlockIsL2) {
         swiglu_r0[p][1] = 0.0f;
       }
       if (valid_r1) {
+#if defined(FI_MEGAMOE_SITU_BETA)
+        swiglu_r1[p][0] = situ(g_r1_c0, u_r1_c0);
+        swiglu_r1[p][1] = situ(g_r1_c1, u_r1_c1);
+#else
         swiglu_r1[p][0] = silu(g_r1_c0) * u_r1_c0;
         swiglu_r1[p][1] = silu(g_r1_c1) * u_r1_c1;
+#endif
         amax_r1[sf_group] = cute::max(
             amax_r1[sf_group], cute::max(cute::abs(swiglu_r1[p][0]), cute::abs(swiglu_r1[p][1])));
       } else {
@@ -212,6 +280,7 @@ if constexpr (!kBlockIsL2) {
       }
     }
 
+#if !defined(FI_MEGAMOE_HPC_BLOCKWISE)
     const float weight_r0 = valid_r0
                                 ? *l1_topk_weights_buffer.get_data_buffer(m_idx + row_offset_r0)
                                        .template get_base_ptr<float>()
@@ -232,6 +301,7 @@ if constexpr (!kBlockIsL2) {
       amax_r0[g] *= cute::abs(weight_r0);
       amax_r1[g] *= cute::abs(weight_r1);
     }
+#endif
 #pragma unroll
     for (uint32_t g = 0; g < kNumSFGroups; ++g) {
       amax_r0[g] = math::warp_reduce<4, false>(amax_r0[g], math::ReduceMax<float>());
@@ -259,7 +329,7 @@ if constexpr (!kBlockIsL2) {
     for (uint32_t g = 0; g < kNumSFGroups; ++g) {
       float2 amax_pair = {amax_r0[g], amax_r1[g]};
       float2 sf_pair, sf_inv_pair;
-      math::get_e4m3_sf_and_sf_inv(amax_pair, sf_pair, sf_inv_pair);
+      get_l2_scale(amax_pair, sf_pair, sf_inv_pair);
       sf_r0[g] = sf_pair.x;
       sf_inv_r0[g] = sf_inv_pair.x;
       sf_r1[g] = sf_pair.y;
@@ -325,6 +395,7 @@ if constexpr (!kBlockIsL2) {
     ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
     notify_l1_ready(pool_block_idx, n_block_idx);
   }
+#endif
 } else {
   // ---------------- L2 EPILOGUE: BF16 cast + NVLink scatter ----------------
   if constexpr (kSwapABRequested) {
@@ -385,12 +456,12 @@ if constexpr (!kBlockIsL2) {
         const auto packed = *reinterpret_cast<uint4*>(smem_ptr);
         auto dst_ptr = math::advance_ptr<uint4>(
             dst_token.get_base_ptr(), n_idx * sizeof(nv_bfloat16) + lane_in_row * sizeof(uint4));
-        *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
+        *map_combine(dst_ptr, dst_rank_idx) = packed;
       } else {
         const auto packed = *reinterpret_cast<uint2*>(smem_ptr);
         auto dst_ptr = math::advance_ptr<uint2>(
             dst_token.get_base_ptr(), n_idx * sizeof(nv_bfloat16) + lane_in_row * sizeof(uint2));
-        *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
+        *map_combine(dst_ptr, dst_rank_idx) = packed;
       }
     }
     ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
@@ -412,7 +483,7 @@ if constexpr (!kBlockIsL2) {
             combine_token_buffer.get_rank_buffer(dst_topk_idx).get_data_buffer(dst_token_idx);
         auto dst_base =
             math::advance_ptr<uint8_t>(dst_token.get_base_ptr(), n_idx * sizeof(nv_bfloat16));
-        auto mapped_dst_base = sym_buffer.map(dst_base, dst_rank_idx);
+        auto mapped_dst_base = map_combine(dst_base, dst_rank_idx);
 
 #pragma unroll
         for (uint32_t i = 0; i < kAccumPerThread / 8; ++i) {
