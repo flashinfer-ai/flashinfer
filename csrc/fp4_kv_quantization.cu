@@ -266,6 +266,9 @@ void nvfp4_kv_quant(TensorView input, TensorView global_scale, TensorView fp4_ou
   TVM_FFI_ICHECK(block_scales.size(0) == M) << "block_scales row count mismatch";
   TVM_FFI_ICHECK(block_scales.size(1) == K / NVFP4_BLOCK_SIZE)
       << "block_scales column count mismatch";
+  TVM_FFI_ICHECK(global_scale.dtype() == dl_float32)
+      << "global_scale must have dtype float32";
+  TVM_FFI_ICHECK(global_scale.numel() >= 1) << "global_scale must be non-empty";
   TVM_FFI_ICHECK(global_scale.device().device_id == input.device().device_id)
       << "global_scale must be on the same device as input";
   TVM_FFI_ICHECK(fp4_output.device().device_id == input.device().device_id)
