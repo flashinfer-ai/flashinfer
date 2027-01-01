@@ -42,6 +42,7 @@ def _effective_clamp(
 
 @register_mega_kernel("sm120_mxfp4_mxfp8_bf16_cutedsl")
 class Sm120Mxfp4Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
+    supports_runtime_token_bound = True
     supports_output_view = True
 
     def __init__(self, config: Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig) -> None:
@@ -146,6 +147,10 @@ class Sm120Mxfp4Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
             set_compile_tokens_per_rank,
         )
 
+        # A globally empty call still needs a positive specialization.
+        # Staging masks the entire bucket and keeps the live row count at zero.
+        if compile_tokens_per_rank == 0:
+            compile_tokens_per_rank = 1
         set_compile_tokens_per_rank(workspace, compile_tokens_per_rank)
 
     def stage_inputs(

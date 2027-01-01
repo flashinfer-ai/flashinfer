@@ -499,6 +499,58 @@ def test_full_capacity_handle_preserves_the_default_live_profile(
 
 
 @pytest.mark.cpu_only
+def test_runtime_bound_follows_the_selected_workspace():
+    layer, _, _ = _make_layer()
+    handle, raw, _, _ = _create_workspace(layer, 128)
+    t = _inputs(8)
+    t.runtime_max_tokens_per_rank = 96  # exceeds the default capacity of 64
+    kernel = handle._kernel
+    with (
+        mock.patch.object(kernel, "supports_runtime_token_bound", True),
+        mock.patch.object(kernel, "set_compile_tokens_per_rank") as select,
+        mock.patch.object(kernel, "stage_inputs") as stage,
+        mock.patch.object(
+            kernel, "compute", side_effect=lambda w, x, *, output: output
+        ),
+    ):
+        layer(t, workspace=handle)
+        select.assert_called_once_with(raw, 96)
+        layer.stage_inputs(t, workspace=handle)
+        select.assert_called_with(raw, 96)
+        assert select.call_count == 2
+        layer.stage_inputs(t, workspace=handle, compile_tokens_per_rank=96)
+        select.assert_called_with(raw, 96)
+        with pytest.warns(UserWarning, match="compile_tokens_per_rank=64 overrides"):
+            layer.stage_inputs(t, workspace=handle, compile_tokens_per_rank=64)
+        select.assert_called_with(raw, 64)
+        assert t.runtime_max_tokens_per_rank == 96
+        t.runtime_max_tokens_per_rank = None
+        layer.stage_inputs(t, workspace=handle)
+        select.assert_called_with(raw, None)
+
+        stage.reset_mock()
+        select.reset_mock()
+        for invalid in (7, 129, True, 8.5):
+            t.runtime_max_tokens_per_rank = invalid
+            with pytest.raises(ValueError, match="runtime_max_tokens_per_rank"):
+                layer.stage_inputs(t, workspace=handle)
+        select.assert_not_called()
+        stage.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_runtime_bound_does_not_enable_unsupported_compile_buckets():
+    layer, _, _ = _make_layer()
+    handle, _, _, _ = _create_workspace(layer, 32)
+    t = _inputs(8)
+    t.runtime_max_tokens_per_rank = 16
+    with mock.patch.object(handle._kernel, "stage_inputs"):
+        layer.stage_inputs(t, workspace=handle)
+        with pytest.raises(NotImplementedError, match="compile token buckets"):
+            layer.stage_inputs(t, workspace=handle, compile_tokens_per_rank=16)
+
+
+@pytest.mark.cpu_only
 def test_forward_uses_selected_workspace_and_capacity_profile():
     layer, transformed, _ = _make_layer()
     handle, raw_workspace, _, _ = _create_workspace(layer, 128)

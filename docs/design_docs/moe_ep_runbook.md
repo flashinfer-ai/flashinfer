@@ -270,9 +270,10 @@ To pick the table per deployment offline, run
 the winner up in `FLASHINFER_MOE_EP_KNOB_CACHE` (keyed by GPU, geometry, variant,
 capacity and the gathered peer topology; all-GIN on a miss). Latency:
 `benchmarks/moe_ep/backends/mega/kernel/sm120/bench_moe_ep_sm120_w4a8_cake_mega.py`.
-Serving frameworks that know the largest per-rank token count of a call should pass it
-as the invocation's token bucket (`layer.stage_inputs(t, compile_tokens_per_rank=bucket)`
-then `layer.compute_staged(output=...)`, the same value on every rank): the call then skips
+Serving frameworks can set `t.runtime_max_tokens_per_rank = bucket` before calling
+`layer(t)` or `layer.stage_inputs(t)` followed by `layer.compute_staged(output=...)`.
+Choose the same upper bound on all ranks, covering every rank's local row count
+and fitting the selected workspace. The call then skips
 the backend's per-call `[rows, expert histogram]` all-gather and its host read-back, and it
 can be captured into a CUDA graph -- one graph per bucket, after one eager call of the layer on
 that workspace; every rank replays the same bucket sequence in the same order (see "CUDA

@@ -20,6 +20,7 @@ import os
 import sys
 import warnings
 from pathlib import Path
+from unittest import mock
 
 # Find the shared helpers when a launcher runs this script by path.
 if not __package__:
@@ -384,18 +385,34 @@ def _worker(rank, args, init_method=None):
         layer.compute_staged(output=out)
         torch.cuda.synchronize()
         assert torch.equal(out[:m], first), "the bounded call changed the output"
+        if args.uneven:
+            # A rank with no input must still use the same kernel as the
+            # busiest rank, without a token-count collective.
+            t.runtime_max_tokens_per_rank = m_all
+            with mock.patch.object(dist, "all_reduce", side_effect=AssertionError):
+                hinted = layer(t)
+                assert layer.last_call_nosync == nosync
+                assert torch.equal(hinted, first)
+                layer.stage_inputs(t)
+                layer.compute_staged(output=out)
+                assert layer.last_call_nosync == nosync
+                assert torch.equal(out[:m], first)
         dist.barrier()
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            layer.stage_inputs(t, compile_tokens_per_rank=m_all)
-            layer.compute_staged(output=out)
+            if args.uneven:
+                captured = layer(t)
+            else:
+                layer.stage_inputs(t, compile_tokens_per_rank=m_all)
+                layer.compute_staged(output=out)
+                captured = out[:m]
         assert layer.last_call_nosync == nosync
         for _ in range(args.repeats):
-            out.zero_()
+            captured.zero_()
             graph.replay()
             torch.cuda.synchronize()
-            assert torch.equal(out[:m], first), "CUDA graph replay changed the output"
+            assert torch.equal(captured, first), "CUDA graph replay changed the output"
         del graph
         live = m and args.routing != "empty"
         rel = _rel(first, expected) if nosync and live else 0.0
@@ -552,7 +569,7 @@ def test_sm120_nosync_w4a4_model_shapes(hidden, intermediate, experts, topk):
 def test_sm120_nosync_switch(uneven):
     """Capacity 512: calls up to 224 tokens per rank run the nosync kernel, larger ones the
     configured backend (bit-identical to a layer without the option), eager (all-reduced token count) and under CUDA
-    graphs (compile_tokens_per_rank); with uneven rows the largest rank decides."""
+    graphs (legacy staging for even rows, runtime_max_tokens_per_rank for uneven rows)."""
     if not _sm120_gpus(4):
         pytest.skip("requires 4 SM120 GPUs")
     _run(

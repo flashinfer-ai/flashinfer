@@ -58,6 +58,7 @@ MAX_HIDDEN = 7936
 
 @register_mega_kernel(KERNEL_NAME)
 class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
+    supports_runtime_token_bound = True
     supports_output_view = True
 
     def __init__(self, config: Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig) -> None:
