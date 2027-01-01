@@ -24,6 +24,7 @@
 
 #include <cmath>
 #include <cute/arch/cluster_sm90.hpp>
+#include <cute/arch/util.hpp>
 #include <cute/tensor.hpp>
 
 #include "../../math.cuh"
@@ -189,6 +190,55 @@ __forceinline__ __device__ void gemm(TiledMma& tiled_mma, TensorA const& tCrA, T
   warpgroup_fence_operand(tCrC);
   if constexpr (Is_RS) {
     warpgroup_fence_operand(const_cast<TensorA&>(tCrA));
+  }
+}
+
+// Zero rows [row_limit, CTA_KV) of a (CTA_KV, HEAD_DIM) V tile in shared memory using
+// 128-bit vectorized stores. Callers must pass a shared-memory layout whose 16-byte row
+// segments are contiguous and 16-byte aligned (true for SM90 swizzled SmemLayoutV atoms).
+// Adapted from Dao-AILab/flash-attention#3174 (flash::clear_rows_from).
+template <int NUM_THREADS, typename Engine, typename Layout>
+CUTLASS_DEVICE void clear_rows_from(Tensor<Engine, Layout> const& sX, int const row_limit,
+                                    int const thread_idx) {
+  static_assert(cute::is_smem<Engine>::value, "clear_rows_from requires shared-memory tensor");
+  using Element = typename Engine::value_type;
+  static constexpr int kBlockN = decltype(size<0>(sX))::value;
+  static constexpr int kHeadDim = decltype(size<1>(sX))::value;
+  static_assert(kBlockN > 0 && kHeadDim > 0);
+  static_assert(sizeof(cute::uint128_t) % sizeof(Element) == 0);
+  static constexpr int kElemsPerStore = sizeof(cute::uint128_t) / sizeof(Element);
+  static_assert(kHeadDim % kElemsPerStore == 0);
+  static constexpr int kThreadsPerRow = cute::gcd(kHeadDim / kElemsPerStore, 8);
+  static_assert(NUM_THREADS >= kThreadsPerRow);
+  static constexpr int kMaxRowThreads = NUM_THREADS / kThreadsPerRow;
+  // Pick a row count per pass that divides kBlockN cleanly (e.g., 32 for kBlockN=128, 384 threads).
+  static constexpr int kRowThreads = (kBlockN % kMaxRowThreads == 0) ? kMaxRowThreads
+                                     : (kMaxRowThreads >= 32 && kBlockN % 32 == 0)
+                                         ? 32
+                                         : cute::gcd(kBlockN, kMaxRowThreads);
+  static constexpr int kActiveThreads = kRowThreads * kThreadsPerRow;
+  if (thread_idx >= kActiveThreads) {
+    return;
+  }
+  auto tiled_copy = make_tiled_copy(
+      Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, Element>{},
+      cute::Layout<Shape<Int<kRowThreads>, Int<kThreadsPerRow>>, Stride<Int<kThreadsPerRow>, _1>>{},
+      cute::Layout<Shape<_1, Int<kElemsPerStore>>>{});
+  auto thr_copy = tiled_copy.get_thread_slice(thread_idx);
+  Tensor tXsX = thr_copy.partition_D(sX);
+  Tensor tXcX =
+      thr_copy.partition_D(cute::make_identity_tensor(Shape<Int<kBlockN>, Int<kHeadDim>>{}));
+#pragma unroll
+  for (int m = 0; m < size<1>(tXsX); ++m) {
+    int const row = get<0>(tXcX(_0{}, m, _0{}));
+    if (row >= row_limit && row < kBlockN) {
+#pragma unroll
+      for (int k = 0; k < size<2>(tXsX); ++k) {
+        // Explicit .shared 128-bit store (STS.128) avoids generic ST.E.128 fallback.
+        uint32_t const smem_addr = cute::cast_smem_ptr_to_uint(&tXsX(_0{}, m, k));
+        asm volatile("st.shared.v4.b32 [%0], {0,0,0,0};\n" ::"r"(smem_addr) : "memory");
+      }
+    }
   }
 }
 

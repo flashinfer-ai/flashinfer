@@ -7,19 +7,21 @@
 #ifndef FLASHINFER_ATTENTION_HOPPER_MAINLOOP_MMA_CUH_
 #define FLASHINFER_ATTENTION_HOPPER_MAINLOOP_MMA_CUH_
 
+#include <cutlass/arch/barrier.h>
 #include <cutlass/array.h>
 #include <cutlass/cutlass.h>
 #include <cutlass/numeric_conversion.h>
 #include <cutlass/numeric_types.h>
 
+#include "utils.cuh"
 #include "variants.cuh"
 
 namespace flashinfer {
 
 template <typename Ktraits, bool LEFT_SLIDING_WINDOW, bool CAUSAL, bool MULTIITEMSCORING,
-          typename WarpScheduler, typename AttentionVariant, typename Params,
-          typename MainloopPipeline, typename PipelineState, typename SharedStorage,
-          typename FrgTensorO, typename AttentionUpdater>
+          typename WarpScheduler, bool MASK_V_TAIL = false, typename AttentionVariant,
+          typename Params, typename MainloopPipeline, typename PipelineState,
+          typename SharedStorage, typename FrgTensorO, typename AttentionUpdater>
 CUTLASS_DEVICE void mma_f16(
     const Params& mainloop_params, AttentionVariant& variant, MainloopPipeline pipeline_k,
     MainloopPipeline pipeline_v, PipelineState& smem_pipe_read_k, PipelineState& smem_pipe_read_v,
@@ -174,6 +176,27 @@ CUTLASS_DEVICE void mma_f16(
   attention_updater.update</*init=*/true>(tSrS);
   Tensor tOrP = make_tensor(convert_type<DTypeKV>(tSrS).data(),
                             convert_layout_acc_Aregs<typename Ktraits::TiledMmaPV>(tSrS.layout()));
+
+  // Ragged-TMA kernels only: zero rows [tail_valid_rows, CTA_KV) of the highest-index KV tile
+  // in sV before the first PV GEMM so 0 * Inf/NaN cannot corrupt outputs when TMA reads past
+  // kv_len into the next packed sequence. Kept outside WarpScheduler::barrier_sync() so all
+  // NUM_MMA_THREADS participate deadlock-free. Uses a CUTLASS reserved barrier
+  // (ReservedNamedBarriers::TransformBarrier), which lives below ReservedNamedBarrierCount;
+  // FlashInfer's NamedBarriers::* IDs are offset above it by NamedBarrier::sync(uint32_t,
+  // uint32_t), so the two ranges cannot collide. The later consumer_wait on the same
+  // pipeline_v state before the first PV GEMM is a no-op on an already-completed phase.
+  if constexpr (MASK_V_TAIL) {
+    const int tail_valid_rows = kv_len - kv_tile_idx * CTA_KV;
+    if (tail_valid_rows > 0 && tail_valid_rows < CTA_KV) {
+      Tensor sV = make_tensor(make_smem_ptr(shared_storage.smem_v.data()), SmemLayoutV{});
+      consumer_wait(pipeline_v, smem_pipe_read_v);
+      clear_rows_from<NUM_MMA_THREADS>(sV(_, _, smem_pipe_read_v.index()), tail_valid_rows,
+                                       thread_idx);
+      cutlass::arch::fence_view_async_shared();
+      cutlass::arch::NamedBarrier::sync(NUM_MMA_THREADS,
+                                        cutlass::arch::ReservedNamedBarriers::TransformBarrier);
+    }
+  }
 
   constexpr int n_masking_steps = MULTIITEMSCORING ? (cute::ceil_div(CTA_Q, CTA_KV) + 1)
                                                    : (CAUSAL ? cute::ceil_div(CTA_Q, CTA_KV) : 0);
