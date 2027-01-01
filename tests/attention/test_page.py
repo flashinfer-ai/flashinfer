@@ -1237,3 +1237,77 @@ def test_fp8_pth_quantize_append_paged_kv_cache_with_slot_mapping_cuda_graph_cap
     torch.cuda.synchronize()
     assert torch.equal(k_slot, k_ref_slot)
     assert torch.equal(v_slot, v_ref_slot)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("head_dim", [64, 512])
+@pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_fp8_pth_quantize_append_paged_kv_cache_with_slot_mapping_propagates_nan(
+    dtype, head_dim, fp8_dtype
+):
+    device = "cuda:0"
+    if dtype == torch.bfloat16 and get_compute_capability(torch.device(device))[0] < 8:
+        pytest.skip("Native BF16 input requires SM80 or newer")
+    torch.manual_seed(42)
+    nnz_kv = 2
+    num_kv_heads = 2
+    page_size = 2
+    max_num_pages = 2
+    fp8_max = 448.0 if fp8_dtype == torch.float8_e4m3fn else 57344.0
+
+    # Token 0, head 0: zero K with a single NaN in the last lane (covers 1e-12 floor
+    # and the second warp for head_dim=512); finite V.
+    # Token 0, head 1: finite non-zero V with a single NaN in the last lane (covers
+    # finite-max reduction); finite K.
+    # Token 1: finite non-zero K and V.
+    k_append = torch.randn(nnz_kv, num_kv_heads, head_dim, device=device, dtype=dtype)
+    v_append = torch.randn_like(k_append)
+    k_append[0, 0].zero_()
+    k_append[0, 0, -1] = float("nan")
+    v_append[0, 1, -1] = float("nan")
+
+    slot_shape = (max_num_pages, page_size, num_kv_heads, head_dim + 16)
+    k_slot = torch.zeros(slot_shape, dtype=torch.uint8, device=device)
+    v_slot = torch.zeros_like(k_slot)
+    slot_mapping = torch.tensor([0, 1], dtype=torch.int32, device=device)
+
+    flashinfer.fp8_token_head_quantize_append_paged_kv_cache_with_slot_mapping(
+        k_append,
+        v_append,
+        slot_mapping,
+        (k_slot, v_slot),
+        (_fp8_pth_carve_sf(k_slot, head_dim), _fp8_pth_carve_sf(v_slot, head_dim)),
+        kv_layout="NHD",
+        kv_data_type=fp8_dtype,
+    )
+
+    k_data = _fp8_pth_to_slot_major(k_slot[..., :head_dim].view(fp8_dtype), "NHD")
+    v_data = _fp8_pth_to_slot_major(v_slot[..., :head_dim].view(fp8_dtype), "NHD")
+    k_sf = _fp8_pth_to_slot_major(_fp8_pth_carve_sf(k_slot, head_dim), "NHD")
+    v_sf = _fp8_pth_to_slot_major(_fp8_pth_carve_sf(v_slot, head_dim), "NHD")
+
+    # NaN in K propagates to K scale and all quantized K elements; V stays finite.
+    assert torch.isnan(k_sf[0, 0]).item()
+    assert torch.isnan(k_data[0, 0].float()).all().item()
+    assert torch.isfinite(v_sf[0, 0]).item()
+    assert torch.isfinite(v_data[0, 0].float()).all().item()
+
+    # NaN in V propagates to V scale and all quantized V elements; K stays finite.
+    assert torch.isnan(v_sf[0, 1]).item()
+    assert torch.isnan(v_data[0, 1].float()).all().item()
+    assert torch.isfinite(k_sf[0, 1]).item()
+    assert torch.isfinite(k_data[0, 1].float()).all().item()
+
+    # Finite token/head rows remain accurate.
+    assert torch.allclose(
+        k_sf[1],
+        _fp8_pth_scale_ref(k_append[1:2], fp8_max).squeeze(0),
+        rtol=2e-7,
+        atol=0.0,
+    )
+    assert torch.allclose(
+        v_sf[1],
+        _fp8_pth_scale_ref(v_append[1:2], fp8_max).squeeze(0),
+        rtol=2e-7,
+        atol=0.0,
+    )
