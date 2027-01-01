@@ -79,17 +79,18 @@ def select_fp4_fc1_act_q1_tile(
         bm = 8
     elif m_per_expert <= 32:
         bm = 32
-    elif m_per_expert >= (128 if k <= 2048 else 256):
+    elif m_per_expert >= (128 if k <= 2048 else 192):
         bm = 128
-    elif k > 2048 and bn == 128 and m_per_expert <= 128:
-        bm = 32
     else:
         waves32, waves64 = ceil_div(tiles32, num_sms), ceil_div(tiles64, num_sms)
         tail32 = tiles32 - (waves32 - 1) * num_sms
         tail64 = tiles64 - (waves64 - 1) * num_sms
         bm = (
             32
-            if (waves64 >= waves32 or (tail64 * 2 < num_sms and tail64 < tail32))
+            if (
+                m_per_expert <= 64
+                and (waves64 >= waves32 or (tail64 * 2 < num_sms and tail64 < tail32))
+            )
             else 64
         )
     return (bm, bn, 128)

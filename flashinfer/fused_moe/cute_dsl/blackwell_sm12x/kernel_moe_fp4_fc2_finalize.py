@@ -40,6 +40,7 @@ from ._moe_utils.sm12x_blockscaled_layout import (
     Sm120SfConfigNvfp4,
     compute_padded_offset,
 )
+from .moe_w4a16_fp4_helpers import create_l2_evict_first_policy
 
 ATOM_MNK = (16, 8, 64)
 
@@ -49,9 +50,9 @@ def is_swapab(tile):
 
 
 REG_PROD_BY_TACTIC = {
-    (128, 128, EpiMethod.WG_SCATTER): 88,
-    (64, 128, EpiMethod.WG_SCATTER): 88,
-    (32, 128, EpiMethod.WG_SCATTER): 88,
+    (128, 128, EpiMethod.WG_SCATTER): 40,
+    (64, 128, EpiMethod.WG_SCATTER): 40,
+    (32, 128, EpiMethod.WG_SCATTER): 40,
 }
 
 SCATTER_EPIS = (EpiMethod.WG_SCATTER,)
@@ -77,7 +78,7 @@ def make_cfg(tile, ab_stage, epi=EpiMethod.WG_SCATTER, enable_pdl=False):
         ab_stage,
         tile,
         epi_bar_id=3,
-        union_smem=True,
+        union_smem=False,
         reg_prod=REG_PROD_BY_TACTIC[tactic],
         enable_pdl=enable_pdl,
     )
@@ -251,6 +252,7 @@ def copy_b_sfb(
     stage,
     phase,
 ):
+    weight_cache_policy = cutlass.Int64(create_l2_evict_first_policy())
     for kt in cutlass.range(0, k_tile_count):
         cute.arch.mbarrier_wait(b_empty + stage, phase)
         fence_smem_refill_acquire()
@@ -261,12 +263,14 @@ def copy_b_sfb(
             tBgB[(None, tile.n_block, kt, tile.group)],
             tBsB[(None, stage)],
             tma_bar_ptr=b_full + stage,
+            cache_policy=weight_cache_policy,
         )
         cute.copy(
             tma_atom_sfb,
             tBgSFB[(None, tile.n_block, kt, tile.group)],
             tBsSFB[(None, stage)],
             tma_bar_ptr=b_full + stage,
+            cache_policy=weight_cache_policy,
         )
         stage += 1
         if stage == ab_stages:
@@ -596,7 +600,10 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
         weight_global_scale: cute.Tensor,
         input_global_scale: cute.Tensor,
         stream,
+        work_cnt=None,
     ):
+        if cutlass.const_expr(work_cnt is None):
+            raise ValueError("persistent prefill FC2 requires work_cnt")
         cfg = self.cfg
         tiledmma = cfg.mma.make_tiled_mma(cfg.TILE)
         tiled_r2s = cfg.epi.make_tiled_r2s(tiledmma)
@@ -665,7 +672,7 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
             cfg.load_ab.b_dtype, b_stage
         ) + cute.size_in_bytes(cfg.load_sf.sf_dtype, sfb_stage)
 
-        epi_empty_bars = cfg.epi.num_empty_barriers
+        epi_empty_bars = cfg.epi.num_empty_barriers if cfg.union_smem else 0
         epi_elems = cute.cosize(epi_smem) if cfg.owns_epi_smem else 0
         epi_aux_elems = (
             cfg.epi.aux_smem_bytes(cfg.TILE) * 8 // cfg.epi.out_dtype.width
@@ -728,6 +735,7 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
             sfa_smem,
             sfb_smem,
             epi_smem,
+            work_cnt,
         ).launch(
             grid=[self.grid_x, 1, 1],
             block=[self.threads, 1, 1],
@@ -761,9 +769,10 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
         sfa_smem,
         sfb_smem,
         epi_smem,
+        work_cnt,
     ):
         cfg = self.cfg
-        epi_empty_bars = cfg.epi.num_empty_barriers
+        epi_empty_bars = cfg.epi.num_empty_barriers if cfg.union_smem else 0
         i32 = cutlass.Int32
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -813,6 +822,10 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
 
         if warp_idx == 0:
             with cute.arch.elect_one():
+                cpasync.prefetch_descriptor(tma_atom_a)
+                cpasync.prefetch_descriptor(tma_atom_b)
+                cpasync.prefetch_descriptor(tma_atom_sfa)
+                cpasync.prefetch_descriptor(tma_atom_sfb)
                 for s in cutlass.range_constexpr(cfg.ab_stage):
                     cute.arch.mbarrier_init(a_full + s, 1)
                     cute.arch.mbarrier_init(a_empty + s, self.mma_threads)
@@ -832,11 +845,15 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
             cute.arch.setmaxregister_decrease(self.reg_prod)
 
             if warp_idx == self.sched_warp:
-                sched = moe_scheduler.MoeTileScheduler.create(
-                    bm, num_groups, num_n_blocks, self.grid_x, bidx, offsets
-                )
+                if cutlass.const_expr(cfg.enable_pdl):
+                    cute.arch.griddepcontrol_wait()
                 prod = moe_scheduler.MoeSchedProducer.create(cfg.sched_stages)
-                has, e, m_tile, n_tile, m_off, m_bnd = sched.get_next_block(offsets)
+                sched = moe_scheduler.DynamicAtomicMoeTileScheduler.create(
+                    bm, num_groups, num_n_blocks, offsets
+                )
+                has, e, m_tile, n_tile, m_off, m_bnd = sched.get_next_block(
+                    offsets, work_cnt
+                )
                 while has:
                     prod.publish(
                         sWork,
@@ -846,7 +863,9 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
                             m_tile, n_tile, e, m_off, m_bnd, i32(1)
                         ),
                     )
-                    has, e, m_tile, n_tile, m_off, m_bnd = sched.get_next_block(offsets)
+                    has, e, m_tile, n_tile, m_off, m_bnd = sched.get_next_block(
+                        offsets, work_cnt
+                    )
                 prod.publish_sentinel(sWork, sfull, sempty)
 
             if warp_idx == self.load_warp_0:
@@ -896,20 +915,20 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
                 epi_empty_phase = i32(1)
                 cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
                 tile = cons.get_next_tile(sWork, sfull, sempty)
+                tBsB, tBgB, tBsSFB, tBgSFB = make_b_sfb_partitions(
+                    tma_atom_b,
+                    tma_atom_sfb,
+                    tma_tensor_b,
+                    tma_tensor_sfb,
+                    sB,
+                    sSFB,
+                    cfg.TILE,
+                    sfb_tile_n,
+                )
                 while tile.valid != i32(0):
                     if cutlass.const_expr(cfg.union_smem):
                         cute.arch.mbarrier_wait(epi_empty, epi_empty_phase)
                         epi_empty_phase ^= 1
-                    tBsB, tBgB, tBsSFB, tBgSFB = make_b_sfb_partitions(
-                        tma_atom_b,
-                        tma_atom_sfb,
-                        tma_tensor_b,
-                        tma_tensor_sfb,
-                        sB,
-                        sSFB,
-                        cfg.TILE,
-                        sfb_tile_n,
-                    )
                     wstage, wphase = copy_b_sfb(
                         tma_atom_b,
                         tma_atom_sfb,
@@ -932,6 +951,7 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
             cute.arch.setmaxregister_increase(self.reg_math)
             thr_r2s = tiled_r2s.get_slice(tidx)
             thr_s2r = tiled_s2r.get_slice(tidx)
+            evict_last_policy = moe_epilogue.create_l2_evict_last_policy()
             if cutlass.const_expr(cfg.enable_pdl):
                 cute.arch.griddepcontrol_wait()
             rstage, rphase = i32(0), i32(0)
@@ -983,9 +1003,10 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
                 )
                 acc.store(
                     acc.load()
-                    * (weight_global_scale[tile.group] / input_global_scale[0]).to(
-                        cutlass.Float32
-                    )
+                    * (
+                        weight_global_scale[tile.group]
+                        / moe_epilogue.read_expert_scale(input_global_scale, tile.group)
+                    ).to(cutlass.Float32)
                 )
                 moe_epilogue.store_wg_scatter(
                     acc,
@@ -1005,6 +1026,8 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
                     cfg.epi_bar_id,
                     cfg.mma_threads,
                     tidx,
+                    evict_last=True,
+                    evict_last_policy=evict_last_policy,
                 )
                 tile = cons.get_next_tile(sWork, sfull, sempty)
 
@@ -1213,9 +1236,10 @@ class CuteDslSm120MoeNvfp4Fc2FinalizeDecode:
             )
             acc.store(
                 acc.load()
-                * (weight_global_scale[group] / input_global_scale[0]).to(
-                    cutlass.Float32
-                )
+                * (
+                    weight_global_scale[group]
+                    / moe_epilogue.read_expert_scale(input_global_scale, group)
+                ).to(cutlass.Float32)
             )
             sC = storage.sC.get_tensor(epi_smem.outer, swizzle=epi_smem.inner)[
                 None, None, 0
@@ -1264,6 +1288,7 @@ def make_args(
     *,
     worklist=None,
     workcount=None,
+    work_cnt=None,
 ):
     sf = lambda tensor: from_dlpack(
         tensor.contiguous(), assumed_align=16
@@ -1277,6 +1302,7 @@ def make_args(
         )
     )
     assert (worklist is None) == (workcount is None)
+    assert worklist is None or work_cnt is None
     b_scale = b_scale.view(torch.uint8).view(
         int(b_q.shape[0]) * int(b_q.shape[1]), ceil_div(int(b_q.shape[2]) * 2, 16)
     )
@@ -1298,4 +1324,6 @@ def make_args(
             from_dlpack(worklist, assumed_align=4).mark_layout_dynamic(),
             from_dlpack(workcount, assumed_align=4).mark_layout_dynamic(),
         )
+    elif work_cnt is not None:
+        args += (from_dlpack(work_cnt, assumed_align=4).mark_layout_dynamic(),)
     return args

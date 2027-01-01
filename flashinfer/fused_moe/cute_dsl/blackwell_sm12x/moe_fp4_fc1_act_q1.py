@@ -16,6 +16,7 @@
 import functools
 import math
 import os
+from collections.abc import Callable
 
 import cutlass
 import cutlass.cute as cute
@@ -32,6 +33,7 @@ from ._moe_utils.heuristic import select_fp4_fc1_act_q1_tile
 from ._moe_utils.moe_epilogue import (
     EPI_CONFIGS,
     EpiMethod,
+    nvfp4_q1_smem_bytes,
 )
 from ._moe_utils.moe_kernel_builder import (
     Sm12xGemmConfig,
@@ -78,10 +80,23 @@ def resolve_stage(tile, epi, activation=ActivationType.Swiglu, gather=False, *, 
         stage = 4
         cfg_factory(tuple(tile), stage, epi=epi, activation=activation, gather=gather)
         return stage
-    return Sm12xGemmConfig.max_ab_stage(
-        functools.partial(cfg_factory, epi=epi, activation=activation, gather=gather),
-        tuple(tile),
+    factory = functools.partial(
+        cfg_factory, epi=epi, activation=activation, gather=gather
     )
+    stage = Sm12xGemmConfig.max_ab_stage(factory, tuple(tile))
+    if not is_swapab(tile):
+        capacity = cutlass.utils.SmemAllocator.capacity_in_bytes()
+        while stage >= 2:
+            cfg = factory(tuple(tile), stage)
+            extra = nvfp4_q1_smem_bytes((tile[0], tile[1]), cfg.mma.num_warp_n)
+            if cfg.smem_bytes + extra + cfg.MBAR_RESERVE <= capacity:
+                break
+            stage -= 1
+        else:
+            raise ValueError(
+                f"tile {tuple(tile)} exceeds SMEM capacity with Q1 epilogue"
+            )
+    return stage
 
 
 def resolve_stage_store(
@@ -394,7 +409,7 @@ def select_tactic(
         num_sms=num_sms,
         activation=activation,
     )
-    return tile, tile[0] != 128
+    return tile, True
 
 
 def _prepare_worklist(op, inputs, out, worklist=None, workcount=None):
@@ -464,12 +479,15 @@ def _validate_inputs(
         weight_global_scale.shape
     ) != (e,):
         raise TypeError("weight_global_scale must be float32[num_experts]")
-    for name, scale in (
-        ("input_global_scale", input_global_scale),
-        ("global_scale", global_scale),
+    if input_global_scale.dtype != torch.float32 or tuple(input_global_scale.shape) != (
+        1,
     ):
-        if scale.dtype != torch.float32 or tuple(scale.shape) != (1,):
-            raise TypeError(f"{name} must be float32[1]")
+        raise TypeError("input_global_scale must be float32[1]")
+    if global_scale.dtype != torch.float32 or tuple(global_scale.shape) not in (
+        (1,),
+        (e,),
+    ):
+        raise TypeError("global_scale must be float32[1] or float32[num_experts]")
     if int(m_indptr.shape[0]) != e + 1:
         raise ValueError("m_indptr length must equal num_experts + 1")
     if int(a_q.shape[1]) != int(b_q.shape[2]):
@@ -536,6 +554,7 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
     token_map: torch.Tensor | None = None,
     worklist: torch.Tensor | None = None,
     workcount: torch.Tensor | None = None,
+    work_cnt: torch.Tensor | None = None,
 ):
     _validate_inputs(
         a_q,
@@ -650,6 +669,18 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
         worklist, workcount = _prepare_worklist(
             op, inputs, (q, sf), worklist, workcount
         )
+        if work_cnt is not None:
+            if is_swapab(op.tile) or worklist is not None:
+                raise ValueError(
+                    "work_cnt is supported only on persistent prefill FC1 without worklist"
+                )
+            from . import moe_fp4_q0_route_triton as route
+
+            route.validate_nvfp4_work_cnt(
+                work_cnt, a_q.device, tensors=(*inputs, q, sf)
+            )
+        elif not is_swapab(op.tile) and worklist is None:
+            work_cnt = torch.zeros((1,), dtype=torch.int32, device=a_q.device)
         args = make_args(
             a_q,
             a_scale,
@@ -666,6 +697,7 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
             token_map=token_map,
             worklist=worklist,
             workcount=workcount,
+            work_cnt=work_cnt,
         )
         grid_x = op.get_grid_size(total_rows, int(b_q.shape[0]), grid_x)
         compiled_kernel(args, op=op, grid_x=grid_x, sm_version=sm_version)(*args)
@@ -692,6 +724,7 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
     situ_linear_beta: float = SITU_LINEAR_BETA,
     out_q: torch.Tensor | None = None,
     out_sf: torch.Tensor | None = None,
+    before_fc1: Callable[[], None] | None = None,
 ):
     from ....quantization import fp4_quantize
     from . import moe_fp4_q0_route_triton as route
@@ -712,7 +745,7 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
         swiglu_limit = _normalize_swiglu_limit(activation, swiglu_limit)
         if tile is None:
             props = torch.cuda.get_device_properties(x.device)
-            tile, gather = select_tactic(
+            tile, _ = select_tactic(
                 total_rows=topk_ids.numel(),
                 n=n,
                 k=k,
@@ -722,7 +755,6 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
             )
         else:
             tile = tuple(tile)
-            gather = tile[0] != 128
         _op(
             n,
             k,
@@ -734,7 +766,7 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
             swiglu_limit,
             situ_beta,
             situ_linear_beta,
-            gather=gather,
+            gather=True,
         )
         decode = is_swapab(tile)
         if enable_pdl and (out_q is None or out_sf is None):
@@ -744,21 +776,16 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
                 workspace = route.make_nvfp4_route_meta_workspace(
                     topk_ids, experts, tile_m=tile[0]
                 )
-            elif gather:
-                workspace = route.make_nvfp4_route_meta_workspace(topk_ids, experts)
             else:
-                workspace = route.make_nvfp4_q0_route_workspace(x, topk_ids, experts)
+                workspace = route.make_nvfp4_route_meta_workspace(topk_ids, experts)
         if decode and not isinstance(workspace, route.Nvfp4DecodeRouteMetaWorkspace):
             raise TypeError(
                 "standard-grid FC1 decode requires a worklist metadata workspace"
             )
-        if gather:
-            if not isinstance(workspace, route.Nvfp4RouteMetaWorkspace) or isinstance(
-                workspace, route.Nvfp4Q0RouteWorkspace
-            ):
-                raise TypeError("gather requires a metadata-only workspace")
-        elif not isinstance(workspace, route.Nvfp4Q0RouteWorkspace):
-            raise TypeError("TMA requires a Q0 route workspace")
+        if not isinstance(workspace, route.Nvfp4RouteMetaWorkspace) or isinstance(
+            workspace, route.Nvfp4Q0RouteWorkspace
+        ):
+            raise TypeError("gather requires a metadata-only workspace")
         sources = (
             x,
             topk_ids,
@@ -778,40 +805,36 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
             if source is not None
         ):
             raise ValueError("workspace must not alias an input or Q1 output")
-        if gather:
-            x = x.contiguous()
-            if decode:
-                offsets, token_map, token_weights = route.nvfp4_route_meta_triton(
-                    topk_ids, topk_weights, experts, workspace=workspace, tile_m=tile[0]
-                )
-            else:
-                offsets, token_map, token_weights = route.nvfp4_route_meta_triton(
-                    topk_ids, topk_weights, experts, workspace=workspace
-                )
-            a_q, a_scale = fp4_quantize(
-                x,
-                input_global_scale,
-                sf_vec_size=16,
-                sf_use_ue8m0=False,
-                is_sf_swizzled_layout=False,
-                is_sf_8x4_layout=False,
-                is_global_scale_inversed=False,
-                enable_pdl=enable_pdl,
-                backend="cuda",
-                nvfp4_4over6=None,
+        x = x.contiguous()
+        if decode:
+            offsets, token_map, token_weights = route.nvfp4_route_meta_triton(
+                topk_ids, topk_weights, experts, workspace=workspace, tile_m=tile[0]
             )
         else:
-            offsets, token_map, token_weights, a_q, a_scale = (
-                route.nvfp4_q0_route_triton(
-                    x,
-                    topk_ids,
-                    topk_weights,
-                    experts,
-                    input_global_scale,
-                    workspace=workspace,
-                    enable_pdl=enable_pdl,
-                )
+            offsets, token_map, token_weights = route.nvfp4_route_meta_triton(
+                topk_ids,
+                topk_weights,
+                experts,
+                workspace=workspace,
+                enable_pdl=enable_pdl,
             )
+        a_q, a_scale = fp4_quantize(
+            x,
+            input_global_scale,
+            sf_vec_size=16,
+            sf_use_ue8m0=False,
+            is_sf_swizzled_layout=False,
+            is_sf_8x4_layout=False,
+            is_global_scale_inversed=False,
+            enable_pdl=enable_pdl,
+            backend="cuda",
+            nvfp4_4over6=None,
+        )
+        if before_fc1 is not None:
+            before_fc1()
+        use_dyn_wc = not decode and route.uses_prefill_smem_route_meta(
+            workspace, topk_ids.numel(), experts
+        )
         q, sf = cute_dsl_sm12x_fc1_act_q1_nvfp4(
             a_q,
             a_scale,
@@ -831,9 +854,10 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
             situ_linear_beta=situ_linear_beta,
             out_q=out_q,
             out_sf=out_sf,
-            token_map=token_map if gather else None,
+            token_map=token_map,
             worklist=workspace.worklist if decode else None,
             workcount=workspace.workcount if decode else None,
+            work_cnt=workspace.work_cnt[0:1] if use_dyn_wc else None,
         )
         return offsets, token_map, token_weights, q, sf
 

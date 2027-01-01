@@ -2997,7 +2997,10 @@ def _make_sm12x_nvfp4_case(
     g1, g2 = activation_global_scales or (1.0, 1.0)
     if activation_global_scales is not None:
         view["w1_input_global_scale"] = torch.tensor([g1], device=device)
-        view["w2_input_global_scale"] = torch.tensor([g2], device=device)
+        if isinstance(g2, torch.Tensor):
+            view["w2_input_global_scale"] = g2.to(device=device, dtype=torch.float32)
+        else:
+            view["w2_input_global_scale"] = torch.tensor([g2], device=device)
 
     def make_activations(step: int) -> MoEActivationPack:
         gen = torch.Generator(device=device).manual_seed(seed + 1000 * step)
@@ -3023,7 +3026,8 @@ def _make_sm12x_nvfp4_case(
             token, slot = (ids == e).nonzero(as_tuple=True)
             h = x[token] @ (dequantized[0][e].float() * global_scales[0][e]).T
             a = compute_reference_activation(h, activation, intermediate_size)
-            a = _nvfp4_fake_quant(a.float(), g2)
+            g2_e = float(g2[e].item()) if isinstance(g2, torch.Tensor) else g2
+            a = _nvfp4_fake_quant(a.float(), g2_e)
             y = a @ (dequantized[1][e].float() * global_scales[1][e]).T
             out.index_add_(0, token, y * act.topk_weights[token, slot, None])
         return out.to(torch.bfloat16)
@@ -3533,3 +3537,105 @@ def test_sm12x_nvfp4_competes_with_cutile_in_one_layer():
     }
     act = make_activations(0)
     _assert_w4a4_close(layer(act, weights), reference(act))
+
+
+def test_sm12x_nvfp4_per_expert_w2_scale_dispatch_and_validation():
+    config = _sm12x_nvfp4_config(
+        SwiGLU(),
+        num_experts=4,
+        top_k=2,
+        intermediate_size=128,
+        max_num_tokens=16,
+    )
+    runner = SM12xNvfp4Runner(config, torch.device("cpu"))
+    runner._num_sms = 110
+    x = torch.empty((16, 256), device="meta")
+    ids = torch.empty((16, 2), dtype=torch.int32, device="meta")
+    scalar_a2 = torch.ones((1,), dtype=torch.float32)
+    per_expert_a2 = torch.arange(1, 5, dtype=torch.float32)
+    assert runner._use_native(x, ids, scalar_a2) is False
+    assert runner._use_native(x, ids, per_expert_a2) is True
+    assert torch.equal(
+        runner._activation_global_scale(
+            {"w2_input_global_scale": per_expert_a2},
+            "w2_input_global_scale",
+            allow_per_expert=True,
+        ),
+        per_expert_a2,
+    )
+    with pytest.raises(ValueError, match="w1_input_global_scale"):
+        runner._activation_global_scale(
+            {"w1_input_global_scale": per_expert_a2}, "w1_input_global_scale"
+        )
+    with pytest.raises(ValueError, match="w2_input_global_scale"):
+        runner._activation_global_scale(
+            {"w2_input_global_scale": torch.ones((3,), dtype=torch.float32)},
+            "w2_input_global_scale",
+            allow_per_expert=True,
+        )
+
+
+@sm12x_nvfp4_bf16_required
+@pytest.mark.parametrize(
+    "activation,num_tokens",
+    [(SwiGLU(limit=10.0), 8), (SwiGLU(limit=10.0), 256), (ReLU2(), 8)],
+)
+def test_sm12x_nvfp4_per_expert_w2_scale_swiglu_limit(activation, num_tokens):
+    num_experts = 8
+    # Span small/large scales so expert-0 scalar cannot approximate per-expert saturation.
+    per_expert_g2 = torch.tensor(
+        [4096.0, 4.0, 2048.0, 8.0, 1024.0, 16.0, 512.0, 32.0], dtype=torch.float32
+    )
+    scalar_view, make_act_s, ref_s = _make_sm12x_nvfp4_case(
+        activation,
+        num_tokens=num_tokens,
+        hidden_size=512,
+        intermediate_size=256,
+        num_experts=num_experts,
+        top_k=2,
+        activation_global_scales=(16.0, 32.0),
+    )
+    per_view, make_act_p, ref_p = _make_sm12x_nvfp4_case(
+        activation,
+        num_tokens=num_tokens,
+        hidden_size=512,
+        intermediate_size=256,
+        num_experts=num_experts,
+        top_k=2,
+        activation_global_scales=(16.0, per_expert_g2),
+    )
+    wrong_scalar_view, _, ref_scalar0 = _make_sm12x_nvfp4_case(
+        activation,
+        num_tokens=num_tokens,
+        hidden_size=512,
+        intermediate_size=256,
+        num_experts=num_experts,
+        top_k=2,
+        activation_global_scales=(16.0, float(per_expert_g2[0].item())),
+    )
+    del wrong_scalar_view
+    config = _sm12x_nvfp4_config(
+        activation,
+        num_experts=num_experts,
+        top_k=2,
+        intermediate_size=256,
+        max_num_tokens=num_tokens,
+    )
+    runner = SM12xNvfp4Runner(config, torch.device("cuda"))
+    runner.check_support()
+    runner.build()
+    for view, make_act, ref, check_contra in (
+        (scalar_view, make_act_s, ref_s, False),
+        (per_view, make_act_p, ref_p, True),
+        (scalar_view, make_act_s, ref_s, False),
+    ):
+        pack = MoEWeightPack()
+        pack.prepare_for(SM12xNvfp4Runner.backend_key, view)
+        act = make_act(0)
+        inputs = runner.pack_inputs(act, pack)
+        out = runner.forward(inputs)
+        _assert_w4a4_close(out, ref(act))
+        if check_contra:
+            diff_per = (out.float() - ref(act).float()).norm()
+            diff_e0 = (out.float() - ref_scalar0(act).float()).norm()
+            assert diff_per * 2.0 < diff_e0, (diff_per.item(), diff_e0.item())
