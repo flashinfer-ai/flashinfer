@@ -603,3 +603,68 @@ def test_p_prescale_keeps_diffuse_tail(all_ones_v):
     rel_rms = (out.float() - ref).square().mean().sqrt() / ref.square().mean().sqrt()
     assert rel_rms.item() < 0.03
     torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+
+
+def _check_ragged_fp8_prescale(q, k, v, causal, rel_rms_tol, check_finite=False):
+    q_len, hq, d = q.shape
+    n_kv, hkv, _ = k.shape
+    q, k, v = (x.to(torch.float8_e4m3fn) for x in (q, k, v))
+    workspace = torch.empty(16 << 20, dtype=torch.uint8, device="cuda")
+    wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        workspace, "NHD", backend="cute-dsl-prims"
+    )
+    wrapper.plan(
+        torch.tensor([0, q_len], dtype=torch.int32, device="cuda"),
+        torch.tensor([0, n_kv], dtype=torch.int32, device="cuda"),
+        hq,
+        hkv,
+        d,
+        causal=causal,
+        q_data_type=q.dtype,
+        kv_data_type=k.dtype,
+        o_data_type=torch.bfloat16,
+    )
+    out, lse = wrapper.run_return_lse(q, k, v)
+    if check_finite:
+        assert torch.isfinite(out).all()
+        assert torch.isfinite(lse).all()
+    ref, ref_lse = _reference(q, k, v, causal, 1 / math.sqrt(d))
+    rel_rms = (out.float() - ref).square().mean().sqrt() / ref.square().mean().sqrt()
+    assert rel_rms.item() < rel_rms_tol
+    torch.testing.assert_close(lse, ref_lse, atol=1e-2, rtol=1e-3)
+
+
+@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("causal", [False, True])
+def test_fp16_pv_accum_extreme_v_no_overflow(d, causal):
+    """Full-range E4M3 V=448 with uniform and peaked P must not overflow FP16 PV accumulation."""
+    hq, hkv, q_len, n_kv = 8, 2, 128, 256
+    q = torch.zeros((q_len, hq, d), device="cuda")
+    k = torch.zeros((n_kv, hkv, d), device="cuda")
+    # First half of Q rows see uniform logits (tile_sum_u == 128, p_scale == 1);
+    # second half see a single sharp key (dot = 512, dot / sqrt(d) >= 32, so
+    # tile_sum_u == 1.0 and p_scale == 128 for all tested d).
+    q[q_len // 2 :, :, 0] = 64.0
+    k[0, :, 0] = 8.0
+    v = torch.full((n_kv, hkv, d), 448.0, device="cuda")
+    _check_ragged_fp8_prescale(q, k, v, causal, rel_rms_tol=0.01, check_finite=True)
+
+
+@pytest.mark.parametrize("d", [128, 256])
+@pytest.mark.parametrize("causal", [False, True])
+def test_p_prescale_intra_tile_and_d256_sink(d, causal):
+    """Dynamic power-of-two per-row P prescale preserves both intra-tile and cross-tile tails."""
+    hq, hkv, q_len, n_kv = 8, 2, 128, 256
+    g = torch.Generator(device="cuda").manual_seed(7)
+    q = torch.zeros((q_len, hq, d), device="cuda")
+    k = torch.zeros((n_kv, hkv, d), device="cuda")
+    # Target scaled logit +7.0 on token 0 (inside the left tile) and +7.0 on token 128
+    # (inside the right tile), with 0.0 on the remaining 127 tokens in each tile.
+    amp = math.sqrt(7.0 * math.sqrt(d) / 8.0)
+    q[:, :, :8] = amp
+    k[0, :, :8] = amp
+    k[128, :, :8] = amp
+    v = -2.0 + 0.25 * torch.randn((n_kv, hkv, d), generator=g, device="cuda")
+    v[0] = 10.0
+    v[128] = 10.0
+    _check_ragged_fp8_prescale(q, k, v, causal, rel_rms_tol=0.015)
