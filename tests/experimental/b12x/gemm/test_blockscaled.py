@@ -468,7 +468,7 @@ def test_mm_serialized_mxfp4_matches_independent_dequantized_reference() -> None
             graph.reset()
 
 
-def test_mm_native_mxfp4_explicit_bk256_matches_independent_reference() -> None:
+def test_mm_mxfp4_default_and_explicit_bk256_match_independent_reference() -> None:
     require_b12x()
     torch.manual_seed(20260825)
     m, n, k = 64, 2560, 4096
@@ -477,8 +477,13 @@ def test_mm_native_mxfp4_explicit_bk256_matches_independent_reference() -> None:
     lhs_values, lhs_scale_rows = _quantize_mxfp4_rows(lhs_source)
     rhs_values, rhs_scale_rows = _quantize_mxfp4_rows(rhs_source)
 
-    def native(packed, scale_rows):
-        scale_storage = swizzle_block_scale(scale_rows).unsqueeze(0).contiguous()
+    # The default plan can also select BK256 for short batches with long K.
+    lhs_storage = swizzle_block_scale(lhs_scale_rows)
+    rhs_storage = swizzle_block_scale(rhs_scale_rows)
+    default = blockscaled.mm_mxfp4(lhs_values, lhs_storage, rhs_values, rhs_storage)
+
+    def native(packed, scale_rows, storage):
+        scale_storage = storage.unsqueeze(0).contiguous()
         scales = as_grouped_scale_view_mx(scale_storage, packed.shape[0], k)
         assert scales.shape == (32, 4, (packed.shape[0] + 127) // 128, 4, k // 128, 1)
         assert scales.stride(3) == 1
@@ -489,8 +494,8 @@ def test_mm_native_mxfp4_explicit_bk256_matches_independent_reference() -> None:
         assert native_byte.view(torch.uint8).item() == scale_rows[row, col].item()
         return packed.unsqueeze(-1).contiguous(), scales
 
-    lhs = native(lhs_values, lhs_scale_rows)
-    rhs = native(rhs_values, rhs_scale_rows)
+    lhs = native(lhs_values, lhs_scale_rows, lhs_storage)
+    rhs = native(rhs_values, rhs_scale_rows, rhs_storage)
     tf32 = torch.backends.cuda.matmul.allow_tf32
     try:
         torch.backends.cuda.matmul.allow_tf32 = False
@@ -524,6 +529,7 @@ def test_mm_native_mxfp4_explicit_bk256_matches_independent_reference() -> None:
         torch.backends.cuda.matmul.allow_tf32 = tf32
 
     assert torch.isfinite(actual).all()
+    torch.testing.assert_close(default, expected, rtol=0, atol=0)
     torch.testing.assert_close(actual[:, :, 0], expected, rtol=0, atol=0)
 
 
