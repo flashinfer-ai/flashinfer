@@ -354,6 +354,12 @@ def _make_wrapper(
                 # FC2 input (trtllm FP4 MoE), so the original call stands.
                 bump_stat(fi_api, "fallback_fc2_input_out")
                 return original(*args, **kwargs)
+            if namespace.get("residual") is not None and fi_api.endswith(
+                ".cutlass_fused_moe"
+            ):
+                # A solution for the plain reduction would omit the residual.
+                bump_stat(fi_api, "fallback_residual")
+                return original(*args, **kwargs)
             if namespace.get("num_active_tokens") is not None:
                 # A registered solution works on every row, so a call bounded
                 # by a device token count keeps the original kernel.

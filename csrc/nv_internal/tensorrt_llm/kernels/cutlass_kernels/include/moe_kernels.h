@@ -482,6 +482,8 @@ class CutlassMoeFCRunnerInterface {
   // Returns 0 if the config is incompatible with the current device.
   virtual int queryOccupancyForConfig(cutlass_extensions::CutlassGemmConfig const& config) = 0;
 
+  // residual: optional contiguous tensor in the output dtype. Add it to the rounded, scaled
+  // MoE result on live rows in the unfused finalize.
   // num_active_tokens_ptr: optional device int32 scalar, the number of leading rows that hold
   // tokens. Rows at or beyond it are ignored by the expert-map build and left untouched by the
   // unfused finalize, so a CUDA graph captured over a fixed buffer pays for the live rows only.
@@ -499,7 +501,8 @@ class CutlassMoeFCRunnerInterface {
                       bool use_lora, LoraParams& lora_params, bool use_deepseek_fp8_block_scale,
                       bool use_mxfp8_act_scaling, bool min_latency_mode,
                       MoeMinLatencyParams& min_latency_params, bool enable_pdl, cudaStream_t stream,
-                      int const* num_active_tokens_ptr = nullptr) = 0;
+                      int const* num_active_tokens_ptr = nullptr, void const* residual = nullptr,
+                      float output_alpha = 1.f) = 0;
 
   // Aliases for profiling the gemms
   virtual void gemm1(void const* const input, void* const output, void* const intermediate_result,
@@ -729,7 +732,8 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
               LoraParams& lora_params, bool use_deepseek_fp8_block_scale,
               bool use_mxfp8_act_scaling, bool min_latency_mode,
               MoeMinLatencyParams& min_latency_params, bool enable_pdl, cudaStream_t stream,
-              int const* num_active_tokens_ptr = nullptr) override;
+              int const* num_active_tokens_ptr = nullptr, void const* residual = nullptr,
+              float output_alpha = 1.f) override;
 
   // We make these GEMM1 & GEMM2 static because they need to be stateless for the profiler to work
   static void gemm1(
@@ -778,7 +782,8 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
       void* fc2_lora, cudaStream_t stream, MOEParallelismConfig parallelism_config,
       bool const enable_alltoall, cutlass_extensions::CutlassGemmConfig config,
       bool min_latency_mode, int* num_active_experts_per, int* active_expert_global_ids,
-      bool enable_pdl, int const* num_active_tokens_ptr = nullptr, bool fp32_final_output = false);
+      bool enable_pdl, int const* num_active_tokens_ptr = nullptr, bool fp32_final_output = false,
+      void const* residual = nullptr, float output_alpha = 1.f);
 
   // Overrides to allow us to forward on to the internal functions with the pointers using the
   // correct type
@@ -1020,7 +1025,8 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
       int64_t const unpadded_hidden_size, int64_t const inter_size,
       int64_t const num_experts_per_node, int64_t const k, MOEParallelismConfig parallelism_config,
       bool const enable_alltoall, QuantParams& quant_params, bool enable_pdl, cudaStream_t stream,
-      int const* num_active_tokens_ptr = nullptr, bool fp32_final_output = false);
+      int const* num_active_tokens_ptr = nullptr, bool fp32_final_output = false,
+      void const* residual = nullptr, float output_alpha = 1.f);
 
   T const* applyPrequantScale(void* smoothed_act, void const* permuted_data,
                               void const* prequant_scales, int64_t const* num_valid_tokens_ptr,

@@ -2659,6 +2659,7 @@ def _moe_bf16_run_experts(
     situ_linear_beta=None,
     clamped_relu2_limit=None,
     use_shuffled_weight=True,
+    output_dtype=torch.bfloat16,
 ):
     """Un-quantized (bf16) MoE expert computation."""
     # Keep enum values local so the serialized reference needs only PyTorch.
@@ -2754,7 +2755,7 @@ def _moe_bf16_run_experts(
         match = (topk_idx.index_select(0, token_idx) == ge).float()
         w_e = (w_tok * match).sum(dim=1)
         output.index_add_(0, token_idx, expert_out * w_e.unsqueeze(1))
-    return output.to(torch.bfloat16)
+    return output.to(output_dtype)
 
 
 @torch.no_grad()
@@ -2774,11 +2775,14 @@ def _cutlass_fused_moe_reference(
     token_final_scales,
     fc1_expert_weights,
     fc2_expert_weights,
+    residual=None,
+    output_alpha=1.0,
+    output_dtype=torch.bfloat16,
     **_unused,
 ):
     """Reference for CUTLASS fused MoE with precomputed routing."""
     E_global = fc1_expert_weights.shape[0]
-    return _moe_bf16_run_experts(
+    result = _moe_bf16_run_experts(
         input,
         fc1_expert_weights,
         fc2_expert_weights,
@@ -2786,6 +2790,12 @@ def _cutlass_fused_moe_reference(
         token_selected_experts.to(torch.int64),
         local_expert_offset=0,
         E_global=E_global,
+        output_dtype=residual.dtype if residual is not None else output_dtype,
+    )
+    if residual is None:
+        return result
+    return torch.add(residual.float(), result.float(), alpha=output_alpha).to(
+        residual.dtype
     )
 
 
@@ -3292,6 +3302,16 @@ cutlass_fused_moe_trace = TraceTemplate(
         "fc2_expert_weights": Tensor(
             ["num_local_experts", "hidden_size", "intermediate_size"],
             description="FC2 weights per expert.",
+        ),
+        "residual": Tensor(
+            ["seq_len", "hidden_size"],
+            optional=True,
+            description="Residual added after reduction.",
+        ),
+        "output_alpha": Scalar(
+            "float32",
+            optional=True,
+            description="Scale of the rounded MoE output before residual addition.",
         ),
     },
     outputs={

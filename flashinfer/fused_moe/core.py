@@ -1264,6 +1264,8 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
         # 4over6 recipe (nvfp4_4over6_code()); the default reads the env.
         nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
         num_active_tokens: Optional[torch.Tensor] = None,
+        residual: Optional[torch.Tensor] = None,
+        output_alpha: float = 1.0,
     ) -> List[torch.Tensor]:
         if enable_pdl is None:
             enable_pdl = device_support_pdl(input.device)
@@ -1394,6 +1396,7 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
             activation_type,
             workspace_buffer,
             nvfp4_4over6_code,
+            *([] if min_latency_mode else [residual, output_alpha]),
         )
 
         return (
@@ -1449,6 +1452,8 @@ def get_cutlass_fused_moe_module(backend: str = "100", use_fast_build: bool = Fa
         # 4over6 recipe (nvfp4_4over6_code()); the default reads the env.
         nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
         num_active_tokens: Optional[torch.Tensor] = None,
+        residual: Optional[torch.Tensor] = None,
+        output_alpha: float = 1.0,
     ) -> List[torch.Tensor]:
         seq_len = input.shape[0]
         hidden_size = fc2_expert_weights.shape[1]
@@ -1584,6 +1589,8 @@ def cutlass_fused_moe(
     backend: str = "cutlass",
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
     num_active_tokens: Optional[torch.Tensor] = None,
+    residual: Optional[torch.Tensor] = None,
+    output_alpha: float = 1.0,
 ) -> torch.Tensor:
     """Compute a Mixture of Experts (MoE) layer using CUTLASS backend.
 
@@ -1783,7 +1790,7 @@ def cutlass_fused_moe(
         finalize path. When ``None`` (default) the fused path is used unless
         ``torch.are_deterministic_algorithms_enabled()`` is true, in which case the
         autotuner never offers or replays a fused-finalize GEMM2 tactic. An explicit
-        True or False always wins, except that ``num_active_tokens`` and
+        True or False always wins, except that ``num_active_tokens``, ``residual`` and
         ``output_dtype=torch.float32`` require the unfused finalize: ``None`` then resolves
         to False and an explicit True raises ``ValueError``. The flag is part of the autotune
         cache key, so pass the same resolved value to :func:`cutlass_fused_moe_workspace_size`.
@@ -1816,6 +1823,19 @@ def cutlass_fused_moe(
         smaller counts on the same call.
 
         The SM80 W4A16 kernels on SM8x (see ``quant_scales``) reject a workspace buffer.
+
+    residual : Optional[torch.Tensor]
+        Add a contiguous tensor of the output shape, dtype and device during
+        the unfused CUTLASS finalize. Each live row is computed as
+        ``residual + output_alpha * moe_output``. The reduction is rounded to
+        ``output_dtype`` first, then the multiply-add runs in FP32 and the result
+        is cast to ``output_dtype``. Rows past ``num_active_tokens`` are untouched.
+        Residual and output must be 4-byte aligned and must not overlap.
+        Residual addition is unsupported with all-to-all,
+        min latency mode or the SM8x packed FP4 kernels.
+    output_alpha : float
+        FP32 multiplier for the rounded MoE result when adding a residual.
+        Defaults to 1.0. Other values require ``residual``.
 
     backend : str
         ``"cutlass"`` preserves the existing backend. ``"cake"`` selects the
@@ -1856,6 +1876,20 @@ def cutlass_fused_moe(
         are not implemented for Blackwell architecture.
 
     """
+    if residual is not None:
+        if backend != "cutlass" or min_latency_mode or enable_alltoall:
+            raise ValueError(
+                "residual requires the CUTLASS backend without min_latency_mode or enable_alltoall"
+            )
+        check_shape_dtype_device(
+            residual,
+            (input.shape[0], fc2_expert_weights.shape[1]),
+            output_dtype,
+            input.device,
+            "residual",
+        )
+    elif output_alpha != 1.0:
+        raise ValueError("output_alpha requires residual")
     # The device token count is a CUTLASS-backend contract: the Cake routes read every row.
     if num_active_tokens is not None:
         if backend == "cake":
@@ -1879,11 +1913,13 @@ def cutlass_fused_moe(
         check_shape_dtype_device(
             num_active_tokens, None, torch.int32, input.device, "num_active_tokens"
         )
-    # A device token count or an fp32 output needs the unfused finalize: the fused GEMM2
-    # epilogue zero-fills every row of ``output`` and stores the activation dtype. The flag is
-    # part of the runner key and the autotune cache key, so it is resolved here, once.
+    # The fused GEMM2 epilogue zero-fills all rows and stores the activation dtype
+    # without adding a residual. Resolve the flag once for both the runner and
+    # autotune cache keys.
     unfused_finalize_required = (
-        num_active_tokens is not None or output_dtype == torch.float32
+        num_active_tokens is not None
+        or residual is not None
+        or output_dtype == torch.float32
     )
     if use_fused_finalize is None:
         use_fused_finalize = (
@@ -1892,9 +1928,8 @@ def cutlass_fused_moe(
         )
     elif use_fused_finalize and unfused_finalize_required:
         raise ValueError(
-            "use_fused_finalize=True cannot be combined with num_active_tokens or "
-            "output_dtype=torch.float32: the fused finalize epilogue zero-fills every "
-            "row of the output and stores the activation dtype"
+            "use_fused_finalize=True cannot be combined with num_active_tokens, "
+            "residual or output_dtype=torch.float32"
         )
     # Reject an unhonorable pinned recipe before any device work. The NVFP4
     # test mirrors the binding's isNvfp4Quant() plus the W4A16 flag.
@@ -1932,6 +1967,7 @@ def cutlass_fused_moe(
         ("fc2_expert_weights", fc2_expert_weights),
         ("fc1_expert_biases", fc1_expert_biases),
         ("fc2_expert_biases", fc2_expert_biases),
+        ("residual", residual),
         ("output", output),
     ):
         if tensor is not None and not tensor.is_contiguous():
@@ -2069,6 +2105,8 @@ def cutlass_fused_moe(
             workspace_buffer=workspace_buffer,
             nvfp4_4over6_code=nvfp4_4over6_code_value,
             num_active_tokens=num_active_tokens,
+            residual=residual,
+            output_alpha=output_alpha,
         )
 
 
@@ -2132,7 +2170,7 @@ def cutlass_fused_moe_workspace_size(
         (default) follows the same rule: fused unless
         ``torch.are_deterministic_algorithms_enabled()`` is true or
         ``output_dtype`` is ``torch.float32``. Pass ``False`` when the forward
-        call will use ``num_active_tokens``, which also selects the unfused finalize.
+        call will use ``num_active_tokens`` or ``residual``. Both require the unfused finalize.
     device : torch.device, optional
         CUDA device on which the workspace will be used. Defaults to the
         current CUDA device.
