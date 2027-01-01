@@ -354,6 +354,10 @@ def _make_wrapper(
                 # FC2 input (trtllm FP4 MoE), so the original call stands.
                 bump_stat(fi_api, "fallback_fc2_input_out")
                 return original(*args, **kwargs)
+            if namespace.get("tactic_override") is not None:
+                # A registered solution would bypass the requested MoE tactic.
+                bump_stat(fi_api, "fallback_tactic_override")
+                return original(*args, **kwargs)
             if namespace.get("num_active_tokens") is not None:
                 # A registered solution works on every row, so a call bounded
                 # by a device token count keeps the original kernel.

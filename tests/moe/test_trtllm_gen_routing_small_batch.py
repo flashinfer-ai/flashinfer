@@ -79,7 +79,7 @@ METHODS = {
 }
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture(scope="module", autouse=True)
 def require_trtllm_gen_moe():
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
@@ -767,7 +767,9 @@ def test_fp4_moe_every_tile(fp4_weights):
                 ref = _run_fp4_ffi(kw, logits, bias, tactic)
                 ref2 = _run_fp4_ffi(kw, logits, bias, tactic)
             with small_batch_kernel(True):
-                new = _run_fp4_ffi(kw, logits, bias, tactic)
+                new = trtllm_fp4_block_scale_moe(
+                    logits, bias, **kw, tactic_override=tuple(tactic)
+                )
             assert_same_outputs(new, ref, ref2, f"T{T} tactic {tactic}")
     assert {8, 16}.issubset(seen_tiles), f"tiles covered: {sorted(seen_tiles)}"
 
