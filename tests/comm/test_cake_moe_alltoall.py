@@ -557,9 +557,7 @@ def combine_from_single_rank(
     result_width = combine_payload[0].shape[-1]
     if result_dtype == torch.uint8:
         result_width //= 2
-    # A single-GPU multi-rank simulation must complete every allocation before
-    # the first rank enters the peer publication wait.  Otherwise a cold
-    # allocator can synchronize after rank 0 launches but before rank 1 does.
+    # Keep result allocation out of the collective launches.
     combine_results = [
         torch.empty(
             (num_tokens, result_width),
@@ -569,35 +567,38 @@ def combine_from_single_rank(
         for rank_payload in combine_payload
     ]
     cuda_streams_all_ranks = [torch.cuda.Stream() for _ in range(world_size)]
-    for rank in range(world_size):
-        with torch.cuda.stream(cuda_streams_all_ranks[rank]):
-            result = cake_kernels.combine(
-                combine_payload[rank],
-                num_tokens,
-                all_workspaces,
-                metainfo[rank],
-                num_tokens,
-                ep_rank=rank,
-                ep_size=world_size,
-                top_k=top_k,
-                combine_payload_offset=combine_payload_offsets[rank],
-                payload_in_workspace=payload_in_workspace,
-                output_dtype=output_dtype,
-                output_scales=(
-                    output_scales_list[rank] if output_scales_list is not None else None
-                ),
-                output_scalar_scale=output_scalar_scale,
-                sf_layout=sf_layout,
-                output=combine_results[rank],
-                use_low_precision=use_low_precision,
-                enable_pdl=enable_pdl,
-            )
-            assert result is combine_results[rank]
+    # CUDA does not guarantee simultaneous execution across streams. On a
+    # single GPU, peer waits from the first ranks can starve later publishers.
+    for publish_only in (True, False):
+        for rank in range(world_size):
+            with torch.cuda.stream(cuda_streams_all_ranks[rank]):
+                result = cake_kernels.combine(
+                    combine_payload[rank],
+                    num_tokens,
+                    all_workspaces,
+                    metainfo[rank],
+                    num_tokens,
+                    ep_rank=rank,
+                    ep_size=world_size,
+                    top_k=top_k,
+                    combine_payload_offset=combine_payload_offsets[rank],
+                    payload_in_workspace=payload_in_workspace,
+                    output_dtype=output_dtype,
+                    output_scales=(
+                        output_scales_list[rank]
+                        if output_scales_list is not None
+                        else None
+                    ),
+                    output_scalar_scale=output_scalar_scale,
+                    sf_layout=sf_layout,
+                    output=combine_results[rank],
+                    use_low_precision=use_low_precision,
+                    enable_pdl=enable_pdl,
+                    _publish_only=publish_only,
+                )
+                assert result is combine_results[rank]
 
-    for rank in range(world_size):
-        cuda_streams_all_ranks[rank].synchronize()
-
-    torch.cuda.synchronize()
+        torch.cuda.synchronize()
 
     return combine_results
 

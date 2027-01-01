@@ -298,6 +298,7 @@ def combine(
     enable_pdl: Optional[bool] = None,
     enable_rank_mask: bool = False,
     active_rank_mask: Optional[torch.Tensor] = None,
+    _publish_only: Optional[bool] = None,
 ) -> torch.Tensor:
     """Return each source token's expert outputs, summed over its top-k slots.
 
@@ -350,6 +351,11 @@ def combine(
         enable_rank_mask,
         active_rank_mask,
     )
+    if _publish_only is not None:
+        if output is None:
+            raise ValueError("Phased combine requires a preallocated output")
+        module.moe_a2a_combine_phase_into(*args, output, _publish_only)
+        return output
     if output is None:
         return module.moe_a2a_combine(*args)
     module.moe_a2a_combine_into(*args, output)
