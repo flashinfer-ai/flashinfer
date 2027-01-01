@@ -597,7 +597,7 @@ __global__ void meta_fused_layernorm(FwdParam<T> param) {
         (int64_t)batch_id * param.num_rows * hidden_size_pack2 * gate_shift_scale_stride +
         (int64_t)row_id * hidden_size_pack2 * gate_shift_scale_stride + i;
 
-    const size_t batch_offset = batch_id * param.num_rows * hidden_size_pack2;
+    const size_t batch_offset = static_cast<size_t>(batch_id) * param.num_rows * hidden_size_pack2;
     const __nv_bfloat162* input_ptr = input_base + batch_offset;
     const __nv_bfloat162* residual_ptr = residual_base + batch_offset;
     __nv_bfloat162* residual_out_ptr = residual_out_base + batch_offset;
