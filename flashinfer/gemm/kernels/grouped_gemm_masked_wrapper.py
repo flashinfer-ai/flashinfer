@@ -41,7 +41,7 @@ from flashinfer.tllm_enums import (
     DEFAULT_SWIGLU_BETA,
     DEFAULT_SWIGLU_LIMIT,
 )
-from flashinfer.utils import get_compute_capability
+from flashinfer.utils import device_support_pdl, get_compute_capability
 from flashinfer.quantization.nvfp4_quantization_utils import (
     _UNSET,
     NVFP44Over6Config,
@@ -82,6 +82,8 @@ def grouped_gemm_nt_masked(
     out_scale: Optional[torch.Tensor] = None,
     out_global_scale: Optional[torch.Tensor] = None,
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
+    linear_sfa: bool = False,
+    enable_pdl: bool = False,
     **kwargs,
 ):
     r"""Masked, batched, block-scaled GEMM on Blackwell (SM100/SM103) and Rubin (SM107).
@@ -226,6 +228,16 @@ def grouped_gemm_nt_masked(
           environment variables.
         - ``None``: 4over6 off. The environment is ignored.
         - :class:`NVFP44Over6Config`: not supported.
+    linear_sfa : bool
+        If ``True``, accept contiguous E4M3 ``(l, m, k / 16)`` ``SFA`` scales
+        directly on SM100/SM103 instead of the swizzled MMA layout.  Requires
+        NVFP4/E4M3 inputs (``sf_vec_size=16``), ``k`` a multiple of 256,
+        128-row CTA tiles, ``cluster_shape_mn=(1, 1)``, and no combine fusion
+        or ``is_swap_ab``.  Defaults to ``False``.
+    enable_pdl : bool
+        If ``True``, enable Programmatic Dependent Launch (PDL) on SM100/SM103
+        when neither ``is_combine_fusion`` nor ``dst_signals`` is active.
+        Defaults to ``False``.
     **kwargs
         Additional keyword arguments.  Currently recognized:
 
@@ -319,6 +331,8 @@ def grouped_gemm_nt_masked(
                 ("out_scale", out_scale, None),
                 ("out_global_scale", out_global_scale, None),
                 ("nvfp4_4over6", nvfp4_4over6, _UNSET),
+                ("linear_sfa", bool(linear_sfa), False),
+                ("enable_pdl", bool(enable_pdl), False),
             )
             if value is not default
         ]
@@ -359,9 +373,15 @@ def grouped_gemm_nt_masked(
 
     elif (major, minor) in ((10, 0), (10, 3), (8, 0), (8, 6), (8, 7), (8, 9)):
         # ----------------------------------------------------------------
-        # SM100/SM103 (Blackwell)
+        # SM100/SM103 (Blackwell) and SM8x fallback
         # ----------------------------------------------------------------
         from .grouped_gemm_masked_blackwell import _grouped_gemm_nt_masked_sm100
+
+        if linear_sfa and (major, minor) not in ((10, 0), (10, 3)):
+            raise NotImplementedError(
+                f"linear_sfa is only supported on SM100/SM103, got SM{major}{minor}"
+            )
+        enable_pdl = bool(enable_pdl) and device_support_pdl(a_torch.device)
 
         return _grouped_gemm_nt_masked_sm100(
             lhs=lhs,
@@ -392,6 +412,8 @@ def grouped_gemm_nt_masked(
             out_scale=out_scale,
             out_global_scale=out_global_scale,
             nvfp4_4over6=nvfp4_4over6,
+            linear_sfa=linear_sfa,
+            enable_pdl=enable_pdl,
             **kwargs,
         )
 
