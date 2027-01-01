@@ -9,10 +9,15 @@ wrong offset when n % 128 != 0 (n=320: 640 compiled rows vs 768 prepared).
 
 from __future__ import annotations
 
+import cutlass
+import cutlass.cute as cute
 import pytest
 import torch
+from cutlass.cute.runtime import make_ptr
 
 from b12x.moe.fused_moe import _impl
+from b12x.moe._shared.kernels.dynamic import MoEDynamicKernelBackend
+from b12x._lib.compiler import compile as b12x_compile
 
 
 class _Compiled(Exception):
@@ -56,6 +61,56 @@ def _compiled_fc1_shape(
         for shape, order in shapes
         if order == (1, 0, 2) and len(shape) == 3 and shape[2] == E
     )
+
+
+class _DenseScalePartitionProbe:
+    def __init__(self, backend):
+        self.backend = backend
+
+    @cute.jit
+    def __call__(self, sfa_ptr: cute.Pointer, sfb_ptr: cute.Pointer):
+        import cutlass.utils.blockscaled_layout as blockscaled_utils
+
+        backend = self.backend
+        backend._setup_attributes()
+        sfa = cute.make_tensor(
+            sfa_ptr,
+            blockscaled_utils.tile_atom_to_shape_SF(
+                (*backend.sfa_tile_shape_mk, 1), backend.sf_vec_size
+            ),
+        )
+        sfb = cute.make_tensor(
+            sfb_ptr,
+            blockscaled_utils.tile_atom_to_shape_SF(
+                (*backend.sfb_tile_shape_nk, 1), backend.sf_vec_size
+            ),
+        )
+        thr_mma = backend.tiled_mma.get_slice(0)
+        sfa_fragment = backend._dense_cls._partition_fragment_SFA(
+            backend, sfa[None, None, 0], thr_mma, 0
+        )
+        sfb_fragment = backend._dense_cls._partition_fragment_SFB(
+            backend, sfb[None, None, 0], thr_mma, 0
+        )
+        assert cute.rank(sfa_fragment) == 3
+        assert cute.rank(sfb_fragment) == 3
+
+
+def test_dynamic_backend_partitions_sf_without_receiver_helper() -> None:
+    """The dynamic backend borrows dense partitioning through ``_dense_cls``."""
+    backend = MoEDynamicKernelBackend(
+        16,
+        (128, 128),
+        activation="silu",
+        quant_recipe="nvfp4",
+    )
+    backend.a_dtype = backend.b_dtype = cutlass.Float4E2M1FN
+    backend.sf_dtype = cutlass.Float8E4M3FN
+    backend.a_layout = backend.b_layout = backend.c_layout = (
+        cutlass.utils.LayoutEnum.ROW_MAJOR
+    )
+    scale = make_ptr(backend.sf_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
+    b12x_compile(_DenseScalePartitionProbe(backend), scale, scale)
 
 
 @pytest.mark.parametrize("n,rows", [(320, 768), (384, 768), (1024, 2048)])
