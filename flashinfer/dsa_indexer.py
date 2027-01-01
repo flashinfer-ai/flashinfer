@@ -22,11 +22,13 @@ from .api_logging import flashinfer_experimental_api
 
 # Thin experimental entry points; validation of each backend's contract,
 # launch binding and JIT registration live in
-# flashinfer.experimental.sm120_dsa_indexer (backend="sm120") and
+# flashinfer.experimental.sm120_dsa_indexer (backend="sm120"),
+# flashinfer.experimental.dsa_indexer_sm120_cute (backend="sm120_cute") and
 # flashinfer.experimental.sm90_dsa_indexer (backend="sm90").
 
 _FEATURE = (
     "DSA indexer top-k selection (sm120: FP8 / MXFP4 32/64x128 on SM120; "
+    "sm120_cute: FP8 4x128 on SM120; "
     "sm90: BF16 4x128 on SM90)"
 )
 _LOGITS_FEATURE = (
@@ -70,8 +72,9 @@ def dsa_indexer_det_topk(
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     r"""Fused DSA indexer scoring and exact top-k selection (DeepSeek Sparse
     Attention indexer): the experimental FP8 / MXFP4 serving form on SM120
-    (``backend="sm120"``) and the BF16 four-head form without head weights on
-    SM90 (``backend="sm90"``, Qwen3.8's QSA indexer).
+    (``backend="sm120"``), its FP8 four-head ragged form
+    (``backend="sm120_cute"``) and the BF16 four-head form without head weights
+    on SM90 (``backend="sm90"``, Qwen3.8's QSA indexer).
 
     The Cake training form was removed from FlashInfer;
     ``backend="cake"`` raises a ``ValueError``.
@@ -121,8 +124,8 @@ def dsa_indexer_det_topk(
         ``backend="sm90"``: the fp32 score workspace of the ragged form (any
         dtype, read as bytes; default: 512 MB allocated per call).  Rows are
         scored and selected in equal chunks of a multiple of 64 rows whose
-        scores fit it.  ``backend="sm120"``: accepted for signature parity;
-        not used.
+        scores fit it.  ``"sm120"`` and ``"sm120_cute"``: accepted for signature
+        parity; not used.
     indices, scores : Optional[torch.Tensor]
         Caller-owned ``[T, top_k]`` int32 / float32 outputs; allocated when
         omitted.
@@ -153,6 +156,15 @@ def dsa_indexer_det_topk(
         1, 128]``), and returns its rows in ascending id order with aligned
         scores like the ragged form.  ``enable_pdl`` and the candidate
         arguments are not supported.  Only SM90 GPUs are supported.
+        ``"sm120_cute"``: the ragged FP8 form of ``"sm120"`` with ``q [T, 4,
+        128]``, ``top_k == 2048`` and ``return_scores=False``, written in CuTe
+        DSL (needs ``nvidia-cutlass-dsl``).  For finite scores the ids equal
+        those of ``"sm120"`` on ``q`` and ``w`` padded with zeros to 32 heads.
+        The first call compiles the kernels, so make one before capturing a CUDA
+        graph.  ``indices`` must not overlap an input.  A segment of
+        ``cu_seqlens_k`` counts as its part inside the keys, and is empty if it
+        ends before it starts.  ``enable_pdl`` and the candidate arguments are
+        not supported.  Only SM12x GPUs are supported.
     k_scale : Optional[torch.Tensor]
         Per-key dequantization scale: FP32 ``[Tkv]`` for FP8 keys
         (contiguous), int32 ``[Tkv]`` block scales for MXFP4 keys.
@@ -234,9 +246,10 @@ def dsa_indexer_det_topk(
     """
     if backend == "cake":
         raise ValueError(_CAKE_REMOVED)
-    if backend not in ("sm120", "sm90"):
+    if backend not in ("sm120", "sm120_cute", "sm90"):
         raise ValueError(
-            f"DSA indexer top-k supports backend='sm120' or 'sm90', got {backend!r}"
+            "DSA indexer top-k supports backend='sm120', 'sm120_cute' or 'sm90', "
+            f"got {backend!r}"
         )
     paged = block_table is not None or context_lens is not None
     if softmax_scale is not None:
@@ -248,7 +261,37 @@ def dsa_indexer_det_topk(
             w, k_scale, q_scale, enable_pdl, candidate_blocks, candidate_out
         )
     elif w is None:
-        raise ValueError("backend='sm120' requires w")
+        raise ValueError(f"backend={backend!r} requires w")
+    if backend == "sm120_cute":
+        _check_sm120_cute_args(
+            paged,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            k_scale,
+            q_scale,
+            scores,
+            return_scores,
+            enable_pdl,
+            candidate_blocks,
+            candidate_out,
+        )
+        from .experimental.dsa_indexer_sm120_cute import (
+            dsa_indexer_det_topk as sm120_cute_topk,
+        )
+
+        return sm120_cute_topk(
+            q,
+            k,
+            w,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            k_scale=k_scale,
+            top_k=top_k,
+            q_causal_offsets=q_causal_offsets,
+            ratio=ratio,
+            max_seqlen_k=max_seqlen_k,
+            indices=indices,
+        )
     if paged:
         if block_table is None or context_lens is None:
             raise ValueError("the paged form needs both block_table and context_lens")
@@ -354,6 +397,36 @@ def _check_sm90_args(w, k_scale, q_scale, enable_pdl, candidate_blocks, candidat
     if enable_pdl or candidate_blocks is not None or candidate_out is not None:
         raise ValueError(
             "backend='sm90' does not support enable_pdl or candidate blocks"
+        )
+
+
+def _check_sm120_cute_args(
+    paged,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    k_scale,
+    q_scale,
+    scores,
+    return_scores,
+    enable_pdl,
+    candidate_blocks,
+    candidate_out,
+):
+    if paged:
+        raise ValueError("backend='sm120_cute' supports the ragged form only")
+    if cu_seqlens_q is None or cu_seqlens_k is None:
+        raise ValueError("the ragged form needs cu_seqlens_q and cu_seqlens_k")
+    if k_scale is None or q_scale is not None:
+        raise ValueError(
+            "backend='sm120_cute' takes FP8 q and k: pass k_scale and q_scale=None"
+        )
+    if return_scores or scores is not None:
+        raise ValueError(
+            "backend='sm120_cute' returns indices only: pass return_scores=False"
+        )
+    if enable_pdl or candidate_blocks is not None or candidate_out is not None:
+        raise ValueError(
+            "backend='sm120_cute' does not support enable_pdl or candidate blocks"
         )
 
 
