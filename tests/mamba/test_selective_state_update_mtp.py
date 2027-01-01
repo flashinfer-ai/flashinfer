@@ -10,10 +10,12 @@ import pytest
 import torch
 
 import flashinfer
-from flashinfer.utils import is_cvt_rs_supported, is_sm100a_supported
+from flashinfer.utils import get_compute_capability, is_cvt_rs_supported
 
+# selective_state_update dispatches every SM >= 10 (SM10x/11x/12x) to the module that
+# contains the vertical/horizontal kernels, so test them on all of those architectures.
 _requires_sm100 = pytest.mark.skipif(
-    not is_sm100a_supported(torch.device("cuda")),
+    get_compute_capability(torch.device("cuda"))[0] < 10,
     reason="Vertical/horizontal MTP kernel requires SM100+ (Blackwell)",
 )
 
@@ -57,6 +59,29 @@ def _skip_unsupported_dim(algorithm, dim):
         pytest.skip(f"{algorithm} kernel requires dim <= 256, got {dim}")
 
 
+def _skip_on_vertical_smem_error(monkeypatch):
+    """Skip vertical cases that need more shared memory per block than the device allows.
+
+    The vertical kernel is sized for SM100 (227 KB per block); devices with less (e.g.
+    SM12x, 99 KB) reject the larger shapes, which test_vertical_smem_overflow_raises covers.
+    Devices with at least that much keep failing, so a layout regression is not skipped.
+    """
+    props = torch.cuda.get_device_properties(torch.device("cuda"))
+    if props.shared_memory_per_block_optin >= 227 * 1024:
+        return
+    api = flashinfer.mamba.selective_state_update
+
+    def run_or_skip(*args, **kwargs):
+        try:
+            return api(*args, **kwargs)
+        except RuntimeError as e:
+            if "bytes of shared memory per block" not in str(e):
+                raise
+            pytest.skip(str(e))
+
+    monkeypatch.setattr(flashinfer.mamba, "selective_state_update", run_or_skip)
+
+
 class TestSelectiveStateUpdateMTP:
     """Test class for multi-token selective state update kernels."""
 
@@ -75,8 +100,10 @@ class TestSelectiveStateUpdateMTP:
             pytest.param("horizontal", marks=_requires_sm100),
         ],
     )
-    def _algorithm(self, request):
+    def _algorithm(self, request, monkeypatch):
         self._algo = request.param
+        if self._algo == "vertical":
+            _skip_on_vertical_smem_error(monkeypatch)
 
     def make_inputs(
         self, batch, nheads, dim, dstate, cache_steps, state_dtype, weight_dtype
@@ -1144,6 +1171,35 @@ class TestSelectiveStateUpdateMTPInt16IntermediateStates(
                 )
 
             assert states_match, f"Intermediate state at step {t} mismatch"
+
+
+@_requires_sm100
+def test_vertical_smem_overflow_raises():
+    """A vertical shape that does not fit in shared memory raises a clear error.
+
+    dim=256, dstate=256 needs ~415 KB per block, more than any current GPU (SM100: 227 KB,
+    SM12x: 99 KB). The error must come from the host-side check, without leaving a pending
+    CUDA error that would make the next, unrelated CUDA call fail.
+    """
+    inputs = create_test_inputs(4, 8, 256, 256, 8, torch.bfloat16, cache_steps=4)
+    with pytest.raises(RuntimeError, match="bytes of shared memory per block"):
+        flashinfer.mamba.selective_state_update(
+            inputs["state_cache"],
+            inputs["x"],
+            inputs["dt"],
+            inputs["A"],
+            inputs["B"],
+            inputs["C"],
+            D=inputs["D"],
+            dt_bias=inputs["dt_bias"],
+            dt_softplus=True,
+            state_batch_indices=inputs["slot_idx"],
+            pad_slot_id=-1,
+            algorithm="vertical",
+        )
+
+    # The CUDA runtime must not hold a pending error from the failed call.
+    assert torch.ones(16, device="cuda").sum().item() == 16
 
 
 class TestSelectiveStateUpdateMTPIndicesDtypeMismatch:
