@@ -251,9 +251,12 @@ __device__ __forceinline__ void load_simple(SramT& sram, int lane, int warp,
       // MTP cache: consecutive step slots within the icache entry
       auto const* __restrict__ intermediate_state_indices =
           reinterpret_cast<stateIndex_t const*>(params.intermediate_state_indices);
+      // intermediate_states_buffer is documented as (batch, cache_steps, ...); when no
+      // explicit indices are supplied the buffer row is the batch row, not the state-cache
+      // slot, which may be >= batch.
       auto const icache_idx = intermediate_state_indices
                                   ? static_cast<int64_t>(intermediate_state_indices[seq_idx])
-                                  : state_batch;
+                                  : static_cast<int64_t>(seq_idx);
       sram.state_dst_slots[step] = icache_idx * params.cache_steps + step;
     } else {
       // Final-state only: write at last step

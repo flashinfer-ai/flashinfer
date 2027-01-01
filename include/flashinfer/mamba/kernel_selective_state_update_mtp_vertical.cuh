@@ -210,8 +210,11 @@ __device__ __forceinline__ void role_update_state(SramT& sram, int lane, int com
 
   auto const* __restrict__ intermediate_state_indices =
       reinterpret_cast<stateIndex_t const*>(params.intermediate_state_indices);
+  // intermediate_states_buffer is documented as (batch, cache_steps, ...); when no
+  // explicit indices are supplied the buffer row is the batch row, not the state-cache
+  // slot, which may be >= batch.
   auto const icache_idx =
-      intermediate_state_indices ? (int64_t)intermediate_state_indices[batch] : state_batch;
+      intermediate_state_indices ? (int64_t)intermediate_state_indices[batch] : (int64_t)batch;
   auto const state_ptr_offset = state_batch * params.state_stride_batch + head * DIM * DSTATE;
 
   // Issue scalar gmem loads early so their latency overlaps with barrier waits below.

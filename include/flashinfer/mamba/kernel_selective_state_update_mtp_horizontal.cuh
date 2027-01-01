@@ -203,8 +203,11 @@ __device__ __forceinline__ void role_update_state_horizontal(SramT& sram, int la
 
   auto const* __restrict__ intermediate_state_indices =
       reinterpret_cast<stateIndex_t const*>(params.intermediate_state_indices);
+  // intermediate_states_buffer is documented as (batch, cache_steps, ...); when no
+  // explicit indices are supplied the buffer row is the batch row, not the state-cache
+  // slot, which may be >= batch.
   auto const icache_idx =
-      intermediate_state_indices ? (int64_t)intermediate_state_indices[batch] : state_batch;
+      intermediate_state_indices ? (int64_t)intermediate_state_indices[batch] : (int64_t)batch;
 
   // Logical column within DSTATE_PAD (for B/C/state smem access and global store bounds)
   auto baseCol = [&](int t, int e) -> int {
