@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -127,18 +128,26 @@ def _as_output_list(outputs: Any) -> List[Any]:
     return [outputs]
 
 
-def _cosine_similarity(actual: torch.Tensor, expected: torch.Tensor) -> float:
-    actual = actual.reshape(-1).to(torch.float32)
-    expected = expected.reshape(-1).to(torch.float32)
-    finite = torch.isfinite(actual) & torch.isfinite(expected)
+def _cosine_similarity(
+    actual: torch.Tensor, expected: torch.Tensor, finite: torch.Tensor
+) -> float:
     if not finite.any():
         return 1.0
     actual = actual[finite]
     expected = expected[finite]
+    actual_scale = actual.abs().amax()
+    expected_scale = expected.abs().amax()
+    actual_is_zero = actual_scale.item() == 0
+    expected_is_zero = expected_scale.item() == 0
+    if actual_is_zero or expected_is_zero:
+        return 1.0 if actual_is_zero and expected_is_zero else 0.0
+
+    # Independent scaling bounds every component by 1 and gives each vector
+    # a unit-magnitude component. Divide directly so subnormal scales work.
+    actual = actual / actual_scale
+    expected = expected / expected_scale
     actual_norm = torch.linalg.vector_norm(actual)
     expected_norm = torch.linalg.vector_norm(expected)
-    if actual_norm.item() == 0 or expected_norm.item() == 0:
-        return 1.0 if torch.equal(actual, expected) else 0.0
     return ((actual * expected).sum() / (actual_norm * expected_norm)).item()
 
 
@@ -156,7 +165,9 @@ def default_check(
     ``reference_outputs`` and ``actual_outputs`` may be lists/tuples,
     dictionaries with matching keys, or single output values. Tensor outputs
     are checked for shape equality, closeness, mismatch percentage, and cosine
-    similarity. Non-floating tensors are checked exactly unless
+    similarity. Floating outputs must agree at non-finite positions: only
+    same-sign infinities match. The mismatch budget applies to finite
+    discrepancies. Non-floating tensors are checked exactly unless
     ``max_mismatch_pct`` allows mismatches. Non-tensor outputs use Python
     equality.
     """
@@ -196,18 +207,27 @@ def default_check(
             default_rtol, default_atol = default_tolerances(tolerance_dtype)
             rtol_value = default_rtol if rtol is None else rtol
             atol_value = default_atol if atol is None else atol
-            close = torch.isclose(
-                actual.to(torch.float32),
-                ref.to(torch.float32),
-                rtol=rtol_value,
-                atol=atol_value,
+            # Keep float64 values finite when they exceed the float32 range.
+            compare_dtype = (
+                torch.float64
+                if torch.float64 in (actual.dtype, ref.dtype)
+                else torch.float32
             )
+            actual_float = actual.to(compare_dtype)
+            ref_float = ref.to(compare_dtype)
+            finite = torch.isfinite(actual_float) & torch.isfinite(ref_float)
+            close = torch.isclose(
+                actual_float, ref_float, rtol=rtol_value, atol=atol_value
+            )
+            # Reject NaNs and mismatched infinities before applying max_mismatch_pct or cosine.
+            if not (finite | close).all():
+                return False
             mismatch_pct = 100.0 * (1.0 - close.to(torch.float32).mean().item())
             if mismatch_pct > max_mismatch_pct:
                 return False
             if min_cos_sim is not None:
-                cos_sim = _cosine_similarity(actual, ref)
-                if cos_sim < min_cos_sim:
+                cos_sim = _cosine_similarity(actual_float, ref_float, finite)
+                if not (math.isfinite(cos_sim) and cos_sim >= min_cos_sim):
                     return False
         else:
             matches = actual == ref
