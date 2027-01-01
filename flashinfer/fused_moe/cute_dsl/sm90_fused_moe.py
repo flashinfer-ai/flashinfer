@@ -24,6 +24,7 @@ Design doc: docs/design_docs/cute_dsl_moe_sm90.md.
 """
 
 import functools
+import os
 from typing import Any, NamedTuple, Optional, Tuple
 
 import torch
@@ -56,6 +57,28 @@ from .sm90_contiguous_grouped_gemm_finalize_fusion import (
 )
 
 __all__ = ["cute_dsl_fused_moe_bf16", "CuteDslBf16MoEWrapper"]
+
+
+# Opt in before importing this module. The regular CUDA implementation
+# remains the default, including when a Triton installation is unavailable.
+_USE_SMALL_UNPERMUTE = os.getenv("FLASHINFER_SM90_TRITON_UNPERMUTE") == "1"
+
+
+def _can_tile_unpermute(x, scales, indices, output, tokens, top_k):
+    return (
+        tokens in (1, 2)
+        and top_k == 8
+        and x.shape == (tokens * 8, 4096)
+        and scales.shape == (tokens, 8)
+        and output.shape == (tokens, 4096)
+        and indices.numel() >= tokens * 8
+        and x.dtype == output.dtype == torch.bfloat16
+        and scales.dtype == torch.float32
+        and indices.dtype == torch.int32
+        and x.is_cuda
+        and x.device == output.device == scales.device == indices.device
+        and all(t.is_contiguous() for t in (x, scales, indices, output))
+    )
 
 
 class _CudaGraphResources(NamedTuple):
@@ -259,6 +282,31 @@ def _moe_core_impl(
 
     if not use_fused_finalize:
         # Fixed-order routing-weight reduction (bitwise-reproducible).
+        if (
+            _USE_SMALL_UNPERMUTE
+            and num_local_experts == num_experts
+            and local_expert_offset == 0
+            and _can_tile_unpermute(
+                gemm2_output,
+                token_final_scales,
+                expanded_idx_to_permuted_idx,
+                moe_output,
+                num_tokens,
+                top_k,
+            )
+        ):
+            try:
+                from ._sm90_unpermute import launch
+            except ImportError:
+                pass
+            else:
+                launch(
+                    gemm2_output,
+                    token_final_scales,
+                    expanded_idx_to_permuted_idx,
+                    moe_output,
+                )
+                return moe_output
         moe_unpermute(
             permuted_input=gemm2_output,
             output=moe_output,
