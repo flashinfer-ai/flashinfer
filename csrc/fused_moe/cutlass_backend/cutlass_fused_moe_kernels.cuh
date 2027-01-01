@@ -74,6 +74,10 @@
 #include "3rdparty/cub/cub.cuh"
 #endif
 
+#if defined(COMPILE_BLACKWELL_SM120_TMA_GROUPED_GEMMS) && defined(ENABLE_FP4) && \
+    defined(ENABLE_BF16)
+#include "sm120_nvfp4_swiglu.cuh"
+#endif
 using namespace tensorrt_llm::kernels;
 using namespace tensorrt_llm::common;
 
@@ -5008,6 +5012,46 @@ void CutlassMoeFCRunner<
       humming_permuted_token_selected_experts = permuted_token_selected_experts_;
       act_fp8_token_scale_ptr_array = alpha_scale_ptr_array_fc1_;
     }
+    auto* expand_scales = fc1_fp4_act_scale_;
+#if defined(COMPILE_BLACKWELL_SM120_TMA_GROUPED_GEMMS) && defined(ENABLE_FP4) && \
+    defined(ENABLE_BF16)
+    bool fuse_swiglu = false;
+    int64_t fuse_swiglu_max_rows = 0;
+    if constexpr (std::is_same_v<T, Fp4Type> && std::is_same_v<WeightType, Fp4Type> && !IsMXFPX &&
+                  (std::is_same_v<OutputType, __nv_bfloat16> || std::is_same_v<OutputType, half>) &&
+                  (std::is_same_v<InputType, Fp4Type> || std::is_same_v<InputType, OutputType>)) {
+      auto const& fp4 = quant_params.fp4;
+      int const sm = moe_gemm_runner_.getSM();
+      fuse_swiglu_max_rows = std::min<int64_t>(expanded_num_rows, num_rows * num_experts_per_node);
+      int64_t const input_bytes = ((expanded_num_rows * hidden_size / 2) + 255) & ~int64_t{255};
+      int64_t const scale_bytes = getOffsetActivationSF(num_experts_per_node, fuse_swiglu_max_rows,
+                                                        hidden_size, getScalingType());
+      int64_t const glu_workspace_bytes = std::max<int64_t>(
+          expanded_num_rows * inter_size * 2 * static_cast<int64_t>(sizeof(UnfusedGemmOutputType)),
+          expanded_num_rows * hidden_size * static_cast<int64_t>(sizeof(UnfusedGemmOutputType)));
+      fuse_swiglu = (sm == 120 || sm == 121) &&
+                    fc1_activation_type.activation_type == ActivationType::Swiglu &&
+                    !fc1_activation_type.swiglu_alpha && !fc1_activation_type.swiglu_beta &&
+                    !fc1_activation_type.swiglu_limit && !use_lora && !use_awq &&
+                    !fc1_expert_biases && glu_inter_result_ &&
+                    hidden_size == unpadded_hidden_size && hidden_size >= 128 &&
+                    hidden_size % 128 == 0 && inter_size >= 128 && inter_size % 128 == 0 &&
+                    fp4.fc1.global_scale && fp4.fc2.act_global_scale &&
+                    fp4.fc1.weight_block_scale && expanded_num_rows >= 16 * num_experts_per_node &&
+                    fuse_swiglu_max_rows / 128 + num_experts_per_node <= 65535 &&
+                    input_bytes + scale_bytes <= glu_workspace_bytes &&
+                    !tensorrt_llm::kernels::resolveNVFP4Recipe(fp4.nvfp4_4over6_code).use4Over6 &&
+                    !tensorrt_llm::common::getEnvDisableFP4QuantFastMath();
+      if (fuse_swiglu) {
+        // GEMM1 and GEMM2 alias both their input and scale buffers in the unfused path.
+        // Stage GEMM1's expanded FP4 inputs and scales in the unused BF16/FP16 intermediate
+        // buffer so the fused kernel can read them while writing GEMM2's inputs and scales.
+        gemm1_input_expand = reinterpret_cast<T*>(glu_inter_result_);
+        expand_scales = reinterpret_cast<decltype(expand_scales)>(
+            reinterpret_cast<char*>(glu_inter_result_) + input_bytes);
+      }
+    }
+#endif
 #ifdef ENABLE_FP4
     if constexpr (std::is_same_v<InputType, Fp4Type>) {
       static_assert(std::is_same_v<T, Fp4Type>, "Pre-quantized NVFP4 input expands to NVFP4");
@@ -5016,7 +5060,7 @@ void CutlassMoeFCRunner<
           input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
           permuted_token_final_scales_, permuted_row_to_unpermuted_row_, num_rows, hidden_size,
           experts_per_token, num_experts_per_node, quant_params, expert_first_token_offset_,
-          fc1_fp4_act_scale_, input_sf, swizzled_input_sf, enable_pdl, stream);
+          expand_scales, input_sf, swizzled_input_sf, enable_pdl, stream);
     } else
 #endif
         if (use_fused_block_scale_quant) {
@@ -5045,7 +5089,7 @@ void CutlassMoeFCRunner<
           permuted_token_final_scales_, permuted_row_to_unpermuted_row_,
           humming_permuted_token_selected_experts, num_rows, hidden_size, experts_per_token,
           num_experts_per_node, quant_params, use_per_expert_act_scale, expert_first_token_offset_,
-          fc1_fp4_act_scale_, input_sf, swizzled_input_sf,
+          expand_scales, input_sf, swizzled_input_sf,
           (use_w4afp8 && !use_fp8_input) ? quant_params.groupwise.fc1.act_scales : nullptr,
           fp8_token_dequant_scale, fp8_expert_residual_scale, act_fp8_token_scale_ptr_array,
           enable_pdl, stream);
@@ -5126,15 +5170,28 @@ void CutlassMoeFCRunner<
     sync_check_cuda_error(stream);
     int64_t const expected_tokens_per_expert =
         (expanded_num_rows + full_num_experts - 1) / full_num_experts;
-    Self::gemm1(moe_gemm_runner_, blockscale_gemm_runner, gemm1_input, gemm1_result,
-                glu_inter_result_, gemm_expert_first_token_offset,
-                humming_permuted_token_selected_experts, gemm1_tma_ws_input, fc1_expert_weights,
-                fc1_expert_biases, num_valid_tokens_ptr, fc1_int_scales, fc1_fp8_dequant,
-                use_wfp4afp8 ? fc2_wfp4afp8_quant_scale : fc2_fp8_quant, act_fp8_token_scale_,
-                fc1_fp4_act_scale_, fc2_fp4_act_scale_, quant_params, num_rows, expanded_num_rows,
-                hidden_size, inter_size, num_experts_per_node, fc1_activation_type,
-                alpha_scale_ptr_array_fc1_, !use_lora, stream, *gemm1_config_, false, nullptr,
-                nullptr, enable_pdl, expected_tokens_per_expert);
+#if defined(COMPILE_BLACKWELL_SM120_TMA_GROUPED_GEMMS) && defined(ENABLE_FP4) && \
+    defined(ENABLE_BF16)
+    if (fuse_swiglu) {
+      if constexpr (std::is_same_v<OutputType, __nv_bfloat16> || std::is_same_v<OutputType, half>) {
+        auto const& fp4 = quant_params.fp4;
+        ::flashinfer::sm120_nvfp4::launchSm120Nvfp4SwigluGemm1<OutputType>(
+            gemm1_input_expand, fc1_expert_weights, expand_scales, fp4.fc1.weight_block_scale,
+            gemm1_result, fc2_fp4_act_scale_, fp4.fc1.global_scale, fp4.fc2.act_global_scale,
+            fp4.fc2.use_per_expert_act_scale, expert_first_token_offset_, num_experts_per_node,
+            fuse_swiglu_max_rows, hidden_size, inter_size, stream);
+      }
+    } else
+#endif
+      Self::gemm1(moe_gemm_runner_, blockscale_gemm_runner, gemm1_input, gemm1_result,
+                  glu_inter_result_, gemm_expert_first_token_offset,
+                  humming_permuted_token_selected_experts, gemm1_tma_ws_input, fc1_expert_weights,
+                  fc1_expert_biases, num_valid_tokens_ptr, fc1_int_scales, fc1_fp8_dequant,
+                  use_wfp4afp8 ? fc2_wfp4afp8_quant_scale : fc2_fp8_quant, act_fp8_token_scale_,
+                  fc1_fp4_act_scale_, fc2_fp4_act_scale_, quant_params, num_rows, expanded_num_rows,
+                  hidden_size, inter_size, num_experts_per_node, fc1_activation_type,
+                  alpha_scale_ptr_array_fc1_, !use_lora, stream, *gemm1_config_, false, nullptr,
+                  nullptr, enable_pdl, expected_tokens_per_expert);
     sync_check_cuda_error(stream);
 
     if (use_lora) {
