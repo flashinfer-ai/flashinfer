@@ -312,6 +312,36 @@ def test_merge_state_in_place_with_mask(seed, num_tries):
         )
 
 
+@pytest.mark.parametrize(
+    "num_heads,head_dim",
+    [(1, 64), (3, 64), (8, 128), (4, 256), (4, 512)],
+)
+@pytest.mark.parametrize("use_mask", [False, True])
+def test_merge_state_in_place_matches_out_of_place_across_shapes(
+    num_heads, head_dim, use_mask
+):
+    seq_len = 64
+    va = torch.randn(seq_len, num_heads, head_dim, dtype=torch.float16, device="cuda:0")
+    sa = torch.randn(seq_len, num_heads, dtype=torch.float32, device="cuda:0")
+    vb = torch.randn(seq_len, num_heads, head_dim, dtype=torch.float16, device="cuda:0")
+    sb = torch.randn(seq_len, num_heads, dtype=torch.float32, device="cuda:0")
+
+    v_ref, s_ref = flashinfer.merge_state(va, sa, vb, sb)
+    va_orig, sa_orig = va.clone(), sa.clone()
+    mask = (torch.arange(seq_len, device="cuda:0") % 2 == 0) if use_mask else None
+
+    flashinfer.merge_state_in_place(va, sa, vb, sb, mask=mask)
+
+    if mask is None:
+        torch.testing.assert_close(va, v_ref, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(sa, s_ref, rtol=1e-3, atol=1e-3)
+    else:
+        torch.testing.assert_close(va[mask], v_ref[mask], rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(sa[mask], s_ref[mask], rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(va[~mask], va_orig[~mask], rtol=0, atol=0)
+        torch.testing.assert_close(sa[~mask], sa_orig[~mask], rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     test_batch_attention_with_shared_prefix_paged_kv_cache(
         "decode", 12, 37, 128, 8, False, 128, 16
