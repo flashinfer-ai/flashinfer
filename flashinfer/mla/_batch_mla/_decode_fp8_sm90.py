@@ -31,7 +31,9 @@ Supported contract (fails closed to the dequant + stock path otherwise):
 8 query heads, head_dim_ckv 512 + head_dim_kpe 64 (packed 576-byte rows),
 page size 64, causal, UNIFORM per-request q_len <= 6 (the measured
 spec/MTP-decode widths; the serve contract is q_len 6), fp8e4m3 packed (or
-zero-copy adjacent split) query and KV cache, bf16 out, per-tensor float
+zero-copy adjacent split) query and KV cache (contiguous or page-local
+strided with 16-byte aligned ``page_stride >= 64 * 576`` and ``< 2^40``),
+bf16 out, per-tensor float
 Q/KV descales, and the measured envelope (batch <= 128, kv_len <= 262144,
 and every request's kv_len >= its q_len — a shorter context leaves causal
 query rows with EMPTY key windows, whose zero-output empty-row semantics
@@ -578,17 +580,25 @@ def _mla_dec_fp8q_sm90_prepare(
 
 
 def _packed_fp8_view(
-    value: Any, widths: Tuple[int, int], name: str
+    value: Any,
+    widths: Tuple[int, int],
+    name: str,
+    *,
+    allow_page_stride: bool = False,
 ) -> Optional[torch.Tensor]:
     """Return the packed fp8 (…, widths[0]+widths[1]) tensor for `value`,
     which may be any structural form the shared contract accepts — packed,
     a zero-copy adjacent split pair, or the (redundant) dual forms; None when
     the representation is not the packed-fp8 contract (caller falls back).
+    When `allow_page_stride=True` (used for paged KV cache), 3D/4D
+    ``(pages, page_size, [1,] dimq)`` views with contiguous rows and
+    ``page_stride = stride(0) >= page_size * dimq`` are preserved zero-copy.
     `value` is normalized through `_parse_structural_mla_input`, the SAME
     parser the dequant fallback uses, so the two gates accept and reject the
     same structural forms (a bare list is rejected by both; the dual forms
     are served by both through their packed leaf)."""
     w0, w1 = widths
+    dimq = w0 + w1
     try:
         packed, split = _parse_structural_mla_input(value, name=name)
     except (TypeError, ValueError):
@@ -596,32 +606,92 @@ def _packed_fp8_view(
     if packed is not None:
         # Packed leaf (alone, or the packed side of a dual form — the dequant
         # fallback likewise trusts the packed leaf of a dual form).
-        if packed.dtype != torch.float8_e4m3fn or packed.shape[-1] != w0 + w1:
+        if packed.dtype != torch.float8_e4m3fn or packed.shape[-1] != dimq:
             return None
-        return packed if packed.is_contiguous() else None
+        if not allow_page_stride:
+            return packed if packed.is_contiguous() else None
+        if packed.dim() == 4:
+            if packed.shape[2] != 1:
+                return None
+            packed = packed.squeeze(2)
+        elif packed.dim() != 3:
+            return None
+        if (
+            packed.shape[0] < 1
+            or packed.shape[1] < 1
+            or packed.stride(2) != 1
+            or packed.stride(1) != dimq
+            or packed.stride(0) < packed.shape[1] * dimq
+        ):
+            return None
+        return packed
     assert split is not None
     a, b = split
     if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
+        return None
+    if a.device != b.device:
         return None
     if a.shape[-1] != w0 or b.shape[-1] != w1:
         return None
     if a.shape[:-1] != b.shape[:-1]:
         return None
-    # both views must be slices of one contiguous (..., w0 + w1) parent:
-    # identical strides equal to the packed-contiguous strides, and the PE
-    # view starting exactly w0 fp8 elements (bytes) after the no-PE view
-    shape = tuple(a.shape[:-1]) + (w0 + w1,)
-    rev_strides = []
-    acc = 1
-    for s in reversed(shape):
-        rev_strides.append(acc)
-        acc *= s
-    exp_strides = tuple(reversed(rev_strides))
-    if tuple(a.stride()) != exp_strides or tuple(b.stride()) != exp_strides:
+    if not allow_page_stride:
+        # both views must be slices of one contiguous (..., w0 + w1) parent:
+        # identical strides equal to the packed-contiguous strides, and the PE
+        # view starting exactly w0 fp8 elements (bytes) after the no-PE view
+        shape = tuple(a.shape[:-1]) + (dimq,)
+        rev_strides = []
+        acc = 1
+        for s in reversed(shape):
+            rev_strides.append(acc)
+            acc *= s
+        exp_strides = tuple(reversed(rev_strides))
+        if tuple(a.stride()) != exp_strides or tuple(b.stride()) != exp_strides:
+            return None
+        if a.untyped_storage().data_ptr() != b.untyped_storage().data_ptr():
+            return None
+        if (
+            b.storage_offset() != a.storage_offset() + w0
+            or b.data_ptr() != a.data_ptr() + w0
+        ):
+            return None
+        return a.as_strided(shape, exp_strides, a.storage_offset())
+
+    if a.dim() == 4:
+        if b.dim() != 4 or a.shape[2] != 1:
+            return None
+        a = a.squeeze(2)
+        b = b.squeeze(2)
+    elif a.dim() != 3 or b.dim() != 3:
         return None
-    if b.data_ptr() != a.data_ptr() + w0:  # fp8 elements are 1 byte
+    if a.shape[0] < 1 or a.shape[1] < 1:
         return None
-    return a.as_strided(shape, exp_strides)
+    if a.untyped_storage().data_ptr() != b.untyped_storage().data_ptr():
+        return None
+    if tuple(a.stride()) != tuple(b.stride()):
+        return None
+    page_stride = a.stride(0)
+    if a.stride(2) != 1 or a.stride(1) != dimq or page_stride < a.shape[1] * dimq:
+        return None
+    if (
+        b.storage_offset() != a.storage_offset() + w0
+        or b.data_ptr() != a.data_ptr() + w0
+    ):
+        return None
+    storage = a.untyped_storage()
+    last_offset = (
+        a.storage_offset()
+        + (a.shape[0] - 1) * page_stride
+        + (a.shape[1] - 1) * dimq
+        + (dimq - 1)
+    )
+    if last_offset >= storage.nbytes():
+        return None
+    return a.as_strided(
+        (a.shape[0], a.shape[1], dimq),
+        (page_stride, dimq, 1),
+        a.storage_offset(),
+    )
 
 
 def _scale_value(scale: Any, name: str) -> Tuple[Optional[float], Optional[str]]:
@@ -757,22 +827,27 @@ def _mla_dec_fp8q_sm90_dispatch(
                 f"({state.total_q}, {_NUM_HEADS}, {_DIMQ})"
             )
         kv_packed = _packed_fp8_view(
-            kv_cache, (_HEAD_DIM_CKV, _HEAD_DIM_KPE), "kv_cache"
+            kv_cache,
+            (_HEAD_DIM_CKV, _HEAD_DIM_KPE),
+            "kv_cache",
+            allow_page_stride=True,
         )
-        if kv_packed is None or kv_packed.dim() not in (3, 4):
+        if kv_packed is None or kv_packed.dim() != 3:
             return "kv_cache is not a packed/adjacent fp8 form"
-        if kv_packed.dim() == 4:
-            if kv_packed.shape[2] != 1:
-                return "kv_cache head dim != 1"
-            kv_packed = kv_packed.reshape(kv_packed.shape[0], kv_packed.shape[1], _DIMQ)
         if kv_packed.shape[1] != _PAGE_SIZE:
             return f"kv page size {kv_packed.shape[1]}"
         # The kv base feeds 16-byte cp.async.cg loads (MT <= 2) and
         # cuTensorMapEncodeTiled (MT == 3), both of which require a 16-byte
-        # aligned base; the native entry checks only strides, so a contiguous
-        # view at an odd storage offset must be refused here, like the query.
+        # aligned base and 16-byte aligned page_stride (< 2^40).
         if kv_packed.data_ptr() % 16 != 0:
             return "kv_cache base address is not 16-byte aligned"
+        page_stride = kv_packed.stride(0)
+        if page_stride < _PAGE_SIZE * _DIMQ:
+            return f"kv_cache page_stride={page_stride} < {_PAGE_SIZE * _DIMQ}"
+        if page_stride % 16 != 0:
+            return f"kv_cache page_stride={page_stride} is not 16-byte aligned"
+        if page_stride >= (1 << 40):
+            return f"kv_cache page_stride={page_stride} exceeds 40-bit TMA limit"
         qs, reason = _scale_value(q_scale, "q_scale")
         if reason is not None:
             return reason

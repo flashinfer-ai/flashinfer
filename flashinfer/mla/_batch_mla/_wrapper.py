@@ -1383,6 +1383,16 @@ class BatchMLAPagedAttentionWrapper:
                 raise ValueError(
                     "fp8-Q stock fallback requires 16-byte aligned KV cache"
                 )
+            if any(
+                t.ndim >= 2
+                and t.shape[axis] > 1
+                and (t.stride(axis) * t.element_size()) % 16 != 0
+                for t in kv_leaves
+                for axis in range(t.ndim - 1)
+            ):
+                raise ValueError(
+                    "fp8-Q stock fallback requires 16-byte aligned KV cache strides"
+                )
             if out is not None and out.data_ptr() % 16:
                 raise ValueError("fp8-Q stock fallback requires 16-byte aligned out")
         return planned_backend.run_from_wrapper(
