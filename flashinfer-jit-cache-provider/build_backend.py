@@ -212,7 +212,22 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     )
     _build_aot_modules()
     with _MonkeyPatchBdistWheel():
-        return _orig.build_wheel(wheel_directory, config_settings, metadata_directory)
+        wheel_name = _orig.build_wheel(
+            wheel_directory, config_settings, metadata_directory
+        )
+    if os.environ.get("FLASHINFER_JIT_CACHE_CUTE_DSL", "1") == "1":
+        from flashinfer.jit.cute_dsl_aot import (
+            get_aot_operations,
+            verify_cute_dsl_wheel_objects,
+        )
+
+        verify_cute_dsl_wheel_objects(
+            Path(wheel_directory) / wheel_name,
+            config.package,
+            config.provider_tag,
+            get_aot_operations(),
+        )
+    return wheel_name
 
 
 def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
