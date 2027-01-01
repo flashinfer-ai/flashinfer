@@ -1,0 +1,177 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# O is the output accumulator and l the row sum of P.
+# ruff: noqa: E741
+"""Online ExpCast softmax and a warp-uniform T800 mask for the two 32-key PV fragments."""
+
+import math
+
+import cutlass
+import cutlass.cute as cute
+from cutlass.cute.typing import Float32, Int32
+
+from flashinfer.cute_dsl.attention.deco_attention.common.expmath import RN
+from flashinfer.cute_dsl.attention.deco_attention.constants import RESCALE_THRESHOLD
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.fp8pv import (
+    compare,
+    expcast_guard,
+)
+from .layout import KT, key_grp, key_rot
+from .narrow_ptx import pack64, flags64, finish64
+
+# The score-scale floor of this kernel: the preparation raises the score scale to a power of two of at least
+# 2^MIN_SCORE_LOG2, from which the one-FMA landing's multiplier is exact on the subnormal grid
+MIN_SCORE_LOG2 = -10
+
+
+# ------------------------------------------------------------------------------------------------ softmax of one tile
+def mask_tile(acc, q, lim, half):
+    for nt in range(8):
+        group = nt % 4
+        quarter = nt // 4
+        for e in range(2):
+            key = (
+                half * 64
+                + 32 * quarter
+                + 8 * key_grp(group)
+                + ((2 * q + e) ^ key_rot(group))
+            )
+            ok = compare(key, Int32(lim), "lt", Int32)
+            acc[nt][e] = Float32(
+                cutlass.select_(ok != 0, acc[nt][e], Float32(-math.inf))
+            )
+            acc[nt][e + 2] = Float32(
+                cutlass.select_(ok != 0, acc[nt][e + 2], Float32(-math.inf))
+            )
+
+
+def tile_max(acc, sc):
+    """Return the exact max of the warp's S tile per row (g, g + 8; over its n-tiles and the quad), in log2 units."""
+    m0 = acc[0][0]
+    m1 = acc[0][2]
+    for nt in range(8):
+        for e in range(2):
+            if nt > 0 or e > 0:
+                m0 = cute.arch.fmax(m0, acc[nt][e])
+                m1 = cute.arch.fmax(m1, acc[nt][2 + e])
+    m0 = cute.arch.fmax(m0, cute.arch.shuffle_sync_bfly(m0, offset=1))
+    m1 = cute.arch.fmax(m1, cute.arch.shuffle_sync_bfly(m1, offset=1))
+    m0 = cute.arch.fmax(m0, cute.arch.shuffle_sync_bfly(m0, offset=2))
+    m1 = cute.arch.fmax(m1, cute.arch.shuffle_sync_bfly(m1, offset=2))
+    # The maxima are multiplied by sc, so the anchors are in log2 units for every positive scale.
+    return cute.math.mul(m0, sc, rounding=RN), cute.math.mul(m1, sc, rounding=RN)
+
+
+def rescale_o(O, al0, al1, q):
+    """Multiply O by the factors al0, al1 of rows g, g + 8, fetched for the queries of its O^T columns (epilogue.py)."""
+    fa = cute.arch.shuffle_sync(al0, 8 * q)
+    fb = cute.arch.shuffle_sync(al0, 8 * q + 4)
+    fc = cute.arch.shuffle_sync(al1, 8 * q)
+    fd = cute.arch.shuffle_sync(al1, 8 * q + 4)
+    for ct in range(8):
+        O[8 * ct] = O[8 * ct] * fa
+        O[8 * ct + 1] = O[8 * ct + 1] * fb
+        O[8 * ct + 2] = O[8 * ct + 2] * fa
+        O[8 * ct + 3] = O[8 * ct + 3] * fb
+        O[8 * ct + 4] = O[8 * ct + 4] * fc
+        O[8 * ct + 5] = O[8 * ct + 5] * fd
+        O[8 * ct + 6] = O[8 * ct + 6] * fc
+        O[8 * ct + 7] = O[8 * ct + 7] * fd
+
+
+@cute.jit
+def softmax_tile(
+    acc,
+    O,
+    P,
+    anc0,
+    anc1,
+    l0,
+    l1,
+    exp_path,
+    sc,
+    q,
+    lim,
+    release,
+    refill,
+    allowed,
+    mask_if,
+    pv_mass_skip: cutlass.Constexpr,
+):
+    """Run the online softmax of one S tile (rows g and g + 8 of the warp); return the anchors, row sums and path.
+
+    * P[4 i + e]: the PV fragments, P = E4M3(2^(s - anchor + T)); P[16], P[17]: the 16-key block sums of the quantized
+      P, the means-MMA B fragments. The lazy rescale is that of the module docstring.
+    * Keys at or past lim (the valid keys of the tile, a run-time count, or KT at trace time) are masked when mask_if is None or true.
+    * release() counts the release of its stage by the warp and refill(count) refills the stage when the count says
+      so (the stage ring of kernel.py); None: the phase releases nothing.
+    """
+    old = Int32(0)
+    if cutlass.const_expr(release is not None):
+        old = release()
+    if cutlass.const_expr(refill is not None):
+        refill(old)
+    na0 = anc0
+    na1 = anc1
+    if allowed == 0:
+        for e in cutlass.range_constexpr(8):
+            P[e] = Int32(0)
+        P[20] = Int32(0)
+    else:
+        half = Int32(allowed == 2)
+        acc64 = [list(row) for row in acc]
+        if cutlass.const_expr(mask_if is not None):
+            scores = cute.make_rmem_tensor(cute.make_layout(32), Float32)
+            for nt in cutlass.range_constexpr(8):
+                for e in cutlass.range_constexpr(4):
+                    scores[4 * nt + e] = acc64[nt][e]
+            if mask_if:
+                masked = [list(row) for row in acc]
+                mask_tile(masked, q, lim, half)
+                for nt in cutlass.range_constexpr(8):
+                    for e in cutlass.range_constexpr(4):
+                        scores[4 * nt + e] = masked[nt][e]
+            acc64 = [[scores[4 * nt + e] for e in range(4)] for nt in range(8)]
+        elif cutlass.const_expr(not isinstance(lim, int) or lim < KT):
+            mask_tile(acc64, q, lim, half)
+        na0 = anc0
+        na1 = anc1
+        # the scores stay in registers until the overflow decision, so the warp's reads of the stage ended with its MMA
+        # phase: count the release before the landing; the eighth warp refills the stage after it
+        xs = pack64(acc64, sc, anc0, anc1, exp_path)
+        fl = flags64(xs)
+        if (fl & 1) != 0:
+            m0, m1 = tile_max(acc64, sc)
+            # skip correction: the anchor moves only when the tile max exceeds it by more than T
+            mv0 = compare(m0, anc0 + RESCALE_THRESHOLD, "gt", Float32)
+            mv1 = compare(m1, anc1 + RESCALE_THRESHOLD, "gt", Float32)
+            na0 = Float32(cutlass.select_(mv0 != 0, m0, anc0))
+            na1 = Float32(cutlass.select_(mv1 != 0, m1, anc1))
+            exp_path = expcast_guard(sc, na0, na1)
+            al0 = Float32(
+                cutlass.select_(mv0 != 0, cute.arch.exp2(anc0 - na0), Float32(1.0))
+            )
+            al1 = Float32(
+                cutlass.select_(mv1 != 0, cute.arch.exp2(anc1 - na1), Float32(1.0))
+            )
+            l0 = l0 * al0
+            l1 = l1 * al1
+            rescale_o(O, al0, al1, q)
+            xs = pack64(acc64, sc, na0, na1, exp_path)
+        packed, l0, l1, _, pmask = finish64(xs, l0, l1, q, half, pv_mass_skip, False)
+        for e in cutlass.range_constexpr(8):
+            P[e] = packed[e]
+        P[20] = pmask
+    return na0, na1, l0, l1, exp_path
