@@ -453,19 +453,19 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxMa
 
 #pragma unroll 2
   for (uint32_t i = 0; i < ceil_div(slice_size, BLOCK_THREADS * VEC_SIZE); ++i) {
-    logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
-
-    if ((i * BLOCK_THREADS + tx) * VEC_SIZE < slice_size) {
-      logits_vec.cast_load(logits + bx * d + slice_start + (i * BLOCK_THREADS + tx) * VEC_SIZE);
-    }
-
     float thread_max = -cuda::std::numeric_limits<float>::infinity();
+    const uint32_t offset = (i * BLOCK_THREADS + tx) * VEC_SIZE;
+    if (offset < slice_size) {
+      logits_vec.cast_load(logits + bx * d + slice_start + offset);
 #pragma unroll
-    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      // __fmul_rn, not *: it must not be contracted into an FMA.
-      // *= inv_temp can lead to probabilities exceeding 1 at low temperatures (see PR #5088).
-      logits_vec[j] = __fmul_rn(static_cast<float>(logits_vec[j]), inv_temp);
-      thread_max = max(thread_max, logits_vec[j]);
+      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+        // Round before subtracting the max to preserve low-temperature normalization (#5088).
+        logits_vec[j] = __fmul_rn(static_cast<float>(logits_vec[j]), inv_temp);
+        thread_max = max(thread_max, logits_vec[j]);
+      }
+    } else {
+      // Scaling the padding by a zero inverse temperature would poison the sum with NaNs.
+      logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
     }
 
     float block_max = cub::BlockReduce<float, BLOCK_THREADS>(temp_storage.block_prim.reduce)
@@ -558,24 +558,19 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxRe
   vec_t<DType, VEC_SIZE> prob_vec;
 
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
-    logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
-
-    if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      logits_vec.cast_load(logits + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+    const uint32_t offset = (i * BLOCK_THREADS + tx) * VEC_SIZE;
+    if (offset >= d) {
+      continue;
     }
-
+    logits_vec.cast_load(logits + bx * d + offset);
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      // __fmul_rn, not *: it must not be contracted into an FMA.
-      // *= inv_temp can lead to probabilities exceeding 1 at low temperatures (see PR #5088).
+      // Round the scaled logits the same way as in the map kernel (#5088).
       logits_vec[j] = __fmul_rn(static_cast<float>(logits_vec[j]), inv_temp);
       float p = __expf(static_cast<float>(logits_vec[j]) - final_max) * inv_denominator;
       prob_vec[j] = static_cast<DType>(p);
     }
-
-    if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      prob_vec.cast_store(output + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
-    }
+    prob_vec.cast_store(output + bx * d + offset);
   }
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.launch_dependents;");
