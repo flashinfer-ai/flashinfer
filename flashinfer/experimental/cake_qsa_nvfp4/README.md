@@ -81,9 +81,10 @@ whose tensor memory and shared-memory pool hold the SM); then the measured
 table `SPLIT_OVERRIDES` of the device's SM count replaces the formula where it
 names `(sm_count, rows)` (`(132, 4) -> 16`, `(132, 8) -> 8`, `(108, 64) -> 4`,
 `(108, 128) -> 2`, `(188, 4) -> 16`, `(188, 8) -> 11`, `(188, 16) -> 5`,
-`(188, 32) -> 3`, `(188, 64) -> 1`; no entry for a tcgen05 device's SM count); then
-`splits <=
-min(tiles, 128)`. The rule reads the architecture and the SM count alone. On a
+`(188, 32) -> 3`, `(188, 64) -> 1`). On the RTX PRO 5000 (110 SMs), only
+`sm_120a` calls with two KV heads and 33 tiles use `(110, 2) -> 17` in place
+of 33 splits. No tcgen05 device has an entry.
+The final cap is `splits <= min(tiles, 128)`. On a
 B200 (148 SMs) at the owner's 24 x 2 heads and 2051 selections the formula
 gives 33, 33, 18, 9, 4, 2, 1, 1 splits for rows 1, 2, 4, 8, 16, 32, 64, 128;
 on an RTX PRO 6000 (188 SMs, two CTAs per SM) it gives 33, 33, 33, 23, 11, 5,

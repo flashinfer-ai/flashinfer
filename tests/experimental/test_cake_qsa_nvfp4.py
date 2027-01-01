@@ -462,14 +462,16 @@ def test_matches_reference(layout, rows, num_qo_heads, num_kv_heads):
 
 @pytest.mark.parametrize("layout", ["NHD", "HND"])
 def test_thirty_three_splits(layout):
-    """Rows 1 and 2 at two KV heads take every tile as its own split (33 splits, 66 and
-    132 CTAs) on any device of at least 33 SMs."""
+    """Exercise one split per tile with a full row and an empty row."""
     device = _device_or_skip()
     if _sm_count(device) < math.ceil(WIDTH / TILE):
         pytest.skip("a device of at least 33 SMs is needed for 33 splits")
     assert math.ceil(WIDTH / TILE) == 33
-    assert _splits(1, 2, device) == _splits(2, 2, device) == 33
-    q, cache, selection, gate = _inputs(2, 24, 2, layout, 33)
+    # The 110-SM override uses 17 splits for two rows with two KV heads.
+    # Keep 12 query heads per KV head and exercise all 33 splits here.
+    kv_heads = 1 if _sm_count(device) == 110 else 2
+    assert _splits(1, 2, device) == _splits(2, kv_heads, device) == 33
+    q, cache, selection, gate = _inputs(2, 12 * kv_heads, kv_heads, layout, 33)
     out = _run(q, cache, selection, gate).double()
     _check_contract(out, q, cache, selection, gate, 33)
 
@@ -1218,6 +1220,7 @@ def test_host_rule_applies_the_measured_table_within_the_caps():
         (132, 8): 8,
         (108, 64): 4,
         (108, 128): 2,
+        (110, 2): 17,
         (188, 4): 16,
         (188, 8): 11,
         (188, 16): 5,
@@ -1230,16 +1233,34 @@ def test_host_rule_applies_the_measured_table_within_the_caps():
     )
     table_132 = [33, 33, 16, 8, 8, 4, 2, 1]
     table_108 = [33, 33, 27, 13, 6, 3, 4, 2]
+    table_110 = [33, 17, 27, 13, 6, 3, 1, 1]
     table_188 = [33, 33, 16, 11, 5, 3, 1, 1]
     assert [num_splits(r, 2, WIDTH, 132, "sm_90a") for r in ROWS] == table_132
     assert [num_splits(r, 2, WIDTH, 108, "sm_80") for r in ROWS] == table_108
+    assert [num_splits(r, 2, WIDTH, 110, "sm_120a") for r in ROWS] == table_110
     assert [num_splits(r, 2, WIDTH, 188, "sm_120a") for r in ROWS] == table_188
     # Away from the table's rows the formula holds; at them the entry does.
-    for sm_count, arch in ((132, "sm_90a"), (108, "sm_80"), (188, "sm_120a")):
+    for sm_count, arch in (
+        (132, "sm_90a"),
+        (108, "sm_80"),
+        (110, "sm_120a"),
+        (188, "sm_120a"),
+    ):
         for rows in ROWS:
             formula = _formula(rows, 2, WIDTH, sm_count, arch)
             want = SPLIT_OVERRIDES.get((sm_count, rows), formula)
             assert num_splits(rows, 2, WIDTH, sm_count, arch) == want, (sm_count, rows)
+    # The 110-SM cut is specific to the two-KV-head, 33-tile SM120 call.
+    for heads, width, arch in (
+        (1, WIDTH, "sm_120a"),
+        (4, WIDTH, "sm_120a"),
+        (2, 32 * TILE, "sm_120a"),
+        (2, 34 * TILE, "sm_120a"),
+        (2, WIDTH, "sm_90a"),
+    ):
+        assert num_splits(2, heads, width, 110, arch) == _formula(
+            2, heads, width, 110, arch
+        )
     # No tcgen05 device's SM count is in the table: 148 and 152 SMs run the formula on every row.
     assert not any(sm_count in (148, 152) for sm_count, _rows in SPLIT_OVERRIDES)
     # The table never exceeds the tile count ...
