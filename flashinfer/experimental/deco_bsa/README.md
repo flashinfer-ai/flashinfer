@@ -28,7 +28,13 @@ The kernel reuses rank-32 DeCo preparation. NVFP4 QK includes 64 compensation
 channels. Online softmax uses DeCo's I-ExpCast and lazy rescaling with four
 binades of headroom. The normalizer, natural-log LSE and V mean correction
 use the E4M3 probabilities of the FP8 PV product. SM100 and SM103 use
-tcgen05. For H=1 they also split the V scan over more threads, preserving
+tcgen05. Two softmax warp groups alternate between even and odd KV
+positions in a single query block. They pass the running maximum to
+each other and accumulate PV in order in tensor memory. One BF16
+MMA applies up to eight weighted V means. SM100 uses three K=64
+products for QK and SM103 uses two K=96 products. The CTA validates
+the full list while caching its first 1024 indices in shared memory.
+For H=1 these backends also split the V scan over more threads, preserving
 the dense token reduction order, the BF16 mean and the global V scale.
 SM120 gathers selected K, V, scale and mean tiles with TMA and
 reuses dense DeCo's warp-level MMAs. SM120 reduces each tile's probabilities
@@ -36,8 +42,7 @@ in FP16 and rounds the 16-key sums for mean correction to BF16. The
 default SM120 path keeps up to eight tile weights in FP32 and applies
 their means together. The BF16 MMA receives each weight as a high part
 and a residual. With PV mass skipping, SM120 uses the native paired
-correction. Expect
-small numerical differences across backends and KV traversal orders.
+correction. Expect small numerical differences across backends and KV traversal orders.
 The output is BF16. Warm up each shape and option combination before graph capture.
 
 Both switches default to false and can be combined.

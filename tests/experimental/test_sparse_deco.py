@@ -228,7 +228,8 @@ class TestSparseDeco:
             ), name
 
     @pytest.mark.parametrize("keep", [7, 8, 9, 15, 16, 17, 23, 24, 25])
-    def test_mean_batch_boundaries(self, keep):
+    @pytest.mark.parametrize("skip_mass", [False, True])
+    def test_mean_batch_boundaries(self, keep, skip_mass):
         from flashinfer.experimental.deco_bsa import attention, prepare
 
         # Exercise both sides of each eight-tile flush and reuse of a
@@ -255,8 +256,8 @@ class TestSparseDeco:
             .expand(1, 2, n, keep)
             .contiguous()
         )
-        expected, z = _reference(buf, ids, False, False)
-        out, lse = attention(buf, ids, False, False)
+        expected, z = _reference(buf, ids, skip_mass, False)
+        out, lse = attention(buf, ids, skip_mass, False)
         torch.testing.assert_close(out.float(), expected, atol=1e-3, rtol=5e-3)
         torch.testing.assert_close(lse, z, atol=5e-5, rtol=1e-5)
 
@@ -289,12 +290,14 @@ class TestSparseDeco:
         )
         torch.testing.assert_close(lse, torch.full_like(lse, keep * 128).log())
 
-    def test_invalid_final_index(self):
+    @pytest.mark.parametrize("keep", [443, 1024, 1025])
+    def test_invalid_final_index(self, keep):
         # Each CTA must continue validation beyond the first thread
         # sweep. An invalid tail must not poison adjacent query blocks.
         from flashinfer.experimental.deco_bsa import prepare, attention
 
-        n, keep = 449, 443
+        # Check both sides of the shared-memory index cache boundary.
+        n = keep + 6
         v = torch.ones(1, n * 128, 1, 128, device="cuda", dtype=torch.bfloat16)
         buf = prepare(v, v, v, None, False)
         ids = (
@@ -380,6 +383,43 @@ class TestSparseDeco:
         torch.testing.assert_close(actual, expected.bfloat16(), atol=0, rtol=0)
         torch.testing.assert_close(z, z0, atol=1e-6, rtol=0)
         torch.testing.assert_close(z, expected_z, atol=1e-6, rtol=0)
+
+    @pytest.mark.parametrize("skip_mean", [False, True])
+    def test_vote_reuse(self, skip_mean):
+        from flashinfer.experimental.deco_bsa import attention, prepare
+
+        # Cycle through all four-bit masks, including a completely omitted
+        # PV tile. A ring slot must never retain votes from a previous use.
+        n = 17
+        x = torch.zeros(1, n * 128, 1, 128, device="cuda", dtype=torch.bfloat16)
+        buf = prepare(x, x, x, None, False)
+        buf["score_scale"].fill_(1 / 16)
+        buf["v8_scale"].fill_(1)
+        buf["q4"].fill_(0x22)
+        buf["q_sf"].fill_(0x38)
+        buf["k_sf"].fill_(0x38)
+        buf["k4"].zero_()
+        buf["v8"].zero_()
+        buf["v_mean"].fill_(0 if skip_mean else 0.125)
+        for i in range(16):
+            for frag in range(4):
+                if not (i & (1 << frag)):
+                    start = (i + 1) * 128 + frag * 32
+                    buf["k4"][:, start : start + 32].fill_(0xAA)
+                    buf["v8"][:, start : start + 32].fill_(448)
+        ids = (
+            torch.arange(n, device=x.device, dtype=torch.int32)
+            .expand(1, 1, n, n)
+            .contiguous()
+        )
+        for _ in range(2):
+            y, z = attention(buf, ids, True, skip_mean)
+            # Every nonzero V is in a skipped fragment. Its probability
+            # still contributes to the denominator and the mean.
+            torch.testing.assert_close(
+                y, torch.full_like(y, 0 if skip_mean else 0.125), atol=0, rtol=0
+            )
+            assert torch.isfinite(z).all()
 
     def test_raw_v(self):
         # An uncentered quantizer must retain a constant V even with no correction.

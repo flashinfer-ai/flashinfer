@@ -31,21 +31,27 @@ struct alignas(1024) Tile {
   uint8_t sf[3][512];
 };
 
+constexpr int kStages = 4;
+constexpr int kThreads = 320;
+constexpr int kCachedIds = 1024;
 struct Stage {
   Tile k;
   alignas(1024) uint8_t v[128][128];
-  bf16 mean[128];
-  float alpha[128], weight[128];
-  unsigned mask;
 };
-
 struct Shared {
   Tile q;
-  Stage stages[4];
-  alignas(1024) uint8_t ones[128][128];
-  float anchor[128], norm[128];
-  uint64_t qk_ready[2], pv_ready[2], p_ready[2], score_empty, ready[4], free_slot[4];
+  Stage stages[kStages];
+  alignas(1024) uint32_t ones[32][32];
+  alignas(1024) bf16 vmean[2][8][128];
+  alignas(1024) bf16 bmean[2][16][64];
+  alignas(1024) bf16 amean[128][16];
+  float weights[8][128];
+  unsigned mask[kStages];
+  uint64_t qk_ready[2], anchor_ready[8], pv_ready[1], p_ready[2], ready[kStages],
+      free_slot[kStages];
   unsigned base;
+  int idx[kCachedIds];
+  float anchor[2][128], mass[128];
 };
 
 __device__ inline unsigned addr(const void* ptr) { return __cvta_generic_to_shared(ptr); }
@@ -77,53 +83,95 @@ __device__ inline void stage_qk(Tile& dst, const uint8_t* src, const uint8_t* sf
   if (t < 96) copy16(&dst.sf[t / 32][(t % 32) * 16], sf + t * 16);
 }
 
-// One 512-column TMEM allocation. The score tile can be reused as soon
-// as softmax has read it. P and PV alternate so that the previous PV can
-// drain while the tensor cores execute the next one.
-//   [0,128) scores, [128,160) P0, [160,184) Q/K scale factors,
-//   [192,336) PV0 and sums, [336,480) PV1 and sums, [480,512) P1.
-constexpr int kP = 128, kQS = 160, kKS = 172, kPV = 192;
-constexpr int kPStride = 352, kPVStride = 144;
+// Two alternating score tiles [0,256), P tiles [256,320), Q/K scales
+// [320,344), and one running output with row sums [352,496). A group
+// reuses its P tile only after the associated PV and its next QK complete.
+constexpr int kP = 256, kQS = 320, kKS = 332, kPV = 352;
+constexpr int kPStride = 32;
 
 __device__ inline void issue_qk(unsigned base, const Tile& q, const Tile& k, int step) {
+#if __CUDA_ARCH__ == 1030
+  // Two K=96 instructions cover the 192 packed channels. Each advances
+  // by 48 data bytes and six UE4M3 scales. The second starts halfway
+  // through a four-scale atom for both operands.
+#pragma unroll
+  for (int i = 0; i < 3; i++) {
+    if (!step) {
+      ptx::tcgen05_cp_32x128b_warpx4(ptx::cta_group_1, base + kQS + 4 * i,
+                                     descriptor(q.sf[i], false));
+    }
+    ptx::tcgen05_cp_32x128b_warpx4(ptx::cta_group_1, base + kKS + 4 * i,
+                                   descriptor(k.sf[i], false));
+  }
+#pragma unroll
+  for (int i = 0; i < 2; i++) {
+    unsigned desc = (8u << 24) | (16u << 17) | (1u << 7) | (1u << 10) | (1u << 31) |
+                    (i ? (1u << 30) | (1u << 5) : 0);
+    uint64_t ad = descriptor(q.data), bd = descriptor(k.data);
+    ad |= ((ad & 0x3fffull) << 16);
+    bd |= ((bd & 0x3fffull) << 16);
+    asm volatile(
+        "{ .reg .pred p; setp.ne.b32 p,%6,0; "
+        "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 [%0],%1,%2,%3,[%4],[%5],p; "
+        "}" ::"r"(base + (step & 1) * 128),
+        "l"(ad + i * 3), "l"(bd + i * 3), "r"(desc), "r"(base + kQS + 4 * i),
+        "r"(base + kKS + 4 * i), "r"(i)
+        : "memory");
+  }
+#else
   constexpr unsigned desc = (8u << 24) | (16u << 17) | (1u << 7) | (1u << 10);
 #pragma unroll
   for (int i = 0; i < 3; ++i) {
     unsigned qs = base + kQS + i * 4, ks = base + kKS + i * 4;
-    if (step == 0) ptx::tcgen05_cp_32x128b_warpx4(ptx::cta_group_1, qs, descriptor(q.sf[i], false));
+    if (!step) ptx::tcgen05_cp_32x128b_warpx4(ptx::cta_group_1, qs, descriptor(q.sf[i], false));
     ptx::tcgen05_cp_32x128b_warpx4(ptx::cta_group_1, ks, descriptor(k.sf[i], false));
     // Three K=64 products cover 128 rotated channels and 2 x rank residuals.
     asm volatile(
         "{ .reg .pred p; setp.ne.b32 p,%6,0; "
         "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 [%0],%1,%2,%3,[%4],[%5],p; "
-        "}" ::"r"(base),
+        "}" ::"r"(base + (step & 1) * 128),
         "l"(descriptor(q.data) + i * 2), "l"(descriptor(k.data) + i * 2), "r"(desc), "r"(qs),
         "r"(ks), "r"(i)
         : "memory");
   }
+#endif
 }
 
+// The wide PV appends a per-tile sum of the rounded probabilities to
+// the output. Shift the one-hot columns by the position in the batch.
 template <bool SkipMass>
-__device__ inline void issue_pv(unsigned base, const Stage& s, unsigned mask, const void* ones,
-                                int step) {
+__device__ inline void issue_pv(unsigned base, const Stage& s, const void* ones, int wg, int step,
+                                unsigned mask) {
   constexpr unsigned desc = (8u << 24) | ((SkipMass ? 16u : 18u) << 17) | (1u << 16) | (1u << 4);
   uint64_t vd = descriptor(s.v);
-  // The extra PV columns sum the rounded probabilities on Tensor Cores.
-  if (!SkipMass) vd |= uint64_t((addr(ones) - addr(s.v)) >> 4) << 16;
-  unsigned accumulate = 0;
+  if constexpr (!SkipMass) vd |= uint64_t(((addr(ones) - addr(s.v)) >> 4) + (step & 7)) << 16;
+  unsigned accumulate = step != 0;
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    if (mask & (1u << i)) {
-      asm volatile(
-          "{ .reg .pred p; setp.ne.b32 p,%4,0; "
-          "tcgen05.mma.cta_group::1.kind::f8f6f4 [%0],[%1],%2,%3,p; }" ::"r"(
-              base + kPV + kPVStride * (step & 1)),
-          "r"(base + kP + kPStride * (step & 1) + i * 8), "l"(vd + i * 256), "r"(desc),
-          "r"(accumulate)
-          : "memory");
-      accumulate = 1;
-    }
+  for (int i = 0; i < 4; i++) {
+    if (!(mask & (1u << i))) continue;
+    asm volatile(
+        "{ .reg .pred p; setp.ne.b32 p,%4,0; "
+        "tcgen05.mma.cta_group::1.kind::f8f6f4.collector::a::discard [%0],[%1],%2,%3,p; }" ::"r"(
+            base + kPV),
+        "r"(base + kP + kPStride * wg + i * 8),
+        "l"(vd + i * (SkipMass ? 256ull : (256ull - (256ull << 16)))), "r"(desc), "r"(accumulate)
+        : "memory");
+    accumulate = 1;
   }
+}
+
+__device__ inline void apply_mean(unsigned base, Shared& sm) {
+  uint64_t a =
+      uint64_t(addr(sm.amean) >> 4) | (6ull << 61) | (1ull << 46) | (16ull << 32) | (1ull << 16);
+  uint64_t b =
+      uint64_t(addr(sm.bmean) >> 4) | (2ull << 61) | (1ull << 46) | (64ull << 32) | (128ull << 16);
+  constexpr unsigned dsc =
+      (1u << 4) | (1u << 7) | (1u << 10) | (16u << 17) | (8u << 24) | (1u << 16);
+  asm volatile(
+      "{ .reg .pred p; setp.eq.u32 p,0,0; "
+      "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p; }" ::"r"(base + kPV),
+      "l"(a), "l"(b), "r"(dsc)
+      : "memory");
 }
 
 __device__ inline void wait_stage(uint64_t* barrier, unsigned phase) {
@@ -152,10 +200,70 @@ __device__ inline unsigned exp_pair(unsigned a, unsigned b, float scale, float b
   return p;
 }
 
-// Each lane in the first warp group owns a complete query row.
 template <bool SkipMass>
-__device__ inline void softmax(unsigned source, Stage& stage, float scale, float& anchor,
-                               float& mass, uint64_t* empty, int step) {
+__device__ __forceinline__ void rescale(unsigned pv, float alpha) {
+  if (__any_sync(0xffffffff, alpha != 1.0f)) {
+#pragma unroll
+    for (int j = 0; j < (SkipMass ? 128 : 144); j += 16) {
+      unsigned words[16];
+      ptx::tcgen05_ld_32x32b(words, pv + j);
+      ptx::tcgen05_wait_ld();
+#pragma unroll
+      for (int k = 0; k < 16; k++) words[k] = __float_as_uint(__uint_as_float(words[k]) * alpha);
+      ptx::tcgen05_st_32x32b(pv + j, words);
+    }
+    ptx::tcgen05_wait_st();
+  }
+}
+
+// Store each probability sum as a BF16 high part and a BF16 residual.
+// Duplicating the mean rows forms both terms in one K=16 MMA. The last
+// group may be partial. Unused positions carry zero weight.
+template <bool SkipMass, bool SkipMean>
+__device__ __forceinline__ void stage_means(Shared& sm, int r, unsigned pv, int bank, float& mass) {
+  unsigned sums[8], zero[8] = {};
+  if constexpr (SkipMass) {
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      sums[j] = __float_as_uint(sm.weights[j][r]);
+      sm.weights[j][r] = 0;
+    }
+  } else {
+    ptx::tcgen05_ld_32x32b(sums, pv + 128);
+  }
+  if constexpr (!SkipMean) {
+    int i = r >> 4, c = r & 7, h = (r >> 3) & 1;
+    int off = (c ^ i) * 8;
+    uint4 vec = *reinterpret_cast<uint4*>(sm.vmean[bank][i] + h * 64 + c * 8);
+    *reinterpret_cast<uint4*>(sm.bmean[h][i] + off) = vec;
+    *reinterpret_cast<uint4*>(sm.bmean[h][i + 8] + off) = vec;
+  }
+  if constexpr (!SkipMass) {
+    ptx::tcgen05_wait_ld();
+    ptx::tcgen05_st_32x32b(pv + 128, zero);
+  }
+  alignas(16) bf16 hi[8], lo[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    float x = __uint_as_float(sums[j]);
+    hi[j] = bf16(x);
+    lo[j] = bf16(x - float(hi[j]));
+    if constexpr (!SkipMass) mass += x;
+  }
+  if constexpr (!SkipMean) {
+    int sw = ((r >> 2) & 1) * 8;
+    *reinterpret_cast<uint4*>(sm.amean[r] + sw) = *reinterpret_cast<const uint4*>(hi);
+    *reinterpret_cast<uint4*>(sm.amean[r] + (sw ^ 8)) = *reinterpret_cast<const uint4*>(lo);
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  }
+  if constexpr (!SkipMass) ptx::tcgen05_wait_st();
+}
+
+template <bool SkipMass, bool SkipMean>
+__device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int r, float scale,
+                                        float& anchor, float& mass, int step) {
+  const unsigned start = source;
+  source += 128 * wg;
   unsigned scores[8][16];
   float peaks[8];
 #if __CUDA_ARCH__ == 1030
@@ -173,14 +281,14 @@ __device__ inline void softmax(unsigned source, Stage& stage, float scale, float
         : "memory");
   }
   ptx::tcgen05_wait_ld();
-  release_warp(empty);
+
 #else
 #pragma unroll
   for (int i = 0; i < 8; ++i) peaks[i] = -CUDART_INF_F;
 #pragma unroll
   for (int i = 0; i < 8; ++i) ptx::tcgen05_ld_32x32b(scores[i], source + i * 16);
   ptx::tcgen05_wait_ld();
-  release_warp(empty);
+
 #pragma unroll
   for (int i = 0; i < 128; ++i)
     peaks[i % 8] = fmaxf(peaks[i % 8], __uint_as_float(scores[i / 16][i % 16]));
@@ -188,14 +296,22 @@ __device__ inline void softmax(unsigned source, Stage& stage, float scale, float
   float peak = peaks[0];
 #pragma unroll
   for (int i = 1; i < 8; ++i) peak = fmaxf(peak, peaks[i]);
+  if (step > 0) {
+    wait_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1);
+    anchor = sm.anchor[1 - wg][r];
+  }
   float next = peak * scale > anchor + 4.f ? peak * scale : anchor;
+  sm.anchor[wg][r] = next;
+  // Adjacent tiles share the anchor, but the next group need not wait
+  // for probability packing. With mass voting it also needs the row sum.
+  if constexpr (!SkipMass) release_warp(sm.anchor_ready + wg * 4 + (r / 32));
+  float weight = 0, old_mass = 0;
+  unsigned vote = 0;
+  if constexpr (SkipMass) old_mass = sm.mass[r] * exp2f(anchor - next);
   float scale_sub, bias;
   asm("mul.rn.f32 %0,%1,%2;" : "=f"(scale_sub) : "f"(scale), "f"(0x1p-139f));
   asm("fma.rn.f32 %0,%1,%2,%3;" : "=f"(bias) : "f"(-next), "f"(0x1p-139f), "f"(19.f * 0x1p-139f));
-  float alpha = exp2f(anchor - next);
-  float old_mass = mass * alpha;
-  float weight = 0;
-  unsigned vote = 0;
+
 #pragma unroll
   for (int fragment = 0; fragment < 4; ++fragment) {
     unsigned packed[8];
@@ -216,32 +332,41 @@ __device__ inline void softmax(unsigned source, Stage& stage, float scale, float
         sum += (rounded.x + rounded.y) + (rounded.z + rounded.w);
       }
     }
-    ptx::tcgen05_st_32x32b(source + kP + kPStride * (step & 1) + fragment * 8, packed);
     if constexpr (SkipMass) {
-      // All 128 rows share each K=32 PV instruction. Keep the fragment
-      // if any row needs it, but always include its mass in the correction.
       weight += sum;
       if (sum > 0.0008f * old_mass) vote |= 1u << fragment;
     }
+    ptx::tcgen05_st_32x32b(start + kP + wg * kPStride + fragment * 8, packed);
+  }
+  // Updating the output in place requires the previous PV only on an
+  // anchor change or when draining a group of eight tile sums.
+  if (step > 0 && (__any_sync(0xffffffff, next != anchor) || !(step & 7))) {
+    unsigned pv = start + kPV;
+    wait_stage(sm.free_slot + (step - 1) % kStages, ((step - 1) / kStages) & 1);
+    float alpha = next == anchor ? 1.f : exp2f(anchor - next);
+    rescale<SkipMass>(pv, alpha);
+    if constexpr (SkipMass) {
+      if constexpr (!SkipMean) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) sm.weights[j][r] *= alpha;
+      }
+    } else {
+      mass = sm.mass[r] * alpha;
+    }
+    if (!(step & 7)) stage_means<SkipMass, SkipMean>(sm, r, pv, ((step - 1) >> 3) & 1, mass);
+    if constexpr (!SkipMass) sm.mass[r] = mass;
   }
   if constexpr (SkipMass) {
+    // All rows must agree to skip. Count every fragment towards both
+    // normalization and the mean correction, including omitted fragments.
     vote = __reduce_or_sync(0xffffffff, vote);
-    if (threadIdx.x % 32 == 0) atomicOr(&stage.mask, vote);
-    stage.weight[threadIdx.x] = weight;
-    mass = old_mass + weight;
+    if (!(r & 31)) atomicOr(sm.mask + step % kStages, vote);
+    if constexpr (!SkipMean) sm.weights[step & 7][r] = weight;
+    sm.mass[r] = old_mass + weight;
+    release_warp(sm.anchor_ready + wg * 4 + (r / 32));
   }
-  stage.alpha[threadIdx.x] = alpha;
   anchor = next;
   ptx::tcgen05_wait_st();
-}
-
-__device__ inline float2 muladd(float2 x, float y, float2 z) {
-  float2 dst;
-  asm("{ .reg .b64 a,b,c,d; mov.b64 a,{%2,%3};mov.b64 b,{%4,%4};mov.b64 c,{%5,%6};"
-      "fma.rn.f32x2 d,a,b,c; mov.b64 {%0,%1},d;}"
-      : "=f"(dst.x), "=f"(dst.y)
-      : "f"(x.x), "f"(x.y), "f"(y), "f"(z.x), "f"(z.y));
-  return dst;
 }
 
 __device__ inline void tma_tile(void* dst, const CUtensorMap* map, int head, int row,
@@ -273,171 +398,149 @@ struct Params {
 };
 
 template <bool SkipMass, bool SkipMean>
-__global__ __launch_bounds__(384) void sparse_kernel(const __grid_constant__ Params p) {
+__global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_constant__ Params p) {
   extern __shared__ __align__(1024) uint8_t storage[];
   Shared& sm = *reinterpret_cast<Shared*>(storage);
-  const unsigned t = threadIdx.x, r = t % 128;
+  const int t = threadIdx.x, r = t & 127, wg = t >> 7;
   const int qb = blockIdx.x;
-  const size_t bh = blockIdx.y;
-  const size_t tile = bh * p.blocks;
-  const size_t start = (bh / p.heads * p.blocks * 128 * p.heads + bh % p.heads) * 128;
-  const size_t stride = size_t(p.heads) * 128 * 128;
+
+  size_t bh = blockIdx.y, tile = bh * p.blocks;
+  int head = bh % p.heads;
+  size_t first = bh / p.heads * p.blocks * 128;
+  size_t start = (first * p.heads + head) * 128;
+  size_t stride = size_t(p.heads) * 128 * 128;
   const int* ids = p.ids + (tile + qb) * p.keep;
-  // Softmax and output each need a full row of registers. The two
-  // producer warps (TMA and MMA) share the last, smaller register budget.
-  if (t >= 256) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 56;");
-  } else {
-    asm volatile("setmaxnreg.inc.sync.aligned.u32 224;");
-  }
   if (t < 32) {
     ptx::tcgen05_alloc(ptx::cta_group_1, &sm.base, 512);
     ptx::tcgen05_relinquish_alloc_permit(ptx::cta_group_1);
   }
-  if (t == 0) {
-    ptx::mbarrier_init(&sm.qk_ready[0], 1);
-    ptx::mbarrier_init(&sm.qk_ready[1], 1);
-    ptx::mbarrier_init(&sm.pv_ready[0], 1);
-    ptx::mbarrier_init(&sm.pv_ready[1], 1);
-    ptx::mbarrier_init(&sm.p_ready[0], 4);
-    ptx::mbarrier_init(&sm.p_ready[1], 4);
-    ptx::mbarrier_init(&sm.score_empty, 4);
-    for (int j = 0; j < 4; j++) {
-      ptx::mbarrier_init(&sm.ready[j], 1);
-      ptx::mbarrier_init(&sm.free_slot[j], 4);
+  if (t < 2) {
+    ptx::mbarrier_init(sm.qk_ready + t, 1);
+    ptx::mbarrier_init(sm.p_ready + t, 4);
+    if (!t) ptx::mbarrier_init(sm.pv_ready, 1);
+  }
+  if (t < 8) ptx::mbarrier_init(sm.anchor_ready + t, 1);
+  if (t < kStages) {
+    if constexpr (SkipMass) sm.mask[t] = 0;
+    ptx::mbarrier_init(sm.ready + t, 1);
+    ptx::mbarrier_init(sm.free_slot + t, 1);
+  }
+  if (t < 128) {
+    stage_qk(sm.q, p.q + start + qb * stride, p.qs + (tile + qb) * 1536, p.heads);
+    sm.mass[r] = 0;
+    if constexpr (SkipMass) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) sm.weights[j][r] = 0;
     }
+    *reinterpret_cast<uint4*>(sm.vmean[0][r >> 4] + (r & 15) * 8) = make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(sm.vmean[1][r >> 4] + (r & 15) * 8) = make_uint4(0, 0, 0, 0);
   }
-  if (t < 128) stage_qk(sm.q, p.q + start + qb * stride, p.qs + (tile + qb) * 1536, p.heads);
+  // Validation already reads the indices. Stage short lists here to
+  // keep serial global loads out of the TMA producer's inner loop.
   bool bad = false;
-  for (int j = t; j < p.keep; j += 384) {
-    int id = ids[j];
-    bad |= id < 0 || id >= p.blocks || (j && id <= ids[j - 1]);
+  for (int j = t; j < p.keep; j += kThreads) {
+    int x = ids[j];
+    bad |= x < 0 || x >= p.blocks || (j > 0 && x <= ids[j - 1]);
+    if (j < kCachedIds) sm.idx[j] = x;
   }
-  if (!SkipMass && t < 128) {
-    *reinterpret_cast<uint4*>(&sm.ones[r][(r % 8) * 16]) =
-        make_uint4(0x38383838, 0x38383838, 0x38383838, 0x38383838);
+  for (int j = t; j < 32 * 32; j += kThreads) {
+    const int lane = j & 31, x = (lane >> 2) ^ ((j >> 5) & 7);
+    sm.ones[j >> 5][lane] = (lane % 4 == x / 4) ? 0x38u << (8 * (x % 4)) : 0u;
   }
   asm volatile("cp.async.wait_all; fence.proxy.async.shared::cta;" ::: "memory");
   bool valid = !__syncthreads_or(bad);
   const unsigned base = sm.base;
-  const unsigned row = base + ((r / 32) << 21);
-  // The MMA warp consumes TMA stages and the double-buffered P tiles.
-  if (t == 288) {
-    wait_stage(&sm.ready[0], 0);
+  unsigned row = base + ((r / 32) << 21);
+  // The two producer warps load KV and issue MMAs. The other eight
+  // warps process even and odd KV blocks for one query block.
+  if (t == 256) {
+#pragma unroll(SkipMass ? 1 : 4)
+    for (int i = 0; i < p.keep; ++i) {
+      int id = i < kCachedIds ? sm.idx[i] : ids[i];
+      if (id < 0 || id >= p.blocks) id = 0;
+      int slot = i % kStages;
+      if (i >= kStages) wait_stage(sm.free_slot + slot, ((i / kStages) - 1) & 1);
+      Stage& s = sm.stages[slot];
+      auto* bar = sm.ready + slot;
+      constexpr unsigned bytes =
+          sizeof(s.k.data) + sizeof(s.k.sf) + sizeof(s.v) + (SkipMean ? 0 : 128 * sizeof(bf16));
+      asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(addr(bar)),
+                   "r"(bytes)
+                   : "memory");
+      tma_tile(s.k.data, &p.k_map, head, first + id * 128, bar);
+      tma_linear(s.k.sf, p.ks + (tile + id) * 1536, 1536, bar);
+      tma_tile(s.v, &p.v_map, head, first + id * 128, bar);
+      if constexpr (!SkipMean) {
+        tma_linear(sm.vmean[(i >> 3) & 1][i & 7], p.mean + (tile + id) * 128, 256, bar);
+      }
+    }
+  } else if (t == 288) {
+    // Issue QK(i+1) before PV(i). The even and odd softmax groups
+    // can drain their own scores independently while PV stays ordered.
+    wait_stage(sm.ready, 0);
     issue_qk(base, sm.q, sm.stages[0].k, 0);
-    ptx::tcgen05_commit(ptx::cta_group_1, &sm.qk_ready[0]);
-    for (int i = 0; i < p.keep; ++i) {
-      // QK(i+1) overlaps the register-only part of softmax(i).
+    ptx::tcgen05_commit(ptx::cta_group_1, sm.qk_ready);
+#pragma unroll(SkipMass ? 1 : 4)
+    for (int i = 0; i < p.keep; i++) {
       if (i + 1 < p.keep) {
-        wait_stage(&sm.ready[(i + 1) % 4], ((i + 1) / 4) & 1);
-        wait_stage(&sm.score_empty, i & 1);
-        issue_qk(base, sm.q, sm.stages[(i + 1) % 4].k, i + 1);
-        ptx::tcgen05_commit(ptx::cta_group_1, &sm.qk_ready[(i + 1) & 1]);
+        int next = (i + 1) % kStages;
+        wait_stage(sm.ready + next, ((i + 1) / kStages) & 1);
+        issue_qk(base, sm.q, sm.stages[next].k, i + 1);
+        ptx::tcgen05_commit(ptx::cta_group_1, sm.qk_ready + ((i + 1) & 1));
       }
-      wait_stage(&sm.p_ready[i & 1], (i / 2) & 1);
-      // The output warp group releases a PV slot every two iterations
-      // and the corresponding K/V stage every four.
-      if (i >= 2) wait_stage(&sm.free_slot[(i - 2) % 4], ((i - 2) / 4) & 1);
-      Stage& s = sm.stages[i % 4];
-      issue_pv<SkipMass>(base, s, SkipMass ? s.mask : 15u, sm.ones, i);
-      ptx::tcgen05_commit(ptx::cta_group_1, &sm.pv_ready[i & 1]);
+      wait_stage(sm.p_ready + (i & 1), (i >> 1) & 1);
+      // Consume the completed vote once and clear it before releasing
+      // the slot. Do not reuse a cached mask across ring iterations.
+      unsigned mask = 15u;
+      if constexpr (SkipMass) mask = atomicExch(sm.mask + i % kStages, 0u);
+      issue_pv<SkipMass>(base, sm.stages[i % kStages], sm.ones, i & 1, i, mask);
+      if (!SkipMean && i > 0 && !(i & 7)) apply_mean(base, sm);
+      ptx::tcgen05_commit(ptx::cta_group_1, sm.free_slot + i % kStages);
     }
-  }
-  // A four-stage TMA ring separates indexed K/V loads from the two consumers.
-  // Give each warp group its own loop so that the live output accumulator
-  // does not compete with a complete softmax row for registers.
-  if (t >= 256) {
-    if (t == 256) {
-      for (int j = 0; j < p.keep; ++j) {
-        int id = ids[j];
-        if (id < 0 || id >= p.blocks) id = 0;
-        int slot = j % 4;
-        if (j >= 4) wait_stage(&sm.free_slot[slot], ((j / 4) - 1) & 1);
-        Stage& s = sm.stages[slot];
-        uint64_t* bar = &sm.ready[slot];
-        if (SkipMass) s.mask = 0;
-        unsigned bytes = 2 * 128 * 128 + 1536 + (SkipMean ? 0 : 256);
-        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(addr(bar)),
-                     "r"(bytes)
-                     : "memory");
-        int head = bh % p.heads;
-        int token = (bh / p.heads * p.blocks + id) * 128;
-        tma_tile(s.k.data, &p.k_map, head, token, bar);
-        tma_tile(s.v, &p.v_map, head, token, bar);
-        tma_linear(s.k.sf, p.ks + (tile + id) * 1536, 1536, bar);
-        if (!SkipMean) tma_linear(s.mean, p.mean + (tile + id) * 128, 256, bar);
-      }
+    if constexpr (!SkipMean) {
+      wait_stage(sm.p_ready, ((p.keep + 1) >> 1) & 1);
+      apply_mean(base, sm);
+      ptx::tcgen05_commit(ptx::cta_group_1, sm.pv_ready);
     }
-  } else if (t < 128) {
+  } else if (t < 256) {
     float anchor = -CUDART_INF_F, mass = 0;
-    for (int i = 0; i < p.keep; ++i) {
-      Stage& s = sm.stages[i % 4];
-      wait_stage(&sm.qk_ready[i & 1], (i >> 1) & 1);
-      softmax<SkipMass>(row, s, *p.score_scale, anchor, mass, &sm.score_empty, i);
-      release_warp(&sm.p_ready[i & 1]);
+    for (int i = wg; i < p.keep; i += 2) {
+      wait_stage(sm.qk_ready + wg, (i >> 1) & 1);
+      softmax<SkipMass, SkipMean>(row, sm, wg, r, *p.score_scale, anchor, mass, i);
+      release_warp(sm.p_ready + wg);
     }
-    sm.anchor[r] = anchor;
-  } else {
-    float2 acc[64] = {};
-    float mass = 0;
-    for (int i = 0; i < p.keep; ++i) {
-      Stage& s = sm.stages[i % 4];
-      wait_stage(&sm.pv_ready[i & 1], (i / 2) & 1);
-      unsigned mask = SkipMass ? s.mask : 15u;
-      float alpha = s.alpha[r], weight;
-      if constexpr (SkipMass) {
-        weight = s.weight[r];
-      } else {
-        unsigned sum[1];
-        ptx::tcgen05_ld_32x32b(sum, row + kPV + kPVStride * (i & 1) + 128);
-        ptx::tcgen05_wait_ld();
-        weight = __uint_as_float(sum[0]);
+    if (!wg) {
+      unsigned pv = row + kPV;
+      int last = p.keep - 1;
+      wait_stage(sm.free_slot + last % kStages, (last / kStages) & 1);
+      anchor = sm.anchor[last & 1][r];
+      mass = sm.mass[r];
+      stage_means<SkipMass, SkipMean>(sm, r, pv, ((p.keep - 1) >> 3) & 1, mass);
+      if constexpr (!SkipMean) {
+        release_warp(sm.p_ready);
+        wait_stage(sm.pv_ready, 0);
       }
-      mass = fmaf(mass, alpha, weight);
+      bf16* out = p.out + start + qb * stride + size_t(r) * 128 * p.heads;
+      float inv = valid ? *p.v_scale / mass : CUDART_NAN_F;
 #pragma unroll
       for (int j = 0; j < 128; j += 32) {
-        unsigned pv[32] = {};
-        if (mask) {
-          ptx::tcgen05_ld_32x32b(pv, row + kPV + kPVStride * (i & 1) + j);
-          ptx::tcgen05_wait_ld();
-        }
+        unsigned words[32];
+        ptx::tcgen05_ld_32x32b(words, pv + j);
+        ptx::tcgen05_wait_ld();
 #pragma unroll
-        for (int c = 0; c < 32; c += 2) {
-          float2 value = make_float2(__uint_as_float(pv[c]), __uint_as_float(pv[c + 1]));
-          if constexpr (!SkipMean) {
-            // BF16 occupies the high bits of FP32. Expand a packed
-            // pair with shifts, avoiding a conversion per channel.
-            unsigned pair = *reinterpret_cast<const unsigned*>(s.mean + j + c);
-            float2 mean =
-                make_float2(__uint_as_float(pair << 16), __uint_as_float(pair & 0xffff0000));
-            value = muladd(mean, weight, value);
-          }
-          acc[(j + c) / 2] = muladd(acc[(j + c) / 2], alpha, value);
+        for (int k = 0; k < 32; k += 8) {
+          alignas(16) bf16 data[8];
+#pragma unroll
+          for (int c = 0; c < 8; c++) data[c] = bf16(__uint_as_float(words[k + c]) * inv);
+          *reinterpret_cast<uint4*>(out + j + k) = *reinterpret_cast<uint4*>(data);
         }
       }
-      release_warp(&sm.free_slot[i % 4]);
-    }
-    sm.norm[r] = mass;
-    bf16* out = p.out + start + qb * stride + size_t(r) * p.heads * 128;
-    float scale = valid ? *p.v_scale / mass : CUDART_NAN_F;
-#pragma unroll
-    for (int j = 0; j < 128; j += 8) {
-      alignas(16) bf16 packed[8];
-#pragma unroll
-      for (int c = 0; c < 8; c += 2) {
-        float2 v = acc[(j + c) / 2];
-        packed[c] = bf16(v.x * scale);
-        packed[c + 1] = bf16(v.y * scale);
-      }
-      *reinterpret_cast<uint4*>(out + j) = *reinterpret_cast<const uint4*>(packed);
+      p.lse[(tile + qb) * 128 + r] =
+          valid ? (anchor - 4.f + __log2f(mass)) * 0.6931471805599453f : CUDART_NAN_F;
     }
   }
-
   ptx::tcgen05_fence_before_thread_sync();
   __syncthreads();
   if (t < 32) ptx::tcgen05_dealloc(ptx::cta_group_1, base, 512);
-  if (t < 128)
-    p.lse[(tile + qb) * 128 + r] =
-        valid ? (sm.anchor[r] - 4.f + __log2f(sm.norm[r])) * 0.6931471805599453f : CUDART_NAN_F;
 }
 }  // namespace flashinfer::deco_bsa
