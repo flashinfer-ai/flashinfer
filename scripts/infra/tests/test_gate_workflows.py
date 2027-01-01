@@ -35,6 +35,12 @@ class WorkflowRecoveryTests(unittest.TestCase):
         trigger = (ROOT / ".github/workflows/bot-run-request-trigger.yml").read_text()
         source = (ROOT / ".github/workflows/bot-run-request-check.yml").read_text()
         self.assertIn("permissions: {}", trigger)
+        self.assertNotIn("branches: [main]", trigger)
+        self.assertIn("github.event.pull_request.stack.base.ref == 'main'", trigger)
+        self.assertIn(
+            "github.event.pull_request.head.repo.full_name == github.repository",
+            trigger,
+        )
         self.assertNotIn("pull_request_target:", trigger)
         self.assertNotIn("actions/checkout@", trigger)
         for req in (
@@ -145,6 +151,22 @@ class WorkflowRecoveryTests(unittest.TestCase):
         run(HEAD_SHA=h, EVENT_NAME="workflow_run", COMMENT_ACTION="")
         self.assertEqual("error", latest())
 
+        # The pre-checkout pending/error path must also pin upper PRs to their own head.
+        repo = {"full_name": "org/repo"}
+        pr_state["base"] = {"ref": "lower", "repo": repo}
+        pr_state["head"]["repo"] = repo
+        pr_state["stack"] = {"base": {"ref": "main"}}
+        for state in ("pending", "error"):
+            run(HEAD_SHA=h, EVENT_NAME="workflow_run", BOT_GATE_STATE=state)
+            self.assertEqual(state, latest())
+        before = len(statuses)
+        pr_state["head"]["repo"] = {"full_name": "fork/repo"}
+        run(HEAD_SHA=h, EVENT_NAME="workflow_run")
+        pr_state["head"]["repo"] = repo
+        pr_state["stack"] = None
+        run(HEAD_SHA=h, EVENT_NAME="workflow_run")
+        self.assertEqual(before, len(statuses))
+
     def test_workflows_split_and_shared_queue(self) -> None:
         wf = SCRIPTS_DIR.parents[1] / ".github/workflows"
         pr_wf = (wf / "pr-api-compatibility.yml").read_text()
@@ -248,9 +270,9 @@ const statuses = [];
 const github = {rest: {pulls: {
   get: async () => { reads++; throw Error('503'); }, list: () => {}
 }, repos: {
-  listPullRequestsAssociatedWithCommit: async () => ({data: c.peers}),
+  listPullRequestsAssociatedWithCommit: async () => ({data: c.associated || c.peers}),
   createCommitStatus: async (args) => { statuses.push(args); return {data: {}}; },
-}}, paginate: async () => c.peers};
+}}, paginate: async (_, args) => c.peers.filter(p => !args.base || p.base.ref === args.base)};
 const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
 new AsyncFunction('github', 'context', 'core', c.script)(github,
   {repo: {owner: 'org', repo: 'repo'}, serverUrl: 'https://github.com', runId: 7},
@@ -275,6 +297,7 @@ new AsyncFunction('github', 'context', 'core', c.script)(github,
             script = "\n".join(lines)
             cases = [({"EVENT_NAME": "workflow_run", "CANDIDATE_PR": "42"}, "42")]
             if name.startswith("bot-"):
+                bot_script = script
                 cases += [
                     ({"EVENT_NAME": "issue_comment", "ISSUE_PR_NUMBER": "42"}, "42"),
                     ({"EVENT_NAME": "issue_comment", "ISSUE_PR_NUMBER": "bad"}, ""),
@@ -326,7 +349,36 @@ new AsyncFunction('github', 'context', 'core', c.script)(github,
                         self.assertIn("shared", payload["statuses"][0]["description"])
                     else:
                         self.assertEqual([], payload["statuses"])
-        # The deferred lookup still rejects a confirmed closed or non-main PR.
+        # Exercise the associated-commit lookup and the paginated fallback.
+        for head_repo, trunk, expected in (
+            ("org/repo", "main", "43"),
+            ("fork/repo", "main", ""),
+            ("org/repo", "release", ""),
+        ):
+            upper = {
+                **peer,
+                "head": {**peer["head"], "repo": {"full_name": head_repo}},
+                "base": {**peer["base"], "ref": "lower"},
+                "stack": {"base": {"ref": trunk}},
+            }
+            for associated in ([upper], []):
+                data = {
+                    "script": bot_script,
+                    "env": {
+                        "EVENT_NAME": "workflow_run",
+                        "HEAD_SHA": "a" * 40,
+                        "CANDIDATE_PR": "",
+                    },
+                    "associated": associated,
+                    "peers": [upper],
+                }
+                payload = json.loads(
+                    subprocess.check_output(
+                        ["node", "-e", runner], input=json.dumps(data), text=True
+                    )
+                )
+                self.assertEqual(expected, payload["result"])
+        # The deferred lookup still rejects a closed PR or an unrelated branch.
         for key, value in (("state", "closed"), ("base", {"ref": "release"})):
             fixture = bot_tests.TransportTests()
             fixture.setUp()

@@ -70,7 +70,7 @@ jobs:
 
             const candidate = String(process.env.CANDIDATE_PR || '').trim();
             const headSha = process.env.HEAD_SHA;
-            // The queued evaluator validates open/main and the captured head.
+            // The queued evaluator validates eligibility and the captured head.
             if (/^[1-9][0-9]*$/.test(candidate)) {
               return candidate;
             }
@@ -86,21 +86,21 @@ jobs:
             } catch (error) {
               core.warning(`Could not query associated PRs in ${owner}/${repo}: ${error.message}`);
             }
-            let matches = associated.filter((pr) =>
+            const matchesHead = (pr) =>
               pr.state === 'open'
               && pr.head.sha === headSha
               && pr.base.repo.full_name === `${owner}/${repo}`
-              && pr.base.ref === 'main'
-            );
+              && (pr.base.ref === 'main' ||
+                  (pr.stack?.base?.ref === 'main' && pr.head.repo?.full_name === `${owner}/${repo}`));
+            let matches = associated.filter(matchesHead);
             if (!matches.length) {
               const openPullRequests = await github.paginate(github.rest.pulls.list, {
                 owner,
                 repo,
                 state: 'open',
-                base: 'main',
                 per_page: 100,
               });
-              matches = openPullRequests.filter((pr) => pr.head.sha === headSha);
+              matches = openPullRequests.filter(matchesHead);
             }
             if (matches.length > 1) {
               core.warning(
@@ -190,9 +190,18 @@ jobs:
           ) as response:
               latest = json.load(response)
           head_sha = latest["head"]["sha"]
+          stack = latest.get("stack") or {}
+          repository = os.environ["GITHUB_REPOSITORY"]
           if (
               latest["state"] == "open"
-              and latest["base"]["ref"] == "main"
+              and (
+                  latest["base"]["ref"] == "main"
+                  or (
+                      stack.get("base", {}).get("ref") == "main"
+                      and (latest["base"].get("repo") or {}).get("full_name") == repository
+                      and (latest["head"].get("repo") or {}).get("full_name") == repository
+                  )
+              )
               and (not expected_head or head_sha == expected_head)
           ):
               # A newly created flashinfer-bot comment can never revoke a prior pass,
