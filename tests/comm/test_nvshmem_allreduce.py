@@ -21,7 +21,7 @@ from tests.comm.test_helpers.distributed import (
 logger = logging.getLogger(__name__)
 
 
-def _run_correctness_worker(world_size, rank, init_method):
+def _run_correctness_worker(world_size, rank, init_method, tp_size):
     assert rank >= 0
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -33,11 +33,16 @@ def _run_correctness_worker(world_size, rank, init_method):
         init_method=init_method,
     )
     group = dist.group.WORLD
-    num_ranks = torch.distributed.get_world_size()
+    if tp_size < world_size:
+        # The [2, 3] subgroup must bootstrap from global rank 2, not rank 0.
+        group, _ = dist.new_subgroups(group_size=tp_size)
+    num_ranks = torch.distributed.get_world_size(group)
     rank_id = torch.distributed.get_rank()
 
     batch_sizes = [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
-    max_batch_size = 4096
+    if tp_size < world_size:
+        batch_sizes = [2]
+    max_batch_size = max(batch_sizes)
     hidden_dim = 8192
     test_loop = 10
     tensor_dtype = torch.bfloat16
@@ -70,7 +75,7 @@ def _run_correctness_worker(world_size, rank, init_method):
     finally:
         torch.distributed.barrier(group)
         nvshmem_allreduce.shutdown()
-        torch.distributed.destroy_process_group(group)
+        torch.distributed.destroy_process_group()
 
 
 def multi_process_parallel(
@@ -84,8 +89,8 @@ def multi_process_parallel(
         )
 
 
-@pytest.mark.parametrize("world_size", gpu_cases([8]))
-def test_nvshmem_allreduce(world_size):
+@pytest.mark.parametrize("world_size,tp_size", gpu_cases([(8, 8), (4, 2)], index=0))
+def test_nvshmem_allreduce(world_size, tp_size):
     available_gpus = torch.cuda.device_count()
     if world_size > available_gpus:
         pytest.skip(
@@ -95,10 +100,10 @@ def test_nvshmem_allreduce(world_size):
     multi_process_parallel(
         world_size,
         _run_correctness_worker,
-        target_args=(),
+        target_args=(tp_size,),
     )
-    print(f"NVSHMEM allreduce tp = {world_size}: OK")
+    print(f"NVSHMEM allreduce tp = {tp_size}: OK")
 
 
 if __name__ == "__main__":
-    test_nvshmem_allreduce(4)
+    test_nvshmem_allreduce(4, 4)
