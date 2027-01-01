@@ -4884,3 +4884,56 @@ def test_per_request_param_indexed_by_row(api, vocab_size, remap, expanded):
         else:
             # rows 0 and 2 keep their argmax alone, and row i's argmax is class i.
             assert counts[row_idx].item() == lanes, (remap, lane, counts)
+
+
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_min_p_sampling_excludes_zero_probs_when_pivot_is_zero(deterministic):
+    """Zero-probability tokens must never be sampled or marked valid when pivot == 0."""
+    device = "cuda:0"
+    batch_size, vocab_size = 64, 262144
+    eps = 2.9e-8
+    probs = torch.zeros((batch_size, vocab_size), dtype=torch.float32, device=device)
+    probs[:, 0] = 1.0 - 63 * eps
+    support_cols = torch.arange(1, 64, device=device) * 4096 + 4
+    probs[:, support_cols] = eps
+
+    samples, valid = flashinfer.sampling.min_p_sampling_from_probs(
+        probs,
+        0.0,
+        deterministic=deterministic,
+        seed=61,
+        offset=0,
+        return_valid=True,
+    )
+    assert bool(valid.all())
+    sampled_probs = probs[torch.arange(batch_size, device=device), samples]
+    assert bool((sampled_probs > 0).all()), samples[sampled_probs == 0]
+
+    # Product max_val * min_p underflowing to 0.0f must also exclude zero-prob entries.
+    subnormal_probs = torch.zeros((8, 128), dtype=torch.float32, device=device)
+    subnormal_probs[:, 3] = 1e-38
+    subnormal_probs[:, 17] = 1e-38
+    sub_samples, sub_valid = flashinfer.sampling.min_p_sampling_from_probs(
+        subnormal_probs,
+        1e-8,
+        deterministic=deterministic,
+        seed=123,
+        offset=0,
+        return_valid=True,
+    )
+    assert bool(sub_valid.all())
+    assert set(sub_samples.tolist()).issubset({3, 17})
+
+    # All-zero rows have no positive probability mass and must report valid=False.
+    zero_probs = torch.zeros((4, 64), dtype=torch.float32, device=device)
+    for min_p in (0.0, 0.05):
+        out_zero, valid_zero = flashinfer.sampling.min_p_sampling_from_probs(
+            zero_probs,
+            min_p,
+            deterministic=deterministic,
+            seed=7,
+            offset=0,
+            return_valid=True,
+        )
+        assert out_zero.tolist() == [0, 0, 0, 0]
+        assert valid_zero.tolist() == [False, False, False, False]
