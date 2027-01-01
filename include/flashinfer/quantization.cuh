@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <cub/cub.cuh>
+#include <type_traits>
 
 #include "utils.cuh"
 
@@ -240,16 +241,33 @@ __global__ void PackBitsKernel(bool* input, uint8_t* output, int64_t num_element
 template <BitOrder BITORDER, typename IdType>
 __global__ void SegmentPackBitsKernel(bool* input, uint8_t* output, IdType* input_indptr,
                                       IdType* output_indptr) {
-  int64_t bx = blockIdx.x, tx = threadIdx.x;
+  int64_t bx = blockIdx.x;
+  uint32_t tx = threadIdx.x;
   bool input_vec[8];
   typedef cub::BlockLoad<bool, 256, 8, cub::BLOCK_LOAD_VECTORIZE> BlockLoad;
   __shared__ typename BlockLoad::TempStorage temp_storage;
-  int64_t num_elements = input_indptr[bx + 1] - input_indptr[bx];
-  for (uint32_t start_offset = 0; start_offset < num_elements; start_offset += 8 * blockDim.x) {
+  IdType input_base = input_indptr[bx];
+  IdType output_base = output_indptr[bx];
+  IdType num_elements = input_indptr[bx + 1] - input_base;
+  if (num_elements <= 0) return;
+  using OffsetType = std::conditional_t<sizeof(IdType) <= 4, uint32_t, uint64_t>;
+  const OffsetType num_elements_u = static_cast<OffsetType>(num_elements);
+  bool* segment_input = input + static_cast<int64_t>(input_base);
+  uint8_t* segment_output = output + static_cast<int64_t>(output_base);
+  for (OffsetType start_offset = 0; start_offset < num_elements_u; start_offset += 8 * blockDim.x) {
     uint8_t ret = 0;
+    OffsetType remaining = num_elements_u - start_offset;
+    int block_items_end;
+    if constexpr (sizeof(IdType) <= 4) {
+      block_items_end = static_cast<int>(remaining);
+    } else {
+      // Clamp valid_items to INT32_MAX because cub::BlockLoad::Load takes int.
+      block_items_end = (remaining > static_cast<OffsetType>(INT32_MAX))
+                            ? INT32_MAX
+                            : static_cast<int>(remaining);
+    }
     BlockLoad(temp_storage)
-        .Load(input + input_indptr[bx] + start_offset, input_vec, num_elements - start_offset,
-              /*default=*/0);
+        .Load(segment_input + start_offset, input_vec, block_items_end, /*default=*/0);
 
     if constexpr (BITORDER == BitOrder::kBig) {
       ret = (input_vec[0] << 7) | (input_vec[1] << 6) | (input_vec[2] << 5) | (input_vec[3] << 4) |
@@ -258,8 +276,7 @@ __global__ void SegmentPackBitsKernel(bool* input, uint8_t* output, IdType* inpu
       ret = (input_vec[7] << 7) | (input_vec[6] << 6) | (input_vec[5] << 5) | (input_vec[4] << 4) |
             (input_vec[3] << 3) | (input_vec[2] << 2) | (input_vec[1] << 1) | input_vec[0];
     }
-    if (start_offset + tx * 8 < num_elements)
-      output[output_indptr[bx] + start_offset / 8 + tx] = ret;
+    if (start_offset + tx * 8 < num_elements_u) segment_output[start_offset / 8 + tx] = ret;
   }
 }
 
@@ -279,6 +296,9 @@ template <typename IdType>
 cudaError_t SegmentPackBits(bool* input, uint8_t* output, IdType* input_indptr,
                             IdType* output_indptr, uint32_t batch_size, BitOrder bitorder,
                             cudaStream_t stream) {
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
   DISPATCH_BITORDER(bitorder, BITORDER, {
     auto kernel = SegmentPackBitsKernel<BITORDER, IdType>;
     const dim3 nthrs(256);
