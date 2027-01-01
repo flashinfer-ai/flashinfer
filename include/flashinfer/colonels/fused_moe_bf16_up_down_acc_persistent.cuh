@@ -54,12 +54,13 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_bf16_wgmma_up_do
     const bf16* x, const __grid_constant__ CUtensorMap tensor_map_w,
     const __grid_constant__ CUtensorMap tensor_map_w2, bf16* __restrict__ out,
     const int* __restrict__ sorted_token_ids, const int* __restrict__ expert_ids,
-    const int* __restrict__ num_tokens_post_padded, const float* __restrict__ topk_weights,
+    const int* __restrict__ num_tokens_post_padded, ColonelsRoutingWeights topk_weights,
     const int top_k, int M, int N, int K, float scaling_factor,
     typename moe_activation::Traits<ACTIVATION>::Params activation_params,
     int* __restrict__ experts_done = nullptr) {
   // Hopper kernels share a fatbin with Blackwell kernels.
 #if IS_SM90A
+  cudaTriggerProgrammaticLaunchCompletion();
   using Activation = moe_activation::Traits<ACTIVATION>;
   constexpr int UP_FACTOR = Activation::GATED ? 2 : 1;
   constexpr int CONSUMER_THREADS = WN * 32;
@@ -69,24 +70,6 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_bf16_wgmma_up_do
   const int persistent_stride = gridDim.y / SPLIT_K;
   const int k_chunk = blockIdx.y % SPLIT_K;
   const int32_t block_start = blockIdx.y / SPLIT_K;
-  const int total_tokens = num_tokens_post_padded[0];
-  const int total_blocks = total_tokens / BM + (total_tokens % BM != 0);
-
-  if constexpr (OVERLAPPED) {
-    // Dispatch doorbell. The overlapped fused allreduce spins on the
-    // experts_done flags from a different stream. If the allreduce
-    // grid is handed to the block scheduler first, its spinning blocks
-    // occupy every SM and this grid can never become resident.
-    // // The doorbell only shows the first block is resident. The rest must get
-    // SMs before the allreduce blocks. This holds only at equal stream
-    // priority. Do not give the allreduce stream a higher priority.
-    if (threadIdx.x == 0 && blockIdx.y == 0) {
-      cuda::atomic_ref<int, cuda::thread_scope_device> bell(*(experts_done + M * top_k * SPLIT_K));
-      bell.store(1, cuda::memory_order_relaxed);
-    }
-  }
-
-  if (block_start >= total_blocks) return;
 
   // TODO should not be hardcoded
   constexpr uint32_t S_BITS_UP = 3;
@@ -142,6 +125,26 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_bf16_wgmma_up_do
   }
 
   __syncthreads();
+
+  const int total_tokens = wait_for_routing(num_tokens_post_padded);
+  const int total_blocks = total_tokens / BM + (total_tokens % BM != 0);
+
+  if constexpr (OVERLAPPED) {
+    // Dispatch doorbell. The overlapped fused allreduce spins on the
+    // experts_done flags from a different stream. If the allreduce
+    // grid is handed to the block scheduler first, its spinning blocks
+    // occupy every SM and this grid can never become resident.
+    // // The doorbell only shows the first block is resident. The rest must get
+    // SMs before the allreduce blocks. This holds only at equal stream
+    // priority. Do not give the allreduce stream a higher priority.
+    if (threadIdx.x == 0 && blockIdx.y == 0) {
+      cuda::atomic_ref<int, cuda::thread_scope_device> bell(*(experts_done + M * top_k * SPLIT_K));
+      bell.store(1, cuda::memory_order_relaxed);
+    }
+  }
+
+  if (block_start >= total_blocks) return;
+
   auto consumer_sync = [&]() { asm volatile("bar.sync 0, %0;\n" ::"n"(CONSUMER_THREADS)); };
   auto global_sync = [&]() {
     asm volatile("bar.sync 1, %0;\n" ::"n"(PRODUCER_THREADS + CONSUMER_THREADS));
@@ -190,10 +193,10 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_bf16_wgmma_up_do
         if (i < XS) {
           int tdest = token_ids[r * (PRODUCER_THREADS / 8) + producer_tid / 8];
           tsrc[r] = tdest / top_k;
-          if (producer_tid % 8 == 0 && tsrc[r] < M && i < XS) {
+          if (!topk_weights.narrow && producer_tid % 8 == 0 && tsrc[r] < M) {
             uint32_t smem = __cvta_generic_to_shared(
                 &topk_scales[r * (PRODUCER_THREADS / 8) + producer_tid / 8]);
-            CP_ASYNC_CG4(smem, topk_weights + tdest, 4);
+            CP_ASYNC_CG4(smem, static_cast<const float*>(topk_weights.data) + tdest, 4);
           }
         }
         i += PRODUCER_THREADS * TO;
@@ -279,10 +282,10 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_bf16_wgmma_up_do
         if (i < XS) {
           int tdest = tsrc[r];
           tsrc[r] = tdest / top_k;
-          if (producer_tid % 8 == 0 && tsrc[r] < M && i < XS) {
+          if (!topk_weights.narrow && producer_tid % 8 == 0 && tsrc[r] < M) {
             uint32_t smem = __cvta_generic_to_shared(
                 &topk_scales[r * (PRODUCER_THREADS / 8) + producer_tid / 8]);
-            CP_ASYNC_CG4(smem, topk_weights + tdest, 4);
+            CP_ASYNC_CG4(smem, static_cast<const float*>(topk_weights.data) + tdest, 4);
           }
         }
         i += PRODUCER_THREADS * TO;
@@ -425,6 +428,17 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_bf16_wgmma_up_do
     for (int local_block = block_start; local_block < total_blocks;
          local_block += persistent_stride) {
       memset(f_acc, 0, sizeof(f_acc));
+      // Overlap direct BF16 loads with UP. Producers stage FP32 weights with cp.async.
+      float token_scale[TPT];
+      if (topk_weights.narrow) {
+        for (int t = 0; t < TPT; ++t) {
+          int row = (t / 2) * 8 + (lane_id % 4) * 2 + t % 2;
+          int route = sorted_token_ids[local_block * BM + wg_id * (BM / 2) + row];
+          token_scale[t] =
+              route >= 0 && route < M * top_k ? topk_weights[route] * scaling_factor : 0.0f;
+        }
+      }
+
       for (int compute_stage = 0; compute_stage < n_stages_up; compute_stage += 1) {
         if (smem_stage == STAGES) {
           p ^= 1;
@@ -506,12 +520,13 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_bf16_wgmma_up_do
         }
       }
 
-      float token_scale[TPT];
-      for (int t = 0; t < BM / 2 / 4; t += 2) {
-        int token_idx = wg_id * (BM / 2) + (t / 2) * 8 + (lane_id % 4) * 2;
-        const float2 topk_w = *reinterpret_cast<const float2*>(&topk_scales[token_idx]);
-        token_scale[t] = topk_w.x * scaling_factor;
-        token_scale[t + 1] = topk_w.y * scaling_factor;
+      if (!topk_weights.narrow) {
+        for (int t = 0; t < TPT; t += 2) {
+          int token_idx = wg_id * (BM / 2) + (t / 2) * 8 + (lane_id % 4) * 2;
+          const float2 topk_w = *reinterpret_cast<const float2*>(&topk_scales[token_idx]);
+          token_scale[t] = topk_w.x * scaling_factor;
+          token_scale[t + 1] = topk_w.y * scaling_factor;
+        }
       }
       if constexpr (sizeof(s_d.x) >= sizeof(s.x) && !OVERLAPPED) {
         // Let UP overlap the previous reduction, then drain its reads before reusing out.
@@ -656,10 +671,10 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_bf16_wgmma_up_do
 template <int BM, int BN, int WN, int STAGES, moe_activation::Kind ACTIVATION>
 bool launch_fused_moe_kernel_up_down_acc(
     const bf16* x, bf16* w, bf16* w2, bf16* out, const int* sorted_token_ids, const int* expert_ids,
-    const int* num_tokens_post_padded, const float* topk_weights, const int top_k, int M, int N,
-    int K, int num_experts, int sorted_num, int block_m, float scaling_factor,
-    typename moe_activation::Traits<ACTIVATION>::Params activation_params, cudaStream_t stream,
-    int* experts_done = nullptr) {
+    const int* num_tokens_post_padded, ColonelsRoutingWeights topk_weights, const int top_k, int M,
+    int N, int K, int num_experts, int sorted_num, int block_m, float scaling_factor,
+    typename moe_activation::Traits<ACTIVATION>::Params activation_params, bool enable_pdl,
+    cudaStream_t stream, int* experts_done = nullptr) {
   constexpr int UP_FACTOR = moe_activation::Traits<ACTIVATION>::GATED ? 2 : 1;
   constexpr int BK = 64;
   constexpr int PRODUCER_THREADS = 128;
@@ -762,9 +777,11 @@ bool launch_fused_moe_kernel_up_down_acc(
           CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     }
 
-    kernel<<<dimGrid, dimBlock, sMemSize, stream>>>(
-        x, tensor_map_w, tensor_map_w2, out, sorted_token_ids, expert_ids, num_tokens_post_padded,
-        topk_weights, top_k, M, N, K, scaling_factor, activation_params, experts_done);
+    auto attr = colonels_pdl_attribute(enable_pdl);
+    cudaLaunchConfig_t config{dimGrid, dimBlock, sMemSize, stream, &attr, 1};
+    gpuErrchk(cudaLaunchKernelEx(&config, kernel, x, tensor_map_w, tensor_map_w2, out,
+                                 sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
+                                 top_k, M, N, K, scaling_factor, activation_params, experts_done));
     return true;
   }
   return false;

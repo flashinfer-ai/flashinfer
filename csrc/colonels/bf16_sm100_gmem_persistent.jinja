@@ -6,8 +6,7 @@ moe_sm100_gmem_persistent::dispatch_stages<
         {{ config.RED_STORE }},
         moe_activation::Kind::{{ config.ACTIVATION }},
         {{ config.WEIGHT_EVICTION }},
-        {{ config.EPILOGUE_WARPS }},
-        {{ config.PRODUCER_WARPS }}
+        {{ config.EPILOGUE_WARPS }}
     >(
         stages,
         x,
@@ -29,6 +28,7 @@ moe_sm100_gmem_persistent::dispatch_stages<
         block_m,
         scaling_factor,
         moe_activation::make_params<moe_activation::Kind::{{ config.ACTIVATION }}>(activation_params),
+        enable_pdl,
         stream,
         cluster_fallback
     );

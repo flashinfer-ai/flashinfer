@@ -8,7 +8,7 @@ repository. Compilation uses FlashInfer's NVCC JIT/cache and AOT infrastructure.
 | --- | --- | --- | --- |
 | SM90 | BF16 × BF16 | standard, persistent, GEMV | SwiGLU, ReLU2, ClampedReLU2 |
 | SM90 | E4M3 × E4M3 | standard, persistent | SwiGLU |
-| SM103 | BF16 × BF16 | SMEM, TMEM, GMEM; each standard/persistent; GEMV | SwiGLU, ReLU2, ClampedReLU2 |
+| SM103 | BF16 × BF16 | persistent SMEM and GMEM, GEMV | SwiGLU, ReLU2, ClampedReLU2 |
 
 `bf16_sm100*` tactic names retain the source kernel names; this contribution
 advertises their tested target, SM103. FP8 uses K128 activation scales and
@@ -80,23 +80,83 @@ them exactly as supplied. The direct launch API also exposes `scaling_factor`.
 Use Colonels-only candidates for precomputed shared experts;
 other backends retain their existing DeepSeekV3 shared-expert contract.
 The sorter supports at most 32 combined routes per token and 2048 local plus
-shared experts. FromLogits routing and unfinalized output are rejected.
-`enable_pdl=True` emits a warning and is ignored; Colonels uses standard kernel
-launches regardless of this hint.
+shared experts. Colonels always returns finalized output.
+
+BF16 layers on SM90 and SM103 and block-scaled FP8 layers on SM90 accept
+`FromLogits` when all experts are local. Supply contiguous BF16 or FP32
+logits of shape `[tokens, num_experts]`.
+`Renormalize` and `RenormalizeNaive` compute softmax over the selected experts.
+`MiniMax2` and single-group `DeepSeekV3` require a contiguous BF16 or FP32
+`routing_bias` vector of length `num_experts` and support up to 1,024 experts.
+Omit both group counts or set both to one.
+The router selects experts using `sigmoid(logits) + routing_bias`,
+then normalizes the selected unbiased sigmoid scores and applies
+`routed_scaling_factor`. Leave the factor at one when scaling the output.
+TRT-LLM produces BF16 weights and the padded permutation together. GEMV
+reads selected IDs directly. Use precomputed routes for multiple groups,
+expert maps or fused shared experts.
+
+By default, `FromLogits` uses programmatic dependent launch (PDL) for batches
+of up to 256 tokens so routing can start while the gate projection finishes.
+Set `ExecutionConfig.enable_pdl` to override this routing choice.
+When the router signals early, the GEMV up projection can initialize its
+barriers while routing runs. It waits for the selected IDs before signaling
+the down projection, which prefetches weights while the up projection
+computes activations.
+
+For precomputed routes on Hopper and Blackwell, `ExecutionConfig.enable_pdl`
+controls both sorting and the GEMM launch. It defaults to enabled.
+During CUDA graph capture, Hopper GEMMs with PDL enabled and Blackwell
+persistent GEMMs can schedule a memset on an auxiliary stream alongside routing.
+Warmup prepares one stream and two events per host thread and device.
+All layers and batch sizes on that thread and device reuse them.
+The stream waits for prior users of the output, then rejoins the caller
+before GEMM. Eager calls, direct launches, captures on a thread without
+warmup, and cases where the output overlaps a routing input clear on
+the caller's stream.
+GEMV and GEMM kernels also signal that a following
+PDL-aware kernel, such as a shared expert's first GEMM, can start its
+prologue. The consumer still waits for the routed output before reading it.
 
 ## Tuning, graphs, and direct launches
 
 `ColonelsBf16Config(tactics=...)` and `ColonelsFp8BlockConfig(tactics=...)` accept
 immutable `ColonelsTactic` values. An empty tuple searches the complete catalogue.
-`get_colonels_tactics(arch, fp8=False)` exposes the
-complete source catalogue, including tile sizes, stages, clusters, reduction
-stores, preferred cluster fallback, weight eviction, producer/epilogue warps,
-and GEMV z-splits. Geometry and launch-resource checks filter candidates before
-timing; GEMV is searched automatically for at most 16 tokens. Explicitly supplied
-GEMV tactics can still run at larger token counts.
+`get_colonels_tactics(arch, fp8=False, activation=SwiGLU())` exposes the
+catalogue for that activation, including tile sizes, stages, clusters, reduction
+stores, preferred cluster fallback, weight eviction, and GMEM epilogue warps.
+On SM103 the persistent SMEM and GMEM kernels support 8-token tiles and
+select the producer warp count from the tile geometry.
+Regenerate saved tactics after upgrading from the older catalogue.
+
+On SM103 BF16, the autotuner considers two-CTA SMEM tactics (PAIR) at every
+batch size for both logits and precomputed routes. They require a per-rank
+intermediate size of at least 512 divisible by 128. The table lists pipeline
+stages for each activation family. Non-gated BM128/BN256 exceeds shared memory.
+
+| Block M | SwiGLU BN128 | SwiGLU BN256 | Non-gated BN128 | Non-gated BN256 | Output reduction |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 8 | 6 | 6 | 6 | 6 | Bulk |
+| 64 | 4 | 4 | 4 | 2 | Direct |
+| 128 | 3 | 2 | 2 | — | Direct |
+
+On each launch or graph replay, PAIR reads the padded row count. If two
+CTAs per tile fit in one wave, they split the first projection, exchange
+the activated halves in cluster shared memory and compute alternating output
+columns in groups of 256. Otherwise each CTA handles a full tile. Both paths
+use a static grid and the same split-K count, with no extra global workspace.
+
+GEMV uses separate up/activation and down/reduction kernels. Their weight tiles
+are `[block_n, up_block_k]` and `[block_k, down_block_n]`. Each projection uses
+four consumer warps and two pipeline stages. Tuning pairs the tiles at runtime
+and tries both weight eviction policies. Geometry and resource checks filter
+candidates before timing. Automatic tuning considers GEMV up to 16 tokens.
+Explicit GEMV tactics support larger batches. Each pair of up and down launches
+processes as many whole tokens as fit within the CUDA grid's 65,535-route limit.
+
 Warm each token count and tactic before graph capture. The runner retains routing
-buffers by token capacity and hidden size. Only GMEM launches request scratch.
-Its lifetime is one launch, so PyTorch can reuse the storage across sequential
+buffers by token capacity and hidden size. GMEM and GEMV scratch lives for
+one invocation, so PyTorch can reuse the storage across sequential
 layers on a stream. During capture, the graph pool manages that storage. Order
 calls and graph replays that share a layer across streams, or use separate layers
 for concurrent execution. Keep the layer and its captured tensors alive through
@@ -106,14 +166,20 @@ call clears the output because the kernels accumulate atomically.
 For caller-controlled scheduling, import `Workspace` and `launch` from
 `flashinfer.fused_moe.backends.colonels.runtime`. `Workspace.sort` returns the
 aligned `(sorted_token_ids, expert_ids, padded_count)` consumed by `launch`.
+All tile sizes share the same routing buffers. Finish consuming these views
+before the next `sort` or `route` on the same workspace.
 For GEMV the first entry is the original `[M, K]` IDs. The direct interface takes
 prepared weights, optional FP8 scales (input scales here are `[M, H/128]`),
-caller-owned output, GMEM scratch, and `experts_done`.
+caller-owned output, scratch, and `experts_done`.
 `zero_output=False` leaves initialization/accumulation to the caller. A false
 return means the tactic cannot launch for that geometry or available resources.
 
 GMEM scratch requires `num_sm_ids * min(block_m, 128) * I` BF16 elements, where
 `num_sm_ids` covers the device's SM identifier range.
+GEMV uses `M * K * I` BF16 elements for intermediate activations and allocates
+them if the caller omits scratch. The up projection clears the output before
+the down projection accumulates, including when all routes are invalid.
+The direct launch skips clearing when `zero_output=False`.
 Hopper persistent kernels support int32 completion storage of at least
 `M*K*max(1, w1_rows/(block_n*warp_n)) + 1` elements. The caller initializes these
 flags and coordinates the overlapping consumer. Other kernels reject them.
