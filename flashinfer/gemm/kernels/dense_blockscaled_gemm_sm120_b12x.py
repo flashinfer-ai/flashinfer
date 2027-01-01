@@ -129,6 +129,12 @@ def scatter_add_bf16x2(addr: Int64, val0_f32, val1_f32, *, loc=None, ip=None):
 
 logger = logging.getLogger(__name__)
 _DENSE_LOAD_PATHS = ("tma", "cpasync")
+_MXFP8_NARROW_N_MAX = 1536
+
+
+def _mxfp8_tile_k(mma_tiler_mn: Tuple[int, int]) -> int:
+    """Keep the K step fixed for each MXFP8 tile in the tactic cache."""
+    return 256 if mma_tiler_mn[1] == 32 else 128
 
 
 @dataclass(frozen=True)
@@ -218,8 +224,8 @@ class DenseGemmKernel:
 
     Key architectural differences from the tcgen05 donor path:
     - No TMEM, no tcgen05, no 2-CTA instructions, no multi-cluster
-    - Warp-level MMA: MmaMXF4NVF4Op atom m16n8k64, atom_layout=(4,2,1)
-    - 256 MMA threads + 32 DMA = 288 total threads
+    - Warp-level MMA: m16n8k64 for FP4, m16n8k32 for MXFP8
+    - 1, 2, 4 or 8 MMA warps per CTA plus one DMA warp
     - PipelineTmaAsync (not PipelineTmaUmma)
     - Manual atom unroll workaround for CuTe DSL compiler SF address space bug
     - Cluster shape always (1,1,1)
@@ -229,12 +235,12 @@ class DenseGemmKernel:
             * NVF4: A/B: Float4E2M1FN, SF: Float8E4M3FN, sf_vec_size: 16
             * MXF4: A/B: Float4E2M1FN, SF: Float8E8M0FNU, sf_vec_size: 32
             * MXFP8: A/B: Float8E4M3FN, SF: Float8E8M0FNU, sf_vec_size: 32,
-              mma_k 32, tile_k 128 (needs cutlass-dsl >= 4.6.0 for MmaMXF8Op)
+              mma_k 32, tile_k 256 for 32 columns and 128 otherwise
         - Tile shape constraints:
             * FP4: tile_m divisible by 64, tile_n divisible by 16 and <= 128
               (tile_n < 64 requires swap_ab)
             * MXFP8: tile_m and tile_n divisible by 64 with tile_n <= 128,
-              plus the small-M tiles (16|32, 64|128)
+              plus the small-M tiles (16|32, 32|64|128)
             * tile_k must be divisible by 64 (sf_vec_size=16) or 128 (sf_vec_size=32)
     """
 
@@ -298,7 +304,10 @@ class DenseGemmKernel:
         # const_expr so the default specialization contains no tracing ops.
         self.enable_iket = enable_iket
         mma_atom_mn = (self.mma_tile_shape_mnk[0], self.mma_tile_shape_mnk[1])
-        if mma_atom_mn in ((16, 64), (16, 128)):
+        if mma_atom_mn in ((16, 32), (32, 32)):
+            # One warp per 16 rows keeps all four N atoms in the same warp.
+            self.atom_shape = (mma_atom_mn[0] // 16, 1, 1)
+        elif mma_atom_mn in ((16, 64), (16, 128)):
             self.atom_shape = (1, 2, 1)
         elif mma_atom_mn in ((32, 64), (32, 128)):
             self.atom_shape = (2, 2, 1)
@@ -307,12 +316,7 @@ class DenseGemmKernel:
 
         self.tiled_mma = None
         self.occupancy = 1
-        if mma_atom_mn in ((16, 64), (16, 128)):
-            self.num_mma_warps = 2
-        elif mma_atom_mn in ((32, 64), (32, 128)):
-            self.num_mma_warps = 4
-        else:
-            self.num_mma_warps = 8
+        self.num_mma_warps = self.atom_shape[0] * self.atom_shape[1]
         self.tma_load_warp_id = self.num_mma_warps
         self.num_threads_per_warp = 32
         self.threads_per_cta = (
@@ -2939,7 +2943,12 @@ class DenseGemmKernel:
         # SF smem still allocates full 128-element blocks even when the live
         # MMA tile uses only 16 or 32 rows or columns.
         if is_mxfp8:
-            if mma_tiler_mn not in ((16, 64), (16, 128), (32, 64), (32, 128)) and (
+            small_tile = mma_tiler_mn[0] in (16, 32) and mma_tiler_mn[1] in (
+                32,
+                64,
+                128,
+            )
+            if not small_tile and (
                 mma_tiler_mn[0] % 64 != 0
                 or mma_tiler_mn[1] % 64 != 0
                 or mma_tiler_mn[1] > 128
@@ -2968,8 +2977,8 @@ class DenseGemmKernel:
         if a_major != "k" or b_major != "k":
             return False
         if is_mxfp8:
-            # MXFP8 has no ragged-K predication, so K must be whole BK128 tiles.
-            if k % 128 != 0:
+            # MXFP8 has no ragged-K predication, so only accept whole K tiles.
+            if k % _mxfp8_tile_k(mma_tiler_mn) != 0:
                 return False
         elif k % 32 != 0:
             # K floor is 32 (TMA assumed_align=16 on K-major packed FP4), not
@@ -3085,7 +3094,7 @@ def _select_default_mma_tiler_mn(
     k: Optional[int] = None,
 ) -> Tuple[int, int]:
     coarse_tile = (128, 128)
-    if is_mxfp8 and n > 1536:
+    if is_mxfp8 and n > _MXFP8_NARROW_N_MAX:
         # expected_m keys the compile: one kernel per (N, K, expected_m)
         # serves every live M in its regime.
         if expected_m is not None:
@@ -3104,7 +3113,7 @@ def _select_default_mma_tiler_mn(
         # underfills the grid.
         return (64, 128)
     if is_mxfp8:
-        # (64, 64) maximizes CTAs and is M-independent.
+        # The static plan uses 64 columns for narrow projections at small M.
         if expected_m == 1 or (expected_m is None and m == 1):
             return (16, 64)
         if expected_m is not None and expected_m > 128:
