@@ -35,20 +35,13 @@ jobs:
       BI_ARCH: ${{ inputs.arch }}
       EP_WORLD_SIZE: ${{ inputs.world_size }}
     steps:
-      - name: Set the Lean installation directory
-        run: echo "ELAN_HOME=$RUNNER_TEMP/flashinfer-bi-elan" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
         with:
           ref: ${{ needs.authorize.outputs.ref }}
           repository: ${{ needs.authorize.outputs.repository }}
           submodules: recursive
           persist-credentials: false
-      - name: Install the pinned Lean toolchain
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
-          sh "$RUNNER_TEMP/elan-init.sh" -y --no-modify-path --default-toolchain "$(cat flashinfer/batch_invariant/lean/lean-toolchain)"
-          echo "$ELAN_HOME/bin" >> "$GITHUB_PATH"
-      - name: Qualify host proofs, all BI formats and physical EP
+      - name: Qualify cuDNN MegaMoE host contracts, rollout and physical EP
         run: >-
           "$QUALIFY_PYTHON" tests/moe_ep/qualify_batch_invariant.py
           --suite all --arch "$BI_ARCH" --world-size "$EP_WORLD_SIZE"

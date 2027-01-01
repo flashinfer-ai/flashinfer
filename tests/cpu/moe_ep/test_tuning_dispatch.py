@@ -105,22 +105,14 @@ def test_bare_sm100_command_tunes_serving_nvfp4(dispatched, monkeypatch):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "options",
-    [[], ["--no-do-finalize", "--no-apply-routing-weights-before-fc2"]],
-)
-def test_blackwell_nvfp4_legacy_tuner_is_explicit(dispatched, options):
-    assert (
-        tune.main(
-            [*_GEOMETRY, "--arch", "sm100", "--implementation", "legacy", *options]
-        )
-        == 17
-    )
-    assert dispatched == [".backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.tuner"]
+def test_retired_implementation_rejected_before_import(dispatched):
+    with pytest.raises(SystemExit) as exc:
+        tune.main([*_GEOMETRY, "--arch", "sm100", "--implementation", "legacy"])
+    assert exc.value.code == 2
+    assert not dispatched
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("implementation", ["legacy", "next"])
 @pytest.mark.parametrize(
     "options",
     [
@@ -130,12 +122,10 @@ def test_blackwell_nvfp4_legacy_tuner_is_explicit(dispatched, options):
         ["--dtype", "sm120_mxfp4_mxfp8"],
     ],
 )
-def test_implementation_option_requires_supported_backend(
-    implementation, options, dispatched, capsys
-):
-    assert tune.main([*_GEOMETRY, *options, "--implementation", implementation]) == 2
+def test_implementation_option_requires_supported_backend(options, dispatched, capsys):
+    assert tune.main([*_GEOMETRY, *options, "--implementation", "next"]) == 2
     assert not dispatched
-    assert f"--implementation {implementation}" in capsys.readouterr().err
+    assert "--implementation next" in capsys.readouterr().err
 
 
 @pytest.mark.cpu_only
@@ -176,26 +166,6 @@ def test_blackwell_genphase_dtype_dispatch(dtype, implementation, dispatched):
         ["--arch", "sm90", "--dtype", "nvfp4"],
         ["--arch", "sm107", "--kernel-variant", "genphase", "--combine-dtype", "nvfp4"],
         ["--arch", "sm107", "--kernel-variant", "genphase", "--combine-dtype", "mxfp8"],
-        ["--arch", "sm100", "--implementation", "legacy", "--activation", "situ"],
-        ["--arch", "sm100", "--implementation", "legacy", "--situ-beta", "1.0"],
-        ["--arch", "sm100", "--implementation", "legacy", "--fc1-alpha", "0.5"],
-        ["--arch", "sm100", "--implementation", "legacy", "--dtype", "mxfp8_e4m3"],
-        [
-            "--arch",
-            "sm100",
-            "--implementation",
-            "legacy",
-            "--kernel-variant",
-            "genphase",
-        ],
-        [
-            "--arch",
-            "sm100",
-            "--implementation",
-            "legacy",
-            "--kernel-variant",
-            "auto",
-        ],
         ["--arch", "sm107", "--dtype", "mxfp8_e4m3", "--input-norm-const", "2"],
         ["--arch", "sm107", "--no-do-finalize"],
         ["--arch", "sm100", "--kernel-variant", "auto", "--dtype", "bf16"],

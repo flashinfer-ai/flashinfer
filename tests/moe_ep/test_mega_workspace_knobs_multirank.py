@@ -34,12 +34,12 @@ def test_explicit_workspace_knobs_and_graph_replay(monkeypatch, tmp_path):
         Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
         ensure_moe_ep_cuda_device,
     )
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import autotune
 
     bootstrap = BootstrapConfig(world_size=world_size, rank=rank)
     ensure_moe_ep_cuda_device(bootstrap)
     problem = _mega_problem(rank, world_size)
-    knobs, alternative = autotune.nvfp4_candidates()[:2]
+    knobs = {"token_in_flag_batch": 1}
+    alternative = {"token_in_flag_batch": 4}
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "absent.json"))
     fleet = FleetParams(
         num_experts=problem["num_experts"],

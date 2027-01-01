@@ -35,8 +35,10 @@ CUDA_MAJOR="${CUDA_MAJOR:-$(python -c 'import torch; v = torch.version.cuda or "
 : "${CUDA_MAJOR:?could not detect CUDA major from torch.version.cuda; set CUDA_MAJOR explicitly}"
 CU="cu${CUDA_MAJOR}"
 CUTLASS_DSL_SPEC="nvidia-cutlass-dsl>=4.8.0"
+NVSHMEM4PY_SPEC="nvshmem4py-${CU}"
 if [[ "${CUDA_MAJOR}" == "13" ]]; then
     CUTLASS_DSL_SPEC="nvidia-cutlass-dsl[cu13]>=4.8.0"
+    NVSHMEM4PY_SPEC="nvshmem4py-cu13>=0.3.1"
 fi
 
 FI_SRC="${FI_SRC:-/host/flashinfer}"
@@ -139,7 +141,7 @@ fi
 
 echo "== install DeepGEMM + NVSHMEM / CUTLASS DSL deps =="
 PIP_CONSTRAINT="" python -m pip install --no-cache-dir \
-    "nvshmem4py-${CU}" \
+    "${NVSHMEM4PY_SPEC}" \
     pytest \
     "nvidia-nvshmem-${CU}" \
     filelock \

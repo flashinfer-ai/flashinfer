@@ -23,7 +23,7 @@ open BIK.MegaMoE (Expr f32 zero cvt finalizer)
 
 inductive Arch where | sm100 | sm103 | sm107
 deriving Repr, BEq, DecidableEq
-inductive Provider where | legacy | standard | genphase
+inductive Provider where | standard | genphase
 deriving Repr, BEq, DecidableEq
 
 structure Class where
@@ -33,7 +33,7 @@ deriving Repr, BEq
 
 def numericalClass (arch : Arch) (provider : Provider) : Class :=
   let instructionK := if arch == .sm107 then 128 else 64
-  let stageK := if provider == .legacy || provider == .genphase || arch == .sm107 then 256 else 128
+  let stageK := if provider == .genphase || arch == .sm107 then 256 else 128
   ⟨instructionK, stageK⟩
 
 def suffix (c : Class) : String :=
@@ -68,10 +68,10 @@ theorem blocked_mma_eq_flat (c : Class) (K : Nat) (operand : String) :
   unfold mmaBlocked mmaFlat
   rw [← List.foldl_flatten, BIK.MegaMoE.tiled_indices_flat]
 
-theorem legacy_k64 : (numericalClass .sm100 .legacy).instructionK = 64 := rfl
+theorem blackwell_k64 : (numericalClass .sm100 .standard).instructionK = 64 := rfl
 theorem rubin_k128 : (numericalClass .sm107 .standard).instructionK = 128 := rfl
 theorem instruction_classes_distinct :
-    suffix (numericalClass .sm100 .legacy) ≠ suffix (numericalClass .sm107 .standard) := by
+    suffix (numericalClass .sm100 .standard) ≠ suffix (numericalClass .sm107 .standard) := by
   decide
 
 def mul (a b : Expr) : Expr := .op "mul.rn.f32" [a, b]

@@ -42,7 +42,7 @@ def activation (v : Variant) (gate up : Expr)
     gate := mul gate a
     up := mul up a
   if v.clamp then
-    if ["bf16", "mxfp8_legacy", "w4a16"].contains v.family then
+    if ["bf16", "w4a16"].contains v.family then
       gate := .op "min.NaN.f32" [gate, c "clamp"]
       up := .op "max.NaN.f32" [.op "min.NaN.f32" [up, c "clamp"], c "negative_clamp"]
     else
@@ -51,17 +51,11 @@ def activation (v : Variant) (gate up : Expr)
   let one := c "one"
   let mut result := zero
   if v.activation == "swiglu" then
-    let mut sigmoidInput := gate
-    let mut exponentCoefficient := c "negative_log2e"
+    let exponentCoefficient := if v.custom then c "negative_alpha_log2e" else c "negative_log2e"
     if v.custom then
-      if ["nvfp4_legacy", "mxfp8_legacy"].contains v.family then
-        sigmoidInput := mul gate (c "swiglu_alpha")
-      else
-        exponentCoefficient := c "negative_alpha_log2e"
       up := add up (c "swiglu_beta")
-    let s := sigmoid sigmoidInput exponentCoefficient one
-    result := if v.family == "mxfp8_legacy" then mul (mul s gate) up
-      else if v.family == "w4a16" && !v.custom then mul up (mul gate s)
+    let s := sigmoid gate exponentCoefficient one
+    result := if v.family == "w4a16" && !v.custom then mul up (mul gate s)
       else mul (mul up gate) s
   else
     let s := sigmoid gate (c "negative_log2e") one

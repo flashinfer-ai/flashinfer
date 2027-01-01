@@ -145,7 +145,6 @@ def test_inference_defaults_match_cache_miss(
             {"fc2_use_bulk": False},
             {"cluster_shape_mn": (2, 1), "fallback_cluster_shape_mn": None},
             {"knobs": {"epi_flag_batches": (2, 4)}},
-            {"batch_invariant": True},
         )
     ],
 )
@@ -308,7 +307,6 @@ class TestSm107ArchGate:
     "override",
     [
         {"kernel_variant": "inference"},
-        {"batch_invariant": True},
         {"kind": "mxfp8_e5m2"},
         {"gate_up_clamp": 16.0},
     ],

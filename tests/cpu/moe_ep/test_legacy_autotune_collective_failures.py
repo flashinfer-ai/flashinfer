@@ -41,7 +41,6 @@ def _next_allocation_failure(rank, architecture):
         hidden=512,
         intermediate=512,
         quant_kind="nvfp4",
-        batch_invariant=True,
     )
     nbytes = config.padded_tokens_per_rank * config.num_topk * config.hidden * 2
     kernel = SimpleNamespace(
@@ -246,7 +245,6 @@ def _rank_worker(rank, directory):
                         num_total_experts=8,
                         hidden=384,
                         intermediate=192,
-                        batch_invariant=True,
                     )
                     predicate = tuner.is_valid_bf16_nvfp4_for_config
 
@@ -265,7 +263,7 @@ def _rank_worker(rank, directory):
                             None,
                             None,
                             SimpleNamespace(_frontend=frontend),
-                            candidates=bf16_nvfp4_candidates(batch_invariant=True)[:1],
+                            candidates=bf16_nvfp4_candidates()[:1],
                         )
                 else:
                     winner = autotune_knobs(

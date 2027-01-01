@@ -144,8 +144,6 @@ def fused_quant_stage(
     num_experts: Optional[int] = None,
     fuse_tail_mask: bool = False,
     zero_masked_scores: bool = True,
-    batch_invariant: bool = False,
-    batch_invariant_quant_kind: Optional[str] = None,
     eplb_tables: Optional[tuple[torch.Tensor, ...]] = None,
 ) -> None:
     """Quantize + stage one batch into the mega symm-buffer views.
@@ -179,33 +177,11 @@ def fused_quant_stage(
         )
     is_nvfp4 = quant_type == "nvfp4"
     if eplb_tables is not None and (
-        num_experts is not None or batch_invariant or topk_idx_out.dtype != torch.int32
+        num_experts is not None or topk_idx_out.dtype != torch.int32
     ):
         raise ValueError(
-            "EPLB fusion requires trusted staging with int32 output routes "
-            "and batch invariance disabled"
+            "EPLB fusion requires trusted staging with int32 output routes"
         )
-    if batch_invariant:
-        if batch_invariant_quant_kind is not None and (
-            batch_invariant_quant_kind not in ("mxfp8_e4m3", "mxfp8_e5m2")
-            or quant_type != batch_invariant_quant_kind
-        ):
-            raise ValueError(
-                "batch_invariant_quant_kind must match the MXFP8 data type"
-            )
-        if quant_type == "nvfp4":
-            # The BI recipe rounds each multiplication separately. A host-folded
-            # norm/6 constant can differ even when norm has the same FP32 bits.
-            scale_multiplier = None
-        elif quant_type not in ("mxfp4", "mxfp8_e4m3", "mxfp8_e5m2") or not (
-            quant_type == "mxfp4" or mxfp8_normal_scales
-        ):
-            raise ValueError(
-                "batch_invariant fused staging requires NVFP4 or normal-scale "
-                "MXFP4/MXFP8"
-            )
-        if quant_type == "mxfp8_e5m2" and batch_invariant_quant_kind is None:
-            raise ValueError("batch_invariant E5M2 requires its MXFP8 numerical recipe")
     normal_scales = mxfp8_normal_scales or quant_type == "mxfp4"
     if is_nvfp4 and mxfp8_normal_scales:
         raise ValueError("mxfp8_normal_scales is only supported for MXFP8")
@@ -287,8 +263,6 @@ def fused_quant_stage(
         num_experts,
         fuse_tail_mask,
         zero_masked_scores,
-        batch_invariant,
-        batch_invariant_quant_kind,
         eplb_tables is not None,
     )
     stager = _STAGERS.get(key)
@@ -315,8 +289,6 @@ def fused_quant_stage(
         stager = _CompiledStager(
             dp=stager_class(topk=topk, hidden=hidden, quant_type=quant_type)
         )
-        stager.dp.batch_invariant = batch_invariant
-        stager.dp.batch_invariant_quant_kind = batch_invariant_quant_kind
         _STAGERS[key] = stager
 
     import cuda.bindings.driver as cuda_driver

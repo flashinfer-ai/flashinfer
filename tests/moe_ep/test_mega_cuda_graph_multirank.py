@@ -808,61 +808,62 @@ def test_sparse_to_dense_graph(sparse_ep_runtime, dtype, early, capacity):
     Dense per-route cells are the numerical control; independent dense Torch
     oracles live in the existing NVFP4/MXFP8 multirank suites.
     """
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import pre_unification as pkg
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources
+
+    from .test_moe_ep_mxfp8_cutedsl_mega_multirank import (
+        _make_mxfp8_workspace,
+        _mega_problem,
+        _stage_mxfp8_problem,
+    )
+    from .test_nvfp4_cutedsl_kernel_vs_reference import _nvfp4_workspace
 
     rank, world = sparse_ep_runtime
     torch.manual_seed(6447 + rank)
-    if dtype == "nvfp4":
-        make_thunk = pkg.nvfp4_mega_launch_thunk
-        _, w1, w2, buffer = pkg.create_dummy_nvfp4_inputs(
-            rank,
-            world,
-            16,
-            capacity,
-            capacity,
-            4,
-            512,
-            256,
-            gate_up_clamp=10.0,
-            seed=6447,
-            apply_routing_weights_before_fc2=early,
-        )
-    else:
-        from flashinfer.moe_ep import MoEWeightPack
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.mxfp8_mxfp8_bf16_cutedsl.weights import (
-            preprocess_mega_weights,
-        )
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources
-
-        from .test_moe_ep_mxfp8_cutedsl_mega_multirank import (
-            _make_mxfp8_workspace,
-            _mega_problem,
-            _stage_mxfp8_problem,
-        )
-
-        problem = _mega_problem(
-            rank,
-            world,
-            num_tokens=capacity,
-            max_tokens=capacity,
-            hidden=512,
-            intermediate=256,
-            num_experts=16,
-        )
-        buffer = _make_mxfp8_workspace(problem)
-        _stage_mxfp8_problem(problem, buffer)
-        w1, w2 = preprocess_mega_weights(
-            MoEWeightPack(problem["w13"], problem["w2"]),
-            hidden_size=512,
-            intermediate_size=256,
-        )
-        make_thunk = sources.sm100_block_scaled_mega_launch_thunk
+    problem = _mega_problem(
+        rank,
+        world,
+        num_tokens=capacity,
+        max_tokens=capacity,
+        hidden=512,
+        intermediate=256,
+        num_experts=16,
+    )
+    w1, w2 = sources.preprocess_block_scaled_weights(
+        problem["w13"],
+        problem["w2"],
+        quant_kind="nvfp4" if dtype == "nvfp4" else problem["kind"],
+        intermediate_size=problem["intermediate"],
+    )
     graph = torch.cuda.CUDAGraph()
+    buffer = (
+        _nvfp4_workspace(
+            problem, rank=rank, world_size=world, apply_routing_weights_before_fc2=early
+        )
+        if dtype == "nvfp4"
+        else _make_mxfp8_workspace(problem)
+    )
     try:
+        if dtype == "nvfp4":
+            from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.staging import (
+                stage_mega_moe_inputs,
+            )
+
+            stage_mega_moe_inputs(
+                problem["hidden_states"],
+                problem["topk_weights"],
+                problem["topk_ids"],
+                buffer.x,
+                buffer.x_sf[:, : problem["hidden"] // 16],
+                buffer.topk_idx,
+                buffer.topk_weights,
+            )
+            buffer.note_staged_tokens(capacity)
+        else:
+            _stage_mxfp8_problem(problem, buffer)
         capture_stream = torch.cuda.Stream()
         capture_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(capture_stream):
-            thunk = make_thunk(w1, w2, buffer)
+            thunk = sources.sm100_block_scaled_mega_launch_thunk(w1, w2, buffer)
             thunk()
         route_ids = buffer.topk_idx[:capacity]
         route_scores = buffer.topk_weights[:capacity]
@@ -870,21 +871,7 @@ def test_sparse_to_dense_graph(sparse_ep_runtime, dtype, early, capacity):
         scores = route_scores.clone()
         torch.cuda.synchronize()
         dist.barrier()
-        if dtype == "nvfp4":
-            mega = buffer._frontend._mega
-            kernel = mega.kernel
-            assert kernel.token_comm.use_single_cta_tail_reset(
-                kernel.shared_zero_i32_count
-            )
-            region = kernel._shared_region_by_name["combine_quant"]
-            start = kernel._shared_offsets["combine_quant"]
-            combine = (
-                mega.shared_workspace.narrow(0, start, region.nbytes)
-                .view(torch.bfloat16)
-                .reshape(capacity, 4, 512)
-            )
-        else:
-            combine = buffer._pre_reduced_activation.view(torch.bfloat16)[:capacity]
+        combine = buffer._pre_reduced_activation.view(torch.bfloat16)[:capacity]
         dense_terms = combine.float().clone()
         finite = torch.isfinite(dense_terms).all().to(torch.int32)
         dist.all_reduce(finite, op=dist.ReduceOp.MIN)

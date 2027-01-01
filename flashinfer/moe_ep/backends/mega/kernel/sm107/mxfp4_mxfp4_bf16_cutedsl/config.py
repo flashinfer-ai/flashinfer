@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal, Optional, Tuple
 
-from ..mxfp8_mxfp8_bf16_cutedsl.config import _MANUAL_LAUNCH_DEFAULTS
 from ..shared_expert import Sm107SharedExpertConfig, validate_feature_config
 
 
@@ -68,17 +67,13 @@ class Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig:
     combine_dedup: bool = False
 
     def __post_init__(self):
-        validate_feature_config(self)
-        if self.batch_invariant:
-            for name, value in _MANUAL_LAUNCH_DEFAULTS.items():
-                if getattr(self, name) is None:
-                    setattr(self, name, value)
-        if not self.batch_invariant and (
-            self.swiglu_alpha is not None or self.swiglu_beta is not None
-        ):
-            raise ValueError(
-                "custom Rubin activation constants require batch_invariant=True"
-            )
-        from ...sm100.common.mxfp4_batch_invariant import validate_mxfp4_batch_invariant
+        if self.batch_invariant is not False:
+            from ...cudnn_config import cudnn_contract
 
-        validate_mxfp4_batch_invariant(self, arch="sm_107")
+            cudnn_contract(self)
+            return
+        validate_feature_config(self)
+        if self.swiglu_alpha is not None or self.swiglu_beta is not None:
+            raise ValueError(
+                "This MegaMoE config does not support custom SwiGLU constants"
+            )

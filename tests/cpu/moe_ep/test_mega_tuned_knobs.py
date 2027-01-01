@@ -19,11 +19,6 @@ from tests.moe_ep.test_sm107_block_scaled_config import _BACKENDS
     "config_name,package,dtype",
     [
         (
-            "Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig",
-            "shims.sm100.cutedsl_megamoe.pre_unification",
-            "nvfp4",
-        ),
-        (
             "Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig",
             "shims.sm100.cutedsl_megamoe.sources",
             "mxfp8",
@@ -89,12 +84,7 @@ def _check_tuning_result(monkeypatch, config_name, package, dtype):
     import flashinfer.moe_ep as moe_ep
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
-    options = {}
-    if dtype == "nvfp4" and package.endswith(".pre_unification"):
-        options["kernel_name"] = "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"
-    config = getattr(moe_ep, config_name)(
-        intermediate_size=128, top_k=2, knobs="auto", **options
-    )
+    config = getattr(moe_ep, config_name)(intermediate_size=128, top_k=2, knobs="auto")
     backend = create_mega_kernel(config)
     backend.bind_ep_bootstrap(
         moe_ep.BootstrapConfig(world_size=1, rank=0, auto_bootstrap=False)
@@ -142,7 +132,6 @@ def _check_tuning_result(monkeypatch, config_name, package, dtype):
 
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
         config_type = {
-            "nvfp4": "MegaMoENvfp4Config",
             "bf16": "MegaMoEBf16Config",
             "bf16_mxfp8": "MegaMoEBf16Mxfp8Config",
             "bf16_nvfp4": "MegaMoEBf16Nvfp4Config",

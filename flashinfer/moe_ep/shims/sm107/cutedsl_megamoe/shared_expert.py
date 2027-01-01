@@ -15,7 +15,6 @@ def validate_feature_config(config):
         if (
             kind != "mxfp8_e4m3"
             or config.kernel_variant != "genphase"
-            or getattr(config, "batch_invariant", False)
             or config.shared_expert is not None
             or config.combine_dedup
             or config.epilogue_warpgroups != 1
@@ -23,7 +22,7 @@ def validate_feature_config(config):
         ):
             raise ValueError(
                 "clamped_relu2 requires MXFP8 E4M3 GenPhase, BF16 combine, "
-                "one epilogue warpgroup, no shared expert/dedup/BI"
+                "one epilogue warpgroup, no shared expert or dedup"
             )
         if (
             getattr(config, "gate_up_clamp", None) is not None
@@ -38,9 +37,3 @@ def validate_feature_config(config):
         raise ValueError("shared_expert must be Sm107SharedExpertConfig or None")
     if type(config.combine_dedup) is not bool:
         raise ValueError("combine_dedup must be a bool")
-    if getattr(config, "batch_invariant", False) and (
-        shared is not None or config.combine_dedup
-    ):
-        raise ValueError(
-            "shared fusion and dedup do not implement the batch-invariant contract"
-        )

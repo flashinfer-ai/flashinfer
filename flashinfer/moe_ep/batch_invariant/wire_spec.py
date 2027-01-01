@@ -5,8 +5,7 @@
 This wire is distinct from operand/intermediate quantization. NVFP4 stores
 the BF16 amax itself and decodes with an additional FP32 multiply by 1/6;
 MXFP8 stores a UE8M0 scale and always uses E4M3 data, including W8A8 E5M2.
-Standard and legacy NVFP4 producers start after BF16 rounding. Legacy MXFP8
-starts from the FP32 accumulator and uses its own amax and scale recipe.
+Both producers start from the BF16-rounded FC2 output.
 """
 
 import hashlib
@@ -66,7 +65,7 @@ def combine_quantize_block_precast(fp, values, *, combine_dtype):
 
 
 def combine_quantize_amax_precast(fp, values, maximum, *, combine_dtype):
-    """Scale lane-local values after the canonical shared block amax."""
+    """Scale thread-local values after the canonical shared block amax."""
     if combine_dtype not in ("nvfp4", "mxfp8"):
         raise ValueError("quantized combine dtype must be nvfp4 or mxfp8")
     if combine_dtype == "nvfp4":
@@ -81,24 +80,13 @@ def combine_quantize_amax_precast(fp, values, maximum, *, combine_dtype):
     return tuple(fp.mul(value, encoding) for value in values), scale
 
 
-def component_terms(fp, *, combine_dtype, legacy_mxfp8=False):
+def component_terms(fp, *, combine_dtype):
     """Compositional encoding and decoding of one logical hidden block."""
-    if combine_dtype not in ("nvfp4", "mxfp8") or (
-        legacy_mxfp8 and combine_dtype != "mxfp8"
-    ):
+    if combine_dtype not in ("nvfp4", "mxfp8"):
         raise ValueError("invalid quantized combine numerical class")
     size = 16 if combine_dtype == "nvfp4" else 32
-    values = tuple(
-        (
-            fp.op("ref.f32", "fc2", i)
-            if legacy_mxfp8
-            else fp.widen(fp.op("ref.bf16", "fc2", i))
-        )
-        for i in range(size)
-    )
-    maximum = (
-        mxfp8_spec.legacy_amax(fp, values) if legacy_mxfp8 else combine_amax(fp, values)
-    )
+    values = tuple(fp.widen(fp.op("ref.bf16", "fc2", i)) for i in range(size))
+    maximum = combine_amax(fp, values)
     maximum_ref = fp.op("ref.f32", "combine_amax")
     scale_value = fp.op("ref.f32", "combine_scale_value")
     if combine_dtype == "nvfp4":
@@ -108,14 +96,10 @@ def component_terms(fp, *, combine_dtype, legacy_mxfp8=False):
         )
         stored_ref = fp.op("ref.bf16", "combine_scale")
     else:
-        value = mxfp8_spec.quantization_scale_value(
-            fp, maximum_ref, "mxfp8_e4m3", legacy=legacy_mxfp8
-        )
+        value = mxfp8_spec.quantization_scale_value(fp, maximum_ref, "mxfp8_e4m3")
         scale = fp.cvt_out(scale_value, "ue8m0")
         stored_ref = fp.op("ref.ue8m0", "combine_scale")
-    encoding = mxfp8_spec.quantization_encoding_scale(
-        fp, scale_value, legacy=legacy_mxfp8
-    )
+    encoding = mxfp8_spec.quantization_encoding_scale(fp, scale_value)
     fmt = "e2m1" if combine_dtype == "nvfp4" else "e4m3"
     return dict(
         combine_amax=maximum,

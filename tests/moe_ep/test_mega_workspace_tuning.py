@@ -2,6 +2,7 @@
 
 import dataclasses
 import hashlib
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -24,8 +25,9 @@ from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
     ],
 )
 @pytest.mark.parametrize("kernel_variant", ["auto", "inference"])
+@pytest.mark.parametrize("previous", [False, True])
 def test_workspace_tuning_reads_existing_variant_record(
-    config_type, selection, kernel_variant, monkeypatch, tmp_path
+    config_type, selection, kernel_variant, previous, monkeypatch, tmp_path
 ):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -94,51 +96,95 @@ def test_workspace_tuning_reads_existing_variant_record(
     monkeypatch.setattr(type(selector._fallback), "_allocate_workspace", allocate)
 
     tuner = AutoTuner.get()
-    key_seen = None
+    keys_seen = []
 
     def lookup(namespace, key):
-        nonlocal key_seen
-        key_seen = key
+        keys_seen.append(key)
         return None
 
     with autotune_v2(mode="replay"):
         with monkeypatch.context() as patch:
             patch.setattr(tuner, "get_protocol_record", lookup)
             assert tuner.choose_with_protocol(selection.NAMESPACE, original) is None
-        assert key_seen is not None
         context = tuner.protocol_context(selection.NAMESPACE)
         if selection is rubin:
             contract = original._contract(
                 selector._eligible(fleet, kernel_variant), context
             )
-            assert (
-                key_seen == hashlib.sha256(rubin._json(contract).encode()).hexdigest()
-            )
+
+            def key_fn(value):
+                return hashlib.sha256(rubin._json(value).encode()).hexdigest()
+
         else:
             with monkeypatch.context() as patch:
                 key_fn = blackwell.record_key
 
                 def capture_contract(value):
                     nonlocal contract
-                    contract = value
+                    if contract is None:
+                        contract = value
                     return key_fn(value)
 
-                contract = {}
+                contract = None
                 patch.setattr(blackwell, "record_key", capture_contract)
                 assert tuner.choose_with_protocol(selection.NAMESPACE, original) is None
-        context.publish(
-            key_seen,
-            {
-                "contract": contract,
-                "variant": "inference",
+        assert keys_seen[0] == key_fn(contract)
+        saved = deepcopy(contract)
+        if previous:
+            if selection is rubin:
+                saved["native"]["config"].update(
+                    batch_invariant=False,
+                    has_fc1_alpha=True,
+                    has_fc2_alpha=True,
+                    has_fc1_norm_const=True,
+                    swiglu_alpha=None,
+                    swiglu_beta=None,
+                )
+            else:
+                saved["kernels"]["inference"]["problem"][
+                    "batch_invariant_cake_finalize"
+                ] = False
+            assert keys_seen[1] == key_fn(saved)
+        record = {
+            "contract": saved,
+            "variant": "inference",
+            "knobs": knobs,
+            "p50_us": 1.0,
+            "knob_record": None,
+        }
+        if selection is blackwell and previous:
+            kernel = saved["kernels"]["inference"]
+            record["knob_record"] = {
+                **kernel,
                 "knobs": knobs,
+                "live_tokens": 4,
                 "p50_us": 1.0,
-            },
-        )
+                "timing_boundary": "complete_forward",
+                "protocol_contract": {
+                    "kernel": kernel,
+                    "execution": saved["execution"]["layouts"],
+                },
+            }
+        context.publish(key_fn(saved), record)
         winner = layer.tune_workspace(tensors, 128, kernel_variant=kernel_variant)
         assert type(winner) is config_type
         assert winner.kernel_variant == "inference"
         assert winner.knobs == knobs
+        assert context.lookup(key_fn(saved))["contract"] == saved
+        with monkeypatch.context() as patch:
+            write_inner = Mock()
+            patch.setattr(knob_cache, "write_record", write_inner)
+            replay = tuner.choose_with_protocol(selection.NAMESPACE, original)
+        assert replay["contract"] == contract
+        if record["knob_record"] is None:
+            write_inner.assert_not_called()
+        else:
+            inner = replay["knob_record"]
+            kernel = contract["kernels"]["inference"]
+            assert inner["problem"] == kernel["problem"]
+            assert inner["protocol_contract"]["kernel"] == kernel
+            write_inner.assert_called_once_with(inner, overwrite=False)
+        assert context.lookup(key_fn(contract))["contract"] == contract
         assert layer.tune_workspace(tensors, 256, kernel_variant=kernel_variant) is None
         other = "inference" if kernel_variant == "auto" else "auto"
         assert layer.tune_workspace(tensors, 128, kernel_variant=other) is None
@@ -256,8 +302,9 @@ def test_workspace_tuning_preserves_blackwell_genphase_schedule(
     assert workspace._kernel._genphase_constraints()["schedule_policy"] == schedule
 
 
+@pytest.mark.parametrize("previous_inner", [False, True])
 def test_workspace_tuning_replays_standard_winner_on_pinned_blackwell_genphase(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, previous_inner
 ):
     """A Standard winner of the default search on a pinned layer replays from the cache."""
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import knob_cache
@@ -323,6 +370,12 @@ def test_workspace_tuning_replays_standard_winner_on_pinned_blackwell_genphase(
             "kernel": knob_cache._key(cfg),
             "execution": [execution_contract],
         }
+        if standard and previous_inner:
+            # Remeasuring an older winner returns its original native record.
+            record["problem"]["batch_invariant_cake_finalize"] = False
+            record["protocol_contract"]["kernel"]["problem"][
+                "batch_invariant_cake_finalize"
+            ] = False
         return SimpleNamespace(
             run=lambda context: TuningResult(candidates[0]),
             latency_us=latency,

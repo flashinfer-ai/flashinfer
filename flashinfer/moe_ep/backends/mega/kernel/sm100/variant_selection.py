@@ -11,6 +11,11 @@ from copy import deepcopy
 import torch
 
 from flashinfer.autotuner import TuningResult
+from flashinfer.moe_ep.shims._cache_compat import (
+    is_native_record,
+    normalized_contract,
+    previous_variant_contract,
+)
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import knob_cache
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (
     NoPassingCandidate,
@@ -73,9 +78,9 @@ class BlackwellVariantBackend(VariantBackend):
     _measurement_settings = staticmethod(measurement_settings)
 
     def __init__(self, config, backend_type, *, genphase_pins=None):
-        if config.batch_invariant or config.finalize_mode is FinalizeMode.NONE:
+        if config.finalize_mode is FinalizeMode.NONE:
             raise MoEEpConfigError(
-                "Batch-invariant and unfinalized execution require an explicit kernel_variant"
+                "Unfinalized execution requires an explicit kernel_variant"
             )
         if config.kernel_variant == "auto" and any(
             getattr(config, name) is not None
@@ -201,7 +206,11 @@ class _VariantProtocol:
         return contract
 
     def _compatible(self, record, contract, configs, measurement, context):
-        if not isinstance(record, dict) or record.get("contract") != contract:
+        if (
+            not isinstance(record, dict)
+            or not is_native_record(record)
+            or record.get("contract") != contract
+        ):
             return False
         if context.tuning_enabled and record.get("measurement") != measurement:
             return False
@@ -237,6 +246,7 @@ class _VariantProtocol:
                     ]
                 if (
                     not isinstance(inner, dict)
+                    or not is_native_record(inner)
                     or contract["native_skipped"]
                     or any(inner.get(name) != value for name, value in key.items())
                     or inner.get("timing_boundary") != "complete_forward"
@@ -432,6 +442,14 @@ class _VariantProtocol:
                 key,
                 lambda r: self._compatible(r, contract, configs, measurement, context),
             )
+            if record is None and (previous := previous_variant_contract(contract)):
+                record = self.collective.lookup(
+                    context,
+                    record_key(previous),
+                    lambda r: self._compatible(
+                        r, previous, configs, measurement, context
+                    ),
+                )
         cache_hit = record is not None
         successful = 0
         if record is None:
@@ -456,8 +474,21 @@ class _VariantProtocol:
             }
         record = {
             **record,
+            "contract": contract,
             "knobs": knob_cache._decode(record, configs[record["variant"]]),
         }
+        # A replayed or remeasured inner winner can predate the outer key.
+        if record.get("knob_record") is not None:
+            kernel = policies[record["variant"]]
+            inner = normalized_contract(record["knob_record"], kernel)
+            if "protocol_contract" in inner:
+                inner = {
+                    **inner,
+                    "protocol_contract": normalized_contract(
+                        inner["protocol_contract"], {"kernel": kernel}
+                    ),
+                }
+            record["knob_record"] = inner
         if self.install_winner:
             self._install(record, configs)
             owner._tuning_state.record_selection(
@@ -471,7 +502,7 @@ class _VariantProtocol:
             owner.workspace is not None
             and cache_hit
             and context.disk_cache_enabled
-            and "knob_record" in record
+            and record.get("knob_record") is not None
         ):
 
             def restore_knob_record():

@@ -155,7 +155,6 @@ def prepare_auto_configuration(
     candidates = sm107_candidates(
         cfg.quant_kind,
         provider=cfg.provider,
-        batch_invariant=getattr(cfg, "batch_invariant", False),
         kernel_variant=cfg.kernel_variant,
         allow_in_kernel_fc2_reduce=backend._kernel_config.in_kernel_fc2_reduce
         and cfg.combine_dtype == "bf16",
@@ -242,15 +241,6 @@ def ep_tuning_contract(backend, fleet_params):
         "nvfp4_4over6": None,
         "apply_routing_weights_before_fc2": cfg.apply_routing_weights_before_fc2,
         "combine_dtype": cfg.combine_dtype,
-        **(
-            {
-                "batch_invariant_fingerprint": backend.batch_invariant_fingerprint(
-                    fleet_params
-                )
-            }
-            if getattr(cfg, "batch_invariant", False)
-            else {}
-        ),
     }
 
 
@@ -258,22 +248,10 @@ def ep_selected_config(backend, workspace):
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import KNOB_KEYS
 
     cfg = workspace.config
-    knob_keys = KNOB_KEYS
-    if cfg.batch_invariant:
-        from ..sm100.common.block_scaled_batch_invariant import (
-            block_scaled_batch_invariant_default_knobs,
-        )
-
-        implementation = "genphase" if cfg.kernel_variant == "genphase" else "standard"
-        knob_keys = tuple(
-            block_scaled_batch_invariant_default_knobs(
-                cfg, implementation, arch="sm_107"
-            )
-        )
     return dataclasses.replace(
         backend._kernel_config,
         kernel_variant=cfg.kernel_variant,
-        knobs={name: getattr(cfg, name) for name in knob_keys},
+        knobs={name: getattr(cfg, name) for name in KNOB_KEYS},
     )
 
 
@@ -310,7 +288,6 @@ def ep_force_tune(backend, workspace, tensors, weights, output):
                 cfg.quant_kind,
                 provider=cfg.provider,
                 kernel_variant=cfg.kernel_variant,
-                batch_invariant=getattr(cfg, "batch_invariant", False),
                 allow_in_kernel_fc2_reduce=backend._kernel_config.in_kernel_fc2_reduce
                 and cfg.combine_dtype == "bf16",
                 combine_dedup=cfg.combine_dedup,

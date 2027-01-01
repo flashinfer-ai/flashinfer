@@ -2,9 +2,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 import BIKernels.MXFP8MegaMoE
 
-/-! Ordered return-wire quantization and lazy slot reduction. The legacy MXFP8
-producer starts at FP32; every other producer starts at rounded BF16. The two
-producer layouts must restore logical hidden order before this model applies.
+/-! Ordered return-wire quantization and lazy slot reduction. Both producers
+start at rounded BF16 and must restore logical hidden order before this model applies.
 Device lowering, publication and code decoding remain separate conformance
 obligations; opaque approximate/conversion primitives are not rewritten. -/
 namespace BIK.CombineWire
@@ -13,24 +12,23 @@ open BIK.NVFP4MegaMoE (mul ref)
 
 inductive Kind where | nvfp4 | mxfp8 deriving Repr, BEq, DecidableEq
 
-def source (kind : Kind) (legacy : Bool) : List Expr :=
+def source (kind : Kind) : List Expr :=
   (List.range (if kind == .nvfp4 then 16 else 32)).map (fun (i : Nat) =>
-    if legacy then .op "ref.f32" [.str "fc2", .int i]
-    else .op "widen.bf16.f32" [.op "ref.bf16" [.str "fc2", .int i]])
+    .op "widen.bf16.f32" [.op "ref.bf16" [.str "fc2", .int i]])
 
 def decodeScale (kind : Kind) : Expr :=
   if kind == .nvfp4 then mul (.op "widen.bf16.f32" [.op "ref.bf16" [.str "combine_scale"]]) (f32 "3e2aaaab")
   else .op "widen.bf16.f32" [.op "cvt.rn.bf16.ue8m0" [.op "ref.ue8m0" [.str "combine_scale"]]]
 
-def componentPairs (kind : Kind) (legacy : Bool) : List (String × Expr) :=
-  let values := source kind legacy
-  let amax := if legacy then BIK.MXFP8MegaMoE.legacyAmax values else BIK.NVFP4MegaMoE.quantAmax values
+def componentPairs (kind : Kind) : List (String × Expr) :=
+  let values := source kind
+  let amax := BIK.NVFP4MegaMoE.quantAmax values
   let maximum := ref "combine_amax"
   let scaleValue := if kind == .nvfp4 then decodeScale kind else
-    BIK.MXFP8MegaMoE.scaleValue maximum .e4m3 legacy false
+    BIK.MXFP8MegaMoE.scaleValue maximum .e4m3 false
   let scale := if kind == .nvfp4 then cvt maximum else
     .op "cvt.rp.satfinite.ue8m0.f32" [ref "combine_scale_value"]
-  let encoding := BIK.MXFP8MegaMoE.encodingScale (ref "combine_scale_value") legacy false
+  let encoding := BIK.MXFP8MegaMoE.encodingScale (ref "combine_scale_value") false
   let fmt := if kind == .nvfp4 then "e2m1" else "e4m3"
   let data := Expr.op ("block." ++ fmt) (values.map (fun value =>
     .op ("cvt.rn.satfinite." ++ fmt ++ ".f32") [mul value (ref "combine_encoding_scale")]))

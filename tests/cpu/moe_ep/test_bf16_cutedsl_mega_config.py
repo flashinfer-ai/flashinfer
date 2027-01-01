@@ -66,6 +66,16 @@ def test_bf16_frontend_rejects_unsupported_shapes(
 
 
 @pytest.mark.cpu_only
+def test_bf16_factory_rejects_batch_invariant_in_knobs():
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import bf16
+
+    with pytest.raises(ValueError, match="batch_invariant.*explicit config"):
+        bf16.get_symm_buffer_for_bf16_mega_moe(
+            4, 8, 2, 128, 128, 0, 1, knobs={"batch_invariant": True}
+        )
+
+
+@pytest.mark.cpu_only
 def test_bf16_factory_accepts_session_compatible_pinned_knobs(monkeypatch):
     import torch
 

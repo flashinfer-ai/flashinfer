@@ -2,7 +2,7 @@
 
 CPU tests cover the cache file semantics (round trip, bucket selection,
 fallback, corruption tolerance, disable switch); the GPU test verifies
-``get_symm_buffer_for_mega_moe(knobs=None)`` actually picks a cached entry up
+``get_symm_buffer_for_bf16_nvfp4_mega_moe(knobs=None)`` actually picks a cached entry up
 into the compiled config. Automatic layer selection follows autotune_v2();
 prepared forwards must not repeat cache lookup or collective selection.
 """
@@ -241,104 +241,6 @@ def test_legacy_reduced_entries_load_but_startup_profiles_are_ignored(
     assert lookup_knobs(**key) == _KNOBS
 
 
-@pytest.mark.parametrize("apply_routing_weights_before_fc2", [False, True])
-def test_offline_deferred_tuning_rebuilds_launches_and_records_output_mode(
-    monkeypatch, tmp_path, apply_routing_weights_before_fc2
-):
-    from types import SimpleNamespace
-
-    import torch
-
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        autotune,
-        comm,
-        knob_cache,
-        nvfp4,
-    )
-
-    _cache_env(monkeypatch, tmp_path)
-    monkeypatch.setattr(knob_cache, "_current_device_name", lambda: "testgpu")
-    monkeypatch.setattr(comm, "ensure_not_capturing", lambda _: None)
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
-    synchronize = mock.Mock()
-    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
-    tensor = torch.tensor
-    monkeypatch.setattr(
-        torch,
-        "tensor",
-        lambda data, **kwargs: tensor(data, **{**kwargs, "device": "cpu"}),
-    )
-    monkeypatch.setattr(
-        autotune.time, "perf_counter", mock.Mock(side_effect=[0.0, 2.0, 2.0, 3.0])
-    )
-    config = nvfp4.MegaMoENvfp4Config(
-        rank=0,
-        world_size=1,
-        num_tokens_per_rank=64,
-        num_topk=2,
-        num_total_experts=8,
-        hidden=128,
-        intermediate=256,
-        apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
-        use_custom_finalize=True,
-    )
-    frontend = SimpleNamespace(config=config, generation=0)
-
-    def apply_knobs(knobs):
-        frontend.generation += 1
-
-    frontend.apply_knobs = apply_knobs
-    symm_buffer = SimpleNamespace(_frontend=frontend)
-    launches = []
-
-    def prepare(*args):
-        generation = frontend.generation
-
-        def launch():
-            assert frontend.generation == generation, "reused an invalidated thunk"
-            launches.append(generation)
-
-        return launch
-
-    prepare = mock.Mock(side_effect=prepare)
-    reduced = mock.Mock(side_effect=AssertionError("must not reduce the output"))
-    monkeypatch.setattr(nvfp4, "nvfp4_mega_launch_thunk", prepare)
-    monkeypatch.setattr(nvfp4, "nvfp4_mega_moe", reduced)
-    candidates = [_KNOBS, {**_KNOBS, "flag_batch": 8}]
-    y = torch.full((8, 128), float("nan"))
-    winner = autotune.autotune_nvfp4_mega_moe(
-        y,
-        object(),
-        object(),
-        symm_buffer,
-        num_tokens=8,
-        candidates=candidates,
-        warmup_iters=1,
-        timed_iters=1,
-    )
-    assert winner == candidates[1]
-    assert prepare.call_count == 2
-    assert launches == [1, 1, 2, 2]
-    assert synchronize.call_count == 4
-    assert torch.isnan(y).all()
-    reduced.assert_not_called()
-    key = dict(
-        dtype="nvfp4",
-        world_size=1,
-        hidden=128,
-        intermediate=256,
-        num_experts=8,
-        topk=2,
-        max_tokens=64,
-        apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
-    )
-    assert knob_cache.resolve_knobs(use_custom_finalize=True, **key) == (
-        winner,
-        "cache",
-    )
-    assert knob_cache.lookup_knobs(**key) is None
-
-
 def test_ikr_and_deterministic_winners_are_separate_entries(monkeypatch, tmp_path):
     """The two objectives are tuned separately, so neither may evict the other."""
     import json
@@ -475,7 +377,7 @@ def test_corrupt_cache_file_warns_and_misses(monkeypatch, tmp_path):
 
 
 def test_retained_auto_backend_defers_tuning_without_a_warning():
-    from flashinfer.moe_ep import Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
+    from flashinfer.moe_ep import Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
     import warnings
@@ -483,11 +385,10 @@ def test_retained_auto_backend_defers_tuning_without_a_warning():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         backend = create_mega_kernel(
-            Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+            Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(
                 intermediate_size=128,
                 top_k=2,
                 knobs="auto",
-                kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
             )
         )
     assert backend.supports_auto_workspaces
@@ -495,12 +396,9 @@ def test_retained_auto_backend_defers_tuning_without_a_warning():
 
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("use_custom_finalize", [False, True])
-@pytest.mark.parametrize(
-    "mode,mma_m,explicit",
-    [("nvfp4", 256, False), ("bf16_nvfp4", 128, False), ("bf16_nvfp4", 128, True)],
-)
+@pytest.mark.parametrize("explicit", [False, True])
 def test_symm_buffer_resolves_cached_knobs(
-    monkeypatch, tmp_path, mode, mma_m, explicit, use_custom_finalize
+    monkeypatch, tmp_path, explicit, use_custom_finalize
 ):
     """Cached and explicit partial tiles derive the same CTA instruction mode."""
     import torch
@@ -514,24 +412,18 @@ def test_symm_buffer_resolves_cached_knobs(
         pytest.skip(f"needs sm_100/sm_103; got sm_{cap[0]}{cap[1]}")
 
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        get_symm_buffer_for_mega_moe,
         record_knobs,
     )
-
-    if mode == "bf16_nvfp4":
-        from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4 import (
-            get_symm_buffer_for_bf16_nvfp4_mega_moe as get_symm_buffer_for_mega_moe,
-        )
+    from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4 import (
+        get_symm_buffer_for_bf16_nvfp4_mega_moe,
+    )
 
     monkeypatch.setenv("MEGA_NO_DIST", "1")
     _cache_env(monkeypatch, tmp_path)
     hidden, intermediate2x, num_experts, topk, max_tokens = 2048, 2048, 4, 4, 64
-    token_back_mode = {
-        "nvfp4": "standalone_warps",
-        "bf16_nvfp4": "reuse_dispatch_warps",
-    }[mode]
+    token_back_mode = "reuse_dispatch_warps"
     cached = {
-        "mma_tiler_mnk": (mma_m, 128, 256),
+        "mma_tiler_mnk": (128, 128, 256),
         "cluster_shape_mnk": (2, 1, 1),
         "group_hint": 128,
         "flag_batch": 16,
@@ -541,18 +433,18 @@ def test_symm_buffer_resolves_cached_knobs(
     }
     record_knobs(
         {**cached, "flag_batch": 8} if explicit else cached,
-        dtype=mode,
+        dtype="bf16_nvfp4",
         world_size=1,
         hidden=hidden,
         intermediate=intermediate2x,
         num_experts=num_experts,
         topk=topk,
         max_tokens=max_tokens,
-        apply_routing_weights_before_fc2=mode == "nvfp4",
+        apply_routing_weights_before_fc2=False,
         use_custom_finalize=use_custom_finalize,
     )
     knobs = cached if explicit else None
-    buf = get_symm_buffer_for_mega_moe(
+    buf = get_symm_buffer_for_bf16_nvfp4_mega_moe(
         num_experts,
         max_tokens,
         topk,
@@ -567,7 +459,7 @@ def test_symm_buffer_resolves_cached_knobs(
         cfg = buf._frontend.config
         assert cfg.use_custom_finalize == use_custom_finalize
         assert cfg.mma_tiler_mnk == cached["mma_tiler_mnk"]
-        assert cfg.use_2cta_instrs == (mma_m == 256)
+        assert not cfg.use_2cta_instrs
         assert cfg.flag_batch == 16
         assert cfg.group_hint == 128
         assert cfg.token_back_mode == token_back_mode

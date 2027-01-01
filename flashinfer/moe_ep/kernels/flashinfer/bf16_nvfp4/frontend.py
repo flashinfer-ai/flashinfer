@@ -61,15 +61,8 @@ class MegaMoEBf16Nvfp4Config:
     situ_beta: Optional[float] = None
     situ_linear_beta: Optional[float] = None
     use_custom_finalize: bool = False
-    batch_invariant: bool = dataclasses.field(default=False, kw_only=True)
-    has_fc1_norm_const: bool = dataclasses.field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.a16_batch_invariant import (
-            validate_a16_batch_invariant,
-        )
-
-        validate_a16_batch_invariant(self)
         if self.use_custom_finalize and (
             self.enable_in_kernel_fc2_reduce or self.in_kernel_fc2_reduce
         ):
@@ -96,7 +89,7 @@ class MegaMoEBf16Nvfp4Config:
                 raise ValueError(
                     "situ_linear_beta must be positive and finite when set."
                 )
-            if self.gate_up_clamp is not None and not self.batch_invariant:
+            if self.gate_up_clamp is not None:
                 raise ValueError("gate_up_clamp is not supported with SiTU.")
         elif self.situ_beta is not None or self.situ_linear_beta is not None:
             raise ValueError("SiTU parameters require activation='situ'.")
@@ -193,16 +186,6 @@ class MegaMoEBf16Nvfp4Frontend:
     def config(self) -> MegaMoEBf16Nvfp4Config:
         return self._config
 
-    @property
-    def batch_invariant_fingerprint(self) -> Optional[str]:
-        if not self.config.batch_invariant:
-            return None
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.a16_batch_invariant import (
-            a16_batch_invariant_fingerprint,
-        )
-
-        return a16_batch_invariant_fingerprint(self.config)
-
     def set_gate_up_clamp(self, clamp: Optional[float]) -> None:
         if self._config.gate_up_clamp != clamp:
             new_config = dataclasses.replace(self._config, gate_up_clamp=clamp)
@@ -249,7 +232,6 @@ class MegaMoEBf16Nvfp4Frontend:
                 "situ_beta": self.config.situ_beta,
                 "situ_linear_beta": self.config.situ_linear_beta,
                 "use_custom_finalize": self.config.use_custom_finalize,
-                "batch_invariant": self.config.batch_invariant,
             },
         )
         if new_config != self._config:
@@ -348,7 +330,6 @@ class MegaMoEBf16Nvfp4Frontend:
             swiglu_beta=c.swiglu_beta,
             situ_beta=c.situ_beta,
             situ_linear_beta=c.situ_linear_beta,
-            batch_invariant=c.batch_invariant,
         )
         local_bytes, shared_bytes = kernel.get_workspace_sizes()
         return dict(kernel=kernel, local_bytes=local_bytes, shared_bytes=shared_bytes)
@@ -590,9 +571,7 @@ class MegaMoEBf16Nvfp4Frontend:
             mega.launch_kwargs = self._runtime_kwargs(inputs, mega)
             mega.launch_key = key
             self._launch_inputs = inputs
-        if self.config.in_kernel_fc2_reduce or (
-            self.config.batch_invariant and self.config.use_custom_finalize
-        ):
+        if self.config.in_kernel_fc2_reduce:
             inputs.combine_output.zero_()
         compiled = (
             mega.compiled
@@ -629,9 +608,7 @@ class MegaMoEBf16Nvfp4Frontend:
                 )
             ]
         )
-        if self.config.in_kernel_fc2_reduce or (
-            self.config.batch_invariant and self.config.use_custom_finalize
-        ):
+        if self.config.in_kernel_fc2_reduce:
 
             def thunk(_inputs=inputs):
                 _inputs.combine_output.zero_()
@@ -682,10 +659,6 @@ class MegaMoEBf16Nvfp4Frontend:
             raise ValueError("topk_idx/topk_weights must be int64/float32.")
         packed_dtypes = (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None))
         norm = inputs.fc1_norm_const
-        if c.batch_invariant and (norm is not None) != c.has_fc1_norm_const:
-            raise ValueError(
-                "batch_invariant W4A16 normalization presence is fixed at construction"
-            )
         if norm is not None and (
             norm.shape != (c.num_experts_per_rank,)
             or norm.dtype != torch.float32
@@ -749,12 +722,8 @@ class MegaMoEBf16Nvfp4Frontend:
                 f"with shape ({num_tokens}, {c.hidden})."
             )
 
-    def reduce_topk(self, combined, scores, output, topk_idx=None):
+    def reduce_topk(self, combined, scores, output):
         """Combine BF16 FC2 partials in FP32, weighting if FC1 did not."""
-        if self.config.batch_invariant and topk_idx is None:
-            raise ValueError(
-                "batch_invariant top-k reduction requires current topk_idx"
-            )
         # Empty source ranks still execute the collective fused kernel, but
         # have no local rows to reduce and must not launch a zero-block grid.
         if output.shape[0] == 0:
@@ -787,18 +756,9 @@ class MegaMoEBf16Nvfp4Frontend:
                 self.config.num_topk,
                 CombineFormat.parse("bf16"),
                 sm_arch=get_cutedsl_target_arch(),
-                num_experts=self.config.num_total_experts,
-                batch_invariant=self.config.batch_invariant,
             )
-            self._reduce = cute.compile(
-                reducer,
-                *args,
-                topk_indices=compact(topk_idx) if self.config.batch_invariant else None,
-            )
-        self._reduce(
-            *args,
-            topk_indices=compact(topk_idx) if self.config.batch_invariant else None,
-        )
+            self._reduce = cute.compile(reducer, *args)
+        self._reduce(*args)
 
 
 @dataclass
@@ -875,6 +835,35 @@ class MegaMoEBf16Nvfp4SymmBuffer:
 TransformedWeights = Tuple[torch.Tensor, torch.Tensor]
 
 
+def _resolve_per_expert_epilogue(
+    name: str,
+    value: torch.Tensor | int | float | None,
+    num_experts_per_rank: int,
+) -> torch.Tensor:
+    """Build a per-local-expert fp32 CUDA vector (default 1.0)."""
+    out = torch.ones(
+        (num_experts_per_rank,),
+        dtype=torch.float32,
+        device="cuda",
+    )
+    if value is None:
+        return out
+    if isinstance(value, (int, float)):
+        out.fill_(float(value))
+        return out
+    if not value.is_cuda:
+        raise ValueError(f"{name} must be a CUDA tensor, got device {value.device}.")
+    if value.shape != (num_experts_per_rank,):
+        raise ValueError(
+            f"{name} must have shape ({num_experts_per_rank},), "
+            f"got {tuple(value.shape)}."
+        )
+    if value.dtype != torch.float32:
+        raise ValueError(f"{name} must be float32, got {value.dtype}.")
+    out.copy_(value)
+    return out
+
+
 @deprecated_aliases(
     apply_topk_in_fc1="apply_routing_weights_before_fc2",
     defer_topk_reduce="use_custom_finalize",
@@ -905,7 +894,6 @@ def get_symm_buffer_for_bf16_nvfp4_mega_moe(
     situ_beta: Optional[float] = None,
     situ_linear_beta: Optional[float] = None,
     use_custom_finalize: bool = False,
-    batch_invariant: bool = False,
 ) -> MegaMoEBf16Nvfp4SymmBuffer:
     """Allocate stable per-expert scales and BF16 transport buffers.
 
@@ -923,7 +911,6 @@ def get_symm_buffer_for_bf16_nvfp4_mega_moe(
         gate_up_clamp=gate_up_clamp, activation_clamp=activation_clamp
     )
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        _resolve_per_expert_epilogue,
         resolve_knobs,
         tuner,
         with_knobs,
@@ -946,8 +933,6 @@ def get_symm_buffer_for_bf16_nvfp4_mega_moe(
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
         use_custom_finalize=use_custom_finalize,
-        batch_invariant=batch_invariant,
-        has_fc1_norm_const=fc1_norm_const is not None,
     )
 
     # Match the existing Mega cache contract: None is a pure capacity-keyed
@@ -965,14 +950,6 @@ def get_symm_buffer_for_bf16_nvfp4_mega_moe(
             enable_in_kernel_fc2_reduce=enable_in_kernel_fc2_reduce,
             apply_routing_weights_before_fc2=(apply_routing_weights_before_fc2),
             use_custom_finalize=use_custom_finalize,
-            batch_invariant=batch_invariant,
-            activation=activation,
-            swiglu_alpha=swiglu_alpha,
-            swiglu_beta=swiglu_beta,
-            situ_beta=situ_beta,
-            situ_linear_beta=situ_linear_beta,
-            gate_up_clamp=clamp,
-            handoff_norm=fc1_norm_const is not None,
         )
     else:
         resolved_knobs = {}
@@ -990,8 +967,6 @@ def get_symm_buffer_for_bf16_nvfp4_mega_moe(
         "situ_beta": situ_beta,
         "situ_linear_beta": situ_linear_beta,
         "use_custom_finalize": use_custom_finalize,
-        "batch_invariant": batch_invariant,
-        "has_fc1_norm_const": fc1_norm_const is not None,
     }
     if not tuner.is_valid_bf16_nvfp4_for_config(cfg, optional_config):
         raise ValueError(

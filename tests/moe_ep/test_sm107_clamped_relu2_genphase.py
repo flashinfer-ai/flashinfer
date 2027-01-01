@@ -179,7 +179,6 @@ def test_genphase_decode_schedule_validation():
     for overrides in (
         {"work_id_mode": "grid_stride"},
         {"kernel_variant": "inference"},
-        {"batch_invariant": True},
     ):
         with pytest.raises(ValueError, match="decode"):
             cfg_cls(**{**decode, **overrides})

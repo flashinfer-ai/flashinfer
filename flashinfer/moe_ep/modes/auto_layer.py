@@ -124,11 +124,21 @@ def _common_candidate(config):
 
 
 def _candidate_plain(config):
-    return plain(
+    from .. import Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig
+
+    candidate = plain(
         config,
         tensor_sources=isinstance(config, MegaConfig)
         and bool(getattr(config.megakernel, "batch_invariant", False)),
     )
+    # Keep existing gated BF16 tuning records usable after adding pointwise options.
+    if isinstance(config, MegaConfig) and isinstance(
+        config.megakernel, Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig
+    ):
+        fields = candidate["fields"]["megakernel"]["fields"]
+        if fields["activation"] == "swiglu":
+            del fields["tanh_clamp_scale"], fields["output_dtype"]
+    return candidate
 
 
 def _copy_config_preserving_tensors(config):
@@ -212,9 +222,9 @@ class MoEEpAutoLayer(nn.Module):
     Construct with canonical BF16 weights and candidates implementing the same
     quantization, activation and expert geometry. Inputs and routing tensors
     must be contiguous; expert IDs use int32/int64 and routing weights float32.
-    FC1 rows use ``[up, gate]``
-    order; candidate preparation converts the backend layout. Each split
-    candidate pins its transport. Eligible compute tactics use dispatch,
+    Gated FC1 rows use ``[up, gate]`` order. Single-projection experts
+    preserve row order. Each split candidate pins its transport.
+    Eligible compute tactics use dispatch,
     compute and combine, without a preliminary compute-only search.
 
     Call ``warmup`` collectively in ``autotune_v2()`` before capture. A disabled
@@ -251,7 +261,12 @@ class MoEEpAutoLayer(nn.Module):
         self._destroyed = False
         c = self._collective
         try:
-            c.prepare(lambda: _validate_batch_invariant_candidates(config.candidates))
+            bi = c.prepare(
+                lambda: _validate_batch_invariant_candidates(config.candidates)
+            )
+            self._output_dtype = (
+                torch.float32 if bi.get("output_format") == "fp32" else torch.bfloat16
+            )
             c.agree((len(config.candidates), config.candidate), "candidate selection")
 
             def validate_weights():
@@ -264,12 +279,14 @@ class MoEEpAutoLayer(nn.Module):
                     )
                 validate_fleet_weights(weights, fleet_params, bootstrap.world_size)
                 hidden = fleet_params.token_hidden_size
+                fc1_projections = bi.get("fc1_projections", 2)
                 if (
-                    weights.w13.shape[1:] != (2 * weights.w2.shape[2], hidden)
+                    weights.w13.shape[1:]
+                    != (fc1_projections * weights.w2.shape[2], hidden)
                     or weights.w2.shape[1] != hidden
                 ):
                     raise ValueError(
-                        "EP weights must have FC1 [local_experts, 2 * intermediate, hidden] "
+                        f"EP weights must have FC1 [local_experts, {fc1_projections} * intermediate, hidden] "
                         "and FC2 [local_experts, hidden, intermediate] shapes"
                     )
 
@@ -447,37 +464,15 @@ class MoEEpAutoLayer(nn.Module):
             "recv_count",
             "num_tokens_per_expert",
         ):
-            allowed = self._numerical_contract.get("batch_invariant") is not None and (
-                name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const")
-                and self._numerical_contract["quantization"] in ("nvfp4", "bf16_nvfp4")
-                or name == "fc1_activation_per_token_scale"
-                and self._numerical_contract.get("per_token_activation", False)
-            )
-            if getattr(t, name) is not None and not allowed:
+            if getattr(t, name) is not None:
                 raise ValueError(f"EP selection does not accept {name}")
-            if allowed and getattr(t, name) is not None:
-                value = getattr(t, name)
-                count = (
-                    t.num_tokens
-                    if name == "fc1_activation_per_token_scale"
-                    else self._fleet.num_experts // self._bootstrap.world_size
-                )
-                if (
-                    value.dtype != torch.float32
-                    or value.device != t.hidden_states.device
-                    or tuple(value.shape) != (count,)
-                    or not value.is_contiguous()
-                ):
-                    raise ValueError(
-                        f"EP selection {name} must be contiguous FP32 [{count}] on the input device"
-                    )
         if t.output is not None and (
             t.output.shape != t.hidden_states.shape
-            or t.output.dtype != torch.bfloat16
+            or t.output.dtype != self._output_dtype
             or t.output.device != t.hidden_states.device
         ):
             raise ValueError(
-                "output must match hidden_states shape, device and BF16 dtype"
+                f"output must match hidden_states shape and device and have dtype {self._output_dtype}"
             )
         if _aliases_input(t):
             raise ValueError("EP tuning output must not alias an input")
@@ -681,7 +676,7 @@ class _OuterProtocol:
             lambda: torch.empty(
                 self.workspace.row_bound,
                 t.hidden_states.shape[1],
-                dtype=t.hidden_states.dtype,
+                dtype=self.layer._output_dtype,
                 device=t.hidden_states.device,
             )
         )
@@ -778,7 +773,9 @@ class _OuterProtocol:
         c.agree(sorted(context.tuner._effective_skip_ops), "skip_ops")
         contract = plain(
             {
-                "weights": "up_gate",
+                "weights": "single"
+                if layer._numerical_contract.get("fc1_projections") == 1
+                else "up_gate",
                 "candidates": layer._config_contract,
                 "forced": layer._config.candidate,
                 "eligible": list(layer._prototypes),

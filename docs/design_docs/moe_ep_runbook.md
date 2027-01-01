@@ -8,6 +8,23 @@ stack. For the design/architecture, see
 
 ## Build & test environment
 
+### Batch-invariant MegaMoE
+
+The base installation requires `nvidia-cudnn-frontend>=1.36.0`. For rollout
+on multiple GPUs, use a CUDA 13 environment with NVSHMEM. The EP container
+and FlashInfer's `sm107` extra already include `nvshmem4py-cu13>=0.3.1`.
+To add it to another CUDA 13 installation, install cuDNN Frontend's
+communication extra.
+
+```shell
+python -m pip install 'nvidia-cudnn-frontend[cutedsl,comm]>=1.36.0' torch-c-dlpack-ext
+```
+
+Single-GPU rollout needs no NVSHMEM initialization. See
+[Batch-invariant MegaMoE](moe_ep_architecture.md#batch-invariant-megamoe)
+for supported activation and weight formats, compiler versions, migration
+from provider-specific weights and graph capture.
+
 ### Create the container
 
 Tested on 1×4 GB200 GPUs.
@@ -426,16 +443,16 @@ and is the runtime floor for this setup. Version 4.5.0 fails at
 
 The sweep compared five variants across the MoE geometries of real models.
 The default geometry is DeepSeek-V3 (7168 / 2048 / 256 / top-8).
-The July NVFP4 results use the implementation now selected with
-`sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`.
+The July NVFP4 results are historical measurements of a retired kernel.
+Rerun the benchmark for current NVFP4 performance.
 
 | column          | variant          | backend          | combine |
 |-----------------|------------------|------------------|-----|
 | `dg`            | `fi_dg`          | `sm100_fp8_fp4_bf16_deepgemm` | — |
-| `nvfp4 bf16`    | `fi_fp4`         | `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | — |
-| `+ikr`          | `fi_ikr`         | `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | In-kernel FC2 reduction |
-| `+combine_nvfp4`| `fi_combine_fp4` | `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | E2M1 with one BF16 scale per 16 values |
-| `+combine_mxfp8`| `fi_combine_fp8` | `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | E4M3 with one E8M0 scale per 32 values |
+| `nvfp4 bf16`    | `fi_fp4`         | Retired NVFP4 kernel | — |
+| `+ikr`          | `fi_ikr`         | Retired NVFP4 kernel | In-kernel FC2 reduction |
+| `+combine_nvfp4`| `fi_combine_fp4` | Retired NVFP4 kernel | E2M1 with one BF16 scale per 16 values |
+| `+combine_mxfp8`| `fi_combine_fp8` | Retired NVFP4 kernel | E4M3 with one E8M0 scale per 32 values |
 
 - `e2e_pipelined` measures steady-state forward calls enqueued back to back,
   with activations prepared before timing.
@@ -608,7 +625,7 @@ The `sm100_nvfp4_nvfp4_bf16_cutedsl` and
 `autotune_v2()`. With `knobs="cache"`, standard inference uses a compatible
 saved profile, then falls back to heuristics. To pin
 a result, pass the dictionary returned by `get_tuned_knobs()` to
-`create_workspace(..., knobs=knobs)`. Retained NVFP4, BF16, BF16/MXFP8 and
+`create_workspace(..., knobs=knobs)`. BF16, BF16/MXFP8 and
 BF16/NVFP4 use the same v2 controls with their native candidate grids and timing.
 Retained `knobs="auto"` no longer starts an unconditional first-forward search;
 call `warmup()` inside `autotune_v2()` to tune. Replay uses compatible managed
@@ -643,9 +660,6 @@ torchrun --standalone --nproc_per_node=2 -m flashinfer.moe_ep.tune \
   --max-tokens 128 --live-tokens 65
 ```
 
-Use `--implementation legacy` to tune the retained SM100 NVFP4 inference
-kernel. Its cache entries are separate from standard's.
-
 For a fixed Standard or GenPhase variant, replay prefers an exact live-token
 profile, then the smallest compatible saved count above the request at the
 same capacity. If there is no upper profile, it uses the largest compatible
@@ -663,7 +677,7 @@ because workspace capacity and actual staged tokens define these workloads.
 The SM100 NVFP4 and MXFP8 configs select standard inference by default.
 Set `kernel_variant="genphase"` to use the GenPhase pipeline on SM100/SM103.
 Both variants use the `sources/` weight helpers, with separate workspace and
-tuning identities. The retained NVFP4 `_legacy` selector uses its own layout.
+tuning identities.
 
 ```python
 from flashinfer.moe_ep import (
@@ -740,7 +754,8 @@ This applies to SM100 NVFP4/NVFP4, MXFP8/MXFP8 (E4M3 or E5M2), and
 MXFP8 activations with MXFP4 weights. Warm up as above, then call
 `layer.get_tuned_config()` to get the selected variant and its knobs.
 GenPhase participates when its existing feature and geometry checks pass.
-Batch-invariant and unfinalized execution require an explicit variant.
+Unfinalized execution requires an explicit variant. Batch-invariant layers
+use cuDNN's default plan and skip this variant search.
 
 The search retains the three admitted geometries and original/two/four/eight-wave
 grouped hints. It checks a sampled Torch oracle before and after timing, then
@@ -828,7 +843,7 @@ NVFP4 with per-16 E4M3 scales in `MoEEpTensors.scales`. Mixed MXFP4/MXFP8
 uses E4M3 activations and per-32 E8M0 scales. NVFP4 retains the three
 per-expert global scales (`fc1_alpha`, `fc2_alpha`, `fc1_norm_const`). Routing accepts int32/int64 global expert IDs, with
 `-1` for masked slots, unique valid IDs per token and finite valid scores.
-As on the legacy SM100 path, callers provide valid routing; the backend checks
+Callers provide valid routing. The backend checks
 metadata without scanning routing values on every forward.
 
 With `preprocess_weights=True`, canonical BF16 weights or canonical
@@ -901,8 +916,8 @@ touching `modes/` or the registry:
 
 **(a) Workspace allocator** — problem sizes first, tuning knobs keyword-only;
 returns a symm-buffer object with the staging views the backend fills and a
-`.destroy()`. Model it on
-`get_symm_buffer_for_mxfp8_mega_moe` / `get_symm_buffer_for_mega_moe`:
+`.destroy()`. For example, see `Sm100BlockScaledSymmBuffer` in the
+Blackwell standard adapter.
 
 ```python
 def get_symm_buffer_for_<name>_mega_moe(
@@ -926,8 +941,8 @@ plus `destroy()`. Expert weights are **not** owned by the workspace; they are
 passed to the compute call each launch.
 
 **(b) Compute entry** — output tensor first, then the two kernel-ready
-`(weight, scale)` weight tuples, the workspace, and keyword-only knobs. Model it
-on `mxfp8_mega_moe` / `nvfp4_mega_moe`:
+`(weight, scale)` weight tuples, the workspace, and keyword-only knobs. For
+example, see `sm100_block_scaled_mega_moe`.
 
 ```python
 def <name>_mega_moe(
@@ -946,8 +961,8 @@ caller (the backend's `stage_inputs`) must have filled `symm_buffer.x` and the
 routing slices first.
 
 Add both functions under the implementation's adapter package, for example
-`shims/sm100/cutedsl_megamoe/pre_unification/` for Blackwell kernels (alongside
-`nvfp4.py` / `mxfp8.py`), `shims/sm90/cutedsl_megamoe/`
+`shims/sm100/cutedsl_megamoe/sources/` for Blackwell block-scaled kernels
+or `shims/sm90/cutedsl_megamoe/`
 for Hopper — and re-export them from that package's `__init__.py` (or point at
 your own kernel module). Raw kernel sources live under `kernels/<owner>/`; see
 the source family's `SKILL.md` for how to update that directory when the kernel team

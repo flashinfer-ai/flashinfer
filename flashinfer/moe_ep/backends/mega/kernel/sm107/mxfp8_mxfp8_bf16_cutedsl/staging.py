@@ -31,7 +31,6 @@ def stage_mega_moe_inputs(
     topk_weights_out: torch.Tensor,
     *,
     kind: str = "mxfp8_e4m3",
-    batch_invariant: bool = False,
     num_experts: int | None = None,
     workspace=None,
     eplb_routing: EplbRouting | None = None,
@@ -52,8 +51,7 @@ def stage_mega_moe_inputs(
         os.environ.get("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0") != "0"
     )
     if eplb_routing is not None and (
-        batch_invariant
-        or not enable_fused_stage
+        not enable_fused_stage
         or enable_route_checks
         or topk_idx_out.dtype != torch.int32
     ):
@@ -68,17 +66,8 @@ def stage_mega_moe_inputs(
     if topk_weights.shape != topk_ids.shape:
         raise ValueError("topk_weights and topk_ids must have the same shape.")
 
-    if batch_invariant:
-        from ...sm100.mxfp8_mxfp8_bf16_cutedsl.staging import (
-            require_batch_invariant_stage_layout,
-        )
-
-        if kind not in ("mxfp4", "mxfp4_mxfp8", "mxfp8_e4m3", "mxfp8_e5m2"):
-            raise ValueError("unsupported batch_invariant MX quantization kind")
-        require_batch_invariant_stage_layout(hidden_states, topk_ids, topk_weights)
-
     fused_stage = (
-        (batch_invariant or enable_fused_stage)
+        enable_fused_stage
         and hidden_states.is_cuda
         and hidden_states.is_contiguous()
         and hidden_states.data_ptr() % 16 == 0
@@ -130,17 +119,8 @@ def stage_mega_moe_inputs(
             != "0",
             zero_masked_scores=False,
             eplb_tables=eplb_routing._tensors() if eplb_routing is not None else None,
-            batch_invariant=batch_invariant,
-            batch_invariant_quant_kind=(
-                kind
-                if batch_invariant and kind in ("mxfp8_e4m3", "mxfp8_e5m2")
-                else None
-            ),
         )
         return num_tokens
-
-    if batch_invariant:
-        raise ValueError("batch_invariant MX requires the fused staging layout")
 
     q, sf = (
         quantize_mxfp4_block32(hidden_states.to(torch.float32))

@@ -5,13 +5,7 @@ from types import ModuleType
 from flashinfer.moe_ep.shims import cutedsl_provider
 
 
-def test_provider_maps_keep_platform_legacy_selectors():
-    assert (
-        cutedsl_provider.provider_from_kernel_name(
-            "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"
-        )
-        == "cutedsl_megamoe"
-    )
+def test_provider_maps_platform_selectors():
     assert (
         cutedsl_provider.provider_from_kernel_name("sm100_nvfp4_nvfp4_bf16_cutedsl")
         == "cutedsl_megamoe"

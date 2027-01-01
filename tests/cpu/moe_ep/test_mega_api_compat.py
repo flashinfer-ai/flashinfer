@@ -200,8 +200,8 @@ def test_blackwell_next_routing_aliases(name):
 
 @pytest.mark.cpu_only
 def test_frozen_shim_config_aliases_and_replace():
-    module = importlib.import_module(f"{_SHIM}.nvfp4")
-    cls = module.MegaMoENvfp4Config
+    module = importlib.import_module(f"{_SHIM}.bf16")
+    cls = module.MegaMoEBf16Config
     with pytest.warns(DeprecationWarning):
         config = cls(
             0,
@@ -212,31 +212,19 @@ def test_frozen_shim_config_aliases_and_replace():
             2048,
             1024,
             apply_topk_in_fc1=False,
-            defer_topk_reduce=True,
+            use_custom_finalize=True,
         )
     assert config.apply_topk_in_fc1 is False
-    assert config.defer_topk_reduce is True
     assert config.use_custom_finalize is True
     changed = dataclasses.replace(config, use_custom_finalize=False)
-    assert changed.defer_topk_reduce is False
+    assert changed.use_custom_finalize is False
     with pytest.raises(dataclasses.FrozenInstanceError):
         config.apply_topk_in_fc1 = True
-    assert (
-        module.MegaMoENvfp4Frontend.deferred_topk_reduce_workspace
-        is module.MegaMoENvfp4Frontend.custom_finalize_workspace
-    )
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "module_name,class_name",
-    [
-        ("nvfp4", "MegaMoENvfp4Inputs"),
-        ("bf16_mxfp8", "MegaMoEBf16Mxfp8Inputs"),
-    ],
-)
-def test_input_live_token_count_is_optional(module_name, class_name):
-    cls = getattr(importlib.import_module(f"{_SHIM}.{module_name}"), class_name)
+def test_input_live_token_count_is_optional():
+    cls = importlib.import_module(f"{_SHIM}.bf16_mxfp8").MegaMoEBf16Mxfp8Inputs
     inputs = {
         f.name: object()
         for f in dataclasses.fields(cls)
@@ -250,7 +238,7 @@ def test_cache_accepts_old_and_new_keywords(tmp_path, monkeypatch):
     cache = importlib.import_module(f"{_SHIM}.knob_cache")
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "knobs.json"))
     geometry = dict(
-        dtype="nvfp4",
+        dtype="bf16_nvfp4",
         world_size=1,
         hidden=2048,
         intermediate=1024,

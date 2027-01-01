@@ -94,6 +94,11 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
     shared_expert: Sm100SharedExpertConfig | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
+        if self.batch_invariant is not False:
+            from ...cudnn_config import cudnn_contract
+
+            cudnn_contract(self)
+            return
         validate_shared_config(self)
         standard_kernel = self.kernel_name.removesuffix("_internal")
         if self.combine_dtype not in ("bf16", "nvfp4", "mxfp8"):
@@ -102,32 +107,6 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
             raise ValueError(
                 "quantized combine requires the standard inference provider"
             )
-        if type(self.batch_invariant) is not bool:
-            raise ValueError("batch_invariant must be a bool")
-        if self.batch_invariant:
-            from ..common.block_scaled_batch_invariant import (
-                validate_block_scaled_batch_invariant,
-            )
-
-            if self.kind not in ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8"):
-                raise ValueError("unsupported batch_invariant MX quantization kind")
-            if standard_kernel != self.kernel_name:
-                raise ValueError("cutedsl_internal does not support batch invariance.")
-            if self.kernel_name not in (
-                "sm100_mxfp8_mxfp4_bf16_cutedsl",
-                "sm100_mxfp8_mxfp8_bf16_cutedsl",
-            ):
-                raise ValueError(
-                    "batch_invariant only supports the specified block-scaled backends"
-                )
-            if (
-                self.kind in ("mxfp8_e4m3", "mxfp8_e5m2")
-                and self.kernel_name == "sm100_mxfp8_mxfp4_bf16_cutedsl"
-            ):
-                raise ValueError(
-                    "batch_invariant W8A8 requires the MXFP8-weight backend"
-                )
-            validate_block_scaled_batch_invariant(self, arch="sm_100")
         if (
             self.kind == "mxfp4_mxfp8"
             and self.kernel_variant != "genphase"
@@ -162,9 +141,7 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
                 raise ValueError(
                     "situ_linear_beta must be positive and finite when set."
                 )
-            if not self.batch_invariant and (
-                self.gate_up_clamp is not None or self.activation_clamp is not None
-            ):
+            if self.gate_up_clamp is not None or self.activation_clamp is not None:
                 raise ValueError("Activation clamps are not supported with SiTU.")
         elif self.situ_beta is not None or self.situ_linear_beta is not None:
             raise ValueError("SiTU parameters require activation='situ'.")

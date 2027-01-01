@@ -69,8 +69,8 @@ def is_default(
 def activation_family(family, *, arch, implementation="standard"):
     if family == "bf16":
         return "bf16"
-    if implementation == "legacy":
-        return "nvfp4_legacy" if family == "nvfp4" else "mxfp8_legacy"
+    if implementation not in ("standard", "genphase"):
+        raise ValueError(f"Unsupported implementation for {family}: {implementation}")
     return "next107" if arch == "sm_107" else "next100"
 
 
@@ -96,26 +96,16 @@ def recipe(
         "deferred",
     ):
         raise ValueError("unknown combine dtype or output mode")
-    if combine_dtype != "bf16" and (
-        family == "bf16"
-        or output_mode == "deferred"
-        or (
-            family == "mxfp8"
-            and base.get("implementation") == "legacy"
-            and combine_dtype != "mxfp8"
-        )
-    ):
+    if combine_dtype != "bf16" and (family == "bf16" or output_mode == "deferred"):
         raise ValueError(
             "this provider/output mode does not admit that quantized combine wire"
         )
     if per_token_scale and not (
         family == "nvfp4"
         and base["arch"] in ("sm_100", "sm_103")
-        and base.get("implementation") in ("legacy", "standard")
+        and base.get("implementation") == "standard"
     ):
-        raise ValueError(
-            "per-token FC1 scaling requires legacy/standard Blackwell NVFP4"
-        )
+        raise ValueError("per-token FC1 scaling requires standard Blackwell NVFP4")
     return ActivationVariant(
         family=activation_family(
             family,
@@ -166,15 +156,7 @@ def component_terms(family, shape, base, mode, *, fp=None):
         per_token_scale=mode.get("per_token_scale", False),
     )
     terms.update(
-        _extensions(
-            fp,
-            family,
-            shape,
-            base,
-            combine,
-            mode.get("output_mode", "finalized"),
-            fc2=terms["fc2"],
-        )
+        _extensions(fp, shape, base, combine, mode.get("output_mode", "finalized"))
     )
     if mode.get("output_mode") == "deferred":
         terms.pop("finalize", None)
@@ -203,28 +185,11 @@ def _wire_fp(*, private=False):
     return fp
 
 
-def _extensions(fp, family, shape, base, combine, output, *, fc2=None):
+def _extensions(fp, shape, base, combine, output):
     wire = importlib.import_module(".wire_spec", __package__)
     result = {}
-    legacy = family == "mxfp8" and base.get("implementation") == "legacy"
     if combine != "bf16":
-        if legacy:
-            if fc2 is not None:
-                assert fc2.op == "op:cvt.rn.bf16.f32"
-                result["fc2"] = fc2.args[0]
-            else:
-                module = importlib.import_module(".mxfp8_spec", __package__)
-                result["fc2"] = module.mma_fold(
-                    fp,
-                    shape[1],
-                    "handoff_w2",
-                    arch=base["arch"],
-                    implementation="legacy",
-                    quant_kind=base.get("quant_kind", "mxfp8_e4m3"),
-                )
-        result.update(
-            wire.component_terms(fp, combine_dtype=combine, legacy_mxfp8=legacy)
-        )
+        result.update(wire.component_terms(fp, combine_dtype=combine))
         result["finalize"] = wire.finalizer_term(
             fp,
             shape[2],
@@ -278,18 +243,10 @@ def _specification(family, shape, base, variant, per_token_scale, combine, outpu
             for binding in result["composition"]
         )
     wire = importlib.import_module(".wire_spec", __package__)
-    for name, value in _extensions(fp, family, shape, base, combine, output).items():
-        result["components"][name] = (
-            module._fingerprint_component(value)
-            if name == "fc2"
-            else wire.fingerprint_component(value)
-        )
+    for name, value in _extensions(fp, shape, base, combine, output).items():
+        result["components"][name] = wire.fingerprint_component(value)
     if combine != "bf16":
-        result["combine_source"] = (
-            "fc2.fp32"
-            if family == "mxfp8" and base.get("implementation") == "legacy"
-            else "fc2.bf16"
-        )
+        result["combine_source"] = "fc2.bf16"
         scale_bindings = (
             (
                 ("combine_scale", "combine_amax"),

@@ -32,8 +32,9 @@ FIELDS = {
 @lru_cache(maxsize=1)
 def conformance_cases():
     providers = (
-        ("sm_100", "legacy"),
-        ("sm_103", "legacy"),
+        # Exercise K256 stages both without and with FC1 normalization.
+        ("sm_100", "genphase"),
+        ("sm_103", "genphase"),
         ("sm_100", "standard"),
         ("sm_103", "standard"),
         ("sm_107", "standard"),

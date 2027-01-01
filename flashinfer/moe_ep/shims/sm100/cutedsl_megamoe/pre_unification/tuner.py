@@ -3,7 +3,8 @@
 """Tile, cluster and scheduler controls for retained SM100 frontends.
 
 Validate candidates against the frontend configuration before compilation.
-The sources-backed standard and GenPhase adapters use their own tuning module.
+The standard block-scaled adapter also uses the NVFP4 and MXFP8 default
+profiles. Its candidate grids and those for GenPhase live in ``sources.tuning``.
 
 Two knob classes:
   * **correctness knobs** change a code path / output, so an autotuner must keep
@@ -250,7 +251,7 @@ def _mxfp8_default_knobs(
 
 
 def _bf16_default_knobs(*, enable_in_kernel_fc2_reduce: bool) -> Dict[str, Any]:
-    """Baseline MMA/cluster geometry; BI autotuning can select another plan."""
+    """Use the baseline BF16 tile and cluster geometry."""
     knobs = dict(_BF16_TOKEN_KNOBS)
     # Default to IKR if enabled by the user
     knobs["in_kernel_fc2_reduce"] = enable_in_kernel_fc2_reduce
@@ -373,31 +374,13 @@ def default_knobs(
     )
 
 
-def is_valid(knobs: Dict[str, Any], *, combine_format: str = "bf16") -> bool:
-    """``True`` if ``knobs`` is a compilable ``Sm100MegaMoEKernel`` combo.
-
-    Mirrors ``inference_solver.filter_invalid`` (negated).  ``combine_format`` is
-    the cross-rank combine wire format (``"bf16"`` for the default moe_ep path,
-    or ``"16e2m1xbf16"`` / ``"32e4m3xe8m0"`` when quantized).  Unspecified knobs
-    fall back to the kernel defaults, so a partial dict is fine.
-    """
-    combine_quantized = combine_format != "bf16"
-    in_kernel = knobs.get("in_kernel_fc2_reduce", False)
+def is_valid(knobs: Dict[str, Any]) -> bool:
+    """Check the shared token-back and cluster constraints for BF16 combine."""
     token_back_mode = knobs.get("token_back_mode", "epi_warps")
     non_ubulk = knobs.get("non_ubulk_fc2_store", True)
     mma_tiler = knobs.get("mma_tiler_mnk", (128, 128, 256))
     cluster = knobs.get("cluster_shape_mnk", (1, 1, 1))
 
-    # quantized combine uses the explicit topk-reduce path; no in-kernel REDG.
-    if combine_quantized and in_kernel:
-        return False
-    # quantized combine wires are only wired for dispatch-warp token-back
-    # (mirrors the NVFP4 config validation).
-    if combine_quantized and token_back_mode != "reuse_dispatch_warps":
-        return False
-    # FP4 combine data cannot use the UBLK fc2 store (sub-byte scalar deref).
-    if combine_format == "16e2m1xbf16" and not non_ubulk:
-        return False
     # dispatch-warp token-back requires STG (non-UBLK) fc2 store.
     if token_back_mode != "epi_warps" and not non_ubulk:
         return False
@@ -407,17 +390,44 @@ def is_valid(knobs: Dict[str, Any], *, combine_format: str = "bf16") -> bool:
     return True
 
 
+def bf16_plan_config(config: Any = None, knobs: dict | None = None) -> Dict[str, Any]:
+    """A tile override also determines the cluster and CTA count unless pinned."""
+    knobs = knobs or {}
+    tile = knobs.get(
+        "mma_tiler_mnk",
+        getattr(config, "mma_tiler_mnk", _BF16_TOKEN_KNOBS["mma_tiler_mnk"]),
+    )
+    if (
+        type(tile) is not tuple
+        or len(tile) != 3
+        or any(type(axis) is not int for axis in tile)
+    ):
+        raise ValueError("mma_tiler_mnk must be a tuple of three integers")
+    m, n, k = tile
+    if m not in (128, 256) or n not in (128, 256) or k not in (64, 128, 256):
+        raise ValueError(f"unsupported BF16 MegaMoE geometry: {tile}")
+    cluster = (m // 128, 1, 1)
+    base = None if "mma_tiler_mnk" in knobs else config
+    actual = knobs.get("cluster_shape_mnk", getattr(base, "cluster_shape_mnk", cluster))
+    if (
+        type(actual) is not tuple
+        or any(type(axis) is not int for axis in actual)
+        or actual != cluster
+    ):
+        raise ValueError("cluster_shape_mnk must be (M // 128, 1, 1)")
+    paired = knobs.get("use_2cta_instrs", getattr(base, "use_2cta_instrs", m == 256))
+    if paired is not (m == 256):
+        raise ValueError("use_2cta_instrs must be True exactly for M=256")
+    return dict(mma_tiler_mnk=tile, cluster_shape_mnk=cluster, use_2cta_instrs=paired)
+
+
 def is_valid_bf16(knobs: Dict[str, Any]) -> bool:
     """Validate supported correlated geometry, independent of problem shape."""
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.common.batch_invariant import (
-        bf16_plan_config,
-    )
-
     try:
         geometry = bf16_plan_config(knobs=knobs)
     except ValueError:
         return False
-    effective = {**knobs, **dataclasses.asdict(geometry)}
+    effective = {**knobs, **geometry}
     return (
         knobs.get("force_static_sched", True)
         and knobs.get("load_balance_mode", "static") in ("static", "atomic_counter")
@@ -551,64 +561,24 @@ def describe_invalid_knobs(
 
 def is_valid_bf16_for_config(config: Any, knobs: Dict[str, Any]) -> bool:
     """Validate BF16 knobs against the requested configuration."""
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.common.batch_invariant import (
-        bf16_plan_config,
-        validate_bf16_batch_invariant,
-    )
-
     try:
-        validate_bf16_batch_invariant(config, knobs)
         geometry = bf16_plan_config(config, knobs)
     except ValueError:
         return False
     return _ikr_knob_permitted(config, knobs) and is_valid_bf16(
-        {**_effective_knobs(config, knobs), **dataclasses.asdict(geometry)}
+        {**_effective_knobs(config, knobs), **geometry}
     )
 
 
 def is_valid_bf16_mxfp8_for_config(config: Any, knobs: Dict[str, Any]) -> bool:
     """Validate mixed BF16/MXFP8 knobs against a session's IKR permission."""
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.common.a16_batch_invariant import (
-        validate_a16_batch_invariant,
-    )
-
-    try:
-        validate_a16_batch_invariant(config, knobs)
-    except (TypeError, ValueError):
-        return False
     return _ikr_knob_permitted(config, knobs) and is_valid_bf16_mxfp8(
         _effective_knobs(config, knobs)
     )
 
 
-def is_valid_nvfp4_for_config(config: Any, knobs: Dict[str, Any]) -> bool:
-    """Apply NVFP4 BI admission as well as the ordinary geometry rules."""
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.common.nvfp4_batch_invariant import (
-        validate_nvfp4_batch_invariant,
-    )
-
-    try:
-        validate_nvfp4_batch_invariant(config, knobs, implementation="legacy")
-    except (TypeError, ValueError):
-        return False
-    wire = {"bf16": "bf16", "mxfp8": "32e4m3xe8m0", "nvfp4": "16e2m1xbf16"}[
-        config.combine_dtype
-    ]
-    return _ikr_knob_permitted(config, knobs) and is_valid(
-        _effective_knobs(config, knobs), combine_format=wire
-    )
-
-
 def is_valid_mxfp8_for_config(config: Any, knobs: Dict[str, Any]) -> bool:
-    """Apply W8A8 BI admission before the ordinary scheduling predicates."""
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.common.mxfp8_batch_invariant import (
-        validate_mxfp8_batch_invariant,
-    )
-
-    try:
-        validate_mxfp8_batch_invariant(config, knobs, implementation="legacy")
-    except (TypeError, ValueError):
-        return False
+    """Validate the MXFP8 schedule and reduction mode."""
     return _ikr_knob_permitted(config, knobs) and is_valid(
         _effective_knobs(config, knobs)
     )
@@ -616,14 +586,6 @@ def is_valid_mxfp8_for_config(config: Any, knobs: Dict[str, Any]) -> bool:
 
 def is_valid_bf16_nvfp4_for_config(config: Any, knobs: Dict[str, Any]) -> bool:
     """Validate BF16/NVFP4 knobs against the session's reduction permission."""
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.common.a16_batch_invariant import (
-        validate_a16_batch_invariant,
-    )
-
-    try:
-        validate_a16_batch_invariant(config, knobs)
-    except (TypeError, ValueError):
-        return False
     effective = _effective_knobs(config, knobs)
     if "mma_tiler_mnk" in knobs and "use_2cta_instrs" not in knobs:
         effective["use_2cta_instrs"] = knobs["mma_tiler_mnk"][0] == 256
@@ -633,7 +595,6 @@ def is_valid_bf16_nvfp4_for_config(config: Any, knobs: Dict[str, Any]) -> bool:
 def iter_candidates(
     *,
     include_correctness: bool = False,
-    combine_format: str = "bf16",
     base: Optional[Dict[str, Any]] = None,
 ) -> Iterator[Dict[str, Any]]:
     """Yield valid knob dicts (cross-product), each merged onto ``base``.
@@ -649,7 +610,7 @@ def iter_candidates(
     for values in itertools.product(*(space[n] for n in names)):
         knobs = dict(base or {})
         knobs.update(zip(names, values, strict=False))
-        if is_valid(knobs, combine_format=combine_format):
+        if is_valid(knobs):
             yield knobs
 
 
@@ -662,31 +623,7 @@ def with_knobs(config: Any, knobs: Optional[Dict[str, Any]]) -> Any:
     a dtype's config does not expose are silently dropped. Passing ``knobs=None``
     returns the config unchanged.
     """
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.common.batch_invariant import (
-        bf16_plan_config,
-        validate_bf16_batch_invariant,
-    )
-
     is_bf16 = type(config).__name__ == "MegaMoEBf16Config"
-    if is_bf16:
-        validate_bf16_batch_invariant(config, knobs)
-    elif getattr(config, "batch_invariant", False) and type(config).__name__ in (
-        "MegaMoEBf16Nvfp4Config",
-        "MegaMoEBf16Mxfp8Config",
-    ):
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.a16_batch_invariant import (
-            validate_a16_batch_invariant,
-        )
-
-        validate_a16_batch_invariant(config, knobs)
-    elif getattr(config, "batch_invariant", False):
-        if type(config).__name__ not in ("MegaMoENvfp4Config", "MegaMoEMxfp8Config"):
-            raise ValueError("unsupported batch-invariant tuning configuration")
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
-            validate_block_scaled_batch_invariant,
-        )
-
-        validate_block_scaled_batch_invariant(config, knobs, implementation="legacy")
     if not knobs:
         return config
     fields = {f.name for f in dataclasses.fields(config)}
@@ -698,7 +635,7 @@ def with_knobs(config: Any, knobs: Optional[Dict[str, Any]]) -> Any:
             overrides[key] = value
         # silently drop knobs this dtype's config does not expose
     if is_bf16 and "mma_tiler_mnk" in fields:
-        overrides.update(dataclasses.asdict(bf16_plan_config(config, knobs)))
+        overrides.update(bf16_plan_config(config, knobs))
     # Other dtypes retain their existing 2-CTA derivation.
     elif "mma_tiler_mnk" in overrides and "use_2cta_instrs" in fields:
         overrides.setdefault("use_2cta_instrs", overrides["mma_tiler_mnk"][0] == 256)

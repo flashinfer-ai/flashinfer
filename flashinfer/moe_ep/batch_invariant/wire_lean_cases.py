@@ -15,13 +15,12 @@ CASES_PATH = str(Path(LEAN_DIR) / "BIKernels" / "CombineWireCases.lean")
 def conformance_cases():
     fp = wire_spec.OrderedTermAlgebra()
     cases = []
-    for kind, legacy in (("nvfp4", False), ("mxfp8", False), ("mxfp8", True)):
-        terms = wire_spec.component_terms(fp, combine_dtype=kind, legacy_mxfp8=legacy)
+    for kind in ("nvfp4", "mxfp8"):
+        terms = wire_spec.component_terms(fp, combine_dtype=kind)
         cases.append(
             dict(
                 name=f"wire{len(cases)}",
                 kind=kind,
-                legacy=legacy,
                 spec={name: sexpr(value) for name, value in terms.items()},
             )
         )
@@ -96,9 +95,7 @@ def render():
     ]
     for case in conformance_cases():
         name = case["name"]
-        lines.append(
-            f"def {name} := componentPairs .{case['kind']} {_bool(case['legacy'])}"
-        )
+        lines.append(f"def {name} := componentPairs .{case['kind']}")
         for index, (component, expression) in enumerate(case["spec"].items()):
             lines.append(
                 f'theorem {name}_{component} : BIK.MegaMoE.sexpr (({name}.getD {index} ("", zero)).2) = {_string(expression)} := by decide +kernel'

@@ -11,7 +11,7 @@ from .....core.tuning_state import (
     prepared_for_serving,
     record_prepared,
 )
-from .ep_tuning import BlackwellEpTuningMixin, _legacy_knobs
+from .ep_tuning import BlackwellEpTuningMixin, _frontend_knobs
 
 
 def tuning_context():
@@ -79,7 +79,7 @@ class RetainedBlackwellTuningMixin(BlackwellEpTuningMixin):
         workspace = super().prepare_workspace(bootstrap, fleet_params)
         if self._config.knobs == "auto" and not hasattr(workspace, "_tuning_state"):
             workspace._tuning_state = AutoTuningState(
-                initial_knobs=_legacy_knobs(workspace._frontend.config),
+                initial_knobs=_frontend_knobs(workspace._frontend.config),
             )
         return workspace
 
@@ -215,24 +215,6 @@ class RetainedBlackwellTuningMixin(BlackwellEpTuningMixin):
 
             fn = autotune_bf16_nvfp4_mega_moe
             extra.update(swiglu_alpha=cfg.swiglu_alpha, swiglu_beta=cfg.swiglu_beta)
-        elif kind == "MegaMoENvfp4Config":
-            fn = native.autotune_nvfp4_mega_moe
-            extra.update(
-                swiglu_alpha=cfg.swiglu_alpha,
-                swiglu_beta=cfg.swiglu_beta,
-                activation_clamp=cfg.activation_clamp,
-            )
-            if workspace._frontend.config.use_custom_finalize:
-                extra.update(
-                    prepare_candidate=lambda *,
-                    sync=True: self._prepare_finalized_tuning_launch(
-                        workspace, weights, output, num_tokens, sync=sync
-                    ),
-                    execution_contract={
-                        "finalizer": "cake",
-                        "output": "view" if output is None else "copy",
-                    },
-                )
         elif kind == "MegaMoEBf16Config":
             fn = native.autotune_bf16_mega_moe
             extra["activation_clamp"] = cfg.activation_clamp
@@ -257,7 +239,7 @@ class RetainedBlackwellTuningMixin(BlackwellEpTuningMixin):
 
         if not hasattr(workspace, "_tuning_state"):
             workspace._tuning_state = AutoTuningState(
-                initial_knobs=_legacy_knobs(workspace._frontend.config)
+                initial_knobs=_frontend_knobs(workspace._frontend.config)
             )
         _prepare_collectively(
             lambda: self.stage_inputs(tensors, workspace, quantize_input=True),

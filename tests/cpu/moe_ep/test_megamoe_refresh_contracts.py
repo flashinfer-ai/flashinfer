@@ -10,10 +10,6 @@ import torch
 
 def test_public_nvfp4_preparation_matches_default_selector():
     from flashinfer import moe_ep
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.weights import (
-        preprocess_mega_weights,
-        validate_transformed_mega_weights,
-    )
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
         Sm100BlockScaledMoeConfig,
         validate_standard_weights,
@@ -38,11 +34,8 @@ def test_public_nvfp4_preparation_matches_default_selector():
         quant_kind="nvfp4",
     )
     validate_standard_weights(transformed, config, torch.device("cpu"))
-    legacy = preprocess_mega_weights(weights, **dimensions)
-    validate_transformed_mega_weights(legacy, world_size=1, num_experts=1, **dimensions)
-    for default_leg, legacy_leg in zip(transformed, legacy, strict=True):
-        assert default_leg[1].dtype == torch.float8_e4m3fn
-        assert legacy_leg[1].dtype == torch.uint8
+    for _, scales in transformed:
+        assert scales.dtype == torch.float8_e4m3fn
 
 
 @pytest.mark.parametrize("variant", ["inference", "genphase", "auto"])

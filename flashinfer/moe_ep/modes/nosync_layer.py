@@ -28,7 +28,7 @@ from ..config import BootstrapConfig, FleetParams
 from ..core.bootstrap_utils import bootstrap_comm_group
 from ..core.validation.common import MoEEpConfigError
 from ..weights import MoEWeightPack
-from .config import MegaConfig
+from .config import AutoConfig, MegaConfig
 
 if TYPE_CHECKING:
     from ..tensors import MoEEpTensors
@@ -41,6 +41,8 @@ __all__ = ["MoEEpNosyncLayer", "NosyncOptions"]
 @dataclass
 class NosyncOptions:
     """Run small calls on the nosync kernel.
+
+    Incompatible with ``batch_invariant=True``, which requires cuDNN for every call.
 
     A call runs the nosync kernel when every rank holds at most ``max_tokens_per_rank`` tokens
     (at most 224, the kernel's capacity) and the call's tokens on all ranks times ``top_k``
@@ -98,6 +100,23 @@ def _configured(backend: Any, name: str) -> Any:
     return getattr(kernel, name, None)
 
 
+def _validate_nosync_backend(backend: Any, base: nn.Module | None = None) -> None:
+    def batch_invariant(config):
+        candidates = config.candidates if isinstance(config, AutoConfig) else (config,)
+        return any(_configured(c, "batch_invariant") for c in candidates)
+
+    # Direct callers can pass a different backend from the one bound to base.
+    if (
+        batch_invariant(backend)
+        or batch_invariant(getattr(base, "_config", None))
+        or getattr(getattr(base, "_kernel", None), "is_batch_invariant", False)
+    ):
+        raise MoEEpConfigError(
+            "NosyncOptions cannot be used with batch_invariant=True because "
+            "every batch must run through cuDNN MoeEp"
+        )
+
+
 def _configured_quantize_input(base: nn.Module, backend: Any) -> bool:
     """The configured layer's activation format (``MegaConfig.quantize_input``)."""
     config = getattr(base, "_mega_config", None) or backend
@@ -141,6 +160,7 @@ class MoEEpNosyncLayer(nn.Module):
         options: NosyncOptions,
     ) -> None:
         super().__init__()
+        _validate_nosync_backend(backend, base)
         self.base = base
         self.nosync: Optional[nn.Module] = None
         self.last_call_nosync = False

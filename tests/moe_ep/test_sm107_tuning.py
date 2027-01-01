@@ -145,7 +145,6 @@ def test_default_sweep_grid_uses_dedup_return_contract(monkeypatch):
     grid.assert_called_once_with(
         cfg.quant_kind,
         kernel_variant="inference",
-        batch_invariant=False,
         combine_dedup=True,
         token_back_mode="reuse_dispatch_warps",
         die_aware="off",

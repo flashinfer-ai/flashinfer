@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 from flashinfer.moe_ep._compat import legacy_finalize
 from flashinfer.moe_ep.config import FinalizeMode, validate_finalize_mode
@@ -15,10 +16,11 @@ from ..common.bf16_config import Sm100_Bf16_Cutedsl_MegaMoeConfigBase
 class Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(Sm100_Bf16_Cutedsl_MegaMoeConfigBase):
     """Parameters for the SM100 BF16 CuTeDSL MegaMoE kernel.
 
-    ``batch_invariant=True`` restricts execution to the fixed BF16 MMA fold
-    and slot-order FP32 finalizer. Routing ids and weights are supplied by
-    the caller; their computation is outside this guarantee. The routing
-    weight placement is a numerical parameter, never an autotuning axis.
+    ``batch_invariant=True`` uses the cuDNN MoeEp BF16 forward. The caller
+    supplies routing IDs and weights. Computing them lies outside this guarantee.
+    Single-projection experts use one FC1 matrix per expert, apply routing
+    weights before FC2 and can retain the FP32 final sum. Only
+    ``clamped_relu2`` takes a positive ``tanh_clamp_scale``.
     """
 
     kernel_name: str = "sm100_bf16_bf16_bf16_cutedsl"
@@ -27,57 +29,34 @@ class Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(Sm100_Bf16_Cutedsl_MegaMoeConfi
     # False weights the rounded BF16 FC2 rows in the FP32 top-k finalizer.
     apply_routing_weights_before_fc2: bool = True
     batch_invariant: bool = field(default=False, kw_only=True)
-    activation: str = field(default="swiglu", kw_only=True)
+    activation: Literal["swiglu", "identity", "relu2", "clamped_relu2"] = field(
+        default="swiglu", kw_only=True
+    )
+    tanh_clamp_scale: float | None = field(default=None, kw_only=True)
+    output_dtype: Literal["bf16", "fp32"] = field(default="bf16", kw_only=True)
     swiglu_alpha: float | None = field(default=None, kw_only=True)
     swiglu_beta: float | None = field(default=None, kw_only=True)
     situ_beta: float | None = field(default=None, kw_only=True)
     situ_linear_beta: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
-        if type(self.batch_invariant) is not bool:
-            raise ValueError("batch_invariant must be a bool.")
-        if not self.batch_invariant:
-            from ..common.activation_batch_invariant import (
-                batch_invariant_activation_fields,
-            )
+        if self.batch_invariant is not False:
+            from ...cudnn_config import cudnn_contract
 
-            if batch_invariant_activation_fields(self):
-                raise ValueError(
-                    "BF16 activation variants require batch_invariant=True"
-                )
-        if self.batch_invariant:
-            if self.kernel_name not in (
-                "sm100_bf16_bf16_bf16_cutedsl",
-                "bf16_cutedsl",
-            ):
-                raise ValueError(
-                    "batch_invariant=True only supports the SM100 BF16 "
-                    "CuTeDSL MegaMoE backend."
-                )
-            from ..common.batch_invariant import (
-                validate_bf16_batch_invariant,
+            cudnn_contract(self)
+            return
+        if self.tanh_clamp_scale is not None or self.output_dtype != "bf16":
+            raise ValueError(
+                "tanh_clamp_scale and FP32 output require batch_invariant=True"
             )
-
-            if self.finalize_mode not in (
-                FinalizeMode.AUTO,
-                FinalizeMode.DEFAULT,
-                FinalizeMode.NONE,
-            ):
-                raise ValueError(
-                    "batch_invariant=True requires the slot-order finalizer "
-                    "(finalize_mode=AUTO, DEFAULT, or NONE)."
-                )
-            if (
-                self.knobs is not None
-                and self.knobs not in ("cache", "auto")
-                and not isinstance(self.knobs, dict)
-            ):
-                raise ValueError(
-                    "knobs must be a dictionary, 'cache', 'auto', or None."
-                )
-            validate_bf16_batch_invariant(
-                self, self.knobs if isinstance(self.knobs, dict) else None
-            )
+        if (
+            self.activation != "swiglu"
+            or self.swiglu_alpha is not None
+            or self.swiglu_beta is not None
+            or self.situ_beta is not None
+            or self.situ_linear_beta is not None
+        ):
+            raise ValueError("BF16 MegaMoE requires standard SwiGLU")
         validate_finalize_mode(
             self.finalize_mode,
             (FinalizeMode.AUTO, FinalizeMode.DEFAULT, FinalizeMode.NONE),

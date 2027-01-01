@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent Lean coupling of all E4M3/E5M2 MegaMoE classes."""
 
+from itertools import product
 from pathlib import Path
 
 from flashinfer.moe_ep.batch_invariant import mxfp8_lean_cases
@@ -14,18 +15,16 @@ def test_generated_mxfp8_megamoe_cases_are_current():
     assert committed == mxfp8_lean_cases.render()
     assert "sorry" not in committed and "native_decide" not in committed
     cases = mxfp8_lean_cases.conformance_cases()
-    assert len(cases) == 16
-    assert {c["params"]["implementation"] for c in cases} == {
-        "legacy",
-        "standard",
-        "genphase",
-    }
-    assert {c["params"]["quant_kind"] for c in cases} == {"mxfp8_e4m3", "mxfp8_e5m2"}
-    assert all(
-        c["params"]["apply_routing_weights_before_fc2"]
-        for c in cases
-        if c["params"]["implementation"] == "legacy"
+    assert len(cases) == 12
+    params = [case["params"] for case in cases]
+    assert {(p["arch"], p["implementation"], p["quant_kind"]) for p in params} == set(
+        product(
+            ("sm_100", "sm_103", "sm_107"),
+            ("standard", "genphase"),
+            ("mxfp8_e4m3", "mxfp8_e5m2"),
+        )
     )
+    assert {p["apply_routing_weights_before_fc2"] for p in params} == {True, False}
 
 
 @needs_lake
@@ -51,4 +50,4 @@ def test_mxfp8_megamoe_lean_reconstructs_all_components_without_new_axioms():
                 key = (case["name"], lowering, component)
                 assert actual[key] == expected, key
                 checked += 1
-    assert checked == len(actual) == 480
+    assert checked == len(actual) == 360

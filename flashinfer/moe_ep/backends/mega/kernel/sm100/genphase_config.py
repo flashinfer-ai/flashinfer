@@ -10,7 +10,6 @@ import torch
 from .....config import FinalizeMode, FleetParams
 from .....core.validation.common import MoEEpConfigError
 
-from .common.activation_batch_invariant import batch_invariant_numerical_metadata
 from .ep_tuning import BlackwellEpTuningMixin
 
 if TYPE_CHECKING:
@@ -56,9 +55,7 @@ class GenphaseConfigMixin(BlackwellEpTuningMixin):
                 "Blackwell GenPhase does not support AUTO finalize with "
                 "num_valid_tokens_tensor; persistent finalization is unsupported."
             )
-        if not getattr(k, "batch_invariant", False) and (
-            k.activation != "swiglu" or k.swiglu_alpha is not None
-        ):
+        if k.activation != "swiglu" or k.swiglu_alpha is not None:
             raise MoEEpConfigError("Blackwell GenPhase supports standard SwiGLU.")
         if getattr(k, "enable_fc1_activation_per_token_scale", False):
             raise MoEEpConfigError(
@@ -93,9 +90,6 @@ class GenphaseConfigMixin(BlackwellEpTuningMixin):
 
         k = self._config
         from .....shims.cutedsl_provider import provider_from_kernel_name
-        from .common.block_scaled_batch_invariant import (
-            block_scaled_batch_invariant_metadata,
-        )
 
         return Sm100GenphaseMoeConfig(
             num_total_experts=fleet_params.num_experts,
@@ -112,8 +106,6 @@ class GenphaseConfigMixin(BlackwellEpTuningMixin):
                 k.gate_up_clamp if k.gate_up_clamp is not None else k.activation_clamp
             ),
             apply_routing_weights_before_fc2=k.apply_routing_weights_before_fc2,
-            **block_scaled_batch_invariant_metadata(k),
-            **batch_invariant_numerical_metadata(k),
         )
 
     def _genphase_config(self, fleet_params: FleetParams):

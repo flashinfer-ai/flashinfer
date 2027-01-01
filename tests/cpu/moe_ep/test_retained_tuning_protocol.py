@@ -23,7 +23,7 @@ from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
 )
 
 
-@pytest.fixture(params=["nvfp4", "bf16", "bf16_mxfp8", "bf16_nvfp4"])
+@pytest.fixture(params=["bf16", "bf16_mxfp8", "bf16_nvfp4"])
 def state(request, monkeypatch, tmp_path):
     from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4 import (
         MegaMoEBf16Nvfp4Config,
@@ -42,7 +42,6 @@ def state(request, monkeypatch, tmp_path):
     tuner.clear_cache()
     family = request.param
     cls, candidates, dtype = {
-        "nvfp4": (native.MegaMoENvfp4Config, native.nvfp4_candidates, "nvfp4"),
         "bf16": (native.MegaMoEBf16Config, native.bf16_candidates, "bf16"),
         "bf16_mxfp8": (
             native.MegaMoEBf16Mxfp8Config,
@@ -324,17 +323,11 @@ def test_auto_allocation_uses_the_same_cache_free_fallback_as_none(state, monkey
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
     cls = {
-        "nvfp4": moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
         "bf16": moe_ep.Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig,
         "bf16_mxfp8": moe_ep.Sm100_Bf16_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
         "bf16_nvfp4": moe_ep.Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
     }[state.family]
-    extra = (
-        {"kernel_name": "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"}
-        if state.family == "nvfp4"
-        else {}
-    )
-    cfg = cls(intermediate_size=256, top_k=2, **extra)
+    cfg = cls(intermediate_size=256, top_k=2)
     bootstrap = moe_ep.BootstrapConfig(rank=0, world_size=2, auto_bootstrap=False)
     fleet = moe_ep.FleetParams(8, 128, 512)
     values = []
@@ -371,6 +364,29 @@ def test_explicit_graph_capture_rejection_scores_only_that_candidate_as_unusable
         run()
     score = state.searches[-1]["measure_launch"](Mock())
     assert math.isinf(score)
+
+
+@pytest.mark.parametrize("state", ["bf16_nvfp4"], indirect=True)
+@pytest.mark.parametrize("normalized", [False, True])
+def test_w4a16_replay_preserves_normalization_in_old_contracts(state, normalized):
+    workspace, run = state.create()
+    workspace._use_fc1_norm_const = normalized
+    with autotune_v2(persistent_cache=False):
+        run()
+        (record,) = state.tuner.protocol_context(protocol.NAMESPACE).records().values()
+    fields = record["protocol_contract"]["configuration"]
+    assert fields["has_fc1_norm_const"] is normalized
+    fields["batch_invariant"] = False
+    state.tuner.clear_cache()
+    with autotune_v2(mode="replay", persistent_cache=False):
+        state.tuner.protocol_context(protocol.NAMESPACE).publish("previous", record)
+        workspace, replay = state.create()
+        workspace._use_fc1_norm_const = not normalized
+        assert replay() is None
+        workspace, replay = state.create()
+        workspace._use_fc1_norm_const = normalized
+        assert replay() == state.grid[-1]
+    assert len(state.searches) == 1
 
 
 @pytest.mark.parametrize("state", ["bf16_nvfp4"], indirect=True)
@@ -426,7 +442,7 @@ def test_w4a16_replay_can_use_a_staged_record_but_enabled_tuning_measures_stagin
     assert len(state.searches) == 2
 
 
-@pytest.mark.parametrize("state", ["nvfp4"], indirect=True)
+@pytest.mark.parametrize("state", ["bf16"], indirect=True)
 def test_exact_profiling_includes_warmups_but_replay_can_reuse_the_winner(state):
     with autotune_v2():
         for warmups in (0, 100, 100):
@@ -439,7 +455,7 @@ def test_exact_profiling_includes_warmups_but_replay_can_reuse_the_winner(state)
     assert len(state.searches) == 2
 
 
-@pytest.mark.parametrize("state", ["nvfp4"], indirect=True)
+@pytest.mark.parametrize("state", ["bf16"], indirect=True)
 def test_strict_and_permissive_file_profiles_coexist(state, tmp_path):
     with autotune_v2():
         for permitted in (False, True):
@@ -470,7 +486,7 @@ def test_output_modes_keep_distinct_managed_and_file_profiles(state):
     assert {e["execution_contract"][0]["output"] for e in entries} == {"copy", "view"}
 
 
-@pytest.mark.parametrize("state", ["nvfp4"], indirect=True)
+@pytest.mark.parametrize("state", ["bf16"], indirect=True)
 def test_failed_sweep_invalidates_the_installed_selection(state, monkeypatch):
     workspace, run = state.create(force=True)
     with autotune_v2():
@@ -490,7 +506,7 @@ def test_failed_sweep_invalidates_the_installed_selection(state, monkeypatch):
             run()
 
 
-@pytest.mark.parametrize("state", ["nvfp4"], indirect=True)
+@pytest.mark.parametrize("state", ["bf16"], indirect=True)
 def test_publication_failure_keeps_a_successfully_installed_selection(
     state, monkeypatch
 ):
@@ -504,7 +520,7 @@ def test_publication_failure_keeps_a_successfully_installed_selection(
     assert not workspace._tuning_state.selection_failed
 
 
-@pytest.mark.parametrize("state", ["nvfp4"], indirect=True)
+@pytest.mark.parametrize("state", ["bf16"], indirect=True)
 def test_store_change_during_selection_does_not_relabel_or_publish_the_winner(
     state, monkeypatch
 ):
@@ -534,26 +550,18 @@ def _backend(state, *, world_size=1):
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
     config = {
-        "nvfp4": moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
         "bf16": moe_ep.Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig,
         "bf16_mxfp8": moe_ep.Sm100_Bf16_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
         "bf16_nvfp4": moe_ep.Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
     }[state.family]
-    extra = (
-        {"kernel_name": "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"}
-        if state.family == "nvfp4"
-        else {}
-    )
-    backend = create_mega_kernel(
-        config(intermediate_size=256, top_k=2, knobs="auto", **extra)
-    )
+    backend = create_mega_kernel(config(intermediate_size=256, top_k=2, knobs="auto"))
     backend.bind_ep_bootstrap(
         moe_ep.BootstrapConfig(rank=0, world_size=world_size, auto_bootstrap=False)
     )
     return backend
 
 
-@pytest.mark.parametrize("state", ["nvfp4", "bf16_nvfp4"], indirect=True)
+@pytest.mark.parametrize("state", ["bf16", "bf16_nvfp4"], indirect=True)
 def test_ep1_does_not_require_distributed_initialization(state, monkeypatch):
     from flashinfer.moe_ep.kernels.flashinfer import bf16_nvfp4
 
@@ -562,7 +570,7 @@ def test_ep1_does_not_require_distributed_initialization(state, monkeypatch):
     module, name = (
         (bf16_nvfp4, "autotune_bf16_nvfp4_mega_moe")
         if state.family == "bf16_nvfp4"
-        else (native, "autotune_nvfp4_mega_moe")
+        else (native, "autotune_bf16_mega_moe")
     )
     tune = Mock()
     monkeypatch.setattr(module, name, tune)
@@ -572,7 +580,7 @@ def test_ep1_does_not_require_distributed_initialization(state, monkeypatch):
         assert tune.call_args.kwargs["process_group"] is group
 
 
-@pytest.mark.parametrize("state", ["nvfp4"], indirect=True)
+@pytest.mark.parametrize("state", ["bf16"], indirect=True)
 def test_forced_selection_agrees_on_staging_failure_before_search(state, monkeypatch):
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (
         PreparationFailed,
@@ -594,7 +602,7 @@ def test_forced_selection_agrees_on_staging_failure_before_search(state, monkeyp
     backend._select_retained_knobs.assert_not_called()
 
 
-@pytest.mark.parametrize("state", ["nvfp4", "bf16_nvfp4"], indirect=True)
+@pytest.mark.parametrize("state", ["bf16", "bf16_nvfp4"], indirect=True)
 def test_enabled_selection_tracks_live_counts_and_output_mode(state, monkeypatch):
     backend = _backend(state)
     workspace, _ = state.create()
@@ -626,90 +634,3 @@ def test_enabled_selection_tracks_live_counts_and_output_mode(state, monkeypatch
         assert backend.coordinate_workspace_replacement(
             workspace, num_tokens=64, output_mode="copy"
         )
-
-
-@pytest.mark.parametrize("state", ["nvfp4"], indirect=True)
-def test_cake_trial_prepares_before_launch_and_copies_after_reduction(
-    state, monkeypatch
-):
-    from flashinfer.jit import cake_megamoe_topk_reduce
-
-    workspace, _ = state.create()
-    backend = _backend(state)
-    events = []
-    partials = torch.empty((64, 2, 512), dtype=torch.bfloat16)
-    out = torch.empty((64, 512), dtype=torch.bfloat16)
-    reducer = SimpleNamespace(
-        run=lambda partials, output, count, stream: (
-            events.append(("reduce", stream)),
-            out.fill_(7),
-        )
-    )
-    stream = SimpleNamespace(cuda_stream=123)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
-    load = Mock(return_value=reducer)
-    monkeypatch.setattr(
-        cake_megamoe_topk_reduce, "get_cake_megamoe_topk_reduce_module", load
-    )
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("sync"))
-
-    def prepare_thunk(*args):
-        bound_stream = stream.cuda_stream
-        return (
-            (0, 0, 0, bound_stream),
-            lambda: events.append(("kernel", bound_stream)),
-            out,
-        )
-
-    monkeypatch.setattr(backend, "_prepared_thunk_state", prepare_thunk)
-    workspace._frontend.custom_finalize_workspace = lambda: (partials, object(), None)
-    for copy in (True, False):
-        stream.cuda_stream = 123
-        output = torch.zeros_like(out) if copy else None
-        events.clear()
-        launch = backend._prepare_finalized_tuning_launch(
-            workspace, (), output, 64, sync=copy
-        )
-        assert not events
-        loads = load.call_count
-        for current in (123, 456):
-            stream.cuda_stream = current
-            events.clear()
-            launch()
-            assert events == [("kernel", current), ("reduce", current)] + (
-                ["sync"] if copy else []
-            )
-            assert load.call_count == loads
-            if copy:
-                assert torch.equal(output, out)
-
-
-@pytest.mark.parametrize("state", ["nvfp4"], indirect=True)
-def test_unfinalized_async_trials_follow_the_capture_stream(state, monkeypatch):
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import nvfp4
-
-    workspace, _ = state.create()
-    workspace._frontend.config = dataclasses.replace(
-        workspace._frontend.config, use_custom_finalize=True
-    )
-    stream = SimpleNamespace(cuda_stream=123)
-    bindings = []
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
-
-    def make_thunk(*args):
-        bound = stream.cuda_stream
-        return lambda: bindings.append(bound)
-
-    monkeypatch.setattr(nvfp4, "nvfp4_mega_launch_thunk", make_thunk)
-
-    def select(*args, **kwargs):
-        launch = kwargs["prepare_async"]()
-        launch()
-        stream.cuda_stream = 456
-        launch()
-
-    monkeypatch.setattr(protocol, "choose_knobs", select)
-    autotune.autotune_nvfp4_mega_moe(
-        None, (None, None), (None, None), workspace, num_tokens=64
-    )
-    assert bindings == [123, 456]

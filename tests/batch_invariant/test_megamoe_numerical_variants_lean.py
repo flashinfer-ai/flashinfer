@@ -12,7 +12,11 @@ def test_generated_numerical_and_wire_cases_are_current():
         text = Path(module.CASES_PATH).read_text()
         assert text == module.render()
         assert "sorry" not in text and "native_decide" not in text
-    assert len(numerical_lean_cases.conformance_cases()) == 48
+    assert len(numerical_lean_cases.conformance_cases()) == 32
+    assert sorted(c["kind"] for c in wire_lean_cases.conformance_cases()) == [
+        "mxfp8",
+        "nvfp4",
+    ]
     assert len(wire_lean_cases.partition_cases()) == 78
 
 

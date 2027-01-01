@@ -29,7 +29,6 @@ BF16 inputs are staged for both branches. With prequantized routed inputs in
 a different format, provide `MoEEpTensors.shared_hidden_states`; this accepts
 BF16 or shared-format MXFP8 with row-major E8M0 `shared_scales`. Workspace-owned
 shared inputs, scale padding and outputs remain valid across graph replay.
-Shared fusion does not implement the batch-invariant contract.
 
 Set `combine_dedup=True` for standard inference with early routing weights,
 BF16 combine, `fc2_use_bulk=True`, separate reduction, one epilogue warpgroup,
@@ -530,7 +529,7 @@ and `(2, 1)` clusters at N128 and N256. In `schedule_policy=("decode", lead)`,
 set the FC1 lead to an integer from 0 to 65535 or use `None` to issue all
 FC1 tiles in a stream before its FC2 tiles. Shared experts can use Decode
 with separate BF16 reduction. Multirank Decode with shared experts requires
-N128 or N256. Batch-invariant GenPhase uses grouped scheduling.
+N128 or N256.
 
 Select this schedule explicitly when comparing a provider integration that used
 it. Match `epi_flag_batches` too: `(1, 4)` and the default `(4, 2)` have different
@@ -573,7 +572,7 @@ of the wrong shape, no locality-domain memory left), every rank raises. The
 layer then runs GenPhase with `schedule_policy=('decode', lead)` (a cached or
 explicit non-decode schedule is replaced by `('decode', None)`, and under `"on"`
 a `(4, 1)` cluster whose tiles do not fit the dies' halves by `(2, 1)`), so
-`kernel_variant="genphase"`, no shared expert and `batch_invariant=False` are
+`kernel_variant="genphase"` and no shared expert are
 required, and automatic tuning searches the decode tiles (workspace tuning
 searches GenPhase only, for `kernel_variant="auto"` too). Each CTA's die comes
 from `cute.arch.locality_domain_id`; where the CuTe DSL lacks it, from `%smid`

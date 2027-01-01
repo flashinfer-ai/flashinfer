@@ -49,7 +49,7 @@ def test_mixed_config_and_candidates(monkeypatch):
             intermediate_size=256,
             top_k=3,
             kind="mxfp4_mxfp8",
-            kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
+            kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl",
         )
 
 

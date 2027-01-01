@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 
 from flashinfer import autotune_v2, moe_ep
-from flashinfer.autotune_cache import MeasurementPolicy, autotune_v2_reload
+from flashinfer.autotune_cache import autotune_v2_reload
 from flashinfer.moe_ep.core.validation.common import (
     is_bf16_mxfp8_cutedsl_supported,
 )
@@ -19,8 +19,6 @@ from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
 )
 from tests.moe_ep.sm107_test_utils import (
     assert_prepared_eager_execution,
-    canonical_reference,
-    quantize,
     scale_to_f32,
     weight_pack,
 )
@@ -34,7 +32,6 @@ def _problem(
     hidden=512,
     tokens=128,
     topk=3,
-    finalize_mode=moe_ep.FinalizeMode.DEFAULT,
 ):
     if kind.startswith("bf16_mxfp8") and not is_bf16_mxfp8_cutedsl_supported():
         pytest.skip("BF16/MXFP8 MegaMoE requires CUDA 13+")
@@ -55,7 +52,7 @@ def _problem(
         pack, _, _ = weight_pack(
             w13,
             w2,
-            "nvfp4" if kind in ("nvfp4", "bf16_nvfp4") else kind.removeprefix("bf16_"),
+            kind.removeprefix("bf16_"),
         )
     local = experts // bootstrap.world_size
     start, end = bootstrap.rank * local, (bootstrap.rank + 1) * local
@@ -71,15 +68,12 @@ def _problem(
         else moe_ep.MoEWeightPack(w13[start:end].clone(), w2[start:end].clone())
     )
     config_type = {
-        "nvfp4": moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
         "bf16": moe_ep.Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig,
         "bf16_mxfp8_e4m3": moe_ep.Sm100_Bf16_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
         "bf16_mxfp8_e5m2": moe_ep.Sm100_Bf16_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
         "bf16_nvfp4": moe_ep.Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
     }[kind]
     extra = {}
-    if kind == "nvfp4":
-        extra["kernel_name"] = "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"
     if kind.startswith("bf16_mxfp8"):
         extra["kind"] = kind
     if not kind.startswith("bf16_mxfp8"):
@@ -88,7 +82,7 @@ def _problem(
         intermediate_size=intermediate,
         top_k=topk,
         knobs="auto",
-        finalize_mode=finalize_mode,
+        finalize_mode=moe_ep.FinalizeMode.DEFAULT,
         **extra,
     )
     generator = torch.Generator(device="cuda").manual_seed(2718 + bootstrap.rank)
@@ -110,14 +104,6 @@ def _problem(
 
 def _reference(tensors, kind, weights):
     w13, w2, pack = weights
-    if kind == "nvfp4":
-        return canonical_reference(
-            *quantize(tensors.hidden_states, "nvfp4"),
-            tensors.topk_ids,
-            tensors.topk_weights,
-            pack,
-            "nvfp4",
-        )
     if kind.startswith("bf16_mxfp8"):
         w13 = (
             pack.w13.float()
@@ -181,7 +167,7 @@ def _check(actual, expected, *, exact=False):
 @pytest.mark.arch_blackwell
 @pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize(
-    "kind", ["bf16_nvfp4", "nvfp4", "bf16", "bf16_mxfp8_e4m3", "bf16_mxfp8_e5m2"]
+    "kind", ["bf16_nvfp4", "bf16", "bf16_mxfp8_e4m3", "bf16_mxfp8_e5m2"]
 )
 def test_retained_v2_and_captured_workspaces(
     blackwell_bootstrap,  # noqa: F811
@@ -219,7 +205,7 @@ def test_retained_v2_and_captured_workspaces(
         torch.cuda.synchronize()
         _check(before, expected, exact=kind == "bf16_nvfp4")
         # Bare serving takes the prepared path without selector collectives.
-        assert_prepared_eager_execution(layer, tensors, "nvfp4", monkeypatch)
+        assert_prepared_eager_execution(layer, tensors, kind, monkeypatch)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             after = layer(tensors)
@@ -273,7 +259,7 @@ def test_retained_v2_and_captured_workspaces(
             )
             assert replay.get_tuned_knobs(workspace=workspace) == selected
         assert sweep.call_count == searches
-        if kind == "nvfp4":
+        if kind == "bf16":
             from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (
                 PreparationFailed,
             )
@@ -308,7 +294,7 @@ def test_retained_v2_and_captured_workspaces(
 
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
-    "kind", ["bf16_nvfp4", "nvfp4", "bf16", "bf16_mxfp8_e4m3", "bf16_mxfp8_e5m2"]
+    "kind", ["bf16_nvfp4", "bf16", "bf16_mxfp8_e4m3", "bf16_mxfp8_e5m2"]
 )
 def test_retained_ep1_without_a_process_group(
     blackwell_bootstrap,  # noqa: F811
@@ -330,56 +316,5 @@ def test_retained_ep1_without_a_process_group(
             _check(layer(tensors), expected, exact=kind == "bf16_nvfp4")
         assert layer.get_tuned_knobs()
         assert not dist.is_initialized()
-    finally:
-        layer.destroy()
-
-
-@pytest.mark.arch_blackwell
-@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
-@pytest.mark.parametrize("graph", [False, True])
-@pytest.mark.filterwarnings("error:The CUDA Graph is empty:UserWarning")
-def test_retained_nvfp4_cake_tuning_matches_both_output_modes(
-    blackwell_bootstrap,  # noqa: F811
-    monkeypatch,
-    tmp_path,
-    graph,
-):
-    if blackwell_bootstrap.world_size < 2:
-        pytest.skip("requires at least two ranks")
-    fleet, weights, backend, tensors, reference_weights = _problem(
-        blackwell_bootstrap,
-        "nvfp4",
-        hidden=4096,
-        tokens=256,
-        topk=6,
-        finalize_mode=moe_ep.FinalizeMode.CAKE,
-    )
-    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "knobs.json"))
-    sweep = Mock(wraps=native.autotune_knobs)
-    monkeypatch.setattr(native, "autotune_knobs", sweep)
-    layer = moe_ep.MoEEpLayer(blackwell_bootstrap, fleet, weights, backend=backend)
-    try:
-        expected = _reference(tensors, "nvfp4", reference_weights)
-        prepare = Mock(wraps=layer._kernel._prepare_finalized_tuning_launch)
-        monkeypatch.setattr(layer._kernel, "_prepare_finalized_tuning_launch", prepare)
-        policy = MeasurementPolicy(execution_mode="cuda_graph") if graph else None
-        with autotune_v2(
-            cache_root=str(tmp_path / "managed"), measurement_policy=policy
-        ):
-            for view in (False, True, True):
-                _check(layer(tensors, return_workspace_view=view), expected)
-        assert sweep.call_count == 2
-        assert prepare.call_count >= 2 * len(native.nvfp4_candidates())
-        assert layer._workspace._frontend.config.use_custom_finalize
-        if graph:
-            with autotune_v2(persistent_cache=False, measurement_policy=policy):
-                native.autotune_nvfp4_mega_moe(
-                    None,
-                    *layer.get_transformed_weights(),
-                    layer._workspace,
-                    num_tokens=tensors.num_tokens,
-                    candidates=[layer.get_tuned_knobs()],
-                )
-            _check(layer(tensors, return_workspace_view=True), expected)
     finally:
         layer.destroy()

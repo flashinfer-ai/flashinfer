@@ -182,20 +182,20 @@ def test_auto_initial_config_does_not_depend_on_rank_local_cache(
 
 @pytest.mark.parametrize("config_cls", [config_cls for config_cls, _, _ in _BACKENDS])
 def test_batch_invariant_selected_config_round_trips(config_cls):
-    from flashinfer.moe_ep.backends.mega.kernel.sm107.automatic import (
-        ep_selected_config,
-    )
-
-    backend = create_mega_kernel(config_cls(256, 3, batch_invariant=True))
+    backend = create_mega_kernel(config_cls(256, 3, batch_invariant=True, knobs="auto"))
     bootstrap = BootstrapConfig(rank=0, world_size=2)
     backend.bind_ep_bootstrap(bootstrap)
     fleet = FleetParams(num_experts=8, max_tokens_per_rank=128, token_hidden_size=384)
-    config = backend._resolved_config(fleet)
-    selected = ep_selected_config(backend, SimpleNamespace(config=config))
+    selected = backend.get_tuned_config()
+    assert selected.batch_invariant
+    assert selected.knobs == {}
 
     restored = create_mega_kernel(selected)
     restored.bind_ep_bootstrap(bootstrap)
-    assert restored._resolved_config(fleet) == config
+    assert restored.ep_tuning_contract(fleet)["provider"] == "cudnn.MoeEp"
+    assert restored.batch_invariant_fingerprint(
+        fleet
+    ) == backend.batch_invariant_fingerprint(fleet)
 
 
 @pytest.fixture
@@ -1305,7 +1305,7 @@ def test_forward_cache_contract_shares_runtime_input_norm(state, arch, config_at
     module = import_module(
         f"flashinfer.moe_ep.backends.mega.kernel.{arch}.forward_tuning"
     )
-    cfg = SimpleNamespace(batch_invariant=False, input_norm_const=1.0)
+    cfg = SimpleNamespace(input_norm_const=1.0)
     execution = module.ForwardExecution(
         SimpleNamespace(**{config_attr: cfg}),
         _stage_for_auto(state.workspace),
@@ -1316,11 +1316,6 @@ def test_forward_cache_contract_shares_runtime_input_norm(state, arch, config_at
     assert unit["input_norm_const"] == 1.0
     cfg.input_norm_const = 1.5
     assert execution.contract() == unit
-
-    cfg.batch_invariant = True
-    assert execution.contract()["input_norm_const"] == 1.5
-    cfg.input_norm_const = 1.0
-    assert execution.contract()["input_norm_const"] == 1.0
 
 
 def test_full_forward_reuses_tuning_across_input_norms(state):

@@ -13,7 +13,7 @@ tokens are GEMM B), but the tensor core instruction is dense BF16:
 The first implementation target is the lean, communication-free shape
 ``(256, 128|256, 128)``, two-CTA MMA, cluster ``(2, 1)``.  Four transform warps
 occupy warp ids 8-11.  The scheduler and phase-coordinate conventions follow
-``pre_unification.moe_nvfp4_swapab.kernel_fc12``.
+``pre_unification.moe_nvfp4_swapab.fc1_fc2_fuse_sched``.
 
 The accumulator consumer is the swap-AB BF16 epilogue: FC1 performs SwiGLU and
 a direct BF16 hand-off store; FC2 restores token-major order and stores BF16.

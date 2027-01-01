@@ -142,13 +142,13 @@ def test_nvfp4_preprocess_dispatches_prequantized_shapes():
     # a wrong scale shape must raise from the prequantized path (proving the
     # isinstance dispatch selected it), not fall through to re-quantization.
     from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.weights import (
-        preprocess_mega_weights,
+        preprocess_standard_mega_weights,
     )
 
     w13, w2, _, s2 = _packed_tensors()
     bad_s13 = torch.zeros(E, 2 * INTER, HIDDEN // 32, dtype=torch.float8_e4m3fn)
     with pytest.raises(ValueError, match="w13_scale must have shape"):
-        preprocess_mega_weights(
+        preprocess_standard_mega_weights(
             MoEWeightPack(w13, w2, bad_s13, s2),
             intermediate_size=INTER,
             hidden_size=HIDDEN,

@@ -380,14 +380,14 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         if self.shared_expert:
             if (
                 self.internode or self.combine_dedup or self.reduce_topk_in_kernel or self.skip_topk_reduce
-                or self.topk_reduce_persistent or problem_desc.get("batch_invariant", False)
+                or self.topk_reduce_persistent
                 or self.fc1_activation_per_token_scale
                 or self.token_back_mode != "epi_warps"
                 or self.combine_format.act_dtype is not cutlass.BFloat16
                 or self.combine_format.is_quantized
             ):
                 raise ValueError(
-                    "Shared expert requires single-domain, non-BI Standard with separate BF16 reduction, "
+                    "Shared expert requires single-domain Standard with separate BF16 reduction, "
                     "epi_warps, and no dedup or per-token FC1 scale."
                 )
         self._validate_geometry()
@@ -650,8 +650,6 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             if self.token_comm.relay_slot_count > 0
             else None
         )
-        if internode_reduce is not None and problem_desc.get("batch_invariant", False):
-            raise ValueError("batch_invariant does not support internode partial reduction.")
         self._topk_reduce = (
             None
             if self.reduce_topk_in_kernel or self.skip_topk_reduce
@@ -665,7 +663,6 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 num_experts=routed_ids,
                 internode=internode_reduce,
                 persistent=self.topk_reduce_persistent,
-                batch_invariant=bool(problem_desc.get("batch_invariant", False)),
                 shared_term=self.reduce_shared_output,
             )
         )
@@ -1151,14 +1148,6 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             else "x".join(str(dimension) for dimension in self.fallback_cluster_shape_mn)
         )
         epi_flags = "x".join(str(batch) for batch in self.epi_flag_batches)
-        bi_enabled = bool(getattr(self.epilogue, "batch_invariant", False))
-        bi_variant = getattr(self.epilogue, "batch_invariant_activation", None)
-        bi_suffix = f"_bi{int(bi_enabled)}" if bi_enabled or bi_variant is not None else ""
-        if bi_variant is not None:
-            import hashlib
-            bi_suffix += "_act" + hashlib.sha256(
-                repr(bi_variant.signature).encode()
-            ).hexdigest()[:16]
         return (
             f"sm100_block_scaled_swap_ab_mega_moe_{self.quant_kind}_"
             f"{dtype_name(self.a_dtype)}_{dtype_name(self.b_dtype)}_{dtype_name(self.acc_dtype)}_"
@@ -1209,7 +1198,6 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             + (f"_cpf{self.token_comm.token_back_copies_per_fill}" if self.combine_dedup else "")
             + (f"_poll{self.token_comm.fc2_done_wait_sleep_max_ns}" if self.combine_dedup else "")
             + ("_diagskiptb" if self._diag_skip_token_back else "")
-            + bi_suffix
             + self._shared_name_suffix()
             # A bias is one more operand, an ABI change: each keys the compiled kernel.
             + ("_fc1bias" if self.fc1_bias else "")

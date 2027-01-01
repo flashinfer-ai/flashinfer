@@ -176,7 +176,6 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         self._validate_desc_inputs(problem_desc, impl_desc)
 
         self.quant_kind = QuantKind(problem_desc["quant_kind"])
-        self.batch_invariant = bool(problem_desc.get("batch_invariant", False))
         self.a_dtype = self.quant_kind.weight_dtype
         self.b_dtype = self.quant_kind.activation_dtype
         self.sf_dtype = self.quant_kind.sf_dtype
@@ -227,8 +226,6 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             and tmem_plan.accumulator_columns == 2 * tmem_plan.accumulator_stage_columns
             and tmem_plan.accumulator_columns == tmem_plan.allocation_columns
         )
-        if self.sf_in_accumulator and self.batch_invariant:
-            raise ValueError("batch_invariant does not support N256 SF-in-accumulator staging.")
         self.sf_in_accumulator_base = tmem_plan.accumulator_stage_columns - (tmem_plan.sfa_columns + tmem_plan.sfb_columns)
         self.sf_in_accumulator_narrow_limit = self.sf_in_accumulator_base // 16 * 16
         self.accumulator_shape = (self.cta_tile_m, self.cta_tile_n, tmem_plan.accumulator_stage_count)
@@ -1490,7 +1487,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         if cutlass.const_expr(self.use_2cta_instrs):
             if not self.is_leader_cta:
                 load_shift = dynamic_mainloop.compute_non_leader_cta_load_shift(
-                    valid_tokens_in_tile=(Int32(self.cta_tile_n) if cutlass.const_expr(self.batch_invariant) else work_tile.valid_tokens_in_cta_tile), mma_tiler_n=self.mma_tiler_mnk[1]
+                    valid_tokens_in_tile=work_tile.valid_tokens_in_cta_tile, mma_tiler_n=self.mma_tiler_mnk[1]
                 )
                 real_b = cute.domain_offset((load_shift, 0, 0), real_b)
         global_b = cute.local_tile(real_b, cute.slice_(mma_tiler_mnk, (0, None, None)), (None, None, None))
@@ -1824,15 +1821,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
                 # `compute_non_leader_cta_load_shift` does for the tiled TMA legs.
                 # Rounding to sixteen keeps that midpoint a multiple of eight, so
                 # every run stays aligned to its 256-bit index load.
-                if cutlass.const_expr(self.batch_invariant):
-                    cta_row_base = self.mma_cta_index * Int32(self.cta_tile_n // self.mma_cta_count)
-                else:
-                    cta_row_base = self.mma_cta_index * (round_up(work_tile.valid_tokens_in_cta_tile, 16) // Int32(2))
+                cta_row_base = self.mma_cta_index * (round_up(work_tile.valid_tokens_in_cta_tile, 16) // Int32(2))
                 cta_valid_rows = work_tile.valid_tokens_in_cta_tile - cta_row_base
                 # With dynamic_token_tx only the rows the dynamic instruction N reads from this CTA are loaded:
                 # the pair splits round_up(valid, 16). A multiple of eight, so a run is needed whole or not at all.
                 cta_needed_rows = Int32(self.gather_b_rows_per_cta)
-                if cutlass.const_expr(self.dynamic_token_tx and not self.batch_invariant):
+                if cutlass.const_expr(self.dynamic_token_tx):
                     cta_needed_rows = round_up(work_tile.valid_tokens_in_cta_tile, 16) // Int32(self.mma_cta_count)
                 index_runs = cute.zipped_divide(
                     cute.domain_offset((tile_pool_base + cta_row_base,), gather_index), (self.gather_index_load_rows,)
@@ -1913,7 +1907,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         """
         expected = Int32(self.token_pipeline_tx_count)
         if is_fc1:
-            gathered_rows = Int32(self.cta_tile_n) if cutlass.const_expr(self.batch_invariant) else round_up(work_tile.valid_tokens_in_cta_tile, 16)
+            gathered_rows = round_up(work_tile.valid_tokens_in_cta_tile, 16)
             expected = Int32(self.sfb_stage_tma_bytes) + gathered_rows * Int32(
                 self.gather_b_stage_bytes // self.cta_tile_n
             )
@@ -1974,7 +1968,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             partitioned_tmem_sfb,
         ) = views
         use_n128_sfb_mapping = self._mma_use_n128_sfb_mapping(quant_kind, work_tile)
-        valid_tokens_in_cta_tile = Int32(self.cta_tile_n) if cutlass.const_expr(self.batch_invariant) else work_tile.valid_tokens_in_cta_tile
+        valid_tokens_in_cta_tile = work_tile.valid_tokens_in_cta_tile
         if use_n128_sfb_mapping:
             next_ab_pipeline_state = ab_pipeline_state.clone()
             next_ab_pipeline_state.advance()
@@ -2089,7 +2083,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             partitioned_tmem_sfb,
         ) = views
         use_n128_sfb_mapping = self._mma_use_n128_sfb_mapping(quant_kind, work_tile)
-        valid_tokens_in_cta_tile = Int32(self.cta_tile_n) if cutlass.const_expr(self.batch_invariant) else work_tile.valid_tokens_in_cta_tile
+        valid_tokens_in_cta_tile = work_tile.valid_tokens_in_cta_tile
         for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
             weight_pipeline.consumer_wait(weight_pipeline_state)
             token_pipeline.consumer_wait(token_pipeline_state)

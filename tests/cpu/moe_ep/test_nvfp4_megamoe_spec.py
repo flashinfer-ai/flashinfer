@@ -14,20 +14,12 @@ from flashinfer.moe_ep.batch_invariant import nvfp4_spec as spec
 
 pytestmark = pytest.mark.cpu_only
 
-PROVIDERS = tuple(
-    (arch, implementation)
-    for arch, implementation in product(
-        ("sm_100", "sm_103", "sm_107"), ("legacy", "standard", "genphase")
-    )
-    if (arch, implementation) != ("sm_107", "legacy")
-)
+PROVIDERS = tuple(product(("sm_100", "sm_103", "sm_107"), ("standard", "genphase")))
 SHAPE = dict(hidden=256, intermediate=256, top_k=3, num_experts=4)
 SCALES = dict(has_fc1_alpha=True, has_fc2_alpha=True, has_fc1_norm_const=True)
 GOLDEN = {
-    ("sm_100", "legacy"): "megamoe-nvfp4-bcac6de7438b948f",
     ("sm_100", "standard"): "megamoe-nvfp4-f237e3bf1578ed79",
     ("sm_100", "genphase"): "megamoe-nvfp4-a0ce8ca7cce18d7d",
-    ("sm_103", "legacy"): "megamoe-nvfp4-8c01cadbbc2aa8f2",
     ("sm_103", "standard"): "megamoe-nvfp4-ad0f4aaabc847716",
     ("sm_103", "genphase"): "megamoe-nvfp4-b0a0ffbc1ce53a3c",
     ("sm_107", "standard"): "megamoe-nvfp4-0ecd95dfb6d0f8d8",
@@ -141,7 +133,7 @@ def test_public_registry_golden_and_class_isolation(arch, implementation):
         == receipt
     )
     assert class_name("megamoe_nvfp4") == "megamoe.nvfp4"
-    assert len(set(GOLDEN.values())) == 8
+    assert len(set(GOLDEN.values())) == len(PROVIDERS)
     for change in (
         dict(apply_routing_weights_before_fc2=False),
         dict(gate_up_clamp=0),
@@ -178,7 +170,7 @@ def test_large_runtime_fingerprint_has_bounded_memory_and_no_global_retention():
         dict(top_k=0),
         dict(num_experts=0),
         dict(arch="sm_90"),
-        dict(arch="sm_107", implementation="legacy"),
+        dict(implementation="legacy"),
         dict(implementation="auto"),
         dict(input_norm_const=0),
         dict(input_norm_const=float("inf")),
@@ -189,5 +181,5 @@ def test_large_runtime_fingerprint_has_bounded_memory_and_no_global_retention():
 def test_invalid_class_dimensions_are_rejected(change):
     with pytest.raises(ValueError):
         spec.spec_fingerprint(
-            **(SHAPE | dict(arch="sm_100", implementation="legacy") | change)
+            **(SHAPE | dict(arch="sm_100", implementation="standard") | change)
         )

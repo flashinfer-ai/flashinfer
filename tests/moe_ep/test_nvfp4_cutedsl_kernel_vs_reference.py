@@ -1,8 +1,8 @@
 """Single-GPU NVFP4 weight checks with W4A4 and W4A16 activation modes.
 
 NVFP4 counterpart of ``test_mxfp8_cutedsl_preprocess_vs_reference.py``: validates
-that ``sm100_nvfp4_nvfp4_bf16_cutedsl.preprocess_mega_weights`` produces fp4 weights consistent
-with an independent plain quant, and that a single-rank ``nvfp4_mega_moe``
+that public NVFP4 preprocessing produces weights consistent
+with an independent plain quant, and that a single-rank MegaMoE
 launch matches a pure-torch dequant reference (fp32 GEMMs + SwiGLU + fc1-out
 NVFP4 round-trip) after the in-kernel top-k reduction.
 
@@ -14,7 +14,7 @@ ordered FP32 combine. Its deterministic path requires finite bit-exact output;
 atomic in-kernel FC2 reduction is checked separately with a rounding band.
 
 Shared NVFP4/MXFP8 regressions cover the masked BF16 reducer under captured
-route changes and the sparse-dispatch workspace capacity boundary.
+route changes.
 
 Run on one Blackwell GPU from the FlashInfer repo root (no torchrun required)::
 
@@ -695,13 +695,67 @@ def _dequant_nvfp4(packed, sf_fp8, *, logical_cols):
     return vals * scales
 
 
+def _interleave_gate_up_16(tensor, *, intermediate_size):
+    experts, rows, cols = tensor.shape
+    assert rows == 2 * intermediate_size
+    return (
+        tensor.reshape(experts, 2, intermediate_size // 16, 16, cols)
+        .transpose(1, 2)
+        .reshape(experts, rows, cols)
+    )
+
+
+def _nvfp4_epilogue_params(experts, generator):
+    return tuple(
+        torch.randint(low, 5, (experts,), generator=generator, device="cuda").float()
+        * 0.5
+        for low in (1, 1, 2)
+    )
+
+
+def _nvfp4_workspace(
+    problem,
+    *,
+    rank=0,
+    world_size=1,
+    fc1_alpha=None,
+    fc2_alpha=None,
+    fc1_norm_const=None,
+    **options,
+):
+    """Allocate a direct standard-kernel control independently of the layer."""
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources
+
+    config = sources.Sm100BlockScaledMoeConfig(
+        num_total_experts=problem["num_experts"],
+        max_tokens_per_rank=problem["max_tokens"],
+        num_topk=problem["topk"],
+        hidden=problem["hidden"],
+        intermediate=problem["intermediate"],
+        rank=rank,
+        world_size=world_size,
+        quant_kind="nvfp4",
+        gate_up_clamp=problem["gate_up_clamp"],
+        **options,
+    )
+    workspace = sources.Sm100BlockScaledSymmBuffer(config)
+    for target, value in (
+        (workspace.fc1_alpha, fc1_alpha),
+        (workspace.fc2_alpha, fc2_alpha),
+        (workspace.fc1_norm_const, fc1_norm_const),
+    ):
+        if value is not None:
+            if torch.is_tensor(value):
+                target.copy_(value)
+            else:
+                target.fill_(value)
+    return workspace
+
+
 def _plain_nvfp4_from_bf16(problem: dict):
     """bf16 weights → kernel fp4 + plain e4m3 SF (pre-swizzle layout)."""
     import torch
 
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.weights import (
-        _interleave_gate_up_16,
-    )
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
         nvfp4_quantize_per_block_16,
     )
@@ -874,8 +928,12 @@ def _torch_nvfp4_mega_reference(
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "mode,hidden,intermediate",
-    [(mode, h, i) for mode in NVFP4_MODES for h, i in [(2048, 1024), (288, 448)]]
-    + [("w4a4_standard", 2048, 1024), ("w4a4_standard", 384, 96)],
+    [
+        ("w4a16", 2048, 1024),
+        ("w4a16", 288, 448),
+        ("w4a4", 2048, 1024),
+        ("w4a4", 384, 96),
+    ],
 )
 @pytest.mark.parametrize("weight_dtype", ["bfloat16", "float32"])
 def test_nvfp4_preprocess_fp4_weights_match_plain_quant(
@@ -892,13 +950,9 @@ def test_nvfp4_preprocess_fp4_weights_match_plain_quant(
         to_blocked,
     )
 
-    if mode == "w4a4_standard":
+    if mode == "w4a4":
         from flashinfer.moe_ep import (
             preprocess_nvfp4_cutedsl_mega_weights as preprocess_mega_weights,
-        )
-    elif mode == "w4a4":
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.weights import (
-            preprocess_mega_weights,
         )
     elif mode == "w4a16":
         from flashinfer.moe_ep import (
@@ -923,7 +977,7 @@ def test_nvfp4_preprocess_fp4_weights_match_plain_quant(
 
     def expected_fp4(packed):
         raw = packed.view(torch.uint8)
-        if mode == "w4a4_standard":
+        if mode == "w4a4":
             # Standard preprocessing canonicalizes signed FP4 zeros.
             raw = torch.where((raw & 0x07) == 0, raw & 0xF7, raw)
             raw = torch.where((raw & 0x70) == 0, raw & 0x7F, raw)
@@ -976,9 +1030,9 @@ def test_nvfp4_preprocess_fp4_weights_match_plain_quant(
         q, sf = nvfp4_quantize_per_block_16(
             weight.float().reshape(-1, weight.shape[-1]), 1.0
         )
-        if mode == "w4a4_standard":
+        if mode == "w4a4":
             q = expected_fp4(q)
-        elif mode == "w4a4" or weight_dtype == "float32":
+        elif weight_dtype == "float32":
             q = q.view(torch.uint8)
         packed[name] = q.reshape(*weight.shape[:-1], weight.shape[-1] // 2)
         packed[f"{name}_scale"] = sf.reshape(*weight.shape[:-1], weight.shape[-1] // 16)
@@ -1022,7 +1076,7 @@ def test_standard_nvfp4_preprocess_rejects_unaligned_weights(hidden, intermediat
         for mode in NVFP4_MODES
         for token_back_mode in ("epi_warps", "reuse_dispatch_warps")
         for apply_routing_weights_before_fc2 in (
-            [False, True] if mode == "w4a16" else [False]
+            [False, True] if mode == "w4a16" else [True]
         )
     ]
     + [
@@ -1060,7 +1114,7 @@ def test_nvfp4_kernel_matches_torch_reference(
     num_experts,
     topk,
 ):
-    """Single-rank ``nvfp4_mega_moe`` output matches the precision oracle."""
+    """Single-rank MegaMoE output matches the precision oracle."""
     _check_nvfp4_kernel_matches_torch_reference(
         monkeypatch,
         mode=mode,
@@ -1079,14 +1133,14 @@ def test_nvfp4_kernel_matches_torch_reference(
 @pytest.mark.parametrize("token_back_mode", ["epi_warps", "reuse_dispatch_warps"])
 @pytest.mark.parametrize("activation_clamp", [0.5, None], ids=["clamp", "no-clamp"])
 def test_nvfp4_w4a4_swiglu_parameters(monkeypatch, token_back_mode, activation_clamp):
-    """MiniMax activation configuration and runtime overrides are W4A4-only."""
+    """Compare each MiniMax activation configuration with the W4A4 oracle."""
     _check_nvfp4_kernel_matches_torch_reference(
         monkeypatch,
         mode="w4a4",
         tile_n=128,
         in_kernel_fc2_reduce=False,
         token_back_mode=token_back_mode,
-        apply_routing_weights_before_fc2=False,
+        apply_routing_weights_before_fc2=True,
         hidden=2048,
         intermediate=1024,
         num_experts=4,
@@ -1114,7 +1168,7 @@ def test_nvfp4_w4a4_situ_parameters(
         tile_n=128,
         in_kernel_fc2_reduce=False,
         token_back_mode=token_back_mode,
-        apply_routing_weights_before_fc2=False,
+        apply_routing_weights_before_fc2=True,
         hidden=hidden,
         intermediate=intermediate,
         num_experts=num_experts,
@@ -1149,7 +1203,7 @@ def _check_nvfp4_kernel_matches_torch_reference(
     cap = torch.cuda.get_device_capability()
     if cap[0] != 10:
         pytest.skip(
-            f"nvfp4_mega_moe requires sm_100a or sm_103a; got sm_{cap[0]}{cap[1]}"
+            f"NVFP4 MegaMoE requires sm_100a or sm_103a; got sm_{cap[0]}{cap[1]}"
         )
     pytest.importorskip("triton")
 
@@ -1159,12 +1213,11 @@ def _check_nvfp4_kernel_matches_torch_reference(
         from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.staging import (
             stage_mega_moe_inputs,
         )
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.weights import (
-            preprocess_mega_weights,
+        from flashinfer.moe_ep import (
+            preprocess_nvfp4_cutedsl_mega_weights as preprocess_mega_weights,
         )
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-            get_symm_buffer_for_mega_moe,
-            nvfp4_mega_moe,
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
+            sm100_block_scaled_mega_moe,
         )
     elif mode == "w4a16":
         from flashinfer.moe_ep import (
@@ -1174,8 +1227,8 @@ def _check_nvfp4_kernel_matches_torch_reference(
             stage_mega_moe_inputs,
         )
         from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4 import (
-            get_symm_buffer_for_bf16_nvfp4_mega_moe as get_symm_buffer_for_mega_moe,
-            bf16_nvfp4_mega_moe as nvfp4_mega_moe,
+            get_symm_buffer_for_bf16_nvfp4_mega_moe,
+            bf16_nvfp4_mega_moe,
         )
     else:
         raise AssertionError(f"unsupported precision mode: {mode}")
@@ -1199,8 +1252,6 @@ def _check_nvfp4_kernel_matches_torch_reference(
         problem["hidden_states"].mul_(0.1)
         problem["w13"].mul_(0.1)
         activation_pairs = [(1.702, 1.0), (1.0, 1.0), (1.0, 0.0), (1.702, 1.0)]
-    rank = 0
-    world_size = 1
     num_tokens = problem["num_tokens"]
     gate_up_clamp = problem["gate_up_clamp"] if activation == "swiglu" else None
 
@@ -1230,59 +1281,54 @@ def _check_nvfp4_kernel_matches_torch_reference(
             torch.linspace(1.17019, 0.83023, num_experts, device="cuda")
             / intermediate**0.5
         )
-    intermediate_arg = {"w4a4": 2 * intermediate, "w4a16": intermediate}[mode]
-
-    knobs = {"token_back_mode": token_back_mode}
-    if mode == "w4a16":
-        knobs.update(
-            mma_tiler_mnk=(256, tile_n, 256), in_kernel_fc2_reduce=in_kernel_fc2_reduce
-        )
-
-    # NOTE: the nvfp4 shim's ``intermediate`` is the fc1 output width (2*I),
-    # matching the backend's ``2 * intermediate_size`` convention.
-    symm_buffer = get_symm_buffer_for_mega_moe(
-        problem["num_experts"],
-        problem["max_tokens"],
-        problem["topk"],
-        problem["hidden"],
-        intermediate_arg,
-        rank,
-        world_size,
-        gate_up_clamp=gate_up_clamp,
-        enable_in_kernel_fc2_reduce=in_kernel_fc2_reduce,
-        fc1_alpha=alpha1,
-        fc2_alpha=alpha2,
-        knobs=knobs,
-        **(
-            {"apply_routing_weights_before_fc2": (apply_routing_weights_before_fc2)}
-            if mode == "w4a16"
-            else dict(
-                swiglu_alpha=activation_pairs[0][0],
-                swiglu_beta=activation_pairs[0][1],
+    graph = None
+    for alpha, beta in activation_pairs:
+        if mode == "w4a4":
+            symm_buffer = _nvfp4_workspace(
+                {**problem, "gate_up_clamp": gate_up_clamp},
+                token_back_mode=token_back_mode,
+                apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
+                swiglu_alpha=alpha,
+                swiglu_beta=beta,
                 activation=activation,
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
             )
-        ),
-    )
-    graph = None
-    try:
-        scale_args = ()
-        if mode == "w4a4":
-            scale_args = (symm_buffer.x_sf,)
-        elif mode == "w4a16":
-            assert symm_buffer.x.dtype == torch.bfloat16
-        stage_mega_moe_inputs(
-            problem["hidden_states"],
-            problem["topk_weights"],
-            problem["topk_ids"],
-            symm_buffer.x,
-            *scale_args,
-            symm_buffer.topk_idx,
-            symm_buffer.topk_weights,
-        )
+            scale_args = (symm_buffer.x_sf[:, : hidden // 16],)
+        else:
+            symm_buffer = get_symm_buffer_for_bf16_nvfp4_mega_moe(
+                problem["num_experts"],
+                problem["max_tokens"],
+                problem["topk"],
+                problem["hidden"],
+                intermediate,
+                0,
+                1,
+                gate_up_clamp=gate_up_clamp,
+                enable_in_kernel_fc2_reduce=in_kernel_fc2_reduce,
+                fc1_alpha=alpha1,
+                fc2_alpha=alpha2,
+                knobs=dict(
+                    token_back_mode=token_back_mode,
+                    mma_tiler_mnk=(256, tile_n, 256),
+                    in_kernel_fc2_reduce=in_kernel_fc2_reduce,
+                ),
+                apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
+            )
+            scale_args = ()
+        try:
+            if mode == "w4a16":
+                assert symm_buffer.x.dtype == torch.bfloat16
+            stage_mega_moe_inputs(
+                problem["hidden_states"],
+                problem["topk_weights"],
+                problem["topk_ids"],
+                symm_buffer.x,
+                *scale_args,
+                symm_buffer.topk_idx,
+                symm_buffer.topk_weights,
+            )
 
-        for step, (alpha, beta) in enumerate(activation_pairs):
             if mode == "w4a4":
                 reference = _torch_nvfp4_mega_reference(
                     act_packed=symm_buffer.x[:num_tokens],
@@ -1318,15 +1364,23 @@ def _check_nvfp4_kernel_matches_torch_reference(
             )
 
             def launch():
-                nvfp4_mega_moe(
-                    y_kernel,
-                    transformed_l1,
-                    transformed_l2,
-                    symm_buffer,
-                    **({} if step == 0 else dict(swiglu_alpha=alpha, swiglu_beta=beta)),
-                    num_tokens=num_tokens,
-                    gate_up_clamp=gate_up_clamp,
-                )
+                if mode == "w4a4":
+                    sm100_block_scaled_mega_moe(
+                        y_kernel,
+                        transformed_l1,
+                        transformed_l2,
+                        symm_buffer,
+                        num_tokens=num_tokens,
+                    )
+                else:
+                    bf16_nvfp4_mega_moe(
+                        y_kernel,
+                        transformed_l1,
+                        transformed_l2,
+                        symm_buffer,
+                        num_tokens=num_tokens,
+                        gate_up_clamp=gate_up_clamp,
+                    )
 
             launch()
             torch.cuda.synchronize()
@@ -1352,10 +1406,10 @@ def _check_nvfp4_kernel_matches_torch_reference(
                     _assert_nvfp4_reference(
                         y_kernel, reference, mode=mode, in_kernel_fc2_reduce=True
                     )
-    finally:
-        if graph is not None:
-            graph.reset()
-        symm_buffer.destroy()
+        finally:
+            if graph is not None:
+                graph.reset()
+            symm_buffer.destroy()
 
 
 def _assert_nvfp4_reference(y_kernel, reference, *, mode, in_kernel_fc2_reduce=False):
@@ -1428,9 +1482,6 @@ def _nvfp4_reference_from_weights(
     assert fc1_alpha is None and fc2_alpha is None and fc1_norm_const is None
     assert not apply_routing_weights_before_fc2
     import torch
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.weights import (
-        _interleave_gate_up_16,
-    )
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
         nvfp4_quantize_per_block_16,
     )
@@ -1690,41 +1741,6 @@ def test_masked_bf16_combine_graph(tokens, hidden, topk, weighted, index_dtype):
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.parametrize("capacity", [129, 1024, 2048])
-def test_sparse_dispatch_workspace(capacity, monkeypatch):
-    """The real frontend includes publication state in the late reset prefix."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires CUDA for the frontend workspace")
-    import cutlass.cute as cute
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import pre_unification as pkg
-
-    monkeypatch.setenv("MEGA_NO_DIST", "1")
-    _, w1, w2, buffer = pkg.create_dummy_nvfp4_inputs(
-        0, 1, 4, capacity, 1, 4, 512, 256, seed=6447
-    )
-    # Construct the real layout/arguments without executing architecture-specific MMA.
-    monkeypatch.setattr(cute, "compile", lambda kernel, **kwargs: lambda **args: None)
-    try:
-        pkg.nvfp4_mega_launch_thunk(w1, w2, buffer)
-        kernel = buffer._frontend._mega.kernel
-        if capacity <= 1024:
-            region = kernel._local_region_by_name["dispatch_route_extent"]
-            offset = kernel._local_offsets["dispatch_route_extent"]
-            assert region.shape == (2,)
-            assert offset % 16 == 0
-            assert offset + region.nbytes <= kernel.local_zero_i32_count * 4
-            grid = kernel._local_offsets["grid_sync_counter"]
-            assert (
-                offset
-                >= grid + kernel._local_region_by_name["grid_sync_counter"].nbytes
-            )
-        else:
-            assert "dispatch_route_extent" not in kernel._local_offsets
-    finally:
-        buffer.destroy()
-
-
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "hidden,intermediate,num_experts,topk,num_tokens,activation,fc1_alpha",
     [
@@ -1780,7 +1796,7 @@ def test_nvfp4_kernel_per_token_scale_matches_torch_reference(
     cap = torch.cuda.get_device_capability()
     if cap[0] != 10:
         pytest.skip(
-            f"nvfp4_mega_moe requires sm_100a or sm_103a; got sm_{cap[0]}{cap[1]}"
+            f"NVFP4 MegaMoE requires sm_100a or sm_103a; got sm_{cap[0]}{cap[1]}"
         )
     pytest.importorskip("triton")
 
@@ -1788,12 +1804,11 @@ def test_nvfp4_kernel_per_token_scale_matches_torch_reference(
     from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.staging import (
         stage_mega_moe_inputs,
     )
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.weights import (
-        preprocess_mega_weights,
+    from flashinfer.moe_ep import (
+        preprocess_nvfp4_cutedsl_mega_weights as preprocess_mega_weights,
     )
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        get_symm_buffer_for_mega_moe,
-        nvfp4_mega_moe,
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
+        sm100_block_scaled_mega_moe,
     )
 
     monkeypatch.setenv("MEGA_NO_DIST", "1")
@@ -1813,8 +1828,6 @@ def test_nvfp4_kernel_per_token_scale_matches_torch_reference(
         problem["hidden_states"].mul_(0.1)
         problem["w13"].mul_(0.1)
         swiglu_alpha, swiglu_beta = 1.702, 1.0
-    rank = 0
-    world_size = 1
     num_tokens = problem["num_tokens"]
 
     pack = MoEWeightPack(w13=problem["w13"], w2=problem["w2"])
@@ -1826,24 +1839,17 @@ def test_nvfp4_kernel_per_token_scale_matches_torch_reference(
     )
     fc1_plain, fc1_sf, fc2_plain, fc2_sf = _plain_nvfp4_from_bf16(problem)
 
-    symm_buffer = get_symm_buffer_for_mega_moe(
-        problem["num_experts"],
-        problem["max_tokens"],
-        problem["topk"],
-        problem["hidden"],
-        2 * problem["intermediate"],
-        rank,
-        world_size,
+    symm_buffer = _nvfp4_workspace(
+        problem,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
-        gate_up_clamp=problem["gate_up_clamp"],
         fc1_alpha=fc1_alpha,
         enable_fc1_activation_per_token_scale=True,
     )
     try:
         scale_buf = symm_buffer.fc1_activation_per_token_scale
         assert scale_buf is not None
-        assert scale_buf.shape == (problem["max_tokens"],)
+        assert scale_buf.shape == (symm_buffer.config.padded_tokens_per_rank,)
         assert scale_buf.dtype == torch.float32
         # Allocation-time default is the neutral scale.
         assert torch.equal(scale_buf, torch.ones_like(scale_buf))
@@ -1853,7 +1859,7 @@ def test_nvfp4_kernel_per_token_scale_matches_torch_reference(
             problem["topk_weights"],
             problem["topk_ids"],
             symm_buffer.x,
-            symm_buffer.x_sf,
+            symm_buffer.x_sf[:, : problem["hidden"] // 16],
             symm_buffer.topk_idx,
             symm_buffer.topk_weights,
         )
@@ -1894,13 +1900,12 @@ def test_nvfp4_kernel_per_token_scale_matches_torch_reference(
         y_kernel = torch.empty(
             num_tokens, problem["hidden"], dtype=torch.bfloat16, device="cuda"
         )
-        nvfp4_mega_moe(
+        sm100_block_scaled_mega_moe(
             y_kernel,
             transformed_l1,
             transformed_l2,
             symm_buffer,
             num_tokens=num_tokens,
-            gate_up_clamp=problem["gate_up_clamp"],
         )
         torch.cuda.synchronize()
 
@@ -1930,44 +1935,6 @@ def test_nvfp4_kernel_per_token_scale_matches_torch_reference(
             "per-token scale had no observable effect -- test is not discriminating"
         )
 
-        if num_tokens == 192 and fc1_alpha is None and activation == "standard":
-            # Launch-cache path: a contiguous scale compiles/launches fine, then
-            # a strided re-view of the SAME storage (same data_ptr) must be
-            # rejected by run() rather than hit the cached launch arguments.
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-                MegaMoENvfp4Inputs,
-            )
-
-            max_tokens = problem["max_tokens"]
-            storage = torch.ones(2 * max_tokens, dtype=torch.float32, device="cuda")
-            storage[:max_tokens].copy_(scale_buf)
-
-            def inputs_with(scale_view):
-                return MegaMoENvfp4Inputs(
-                    activation=symm_buffer.x,
-                    activation_sf=symm_buffer.x_sf,
-                    topk_idx=symm_buffer.topk_idx,
-                    topk_weights=symm_buffer.topk_weights,
-                    fc1_weight=transformed_l1[0],
-                    fc1_weight_sf=transformed_l1[1],
-                    fc2_weight=transformed_l2[0],
-                    fc2_weight_sf=transformed_l2[1],
-                    fc1_alpha=symm_buffer.fc1_alpha,
-                    fc2_alpha=symm_buffer.fc2_alpha,
-                    fc1_norm_const=symm_buffer.fc1_norm_const,
-                    output_activation=symm_buffer.output_activation,
-                    fc1_activation_per_token_scale=scale_view,
-                )
-
-            frontend = symm_buffer._frontend
-            y_contig = frontend.run(inputs_with(storage[:max_tokens]), sync=True)
-            torch.testing.assert_close(
-                y_contig[:num_tokens].to(torch.float32), yk, atol=0.0, rtol=0.0
-            )
-            strided = storage[::2]
-            assert strided.data_ptr() == storage[:max_tokens].data_ptr()
-            with pytest.raises(ValueError, match="contiguous"):
-                frontend.run(inputs_with(strided), sync=True)
     finally:
         symm_buffer.destroy()
 
@@ -1977,7 +1944,7 @@ def test_nvfp4_kernel_per_token_scale_matches_torch_reference(
     "epilogue",
     [
         # Random per-expert fc1_alpha / fc2_alpha / fc1_norm_const (the same
-        # value sets as make_dummy_epilogue_params) on top of the per-token
+        # value sets as _nvfp4_epilogue_params) on top of the per-token
         # scale: checks the alpha*scale_t fold, the norm-const SF shift and
         # the fc2 alpha against an independent reference.
         pytest.param("random", id="random-scalars"),
@@ -1999,7 +1966,7 @@ def test_nvfp4_kernel_per_token_scale_with_epilogue_scalars(monkeypatch, epilogu
     cap = torch.cuda.get_device_capability()
     if cap[0] != 10:
         pytest.skip(
-            f"nvfp4_mega_moe requires sm_100a or sm_103a; got sm_{cap[0]}{cap[1]}"
+            f"NVFP4 MegaMoE requires sm_100a or sm_103a; got sm_{cap[0]}{cap[1]}"
         )
     pytest.importorskip("triton")
 
@@ -2007,13 +1974,11 @@ def test_nvfp4_kernel_per_token_scale_with_epilogue_scalars(monkeypatch, epilogu
     from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.staging import (
         stage_mega_moe_inputs,
     )
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.weights import (
-        preprocess_mega_weights,
+    from flashinfer.moe_ep import (
+        preprocess_nvfp4_cutedsl_mega_weights as preprocess_mega_weights,
     )
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        get_symm_buffer_for_mega_moe,
-        make_dummy_epilogue_params,
-        nvfp4_mega_moe,
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
+        sm100_block_scaled_mega_moe,
     )
 
     monkeypatch.setenv("MEGA_NO_DIST", "1")
@@ -2023,7 +1988,7 @@ def test_nvfp4_kernel_per_token_scale_with_epilogue_scalars(monkeypatch, epilogu
     )
     swiglu_alpha, swiglu_beta = None, None
     g = torch.Generator(device="cuda").manual_seed(29)
-    fc1_alpha, fc2_alpha, fc1_norm_const = make_dummy_epilogue_params(
+    fc1_alpha, fc2_alpha, fc1_norm_const = _nvfp4_epilogue_params(
         num_experts, generator=g
     )
     if epilogue == "deploy-norm16":
@@ -2044,17 +2009,10 @@ def test_nvfp4_kernel_per_token_scale_with_epilogue_scalars(monkeypatch, epilogu
     )
     fc1_plain, fc1_sf, fc2_plain, fc2_sf = _plain_nvfp4_from_bf16(problem)
 
-    symm_buffer = get_symm_buffer_for_mega_moe(
-        problem["num_experts"],
-        problem["max_tokens"],
-        problem["topk"],
-        problem["hidden"],
-        2 * problem["intermediate"],
-        0,
-        1,
+    symm_buffer = _nvfp4_workspace(
+        problem,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
-        gate_up_clamp=problem["gate_up_clamp"],
         fc1_alpha=fc1_alpha,
         fc2_alpha=fc2_alpha,
         fc1_norm_const=fc1_norm_const,
@@ -2066,7 +2024,7 @@ def test_nvfp4_kernel_per_token_scale_with_epilogue_scalars(monkeypatch, epilogu
             problem["topk_weights"],
             problem["topk_ids"],
             symm_buffer.x,
-            symm_buffer.x_sf,
+            symm_buffer.x_sf[:, : problem["hidden"] // 16],
             symm_buffer.topk_idx,
             symm_buffer.topk_weights,
         )
@@ -2103,13 +2061,12 @@ def test_nvfp4_kernel_per_token_scale_with_epilogue_scalars(monkeypatch, epilogu
         y_kernel = torch.empty(
             num_tokens, problem["hidden"], dtype=torch.bfloat16, device="cuda"
         )
-        nvfp4_mega_moe(
+        sm100_block_scaled_mega_moe(
             y_kernel,
             transformed_l1,
             transformed_l2,
             symm_buffer,
             num_tokens=num_tokens,
-            gate_up_clamp=problem["gate_up_clamp"],
         )
         torch.cuda.synchronize()
 
@@ -2179,98 +2136,3 @@ def test_nvfp4_per_token_scale_forward_validation():
         )
     with pytest.raises(MoEEpConfigError, match="CUDA"):
         validate_fc1_activation_per_token_scale(ok.cpu(), num_tokens=8, enabled=True)
-
-
-def test_nvfp4_shim_per_token_scale_input_validation():
-    """The shim rejects a per-token scale that disagrees with the session flag
-    (present-but-disabled, missing-but-enabled, wrong shape / dtype) before
-    any compile or launch."""
-    _require_cuda()
-
-    import torch
-
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        MegaMoENvfp4Config,
-        MegaMoENvfp4Inputs,
-    )
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.nvfp4 import (
-        MegaMoENvfp4Frontend,
-    )
-
-    tokens, topk, experts, hidden, intermediate = 64, 2, 4, 256, 256
-    base = dict(
-        rank=0,
-        world_size=1,
-        num_tokens_per_rank=tokens,
-        num_topk=topk,
-        num_total_experts=experts,
-        hidden=hidden,
-        intermediate=intermediate,
-    )
-    dev = "cuda"
-    e = experts
-
-    def make_inputs(scale):
-        return MegaMoENvfp4Inputs(
-            activation=torch.zeros(
-                tokens, hidden // 2, dtype=torch.uint8, device=dev
-            ).view(torch.float4_e2m1fn_x2),
-            activation_sf=torch.zeros(
-                tokens, hidden // 16, dtype=torch.float8_e4m3fn, device=dev
-            ),
-            topk_idx=torch.zeros(tokens, topk, dtype=torch.int64, device=dev),
-            topk_weights=torch.zeros(tokens, topk, dtype=torch.float32, device=dev),
-            fc1_weight=torch.zeros(
-                e, hidden // 2, intermediate, dtype=torch.uint8, device=dev
-            ).view(torch.float4_e2m1fn_x2),
-            fc1_weight_sf=torch.zeros(e, 8, dtype=torch.float8_e4m3fn, device=dev),
-            fc2_weight=torch.zeros(
-                e, intermediate // 4, hidden, dtype=torch.uint8, device=dev
-            ).view(torch.float4_e2m1fn_x2),
-            fc2_weight_sf=torch.zeros(e, 8, dtype=torch.float8_e4m3fn, device=dev),
-            fc1_alpha=torch.ones(e, dtype=torch.float32, device=dev),
-            fc2_alpha=torch.ones(e, dtype=torch.float32, device=dev),
-            fc1_norm_const=torch.ones(e, dtype=torch.float32, device=dev),
-            output_activation=torch.zeros(
-                tokens, hidden, dtype=torch.bfloat16, device=dev
-            ),
-            fc1_activation_per_token_scale=scale,
-        )
-
-    scale = torch.ones(tokens, dtype=torch.float32, device=dev)
-    on = MegaMoENvfp4Frontend(
-        MegaMoENvfp4Config(**base, enable_fc1_activation_per_token_scale=True)
-    )
-    off = MegaMoENvfp4Frontend(MegaMoENvfp4Config(**base))
-
-    on._validate_inputs(make_inputs(scale), num_tokens=tokens)
-    off._validate_inputs(make_inputs(None), num_tokens=tokens)
-    with pytest.raises(ValueError, match="required"):
-        on._validate_inputs(make_inputs(None), num_tokens=tokens)
-    with pytest.raises(ValueError, match="enable_fc1_activation_per_token_scale=False"):
-        off._validate_inputs(make_inputs(scale), num_tokens=tokens)
-    with pytest.raises(ValueError, match="shape"):
-        on._validate_inputs(make_inputs(scale[: tokens // 2]), num_tokens=tokens)
-    with pytest.raises(ValueError, match="float32"):
-        on._validate_inputs(make_inputs(scale.to(torch.bfloat16)), num_tokens=tokens)
-    # The dispatch warps read the scale as a flat fp32 plane (base + token*4),
-    # so a strided view of the right shape/dtype must be rejected, not misread.
-    strided = torch.ones(2 * tokens, dtype=torch.float32, device=dev)[::2]
-    assert strided.shape == (tokens,)
-    with pytest.raises(ValueError, match="contiguous"):
-        on._validate_inputs(make_inputs(strided), num_tokens=tokens)
-    # run() revalidates only on a launch-cache miss, so a re-view of the same
-    # storage (same data_ptr, different stride / shape / dtype) must change the
-    # launch key -- otherwise the strided view would reuse the cached launch
-    # arguments and be read as if it were contiguous.
-    storage = torch.ones(2 * tokens, dtype=torch.float32, device=dev)
-    key_contig = on._launch_cache_key(make_inputs(storage[:tokens]), tokens)
-    assert storage[::2].data_ptr() == storage[:tokens].data_ptr()
-    assert on._launch_cache_key(make_inputs(storage[::2]), tokens) != key_contig
-    assert (
-        on._launch_cache_key(make_inputs(storage[: tokens // 2]), tokens) != key_contig
-    )
-    assert (
-        on._launch_cache_key(make_inputs(storage[:tokens].view(torch.int32)), tokens)
-        != key_contig
-    )

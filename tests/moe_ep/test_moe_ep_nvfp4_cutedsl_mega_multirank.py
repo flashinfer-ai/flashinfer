@@ -14,7 +14,7 @@ Runtime bootstrap (``torch.distributed`` + NVSHMEM) is handled by
 Weights: the CuTeDSL kernel consumes NVFP4 expert weights in kernel-ready
 (swizzled scale-factor) layout. These tests pass canonical bf16
 :class:`~flashinfer.moe_ep.MoEWeightPack`; the layer quantizes them at init via
-``preprocess_weights=True`` (see ``preprocess_mega_weights``). To supply
+``preprocess_weights=True`` (see ``preprocess_nvfp4_cutedsl_mega_weights``). To supply
 pre-quantized NVFP4 weights instead, pass ``w13``/``w2`` plus ``w13_scale``/``w2_scale``.
 
 Torch-oracle anchor: parity alone cannot catch a kernel that is wrong but
@@ -34,8 +34,7 @@ import pytest
 
 from flashinfer.moe_ep import FinalizeMode
 
-# The retained frontend supplies input and reference helpers for both NVFP4 routes.
-pytest.importorskip("flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification")
+pytest.importorskip("flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources")
 
 
 def _require_cuda():
@@ -81,12 +80,10 @@ def _make_inputs(
 def _make_epilogue_params(rank: int, num_local_experts: int):
     import torch
 
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        make_dummy_epilogue_params,
-    )
+    from .test_nvfp4_cutedsl_kernel_vs_reference import _nvfp4_epilogue_params
 
     g = torch.Generator(device="cuda").manual_seed(19 + rank)
-    return make_dummy_epilogue_params(num_local_experts, generator=g)
+    return _nvfp4_epilogue_params(num_local_experts, generator=g)
 
 
 def _make_bf16_weights(
@@ -237,37 +234,22 @@ def _mega_problem(
     )
 
 
-def _reference_nvfp4_mega_moe_staged(
-    problem: dict, *, destroy_buffer: bool = True, combine_dtype: str = "bf16"
-):
-    """Reference with bf16 activations staged inside the symm buffer."""
-    import torch
+def _reference_nvfp4(problem, *, packed=None, combine_dtype="bf16"):
+    """Run the standard shim directly using the same inputs as the layer."""
     import torch.distributed as dist
 
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        get_symm_buffer_for_mega_moe,
-        nvfp4_mega_moe,
-    )
-    from flashinfer.moe_ep import MoEWeightPack
+    from flashinfer.moe_ep import MoEWeightPack, preprocess_nvfp4_cutedsl_mega_weights
     from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.staging import (
         stage_mega_moe_inputs,
     )
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.weights import (
-        preprocess_mega_weights,
-    )
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources
+    from .test_nvfp4_cutedsl_kernel_vs_reference import _nvfp4_workspace
 
-    rank = dist.get_rank()
-    world_size = dist.get_world_size()
-    per_token_scale = problem.get("fc1_activation_per_token_scale")
-    symm_buffer = get_symm_buffer_for_mega_moe(
-        problem["num_experts"],
-        problem["max_tokens"],
-        problem["topk"],
-        problem["hidden"],
-        2 * problem["intermediate"],
-        rank,
-        world_size,
-        gate_up_clamp=problem["gate_up_clamp"],
+    scale = problem.get("fc1_activation_per_token_scale")
+    workspace = _nvfp4_workspace(
+        problem,
+        rank=dist.get_rank(),
+        world_size=dist.get_world_size(),
         swiglu_alpha=problem.get("swiglu_alpha"),
         swiglu_beta=problem.get("swiglu_beta"),
         activation=problem["activation"],
@@ -280,111 +262,38 @@ def _reference_nvfp4_mega_moe_staged(
         fc1_alpha=problem["fc1_alpha"],
         fc2_alpha=problem["fc2_alpha"],
         fc1_norm_const=problem["fc1_norm_const"],
-        enable_fc1_activation_per_token_scale=per_token_scale is not None,
+        enable_fc1_activation_per_token_scale=scale is not None,
     )
-    num_tokens = problem["num_tokens"]
-    stage_mega_moe_inputs(
-        problem["hidden_states"],
-        problem["topk_weights"],
-        problem["topk_ids"],
-        symm_buffer.x[:num_tokens],
-        symm_buffer.x_sf[:num_tokens],
-        symm_buffer.topk_idx[:num_tokens],
-        symm_buffer.topk_weights[:num_tokens],
-    )
-    if per_token_scale is not None:
-        symm_buffer.fc1_activation_per_token_scale[:num_tokens].copy_(per_token_scale)
-
-    pack = MoEWeightPack(w13=problem["w13"], w2=problem["w2"])
-    transformed_l1, transformed_l2 = preprocess_mega_weights(
-        pack,
-        intermediate_size=problem["intermediate"],
-        hidden_size=problem["hidden"],
-        gate_up_clamp=problem["gate_up_clamp"],
-    )
-
-    y = torch.empty(num_tokens, problem["hidden"], dtype=torch.bfloat16, device="cuda")
-    nvfp4_mega_moe(
-        y,
-        transformed_l1,
-        transformed_l2,
-        symm_buffer,
-        num_tokens=num_tokens,
-        gate_up_clamp=problem["gate_up_clamp"],
-        fast_math=problem["fast_math"],
-    )
-    torch.cuda.synchronize()
-    if destroy_buffer:
-        symm_buffer.destroy()
-    return y
-
-
-def _reference_nvfp4_mega_moe_prestaged(
-    problem: dict, x_nvfp4, x_sf, *, destroy_buffer: bool = True
-):
-    """Reference with caller-supplied NVFP4 activations + fp8 block scales."""
-    import torch
-    import torch.distributed as dist
-
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        get_symm_buffer_for_mega_moe,
-        nvfp4_mega_moe,
-    )
-    from flashinfer.moe_ep import MoEWeightPack
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.weights import (
-        preprocess_mega_weights,
-    )
-
-    rank = dist.get_rank()
-    world_size = dist.get_world_size()
-    per_token_scale = problem.get("fc1_activation_per_token_scale")
-    symm_buffer = get_symm_buffer_for_mega_moe(
-        problem["num_experts"],
-        problem["max_tokens"],
-        problem["topk"],
-        problem["hidden"],
-        2 * problem["intermediate"],
-        rank,
-        world_size,
-        gate_up_clamp=problem["gate_up_clamp"],
-        apply_routing_weights_before_fc2=problem.get(
-            "apply_routing_weights_before_fc2", True
-        ),
-        fc1_alpha=problem["fc1_alpha"],
-        fc2_alpha=problem["fc2_alpha"],
-        fc1_norm_const=problem["fc1_norm_const"],
-        enable_fc1_activation_per_token_scale=per_token_scale is not None,
-    )
-    num_tokens = problem["num_tokens"]
-    symm_buffer.x[:num_tokens].copy_(x_nvfp4)
-    symm_buffer.x_sf[:num_tokens].copy_(x_sf)
-    symm_buffer.topk_idx[:num_tokens].copy_(problem["topk_ids"])
-    symm_buffer.topk_weights[:num_tokens].copy_(problem["topk_weights"])
-    if per_token_scale is not None:
-        symm_buffer.fc1_activation_per_token_scale[:num_tokens].copy_(per_token_scale)
-
-    pack = MoEWeightPack(w13=problem["w13"], w2=problem["w2"])
-    transformed_l1, transformed_l2 = preprocess_mega_weights(
-        pack,
-        intermediate_size=problem["intermediate"],
-        hidden_size=problem["hidden"],
-        gate_up_clamp=problem["gate_up_clamp"],
-    )
-
-    y = torch.empty(num_tokens, problem["hidden"], dtype=torch.bfloat16, device="cuda")
-    nvfp4_mega_moe(
-        y,
-        transformed_l1,
-        transformed_l2,
-        symm_buffer,
-        num_tokens=num_tokens,
-        gate_up_clamp=problem["gate_up_clamp"],
-        fast_math=problem["fast_math"],
-    )
-    torch.cuda.synchronize()
-    if destroy_buffer:
-        symm_buffer.destroy()
-    return y
+    try:
+        n = problem["num_tokens"]
+        width = problem["hidden"] // 16
+        if packed is None:
+            stage_mega_moe_inputs(
+                problem["hidden_states"],
+                problem["topk_weights"],
+                problem["topk_ids"],
+                workspace.x,
+                workspace.x_sf[:, :width],
+                workspace.topk_idx,
+                workspace.topk_weights,
+            )
+        else:
+            x, sf = packed
+            workspace.x[:n].copy_(x)
+            workspace.x_sf[:n, :width].copy_(sf)
+            workspace.topk_idx[:n].copy_(problem["topk_ids"])
+            workspace.topk_weights[:n].copy_(problem["topk_weights"])
+        if scale is not None:
+            workspace.fc1_activation_per_token_scale[:n].copy_(scale)
+        w1, w2 = preprocess_nvfp4_cutedsl_mega_weights(
+            MoEWeightPack(w13=problem["w13"], w2=problem["w2"]),
+            intermediate_size=problem["intermediate"],
+            hidden_size=problem["hidden"],
+        )
+        y = sources.sm100_block_scaled_mega_moe(None, w1, w2, workspace, num_tokens=n)
+        return y.clone()
+    finally:
+        workspace.destroy()
 
 
 def _assert_ikr_close(y, y_ref, *, topk):
@@ -472,9 +381,6 @@ def _run_mega_layer(
         ensure_moe_ep_cuda_device,
         finalize_moe_ep_runtime,
     )
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.staging import (
-        stage_mega_moe_inputs,
-    )
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
     bootstrap = BootstrapConfig(world_size=world_size, rank=rank)
@@ -510,33 +416,11 @@ def _run_mega_layer(
             t_hidden = problem["hidden_states"]
             t_scales = None
         else:
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-                get_symm_buffer_for_mega_moe,
-            )
+            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources
 
-            staging_buffer = get_symm_buffer_for_mega_moe(
-                problem["num_experts"],
-                problem["max_tokens"],
-                problem["topk"],
-                problem["hidden"],
-                2 * problem["intermediate"],
-                rank,
-                world_size,
-                gate_up_clamp=problem["gate_up_clamp"],
+            t_hidden, t_scales = sources.quantize_nvfp4_block16(
+                problem["hidden_states"].float()
             )
-            num_tokens = problem["num_tokens"]
-            stage_mega_moe_inputs(
-                problem["hidden_states"],
-                problem["topk_weights"],
-                problem["topk_ids"],
-                staging_buffer.x[:num_tokens],
-                staging_buffer.x_sf[:num_tokens],
-                staging_buffer.topk_idx[:num_tokens],
-                staging_buffer.topk_weights[:num_tokens],
-            )
-            t_hidden = staging_buffer.x[:num_tokens].clone()
-            t_scales = staging_buffer.x_sf[:num_tokens].clone()
-            staging_buffer.destroy()
 
         mega = MoEEpLayer(
             bootstrap=BootstrapConfig(
@@ -627,14 +511,11 @@ def _run_mega_layer(
         torch.cuda.synchronize()
         dist.barrier()
 
-        if quantize_input:
-            y_ref = _reference_nvfp4_mega_moe_staged(
-                problem, destroy_buffer=True, combine_dtype=combine_dtype
-            )
-        else:
-            y_ref = _reference_nvfp4_mega_moe_prestaged(
-                problem, t_hidden, t_scales, destroy_buffer=True
-            )
+        y_ref = _reference_nvfp4(
+            problem,
+            packed=None if quantize_input else (t_hidden, t_scales),
+            combine_dtype=combine_dtype,
+        )
         dist.barrier()
 
         assert y_layer.shape == (problem["num_tokens"], problem["hidden"])
@@ -658,9 +539,7 @@ def _run_mega_layer(
             # whole-tensor relative L2 error rather than per-element compare.
             # The strong plumbing check is the bit-exact compare above
             # (layer vs direct-shim reference on the same wire format).
-            y_ref_bf16 = _reference_nvfp4_mega_moe_staged(
-                problem, destroy_buffer=True, combine_dtype="bf16"
-            )
+            y_ref_bf16 = _reference_nvfp4(problem)
             dist.barrier()
             rel_l2 = (
                 (y_layer.float() - y_ref_bf16.float()).norm()
@@ -698,16 +577,8 @@ def test_moe_ep_nvfp4_cutedsl_mega_layer_matches_reference():
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("num_tokens", [64, 1024])
-@pytest.mark.parametrize(
-    "kernel_name",
-    [
-        "sm100_nvfp4_nvfp4_bf16_cutedsl",
-        "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
-    ],
-)
 def test_moe_ep_nvfp4_cutedsl_mega_layer_per_token_scale_matches_reference(
     num_tokens,
-    kernel_name,
 ):
     """Layer forward with ``enable_fc1_activation_per_token_scale`` + a per-token
     ``MoEEpTensors.fc1_activation_per_token_scale`` is bit-exact vs the
@@ -726,10 +597,9 @@ def test_moe_ep_nvfp4_cutedsl_mega_layer_per_token_scale_matches_reference(
         per_token_scale=True,
         num_tokens=num_tokens,
         max_tokens=num_tokens,
-        config_extra={"kernel_name": kernel_name},
     )
     print(
-        f"rank {rank}: {kernel_name} mega layer (per-token fc1 "
+        f"rank {rank}: NVFP4 mega layer (per-token fc1 "
         f"activation scale, {num_tokens} tokens) matches reference"
     )
 
@@ -858,23 +728,8 @@ def _run_mega_layer_zero_token_ikr_regression(
     """Interleave num_tokens=0 and real forward() calls, in_kernel_fc2_reduce=True,
     no barrier between iterations, at an independent per-rank schedule.
 
-    NVFP4 mirror of the MXFP8 regression guard in
-    test_moe_ep_mxfp8_cutedsl_mega_multirank.py -- same bug, same fix, same
-    kernel architecture, different dtype.  ``nvfp4_mega_moe()`` has the
-    identical num_tokens==0 shortcut (spelled via the ``fc2_reduces_topk``
-    property, which is just ``in_kernel_fc2_reduce`` under a different name):
-
-        if n == 0 and symm_buffer._frontend.config.fc2_reduces_topk:
-            return symm_buffer.output_activation[:0] if y is None else None
-
-    that used to return WITHOUT ever calling frontend.run() (i.e. without
-    launching the kernel at all). Sm100MegaMoEKernel (NVFP4) shares the same
-    persistent-megakernel scheduler infra as MXFP8
-    (MoEFusedFc12SchedulerParams.get_grid_shape, sized from hardware
-    occupancy, never from num_tokens), so the same fix -- fall through to the
-    same full-buffer frontend.run() call every nonzero num_tokens already
-    takes -- applies unchanged. See
-    shims/sm100/cutedsl_megamoe/pre_unification/nvfp4.py::nvfp4_mega_moe.
+    Every rank must launch the full-buffer kernel even when it has no live
+    tokens, since its peers may still route tokens to local experts.
 
     Shapes/scale intentionally match the real repro (hidden=2048,
     intermediate=768, num_experts=128, top_k=8, max_tokens_per_rank=16384),
@@ -1085,7 +940,7 @@ def _identity_epilogue_params(num_local_experts: int):
 
     The pure-torch oracle models the alpha_swiglu_clamp epilogue only at its
     identity point (like ``bench_moe_ep_mega``'s accuracy column), so the
-    oracle test pins the scalars to 1.0 instead of ``make_dummy_epilogue_params``.
+    oracle test pins the scalars to 1.0 instead of ``_nvfp4_epilogue_params``.
     """
     import torch
 
@@ -1144,20 +999,16 @@ def _run_mega_torch_oracle(
         bootstrap_moe_ep_runtime,
         ensure_moe_ep_cuda_device,
         finalize_moe_ep_runtime,
+        preprocess_nvfp4_cutedsl_mega_weights,
     )
     from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.staging import (
         stage_mega_moe_inputs,
     )
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.weights import (
-        preprocess_mega_weights,
-    )
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        get_symm_buffer_for_mega_moe,
-        nvfp4_mega_moe,
-    )
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources
 
     from .test_nvfp4_cutedsl_kernel_vs_reference import (
+        _nvfp4_workspace,
         _plain_nvfp4_from_bf16,
         _torch_nvfp4_mega_reference,
     )
@@ -1212,18 +1063,13 @@ def _run_mega_torch_oracle(
     try:
         n = problem["num_tokens"]
 
-        symm_buffer = get_symm_buffer_for_mega_moe(
-            problem["num_experts"],
-            problem["max_tokens"],
-            problem["topk"],
-            problem["hidden"],
-            2 * problem["intermediate"],
-            rank,
-            world_size,
-            gate_up_clamp=problem["gate_up_clamp"],
+        symm_buffer = _nvfp4_workspace(
+            problem,
+            rank=rank,
+            world_size=world_size,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
-            enable_in_kernel_fc2_reduce=in_kernel_fc2_reduce,
+            reduce_topk_in_kernel=in_kernel_fc2_reduce,
             activation=problem["activation"],
             situ_beta=problem["situ_beta"],
             situ_linear_beta=problem["situ_linear_beta"],
@@ -1239,7 +1085,7 @@ def _run_mega_torch_oracle(
                 problem["topk_weights"],
                 problem["topk_ids"],
                 symm_buffer.x[:n],
-                symm_buffer.x_sf[:n],
+                symm_buffer.x_sf[:n, : problem["hidden"] // 16],
                 symm_buffer.topk_idx[:n],
                 symm_buffer.topk_weights[:n],
             )
@@ -1255,7 +1101,7 @@ def _run_mega_torch_oracle(
                 )
                 scale_local = symm_buffer.fc1_activation_per_token_scale[:n].clone()
 
-            transformed_l1, transformed_l2 = preprocess_mega_weights(
+            transformed_l1, transformed_l2 = preprocess_nvfp4_cutedsl_mega_weights(
                 MoEWeightPack(w13=problem["w13"], w2=problem["w2"]),
                 intermediate_size=problem["intermediate"],
                 hidden_size=problem["hidden"],
@@ -1265,13 +1111,12 @@ def _run_mega_torch_oracle(
             y_kernel = torch.empty(
                 n, problem["hidden"], dtype=torch.bfloat16, device="cuda"
             )
-            nvfp4_mega_moe(
+            sources.sm100_block_scaled_mega_moe(
                 y_kernel,
                 transformed_l1,
                 transformed_l2,
                 symm_buffer,
                 num_tokens=n,
-                gate_up_clamp=problem["gate_up_clamp"],
                 fast_math=problem["fast_math"],
             )
             torch.cuda.synchronize()
@@ -1952,10 +1797,7 @@ def test_nvfp4_cutedsl_preprocess_accepts_sglang_packed_weights():
 
     import torch
 
-    from flashinfer.moe_ep import MoEWeightPack
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.weights import (
-        preprocess_mega_weights,
-    )
+    from flashinfer.moe_ep import MoEWeightPack, preprocess_nvfp4_cutedsl_mega_weights
 
     rank, world_size = _launcher_ranks()
     problem = _mega_problem(rank, world_size)
@@ -1967,7 +1809,7 @@ def test_nvfp4_cutedsl_preprocess_accepts_sglang_packed_weights():
         intermediate=problem["intermediate"],
     )
 
-    transformed_l1, transformed_l2 = preprocess_mega_weights(
+    transformed_l1, transformed_l2 = preprocess_nvfp4_cutedsl_mega_weights(
         MoEWeightPack(w13=w13, w2=w2, w13_scale=w13_scale, w2_scale=w2_scale),
         intermediate_size=problem["intermediate"],
         hidden_size=problem["hidden"],
@@ -2120,34 +1962,32 @@ def test_cutedsl_config_exposes_finalization_and_ikr(config_name, kernel_name):
 
 
 @pytest.mark.parametrize(
-    "incompatible",
+    "config_name,incompatible",
     [
-        {"enable_in_kernel_fc2_reduce": True},
-        {"knobs": "auto"},
-    ],
-)
-@pytest.mark.parametrize(
-    "config_name",
-    [
-        "Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig",
-        "Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig",
-        "Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig",
+        (
+            "Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig",
+            {"enable_in_kernel_fc2_reduce": True},
+        ),
+        (
+            "Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig",
+            {"enable_in_kernel_fc2_reduce": True},
+        ),
+        (
+            "Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig",
+            {"enable_in_kernel_fc2_reduce": True},
+        ),
+        ("Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig", {"knobs": "auto"}),
+        ("Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig", {"knobs": "auto"}),
     ],
 )
 def test_cutedsl_deferred_output_rejects_incompatible_modes(config_name, incompatible):
     from flashinfer import moe_ep
 
-    selector = (
-        {"kernel_name": "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"}
-        if config_name == "Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig"
-        else {}
-    )
     with pytest.raises(ValueError, match="finalize_mode=NONE requires"):
         getattr(moe_ep, config_name)(
             intermediate_size=128,
             top_k=2,
             finalize_mode=FinalizeMode.NONE,
-            **selector,
             **incompatible,
         )
 
@@ -2221,14 +2061,12 @@ def test_nvfp4_cutedsl_config_exposes_per_token_scale():
     import dataclasses
 
     from flashinfer.moe_ep import (
+        BootstrapConfig,
+        FleetParams,
         MoEEpTensors,
         Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
     )
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        MegaMoENvfp4Config,
-        MegaMoENvfp4Inputs,
-    )
 
     cfg = Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(intermediate_size=128, top_k=2)
     assert cfg.enable_fc1_activation_per_token_scale is False
@@ -2236,114 +2074,68 @@ def test_nvfp4_cutedsl_config_exposes_per_token_scale():
         intermediate_size=128, top_k=2, enable_fc1_activation_per_token_scale=True
     )
     assert cfg_on.enable_fc1_activation_per_token_scale is True
-    assert create_mega_kernel(cfg_on).kernel_name() == "sm100_nvfp4_nvfp4_bf16_cutedsl"
+    kernel = create_mega_kernel(cfg_on)
+    assert kernel.kernel_name() == "sm100_nvfp4_nvfp4_bf16_cutedsl"
 
     fields = {f.name: f for f in dataclasses.fields(MoEEpTensors)}
     assert fields["fc1_activation_per_token_scale"].default is None
-    shim_fields = {f.name: f for f in dataclasses.fields(MegaMoENvfp4Inputs)}
-    assert shim_fields["fc1_activation_per_token_scale"].default is None
-
-    shim_cfg = MegaMoENvfp4Config(
-        rank=0,
-        world_size=1,
-        num_tokens_per_rank=64,
-        num_topk=2,
-        num_total_experts=8,
-        hidden=256,
-        intermediate=256,
-        enable_fc1_activation_per_token_scale=True,
+    kernel.bind_ep_bootstrap(
+        BootstrapConfig(rank=0, world_size=1, auto_bootstrap=False)
     )
-    assert shim_cfg.enable_fc1_activation_per_token_scale is True
+    native = kernel._workspace_config(FleetParams(8, 64, 256))
+    assert native.enable_fc1_activation_per_token_scale is True
 
 
 def test_nvfp4_shim_config_rejects_invalid_ikr_combos():
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        MegaMoENvfp4Config,
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
+        Sm100BlockScaledMoeConfig,
     )
 
     base = dict(
         rank=0,
         world_size=1,
-        num_tokens_per_rank=64,
+        max_tokens_per_rank=64,
         num_topk=2,
         num_total_experts=8,
         hidden=256,
         intermediate=256,
-        enable_in_kernel_fc2_reduce=True,
+        quant_kind="nvfp4",
+        reduce_topk_in_kernel=True,
     )
-    # ikr requires a bf16 combine wire.
-    with pytest.raises(ValueError, match="in_kernel_fc2_reduce"):
-        MegaMoENvfp4Config(
-            **base,
-            in_kernel_fc2_reduce=True,
-            combine_dtype="nvfp4",
-            token_back_mode="reuse_dispatch_warps",
-        )
-    # ikr requires the topk score folded before fc2.
+    with pytest.raises(ValueError, match="Quantized combine"):
+        Sm100BlockScaledMoeConfig(**base, combine_dtype="nvfp4")
     with pytest.raises(ValueError, match="apply_routing_weights_before_fc2"):
-        MegaMoENvfp4Config(
-            **base,
-            in_kernel_fc2_reduce=True,
-            apply_routing_weights_before_fc2=False,
-        )
-    # ikr also needs the session's permission.
-    with pytest.raises(ValueError, match="enable_in_kernel_fc2_reduce"):
-        MegaMoENvfp4Config(
-            **{**base, "enable_in_kernel_fc2_reduce": False},
-            in_kernel_fc2_reduce=True,
-        )
-    # quantized combine wires are only wired for dispatch-warp token-back.
-    with pytest.raises(ValueError, match="reuse_dispatch_warps"):
-        MegaMoENvfp4Config(**base, combine_dtype="mxfp8")
-
-
-def test_tuner_is_valid_quantized_combine_rules():
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import tuner
-
-    # quantized combine excludes the in-kernel REDG reduce ...
-    assert not tuner.is_valid(
-        {
-            "in_kernel_fc2_reduce": True,
-            "token_back_mode": "reuse_dispatch_warps",
-        },
-        combine_format="16e2m1xbf16",
-    )
-    # ... and any non-dispatch-warp token-back.
-    assert not tuner.is_valid(
-        {"token_back_mode": "epi_warps"}, combine_format="16e2m1xbf16"
-    )
-    assert tuner.is_valid(
-        {"token_back_mode": "reuse_dispatch_warps"}, combine_format="32e4m3xe8m0"
-    )
-    # bf16 combine composes ikr with every token-back mode.
-    for mode in ("epi_warps", "standalone_warps", "reuse_dispatch_warps"):
-        assert tuner.is_valid({"in_kernel_fc2_reduce": True, "token_back_mode": mode})
+        Sm100BlockScaledMoeConfig(**base, apply_routing_weights_before_fc2=False)
 
 
 def test_autotune_nvfp4_candidates_cover_ikr():
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        nvfp4_candidates,
+    import dataclasses
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
+        Sm100BlockScaledMoeConfig,
+    )
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning import (
+        sm100_standard_candidates,
     )
 
-    cands = nvfp4_candidates(enable_in_kernel_fc2_reduce=True)
-    assert any(k["in_kernel_fc2_reduce"] for k in cands)
-    assert any(not k["in_kernel_fc2_reduce"] for k in cands)
-
-    # A quantized wire prunes to the valid subset: no ikr, dispatch-warp
-    # token-back only.
-    qcands = nvfp4_candidates(
-        combine_format="16e2m1xbf16", enable_in_kernel_fc2_reduce=True
+    cfg = Sm100BlockScaledMoeConfig(
+        rank=0,
+        world_size=1,
+        max_tokens_per_rank=64,
+        num_topk=2,
+        num_total_experts=8,
+        hidden=256,
+        intermediate=256,
+        quant_kind="nvfp4",
     )
-    assert qcands
-    assert all(
-        not k["in_kernel_fc2_reduce"] and k["token_back_mode"] == "reuse_dispatch_warps"
-        for k in qcands
-    )
-
-    # Without the session's permission the ikr axis disappears entirely.
-    pinned = nvfp4_candidates()
-    assert pinned and all(not k["in_kernel_fc2_reduce"] for k in pinned)
-    assert len(pinned) * 2 == len(cands)
+    cands = sm100_standard_candidates(cfg, allow_nondeterministic=True)
+    assert {k["reduce_topk_in_kernel"] for k in cands} == {False, True}
+    deterministic = sm100_standard_candidates(cfg)
+    assert deterministic and all(not k["reduce_topk_in_kernel"] for k in deterministic)
+    for wire in ("nvfp4", "mxfp8"):
+        quantized = sm100_standard_candidates(
+            dataclasses.replace(cfg, combine_dtype=wire), allow_nondeterministic=True
+        )
+        assert quantized and all(not k["reduce_topk_in_kernel"] for k in quantized)
 
 
 def test_bf16_nvfp4_ikr_permission_and_candidates():
@@ -2403,7 +2195,7 @@ def test_nvfp4_minimax_multirank(check):
 
 
 @pytest.mark.arch_blackwell
-def test_public_nvfp4_prepared_weights_forward_and_graph():
+def test_public_nvfp4_prepared_weights_forward_and_graph(monkeypatch):
     _require_cuda()
     import torch
     from flashinfer import moe_ep
@@ -2413,6 +2205,8 @@ def test_public_nvfp4_prepared_weights_forward_and_graph():
     )
 
     rank, world = _launcher_ranks()
+    if world == 1:
+        monkeypatch.setenv("MEGA_NO_DIST", "1")
     boot = moe_ep.BootstrapConfig(rank=rank, world_size=world)
     moe_ep.ensure_moe_ep_cuda_device(boot)
     config = moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(

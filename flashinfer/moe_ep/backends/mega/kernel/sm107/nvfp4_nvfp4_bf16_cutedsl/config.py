@@ -91,36 +91,22 @@ class Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     die_aware: Literal["off", "on", "expert_half"] = "off"
 
     def __post_init__(self) -> None:
+        if self.batch_invariant is not False:
+            from ...cudnn_config import cudnn_contract
+
+            cudnn_contract(self)
+            return
         validate_feature_config(self)
         if self.die_aware not in ("off", "on", "expert_half"):
             raise ValueError(f"unknown die_aware {self.die_aware!r}")
         if self.die_aware != "off" and (
-            self.kernel_variant != "genphase"
-            or self.shared_expert is not None
-            or self.batch_invariant
+            self.kernel_variant != "genphase" or self.shared_expert is not None
         ):
             raise ValueError(
                 "die_aware requires kernel_variant='genphase', no shared expert "
                 "and batch_invariant=False"
             )
-        if not self.batch_invariant and (
-            self.swiglu_alpha is not None or self.swiglu_beta is not None
-        ):
+        if self.swiglu_alpha is not None or self.swiglu_beta is not None:
             raise ValueError(
-                "custom Rubin activation constants require batch_invariant=True"
+                "This MegaMoE config does not support custom SwiGLU constants"
             )
-        if type(self.batch_invariant) is not bool:
-            raise ValueError("batch_invariant must be a bool.")
-        if self.batch_invariant:
-            for name, value in _MANUAL_LAUNCH_DEFAULTS.items():
-                if getattr(self, name) is None:
-                    setattr(self, name, value)
-            from ...sm100.common.nvfp4_batch_invariant import (
-                validate_nvfp4_batch_invariant,
-            )
-
-            if self.kernel_name != "sm107_nvfp4_nvfp4_bf16_cutedsl":
-                raise ValueError(
-                    "batch_invariant requires the specified SM107 NVFP4 backend"
-                )
-            validate_nvfp4_batch_invariant(self, arch="sm_107")
