@@ -938,6 +938,20 @@ __global__ void generalLayerNorm(T const* input, Tw const* gemma, Tw const* beta
   T const clamp_min = cuda_cast<T>(clamp_ptr ? clamp_ptr[0] : -FLT_MAX);
   T const clamp_max = cuda_cast<T>(clamp_ptr ? clamp_ptr[1] : FLT_MAX);
 
+  // Ordinary min/max can replace a NaN with the lower bound, even for a null clamp_ptr.
+  auto clamp = [=](T val) {
+    if constexpr (std::is_same_v<T, float2>) {
+      return make_float2(isnan(val.x) ? val.x : cuda_clamp(val.x, clamp_min.x, clamp_max.x),
+                         isnan(val.y) ? val.y : cuda_clamp(val.y, clamp_min.y, clamp_max.y));
+    } else if constexpr (std::is_same_v<T, float>) {
+      return isnan(val) ? val : cuda_clamp(val, clamp_min, clamp_max);
+    } else if constexpr (num_elems_T == 2) {
+      return __hmin2_nan(__hmax2_nan(val, clamp_min), clamp_max);
+    } else {
+      return __hmin_nan(__hmax_nan(val, clamp_min), clamp_max);
+    }
+  };
+
   // The quantized data type's maximum value (upper-bound).
   static constexpr float MAX_QUANT_VAL = QuantTypeStaticVals<QuantT>::MAX_VAL;
   // The minimum scaling factor (lower-bound)
@@ -1017,6 +1031,14 @@ __global__ void generalLayerNorm(T const* input, Tw const* gemma, Tw const* beta
   // out = normed / scale, matching RMSNormQuant.
   const float_packed_t scale_orig_quant = cuda_cast<float_packed_t>(
       with_per_tensor_scaling ? 1.0f / (*scale_orig_quant_per_tensor) : 0.0f);
+
+  auto max_nan = [](T_scalar a, T_scalar b) {
+    if constexpr (std::is_same_v<T_scalar, float>) {
+      return (isnan(a) || a > b) ? a : b;
+    } else {
+      return __hmax_nan(a, b);
+    }
+  };
   T_scalar amax = 1e-6f;
   local_sum = 0.f;
 
@@ -1027,13 +1049,18 @@ __global__ void generalLayerNorm(T const* input, Tw const* gemma, Tw const* beta
     T val = cuda_cast<T>(compute_layernorm(val_f, s_mean, s_variance, gemma, beta, i));
 
     if (with_per_token_scaling) {
-      val = cuda_clamp(val, clamp_min, clamp_max);
-      amax = cuda_max(cuda_max<T_scalar, T>(cuda_abs(val)), amax);
+      val = clamp(val);
+      T const magnitude = cuda_abs(val);
+      if constexpr (num_elems_T == 2) {
+        amax = max_nan(amax, max_nan(magnitude.x, magnitude.y));
+      } else {
+        amax = max_nan(amax, magnitude);
+      }
       if constexpr (USE_SHMEM) {
         shmem[i] = val;
       }
     } else if (with_per_tensor_scaling) {
-      val = cuda_clamp(val, clamp_min, clamp_max);
+      val = clamp(val);
       reinterpret_cast<QuantT_packed_t*>(normed_output_quant)[output_index] =
           cuda_cast<QuantT_packed_t>(cuda_cast<float_packed_t>(val) * scale_orig_quant);
     } else {
@@ -1046,7 +1073,18 @@ __global__ void generalLayerNorm(T const* input, Tw const* gemma, Tw const* beta
   }
 
   if (with_per_token_scaling) {
-    float abs_max_f = blockAllReduceMax(cuda_cast<float>(amax));
+    // After clearing the sign bit, NaNs sort above infinity as unsigned integers.
+    unsigned const bits = __float_as_uint(fabsf(cuda_cast<float>(amax)));
+    __shared__ unsigned warp_max[32];
+    auto warp = cg::tiled_partition<32>(cg::this_thread_block());
+    unsigned const peak = cg::reduce(warp, bits, cg::greater<unsigned>());
+    unsigned const lane = warp.thread_rank();
+    if (lane == 0) warp_max[warp.meta_group_rank()] = peak;
+    __syncthreads();
+    unsigned const partial = lane < warp.meta_group_size() ? warp_max[lane] : 0u;
+    float const abs_max_f = __uint_as_float(cg::reduce(warp, partial, cg::greater<unsigned>()));
+    // Otherwise the scale floor would replace a NaN row scale with a finite value.
+    has_fp8_min_scaling = has_fp8_min_scaling && !isnan(abs_max_f);
     float const dynamic_per_token_scale =
         has_fp8_min_scaling ? fminf(MAX_QUANT_VAL / abs_max_f, MIN_SCALING_FACTOR_RCP)
                             : (MAX_QUANT_VAL / abs_max_f);
@@ -1056,6 +1094,8 @@ __global__ void generalLayerNorm(T const* input, Tw const* gemma, Tw const* beta
           cuda_cast<float_packed_t>(USE_SHMEM ? shmem[i] : input[input_row_offset + i]);
       if constexpr (!USE_SHMEM) {
         val_f = compute_layernorm(val_f, s_mean, s_variance, gemma, beta, i);
+        // Match the bounded values used for amax when they were not cached.
+        if (clamp_ptr) val_f = cuda_cast<float_packed_t>(clamp(cuda_cast<T>(val_f)));
       }
 
       reinterpret_cast<QuantT_packed_t*>(normed_output_quant)[output_index] =

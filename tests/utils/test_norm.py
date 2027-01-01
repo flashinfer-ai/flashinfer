@@ -1078,6 +1078,31 @@ def test_layernorm_quant(
     assert default_check([y_ref], [y], max_mismatch_pct=1.0, min_cos_sim=None)
 
 
+@pytest.mark.parametrize("hidden_size", [16, 17])  # packed and scalar CUDA paths
+@pytest.mark.parametrize("quant_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("nan_source", ["input", "weight", "bias"])
+def test_layernorm_quant_cuda_nan(hidden_size, quant_dtype, nan_source, monkeypatch):
+    monkeypatch.setattr(flashinfer.norm, "_USE_CUDA_NORM", True)
+    x = torch.zeros(2, hidden_size, dtype=torch.bfloat16, device="cuda")
+    gamma = torch.ones(hidden_size, dtype=torch.float32, device="cuda")
+    beta = torch.arange(hidden_size, dtype=torch.float32, device="cuda") - 8
+    scale = torch.ones(1, dtype=torch.float32, device="cuda")
+
+    # A NaN input affects its entire row. A NaN weight or bias affects only
+    # its own column, even when the adjacent column shares a packed load.
+    if nan_source == "input":
+        x[0, 0] = torch.nan
+    elif nan_source == "weight":
+        gamma[0] = torch.nan
+    else:
+        beta[1] = torch.nan
+
+    out = torch.empty_like(x, dtype=quant_dtype)
+    flashinfer.norm.layernorm_quant(out, x, gamma, beta, scale)
+    ref = layer_norm_quant(x, gamma, beta, scale, quant_dtype)
+    torch.testing.assert_close(out.float(), ref.float(), rtol=0, atol=0, equal_nan=True)
+
+
 @pytest.mark.parametrize("backend", ["cuda", "cute-dsl"])
 def test_layernorm_quant_invalid_inputs(backend, monkeypatch):
     if backend == "cuda":
