@@ -79,6 +79,50 @@ def test_identified_scope_excludes_legacy_without_mutation(
     assert path.read_bytes() == before
 
 
+def test_refuse_process_cache_replacement(scoped, tmp_path):
+    tuner, calls = scoped
+    with autotune_v2(measurement_policy=_EAGER, allow_cache_replacement=False):
+        assert _choose(tuner) == 1
+    calls.clear()
+    with autotune_v2(
+        mode="replay", measurement_policy=_EAGER, allow_cache_replacement=False
+    ):
+        assert _choose(tuner) == 1
+
+    with (
+        pytest.raises(RuntimeError, match="replace the process cache"),
+        autotune_v2(
+            cache_root=tmp_path / "draft",
+            measurement_policy=_EAGER,
+            allow_cache_replacement=False,
+        ),
+    ):
+        pytest.fail("entered the draft model's tuning context")
+    assert not tuner.is_tuning_mode
+    assert len(tuner._managed_stores) == 1
+    assert _choose(tuner) == 1
+    assert not calls
+
+    # A temporary store can share the root but use a different policy.
+    with autotune_v2(
+        cache_scope="context", measurement_policy=_GRAPH, allow_cache_replacement=False
+    ):
+        assert _choose(tuner) == 2
+    calls.clear()
+    with (
+        pytest.raises(RuntimeError, match="replace the process cache"),
+        autotune_v2(
+            mode="replay", measurement_policy=_GRAPH, allow_cache_replacement=False
+        ),
+    ):
+        pytest.fail("replaced the process store with a previously visited store")
+    assert _choose(tuner) == 1
+    assert not calls
+    with autotune_v2(mode="replay", measurement_policy=_GRAPH):
+        assert _choose(tuner) == 2
+    assert _choose(tuner) == 2
+
+
 def test_scoped_store_does_not_replace_ambient_on_error(scoped):
     tuner, calls = scoped
     with autotune_v2(measurement_policy=_EAGER):

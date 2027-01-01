@@ -86,6 +86,14 @@ attachments are last-wins. `cache_scope="context"` instead selects the store onl
 inside the context, without changing the ambient pointer. Both use the same
 store registry, measurement identities and atomic persistence.
 
+For a target model and a speculative draft that should share one process store,
+pass `allow_cache_replacement=False` on each `autotune_v2` call. The first
+attachment succeeds. A different root or environment (including a change in
+measurement policy) raises `RuntimeError` before entering the context, leaving
+bare lookups on the original store. This check is local to the calling process
+and does not constrain later calls that omit the flag. Use `cache_scope="context"`
+when the draft intentionally needs its own store.
+
 An identified context scope (a managed store or a nonempty explicit measurement
 policy) excludes legacy-loaded and bundled winners. The legacy serving state
 remains available outside the scope. With `persistent_cache=False` and no policy
