@@ -30,7 +30,7 @@ Notes on test construction:
   torch.topk, so zero entries would outrank negative routed weights
   (TopK/Sigmoid methods); positive logits keep the oracle valid. Tie-free
   values make strict id comparison meaningful.
-- The kernel's within-expert ordering of the permuted buffer is not part of the
+- By default, the kernel's within-expert ordering of the permuted buffer is not part of the
   contract; permutation outputs are checked via invariants (round-trip through
   permuted_idx_to_token_idx, per-expert padded segments, uniqueness) rather
   than element-wise equality.
@@ -110,6 +110,49 @@ def make_bias(num_experts, dtype, seed):
     gen = torch.Generator().manual_seed(seed)
     perm = torch.randperm(num_experts, generator=gen)
     return ((perm.float() - num_experts / 2) / 64.0).to(dtype).cuda()
+
+
+@pytest.mark.parametrize(
+    "num_experts,offset,count",
+    [(128, 0, 128), (128, 32, 32), (256, 0, 256), (384, 5, 259)],
+)
+def test_deterministic_expert_slots(num_experts, offset, count):
+    logits = make_logits(300, num_experts, torch.float32, 42, hot_expert=37)
+    previous = torch.get_deterministic_debug_mode()
+    try:
+        torch.use_deterministic_algorithms(True)
+        result = trtllm_gen_routing(
+            logits,
+            None,
+            RoutingMethodType.Renormalize,
+            6,
+            local_expert_offset=offset,
+            local_num_experts=count,
+        )
+    finally:
+        torch.set_deterministic_debug_mode(previous)
+
+    # Each expert receives its selected tokens in input order. Pad only
+    # between queues, keeping non-local assignments out of both maps.
+    selected = logits.topk(6).indices.cpu()
+    queues = []
+    for expert in range(offset, offset + count):
+        tokens = (selected == expert).nonzero()[:, 0].tolist()
+        queues.extend(tokens)
+        queues.extend([-1] * (-len(tokens) % 8))
+    assert result.total_num_padded_tokens.item() == len(queues)
+    assert result.permuted_idx_to_token_idx[: len(queues)].tolist() == queues
+
+    ids = result.topk_ids
+    slots = result.expanded_idx_to_permuted_idx
+    active = ids >= 0
+    assert (slots[~active] == -1).all()
+    assert torch.equal(
+        result.cta_idx_xy_to_batch_idx[slots[active] // 8] + offset, ids[active]
+    )
+    assert torch.equal(
+        result.permuted_idx_to_token_idx[slots[active]], active.nonzero()[:, 0]
+    )
 
 
 def check_selection(result, permute_info, ref_scores, top_k):
