@@ -18,6 +18,11 @@ Native SM100 knobs use `cluster_shape_mn=(M, N)`. Legacy
 `cluster_shape_mnk` dictionaries require retuning; renaming the key does not
 make the saved tactic compatible.
 
+Each CTA of a standard cluster loads 1/M of the token scale-factor tile and
+multicasts it, so every slice must be a whole 128 bytes. MXFP8 and MXFP4/MXFP8
+tiles admit cluster M up to 4, or 8 at N = 256. NVFP4 tiles admit cluster M up
+to 8, or 16 at N = 256 or K = 256.
+
 See [VENDOR.md](../../../kernels/cutedsl_megamoe/VENDOR.md) for source pins and
 [SKILL.md](../../../kernels/cutedsl_megamoe/SKILL.md) for regeneration.
 

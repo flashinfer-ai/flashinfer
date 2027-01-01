@@ -157,3 +157,38 @@ def test_default_profiles_pass_batch_validation(runtime, kind, wire):
     for capacity in runtime.PROD1_TOKEN_BUCKETS:
         if capacity * config.top_k * HIDDEN < 2**31:
             runtime._kernel(config, moe_ep.FleetParams(896, capacity, HIDDEN), 8)
+
+
+# Largest cluster M the Kimi kernel runs per tile on B200: every CTA of a
+# cluster multicasts 1/M of the token scale-factor tile, and slices under 128
+# bytes fault with a misaligned address.
+@pytest.mark.parametrize(
+    "kind,tile,limit",
+    [
+        ("nvfp4", (256, 128, 128), 8),
+        ("nvfp4", (256, 240, 256), 16),
+        ("mxfp4_mxfp8", (256, 128, 128), 4),
+        ("mxfp4_mxfp8", (256, 224, 128), 8),
+    ],
+)
+def test_cluster_limit(runtime, kind, tile, limit):
+    fleet = moe_ep.FleetParams(24, 128, 1024)
+    for cluster_m in (2, 4, 8, 16):
+        config = moe_ep.Sm100_KimiK3_MegaMoeConfig(
+            intermediate_size=512,
+            top_k=3,
+            situ_beta=4.0,
+            situ_linear_beta=25.0,
+            quant_kind=kind,
+            knobs={
+                "mma_tiler_mnk": tile,
+                "cluster_shape_mn": (cluster_m, 1),
+                "fallback_cluster_shape_mn": None,
+            },
+        )
+        if cluster_m <= limit:
+            kernel = runtime._kernel(config, fleet, 1)
+            assert kernel.cluster_shape_mn == (cluster_m, 1)
+            continue
+        with pytest.raises(ValueError, match="128 bytes"):
+            runtime._kernel(config, fleet, 1)

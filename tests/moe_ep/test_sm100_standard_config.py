@@ -66,6 +66,82 @@ def test_standard_explicit_invalid_tile_is_rejected(native):
         make_config(2048, knobs=knobs)
 
 
+# Largest cluster M the standard kernel runs per tile on B200: every CTA of a
+# cluster multicasts 1/M of the token scale-factor tile, and slices under 128
+# bytes fault with a misaligned address.
+_CLUSTER_LIMITS = [
+    ("nvfp4", (256, 128, 128), 8),
+    ("nvfp4", (128, 64, 128), 8),
+    ("nvfp4", (256, 64, 256), 16),
+    ("nvfp4", (256, 256, 128), 16),
+    ("mxfp8_e4m3", (256, 128, 128), 4),
+    ("mxfp8_e4m3", (256, 256, 128), 8),
+    ("mxfp8_e5m2", (128, 64, 128), 4),
+    ("mxfp4_mxfp8", (256, 128, 128), 4),
+    ("mxfp4_mxfp8", (128, 256, 128), 8),
+]
+
+
+@pytest.mark.parametrize("kind,tile,limit", _CLUSTER_LIMITS)
+def test_standard_cluster_limit(kind, tile, limit):
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
+        Sm100BlockScaledMoeConfig,
+    )
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning import (
+        is_valid_sm100_knobs,
+    )
+
+    fields = dict(
+        num_total_experts=8,
+        max_tokens_per_rank=128,
+        num_topk=4,
+        hidden=1024,
+        intermediate=512,
+        rank=0,
+        world_size=1,
+        quant_kind=kind,
+        mma_tiler_mnk=tile,
+    )
+    base = Sm100BlockScaledMoeConfig(**fields)
+    for cluster_m in (1, 2, 4, 8, 16) if tile[0] == 128 else (2, 4, 8, 16):
+        cluster = (cluster_m, 1)
+        if cluster_m <= limit:
+            config = Sm100BlockScaledMoeConfig(**fields, cluster_shape_mn=cluster)
+            assert config.cluster_shape_mn == cluster
+            assert is_valid_sm100_knobs({"cluster_shape_mn": cluster}, base)
+            continue
+        with pytest.raises(ValueError, match="128 bytes"):
+            Sm100BlockScaledMoeConfig(**fields, cluster_shape_mn=cluster)
+        assert not is_valid_sm100_knobs({"cluster_shape_mn": cluster}, base)
+
+
+@pytest.mark.parametrize(
+    "kind,knobs,refused",
+    [
+        ("mxfp8_e4m3", {"cluster_shape_mnk": (4, 1, 1)}, False),
+        ("mxfp8_e4m3", {"cluster_shape_mnk": (8, 1, 1)}, True),
+        ("mxfp8_e5m2", {"cluster_shape_mnk": (16, 1, 1)}, True),
+        ("mxfp4_mxfp8", {"cluster_shape_mnk": (8, 1, 1)}, True),
+        ("mxfp8_e4m3", {"cluster_shape_mn": (8, 1)}, True),
+        ("nvfp4", {"cluster_shape_mnk": (16, 1, 1)}, False),
+        (
+            "nvfp4",
+            {"cluster_shape_mnk": (16, 1, 1), "mma_tiler_mnk": (256, 128, 128)},
+            True,
+        ),
+    ],
+)
+def test_standard_cluster_knobs_are_limited(kind, knobs, refused):
+    if not refused:
+        cfg = make_config(64, kind=kind, knobs=knobs)
+        assert cfg.cluster_shape_mn == knobs["cluster_shape_mnk"][:2]
+        return
+    with pytest.raises(ValueError) as excinfo:
+        make_config(64, kind=kind, knobs=knobs)
+    # Native knob errors carry the configuration error as their cause.
+    assert "128 bytes" in f"{excinfo.value} {excinfo.value.__cause__}"
+
+
 def test_native_in_kernel_reduction_resolves_persistent_selection_before_validation():
     cfg = make_config(
         2048,
