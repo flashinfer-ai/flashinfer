@@ -2193,6 +2193,41 @@ def test_ragged_transform_algorithms(algo, num_rows, max_len, k, dtype, set_topk
     )
 
 
+@pytest.mark.parametrize("api", ["top_k", "ragged"])
+@pytest.mark.parametrize("algo", ["multi_cta", "filtered"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("offset", [1, 2])
+def test_unaligned_contiguous_rows(api, algo, dtype, offset, set_topk_algo):
+    """Native kernels on a contiguous view that starts `offset` elements into its
+    storage, so the rows cannot be read as 16-byte vectors."""
+    if algo == "filtered" and not can_implement_filtered_topk():
+        pytest.skip("GPU does not support filtered topk (requires 128KB shared memory)")
+
+    set_topk_algo(algo)
+
+    torch.manual_seed(42)
+    num_rows, max_len, k = 4, 32768, 256
+    storage = torch.randn(num_rows * max_len + offset, device="cuda", dtype=dtype)
+    scores = storage[offset:].view(num_rows, max_len)
+    assert scores.is_contiguous() and scores.data_ptr() % 16 != 0
+    ref_values = torch.topk(scores, k, dim=-1).values
+
+    if api == "top_k":
+        values, indices = flashinfer.top_k(scores, k)
+        torch.testing.assert_close(values, torch.gather(scores, -1, indices))
+    else:
+        offsets = torch.arange(
+            0, num_rows * max_len, max_len, device="cuda", dtype=torch.int32
+        )
+        lengths = torch.full((num_rows,), max_len, device="cuda", dtype=torch.int32)
+        output = flashinfer.top_k_ragged_transform(scores, offsets, lengths, k)
+        values = scores.flatten()[output.long()]
+
+    torch.testing.assert_close(
+        values.sort(dim=-1, descending=True).values, ref_values, rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize("algo", ["auto", "multi_cta", "filtered"])
 def test_algorithms_produce_same_topk_set(algo, set_topk_algo):
     """Test that all algorithms produce valid top-k sets."""
