@@ -1752,6 +1752,52 @@ def test_bf16q_fp8kv_transform_modes_run():
     )
 
 
+@pytest.mark.parametrize("head_dim,page_size,q_len", [(64, 32, 1), (128, 64, 7)])
+def test_bf16q_fp8kv_k_only_value_layout(head_dim, page_size, q_len):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for this attention test")
+    if get_compute_capability(torch.device(GPU_DEVICE))[0] != 10:
+        pytest.skip("This attention test requires SM100 or SM103 GPUs")
+
+    kv_len = 8192
+    num_pages = kv_len // page_size
+    query = torch.zeros(q_len, 8, head_dim, device=GPU_DEVICE, dtype=torch.bfloat16)
+    kv_cache = torch.zeros(
+        num_pages,
+        2,
+        1,
+        page_size,
+        head_dim,
+        device=GPU_DEVICE,
+        dtype=torch.float8_e4m3fn,
+    )
+    # Uniform attention must reproduce the same V row at every position. Distinct
+    # 16-byte groups expose a wrong TMA swizzle even when the output stays finite.
+    values = torch.arange(head_dim // 16, device=GPU_DEVICE, dtype=torch.float32)
+    values = values.repeat_interleave(16)
+    kv_cache[:, 1].copy_(values.to(kv_cache.dtype))
+    block_tables = torch.arange(num_pages, device=GPU_DEVICE, dtype=torch.int32)[
+        None, :
+    ]
+    seq_lens = torch.tensor([kv_len], device=GPU_DEVICE, dtype=torch.int32)
+    workspace = torch.zeros(workspace_size, dtype=torch.int8, device=GPU_DEVICE)
+
+    out = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+        query,
+        kv_cache,
+        workspace,
+        block_tables,
+        seq_lens,
+        kv_len,
+        bmm1_scale=1 / math.sqrt(head_dim),
+        q_len_per_req=q_len,
+        kv_layout="HND",
+        out_dtype=torch.bfloat16,
+        bf16q_fp8kv_transform_mode="k_only",
+    )
+    torch.testing.assert_close(out.float(), values.expand_as(out), rtol=0, atol=0)
+
+
 @parametrize_product(
     {
         "kv_layout": ["HND"],

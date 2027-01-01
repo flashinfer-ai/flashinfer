@@ -725,11 +725,12 @@ struct KernelParams {
     bool const storeTransformedKvInTmem{kernelMeta.mDataTypeKv == DATA_TYPE_E2M1 &&
                                         kernelMeta.mDataTypeQ == DATA_TYPE_E4M3 &&
                                         maxHeadDimKv >= 128 && isSwapsMmaAb};
-    // Whether swizzle is needed for K/V.
-    bool const swizzleKv{storeTransformedKvInTmem || !transformsKv};
-    // Whether we can reshape the TMA box for K/V to widen it to 128B.
+    bool const swizzleK{storeTransformedKvInTmem || !transformsKv};
+    // K-only transform widens K, but the PV MMA reads FP8 V directly from swizzled shared memory.
+    bool const swizzleV{swizzleK || kernelMeta.mEnablesBf16QFp8KvKOnlyTransform};
+    // K and V share a reshape factor, so both must allow row merging.
     bool const canReshapeTmaKv{isPagedKv(options.mQkvLayout) &&
-                               options.mHeadDimQk == options.mHeadDimV && !swizzleKv &&
+                               options.mHeadDimQk == options.mHeadDimV && !swizzleK && !swizzleV &&
                                canUseTmaKvReshape(options, kernelMeta.mDataTypeK, /*isK*/ true) &&
                                canUseTmaKvReshape(options, kernelMeta.mDataTypeV, /*isK*/ false)};
     // The reshape factor for K/V TMA box: aim for 128B box width.
@@ -801,7 +802,7 @@ struct KernelParams {
     // Build tma descriptor for K.
     params.tmaK_ = buildNdTmaDescriptor(
         options, kernelMeta.mDataTypeK, shapeK, strideK, tileShapeK, const_cast<void*>(kPtr),
-        /*swizzled = */ swizzleKv, /*unpack4b = */ storeTransformedKvInTmem);
+        /*swizzled = */ swizzleK, /*unpack4b = */ storeTransformedKvInTmem);
 
     bool const useSparseMlaSlidingWindowKvPool = options.mHasSlidingWindowKvPool &&
                                                  options.isSparseMla() &&
@@ -818,12 +819,12 @@ struct KernelParams {
       params.tmaKSlidingWindowKvPool_ =
           buildNdTmaDescriptor(options, kernelMeta.mDataTypeK, shapeKSlidingWindow, strideK,
                                tileShapeK, const_cast<void*>(options.slidingWindowKvPoolPtr),
-                               /*swizzled = */ swizzleKv, /*unpack4b = */ storeTransformedKvInTmem);
+                               /*swizzled = */ swizzleK, /*unpack4b = */ storeTransformedKvInTmem);
     }
 
     params.tmaV_ = buildNdTmaDescriptor(
         options, kernelMeta.mDataTypeV, shapeV, strideV, tileShapeV, const_cast<void*>(vPtr),
-        /*swizzled = */ swizzleKv, /*unpack4b = */ storeTransformedKvInTmem);
+        /*swizzled = */ swizzleV, /*unpack4b = */ storeTransformedKvInTmem);
 
     // If the KV dtype is E2m1, additional scaling factors are needed for dequant.
     if (kernelMeta.mDataTypeKv == DATA_TYPE_E2M1) {
