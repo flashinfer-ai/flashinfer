@@ -105,3 +105,37 @@ def test_axioms_policy():
     r = _lake("exe", "axioms", timeout=600)
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-3000:]
     assert "0 with sorry, 0 violations" in r.stdout, r.stdout
+
+
+def test_nvfp4_generator_entrypoint_overwrites_stale_cases_and_reports_counts(
+    tmp_path, capsys, monkeypatch
+):
+    """Regenerate through __main__; CPU-only, with no GPU or Lean toolchain required."""
+    import runpy
+    import sys
+
+    with open(lean_cases_nvfp4.CASES_PATH, "rb") as committed_file:
+        expected_content = committed_file.read()
+    cases = lean_cases_nvfp4.moe_nvfp4_cases()
+    theorem_count = sum(case[3] for case in cases)
+    expected_summary = (
+        f"moe nvfp4 lean_cases coverage: cases={len(cases)} "
+        f"theorems={theorem_count} "
+        f"conformance-only={len(cases) - theorem_count}"
+    )
+
+    output_directory = tmp_path / "BIKernels"
+    output_directory.mkdir()
+    output_path = output_directory / "MoENvfp4Cases.lean"
+    output_path.write_bytes(expected_content + b"\nstale trailing content\n")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(lean_cases, "LEAN_DIR", str(tmp_path))
+        patcher.delitem(sys.modules, lean_cases_nvfp4.__name__)
+        runpy.run_module(lean_cases_nvfp4.__name__, run_name="__main__")
+
+    assert output_path.read_bytes() == expected_content
+    captured = capsys.readouterr()
+    assert captured.out == expected_summary + "\n"
+    assert captured.err == ""
+
