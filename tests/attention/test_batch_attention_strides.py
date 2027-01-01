@@ -297,3 +297,71 @@ def test_lazy_no_jit_missing_provider_is_actionable(monkeypatch, tmp_path):
     monkeypatch.delenv("FLASHINFER_DISABLE_JIT")
     _check(_run(wrapper, q, kv, out=out, lse=lse), expected)
     assert wrapper._independent_module.is_loaded
+
+
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+@pytest.mark.parametrize("causal", [False, True])
+def test_noncontiguous_query_output(layout, causal):
+    q, k, v, cpu, gpu, _ = _inputs(layout)
+    q_view = q.transpose(0, 1).contiguous().transpose(0, 1)
+    assert not q_view.is_contiguous()
+    expected = _gather_reference(layout, q, k, v, cpu, causal=causal)
+    wrapper = _plan(gpu, layout, causal=causal)
+
+    # Values, not just output stride, matter. A transposed query is supported
+    # by the kernel, but its default output must use contiguous NHD strides.
+    _check(_run(wrapper, q, (k, v)), expected)
+    actual = _run(wrapper, q_view, (k, v))
+    _check(actual, expected)
+    assert actual[0].is_contiguous()
+
+    out, lse = _buffers(q)
+    result = _run(wrapper, q_view, (k, v), out=out, lse=lse)
+    assert result[0] is out and result[1] is lse
+    _check(result, expected)
+
+
+@pytest.mark.parametrize("layout", ["transposed", "sliced"])
+def test_noncontiguous_output_rejected(layout):
+    q, k, v, _, gpu, _ = _inputs()
+    wrapper = _plan(gpu)
+    if layout == "transposed":
+        backing = torch.full_like(q.transpose(0, 1).contiguous(), 42)
+        out = backing.transpose(0, 1)
+    else:
+        backing = torch.full(
+            (q.shape[0], 2 * q.shape[1], q.shape[2]),
+            42,
+            dtype=q.dtype,
+            device=q.device,
+        )
+        out = backing[:, ::2, :]
+    assert not out.is_contiguous()
+    with pytest.raises(ValueError, match="out must be contiguous"):
+        _run(wrapper, q, (k, v), out=out)
+    # A contiguous kernel store to a sliced output would overwrite elements
+    # belonging to the other view of the same backing tensor.
+    assert torch.all(backing == 42)
+
+
+@pytest.mark.parametrize("layout", ["transposed", "sliced"])
+def test_noncontiguous_lse_rejected(layout):
+    q, k, v, _, gpu, _ = _inputs()
+    wrapper = _plan(gpu)
+    if layout == "transposed":
+        backing = torch.full(
+            (q.shape[1], q.shape[0]), 42, dtype=torch.float32, device=q.device
+        )
+        lse = backing.T
+    else:
+        backing = torch.full(
+            (q.shape[0], 2 * q.shape[1]), 42, dtype=torch.float32, device=q.device
+        )
+        lse = backing[:, ::2]
+    out = torch.full_like(q, 42)
+    assert not lse.is_contiguous()
+    with pytest.raises(ValueError, match="lse must be contiguous"):
+        _run(wrapper, q, (k, v), out=out, lse=lse)
+    # The kernel must not execute or overwrite another view's storage.
+    assert torch.all(backing == 42)
+    assert torch.all(out == 42)
