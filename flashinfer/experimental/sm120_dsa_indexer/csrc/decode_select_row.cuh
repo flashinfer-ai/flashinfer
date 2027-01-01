@@ -271,7 +271,7 @@ __device__ __noinline__ void rowsel_list_radix(RowSelShared* sh, int c, uint32_t
 
 // A cut bin with more keys than the list holds: radix passes over its keys,
 // read again.
-template <int kVecs>
+template <int kVecs, bool kNan>
 __device__ __noinline__ void rowsel_overflow(RowSelShared* sh, const float* src, int len, float lo,
                                              float hi, uint32_t above, int want, int32_t* out_i,
                                              float* out_s) {
@@ -284,9 +284,10 @@ __device__ __noinline__ void rowsel_overflow(RowSelShared* sh, const float* src,
     const int base = (tid + v * kSelThreads) * 4;
     float4 f = make_float4(0.f, 0.f, 0.f, 0.f);
     if (base < len) f = __ldcg(reinterpret_cast<const float4*>(src + base));
-    const float y[4] = {f.x, f.y, f.z, f.w};
+    float y[4] = {f.x, f.y, f.z, f.w};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
+      if constexpr (kNan) y[j] = nan_last(y[j]);
       act[v * 4 + j] = base + j < len && y[j] >= lo && !(y[j] >= hi);
       k[v * 4 + j] = score_order(y[j]);
       ids[v * 4 + j] = base + j;
@@ -295,13 +296,15 @@ __device__ __noinline__ void rowsel_overflow(RowSelShared* sh, const float* src,
   rowsel_finish<kVecs * 4>(sh, k, ids, act, above, want, out_i, out_s);
 }
 
-// A row of len (top_k, kVecs * 4096] keys, kVecs float4 a thread.
-template <int kVecs>
+// A row of len (top_k, kVecs * 4096] keys, kVecs float4 a thread. kNan: src
+// may hold NaNs (the ragged scan's scores; the paged scan stores -inf).
+template <int kVecs, bool kNan>
 __device__ __forceinline__ void rowsel_row(RowSelShared& sh, const float* src, int len, int top_k,
                                            int32_t* out_i, float* out_s) {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  // Keys past the row read as -inf, below every cut (the row has more than
-  // top_k keys), so no loop masks them.
+  // Keys past the row read as -inf for register safety, and every histogram
+  // and emit/list pass guards id < len so padded slots cannot collide with
+  // real -inf (or normalized-NaN) keys in bin 0.
   float x[kVecs][4];
 #pragma unroll
   for (int v = 0; v < kVecs; ++v) {
@@ -313,12 +316,18 @@ __device__ __forceinline__ void rowsel_row(RowSelShared& sh, const float* src, i
     x[v][1] = base + 1 < len ? f.y : ninf;
     x[v][2] = base + 2 < len ? f.z : ninf;
     x[v][3] = base + 3 < len ? f.w : ninf;
+    if constexpr (kNan) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) x[v][j] = nan_last(x[v][j]);
+    }
   }
   __syncthreads();
 #pragma unroll
   for (int v = 0; v < kVecs; ++v)
 #pragma unroll
-    for (int j = 0; j < 4; ++j) atomicAdd(&sh.hist[rowsel_bin(x[v][j])], 1u);
+    for (int j = 0; j < 4; ++j) {
+      if ((tid + v * kSelThreads) * 4 + j < len) atomicAdd(&sh.hist[rowsel_bin(x[v][j])], 1u);
+    }
   __syncthreads();
   rowsel_cut(&sh, 4096, top_k);
   const uint32_t cut = sh.cut[0], above = sh.cut[1], in_cut = sh.cut[2];
@@ -334,8 +343,9 @@ __device__ __forceinline__ void rowsel_row(RowSelShared& sh, const float* src, i
     for (int v = 0; v < kVecs; ++v)
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const float xv = x[v][j];
         const int id = (tid + v * kSelThreads) * 4 + j;
+        if (id >= len) continue;
+        const float xv = x[v][j];
         if (xv >= top) {
           const uint32_t at = atomicAdd(&sh.out_n, 1u);
           out_i[at] = id;
@@ -353,8 +363,10 @@ __device__ __forceinline__ void rowsel_row(RowSelShared& sh, const float* src, i
 #pragma unroll
     for (int v = 0; v < kVecs; ++v)
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        cls += x[v][j] >= top ? 1u : listed && x[v][j] >= lo ? 0x10000u : 0u;
+      for (int j = 0; j < 4; ++j) {
+        if ((tid + v * kSelThreads) * 4 + j < len)
+          cls += x[v][j] >= top ? 1u : listed && x[v][j] >= lo ? 0x10000u : 0u;
+      }
     uint32_t inc = cls;
 #pragma unroll
     for (int d = 1; d < 32; d <<= 1) {
@@ -382,8 +394,9 @@ __device__ __forceinline__ void rowsel_row(RowSelShared& sh, const float* src, i
       for (int v = 0; v < kVecs; ++v)
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          const float xv = x[v][j];
           const int id = (tid + v * kSelThreads) * 4 + j;
+          if (id >= len) continue;
+          const float xv = x[v][j];
           if (xv >= top) {
             if (stage) {
               st_i[a0] = id;
@@ -469,7 +482,7 @@ __device__ __forceinline__ void rowsel_row(RowSelShared& sh, const float* src, i
     return;
   }
   __syncthreads();  // the staged writes share the histogram's space
-  rowsel_overflow<kVecs>(&sh, src, len, lo, hi, above, want, out_i, out_s);
+  rowsel_overflow<kVecs, kNan>(&sh, src, len, lo, hi, above, want, out_i, out_s);
 }
 
 // Rewrites the n selected ids (of a row of at most kRowSelKeys keys) in
@@ -503,7 +516,7 @@ __device__ __noinline__ void rowsel_sort_ids(RowSelShared& sh, const float* src,
   for (uint32_t b = bits; b != 0u; b &= b - 1u) {
     const int id = tid * 32 + __ffs(b) - 1;
     out_i[at] = id;
-    if (out_s) out_s[at] = __fadd_rn(src[id], 0.0f);
+    if (out_s) out_s[at] = __fadd_rn(nan_last(src[id]), 0.0f);
     ++at;
   }
 }
@@ -528,7 +541,7 @@ __device__ __noinline__ void rowsel_stream(RowSelShared& sh, const float* src, i
     for (int i = tid; i < nb; i += kSelThreads) sh.hist[i] = 0u;
     __syncthreads();
     for (int i = tid; i < len; i += kSelThreads) {
-      const uint32_t k = score_order(src[i]);
+      const uint32_t k = score_order(nan_last(src[i]));
       if ((k & pmask) == prefix) atomicAdd(&sh.hist[(k >> shift) & (nb - 1)], 1u);
     }
     __syncthreads();
@@ -549,7 +562,7 @@ __device__ __noinline__ void rowsel_stream(RowSelShared& sh, const float* src, i
     const int i = i0 + tid;
     bool keep = false;
     if (i < len) {
-      const uint32_t k = score_order(src[i]) & pmask;
+      const uint32_t k = score_order(nan_last(src[i])) & pmask;
       keep = k > prefix || (done && k == prefix);
     }
     const uint32_t b = __ballot_sync(0xffffffffu, keep);
@@ -561,7 +574,7 @@ __device__ __noinline__ void rowsel_stream(RowSelShared& sh, const float* src, i
     int taken = 0;
     for (int top = len - 1; top >= 0 && taken < rest; top -= kSelThreads) {
       const int i = top - tid;
-      const bool eq = i >= 0 && (score_order(src[i]) & pmask) == prefix;
+      const bool eq = i >= 0 && (score_order(nan_last(src[i])) & pmask) == prefix;
       uint32_t total;
       const int rank = taken + static_cast<int>(rowsel_excl_sum(eq ? 1u : 0u, sh.wsum, total));
       if (eq && rank < rest) atomicOr(bm + (i >> 5), 1u << (i & 31));
@@ -579,7 +592,7 @@ __device__ __noinline__ void rowsel_stream(RowSelShared& sh, const float* src, i
     for (uint32_t b = h == 0 ? b0 : b1; b != 0u; b &= b - 1u) {
       const int id = (w0 + h) * 32 + __ffs(b) - 1;
       out_i[at] = id;
-      if (out_s) out_s[at] = __fadd_rn(src[id], 0.0f);
+      if (out_s) out_s[at] = __fadd_rn(nan_last(src[id]), 0.0f);
       ++at;
     }
   }
@@ -689,14 +702,14 @@ __device__ __forceinline__ void rowsel_body(const Params& p, RowSelShared& sh, i
   if (len <= top_k) {
     for (int i = tid; i < top_k; i += kSelThreads) {
       out_i[i] = i < len ? i : -1;
-      if (out_s) out_s[i] = i < len ? src[i] : -__int_as_float(0x7f800000);
+      if (out_s) out_s[i] = i < len ? nan_last(src[i]) : -__int_as_float(0x7f800000);
     }
   } else if (len <= 4 * kSelThreads) {
-    rowsel_row<1>(sh, src, len, top_k, out_i, out_s);
+    rowsel_row<1, kSplit>(sh, src, len, top_k, out_i, out_s);
   } else if (len <= 8 * kSelThreads) {
-    rowsel_row<2>(sh, src, len, top_k, out_i, out_s);
+    rowsel_row<2, kSplit>(sh, src, len, top_k, out_i, out_s);
   } else {
-    rowsel_row<4>(sh, src, len, top_k, out_i, out_s);
+    rowsel_row<4, kSplit>(sh, src, len, top_k, out_i, out_s);
   }
   bool mapped = p.cand != nullptr;
   if constexpr (kSplit) {

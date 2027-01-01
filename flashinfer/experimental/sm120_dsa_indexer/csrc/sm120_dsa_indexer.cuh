@@ -157,6 +157,20 @@ __device__ __forceinline__ uint32_t score_order(float s) {
   return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
+// A NaN score (only from non-finite inputs) ranks last, as -inf: the
+// selection's bins, ranges and compares then agree on every key.
+__device__ __forceinline__ float nan_last(float s) { return s == s ? s : -INFINITY; }
+
+// score_order(+inf). Arithmetic makes positive NaNs, whose keys are larger.
+constexpr uint32_t kInfOrder = 0xff800000u;
+
+// The larger of a and b, or NaN if either is (fmaxf drops it).
+__device__ __forceinline__ float fmax_nan(float a, float b) {
+  float m;
+  asm("max.NaN.f32 %0, %1, %2;" : "=f"(m) : "f"(a), "f"(b));
+  return m;
+}
+
 // The score of an order key (score_order's inverse; -0.0 comes back +0.0).
 __device__ __forceinline__ float order_value(uint32_t o) {
   return __uint_as_float((o & 0x80000000u) ? (o & 0x7fffffffu) : ~o);
@@ -2115,6 +2129,24 @@ __device__ __forceinline__ void sel_sweep(const float* sc, int b0, int b1, F&& f
   for (; i < b1; ++i) f(i, sc[i]);
 }
 
+// A row whose scores include a NaN: the scan stores it as it is, and its order
+// key, above +inf's, ends the row's range. Rewrites each NaN of sc[0, n) as
+// -inf (nan_last) and [lo, hi] as the range of the result. Off the scan's
+// per-score path, which it would slow.
+__device__ __forceinline__ void sel_repair_nan(float* sc, int n, int t, uint32_t& lo,
+                                               uint32_t& hi) {
+  uint32_t a = 0xffffffffu, b = 0u;
+  for (int i = t; i < n; i += 32) {
+    const float v = sc[i], u = nan_last(v);
+    if (v != v) sc[i] = u;
+    a = min(a, score_order(u));
+    b = max(b, score_order(u));
+  }
+  lo = __reduce_min_sync(0xffffffffu, a);
+  hi = __reduce_max_sync(0xffffffffu, b);
+  __syncwarp();  // the row's scores are read by other lanes
+}
+
 // One warp's exact top-k of row r from its scores sc[0, n) (ids are
 // positions); [lo, hi] spans their order keys.
 //  1. The cut bin: a histogram of hb bins, by value over [lo, hi] for a row
@@ -2146,6 +2178,7 @@ __device__ __forceinline__ void sel_row(const ScoreParams& p, int r, const float
   int32_t* out_i = p.fin_p.indices + static_cast<int64_t>(r) * K;
   float* out_s = score_row(p.fin_p.scores, static_cast<int64_t>(r) * K);
   const int want = min(K, max(n, 0));
+  if (hi > kInfOrder) sel_repair_nan(const_cast<float*>(sc), n, t, lo, hi);
   // Multiples of 32: each lane owns whole words of the kept bitmap.
   const int per = ((n + kT - 1) / kT + 31) & ~31;
   const int b0 = min(n, t * per), b1 = min(n, b0 + per);
@@ -2972,6 +3005,7 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
                     ((res_it / kSlots) & 1) ^ 1u);  // its selection done
         int rks[kBlockQ], rke[kBlockQ];
         float rtau[kBlockQ];
+        uint32_t ninf_tau = 0u;
 #pragma unroll
         for (int qi = 0; qi < kBlockQ; ++qi) {
           const int r = row0 + qi;
@@ -2979,6 +3013,9 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
           rks[qi] = ok ? __ldg(p.row_ks + r) : 0;
           rke[qi] = ok ? __ldg(p.row_ke + r) : 0;
           rtau[qi] = kMode == Mode::kScan && ok ? __ldg(p.tau + r) : INFINITY;
+          if constexpr (kMode == Mode::kScan && !kMask) {
+            if (rtau[qi] == -INFINITY) ninf_tau |= 1u << qi;
+          }
         }
         // EXACT: this phase's view of the listed row's state (stable during the
         // launch; the previous launch's last pick wrote it).
@@ -3227,7 +3264,8 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
               }
               if constexpr (kFloatRange) {
                 rlo[qi] = fminf(rlo[qi], fminf(in_0 ? v_0 : INFINITY, in_1 ? v_1 : INFINITY));
-                rhi[qi] = fmaxf(rhi[qi], fmaxf(in_0 ? v_0 : -INFINITY, in_1 ? v_1 : -INFINITY));
+                rhi[qi] =
+                    fmax_nan(rhi[qi], fmax_nan(in_0 ? v_0 : -INFINITY, in_1 ? v_1 : -INFINITY));
               } else {
                 const uint32_t o_0 = score_order(v_0), o_1 = score_order(v_1);
                 if (in_0) {
@@ -3250,6 +3288,8 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
             exact_scores(kf, qi, scale_0, scale_1, ksf, v_0, v_1);
             const int key_0 = key_base + g, key_1 = key_base + g + 8;
             if constexpr (kMask) mask_unlisted(p, row0 + qi, rks[qi], rke[qi], key_0, v_0, v_1);
+            v_0 = nan_last(v_0);
+            v_1 = nan_last(v_1);
             const bool in_0 = t4 == 0 && key_0 >= rks[qi] && key_0 < rke[qi];
             const bool in_1 = t4 == 0 && key_1 >= rks[qi] && key_1 < rke[qi];
             const uint32_t o_0 = score_order(v_0), o_1 = score_order(v_1);
@@ -3314,11 +3354,12 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
             uint32_t m0[kBlockQ], m1[kBlockQ];
 #pragma unroll
             for (int qi = 0; qi < kBlockQ; ++qi) {
+              const bool all_in = !kMask && ((ninf_tau >> qi) & 1u);
               m0[qi] = __ballot_sync(0xffffffffu, t4 == 0 && key_0 >= rks[qi] && key_0 < rke[qi] &&
-                                                      v_0[qi] >= rtau[qi] &&
+                                                      (all_in || v_0[qi] >= rtau[qi]) &&
                                                       !(kMask && v_0[qi] == -INFINITY));
               m1[qi] = __ballot_sync(0xffffffffu, t4 == 0 && key_1 >= rks[qi] && key_1 < rke[qi] &&
-                                                      v_1[qi] >= rtau[qi] &&
+                                                      (all_in || v_1[qi] >= rtau[qi]) &&
                                                       !(kMask && v_1[qi] == -INFINITY));
             }
             // Most tiles add nothing: one uniform test of every row's masks.
@@ -3334,12 +3375,12 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
               int32_t* id = ws_id + qi * kWarpCap + ws_n[qi];
               if ((m0[qi] >> lane) & 1u) {
                 const int at = __popc(m0[qi] & below);
-                sc[at] = v_0[qi];
+                sc[at] = nan_last(v_0[qi]);
                 id[at] = key_0 - rks[qi];
               }
               if ((m1[qi] >> lane) & 1u) {
                 const int at = n0 + __popc(m1[qi] & below);
-                sc[at] = v_1[qi];
+                sc[at] = nan_last(v_1[qi]);
                 id[at] = key_1 - rks[qi];
               }
               ws_n[qi] += n;
