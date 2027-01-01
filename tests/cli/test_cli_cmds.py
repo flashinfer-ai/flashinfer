@@ -244,7 +244,7 @@ def test_find_uv_outside_activated_environment(monkeypatch, tmp_path, location):
     environment is activated. A stale UV is ignored."""
     import flashinfer.__main__ as main
 
-    uv = tmp_path / str(location) / "uv"
+    uv = tmp_path / str(location) / ("uv.exe" if os.name == "nt" else "uv")
     uv.parent.mkdir()
     uv.write_text("#!/bin/sh\n")
     uv.chmod(0o755)
@@ -255,7 +255,12 @@ def test_find_uv_outside_activated_environment(monkeypatch, tmp_path, location):
     monkeypatch.setattr(main.sysconfig, "get_path", lambda _name: scripts)
 
     # The autouse fixture replaces main._find_uv, so call the original.
-    assert _find_uv() == (str(uv) if location else None)
+    found = _find_uv()
+    if location:
+        assert found is not None
+        assert os.path.normcase(found) == os.path.normcase(str(uv))
+    else:
+        assert found is None
 
 
 def test_pip_install_cmd_does_not_import_pip(monkeypatch, tmp_path):
