@@ -20,8 +20,12 @@ import ai_test_scope as scope
 
 WORKFLOW_TEXT = (ROOT / ".github/workflows/ci-bot-commands.yml").read_text()
 NOTE_MARKER = "<!-- flashinfer-bot:ci-bot-commands-note -->"
-PR_WORKFLOW_TEXT = (ROOT / ".github/workflows/pr-test-dispatch.yml").read_text()
-RUNNER_WORKFLOW_TEXT = (ROOT / ".github/workflows/pr-test.yml").read_text()
+PR_WORKFLOW_TEXT = (ROOT / ".github/workflows/pr-test-dispatch.yml").read_text(
+    encoding="utf-8"
+)
+RUNNER_WORKFLOW_TEXT = (ROOT / ".github/workflows/pr-test.yml").read_text(
+    encoding="utf-8"
+)
 
 requires_posix_bash = unittest.skipIf(
     sys.platform == "win32", "runs bash steps of the CI workflows"
