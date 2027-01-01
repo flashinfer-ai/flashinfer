@@ -700,6 +700,19 @@ def allocate_moe_sort_buffers(
         num_tokens, top_k, num_local_experts, tile_tokens_dim
     )
 
+    return _allocate_moe_sort_buffers(
+        num_tokens, top_k, max_num_tiles, max_num_permuted_tokens, device
+    )
+
+
+def _allocate_moe_sort_buffers(
+    num_tokens: int,
+    top_k: int,
+    max_num_tiles: int,
+    max_num_permuted_tokens: int,
+    device: str,
+) -> Dict[str, torch.Tensor]:
+    """Allocate routing outputs with independent tile and padded-row bounds."""
     return {
         "out_tile_idx_to_expert_idx": torch.empty(
             (max_num_tiles,), dtype=torch.int32, device=device
