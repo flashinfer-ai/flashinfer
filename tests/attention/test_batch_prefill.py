@@ -362,3 +362,45 @@ def test_sizing_and_failed_plan_do_not_pin_cuda_graph_backend():
         wrapper.plan(**plan_inputs)
     wrapper.plan(**_small_plan_inputs((65, 63)))
     assert wrapper._backend == "fa3"
+
+
+@pytest.mark.parametrize(
+    "module_kind",
+    ["primary_equal_stride", "independent_paged", "single_prefill"],
+)
+def test_fa2_prefill_modules_have_no_duplicate_entry_kernels(module_kind: str):
+    """Multi-TU FA2 prefill modules must not emit duplicate CUDA entry kernels.
+
+    Duplicated __global__ registrations across mask_mode TUs in one .so trigger
+    CUDA API errors under compute-sanitizer --report-api-errors=extended and
+    bloat module cubins. Covers full (batch_prefill.cu), paged-only
+    (batch_prefill_paged.cu), and single-prefill (single_prefill.cu) surfaces.
+    """
+    from flashinfer.jit.attention.modules import (
+        _gen_batch_prefill_independent_paged_module,
+        _gen_batch_prefill_primary_module,
+        gen_single_prefill_module,
+    )
+    from tests.jit.test_helpers.jit_utils import assert_unique_entry_kernels
+
+    common_kwargs = dict(
+        backend="fa2",
+        dtype_q=torch.float16,
+        dtype_kv=torch.float16,
+        dtype_o=torch.float16,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        pos_encoding_mode=0,
+        use_sliding_window=False,
+        use_logits_soft_cap=False,
+        use_fp16_qk_reduction=False,
+    )
+    if module_kind == "primary_equal_stride":
+        spec = _gen_batch_prefill_primary_module(dtype_idx=torch.int32, **common_kwargs)
+    elif module_kind == "independent_paged":
+        spec = _gen_batch_prefill_independent_paged_module(
+            dtype_idx=torch.int32, **common_kwargs
+        )
+    else:
+        spec = gen_single_prefill_module(**common_kwargs)
+    assert_unique_entry_kernels(spec)

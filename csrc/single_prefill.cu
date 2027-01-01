@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <flashinfer/attention/cascade.cuh>
 #include <flashinfer/attention/mask.cuh>
 #include <flashinfer/pos_enc.cuh>
 
@@ -29,6 +30,16 @@ template <uint32_t HEAD_DIM_QK, uint32_t HEAD_DIM_VO, PosEncodingMode POS_ENCODI
           typename AttentionVariant, typename Params>
 cudaError_t SinglePrefillWithKVCacheDispatched(Params params, typename Params::DTypeO* tmp,
                                                cudaStream_t stream);
+
+// Explicit instantiations owned by single_prefill.cu to satisfy `extern template`
+// declarations in the per-mask kernel TUs without duplicating CUDA entry kernels.
+template cudaError_t MergeStates<DTypeO, DTypeO>(DTypeO* v, float* s, DTypeO* v_merged,
+                                                 float* s_merged, uint32_t num_index_sets,
+                                                 uint32_t seq_len, uint32_t num_heads,
+                                                 uint32_t head_dim, cudaStream_t stream);
+template cudaError_t AttentionSum<DTypeO, DTypeO>(DTypeO* v, DTypeO* v_sum, uint32_t num_index_sets,
+                                                  uint32_t seq_len, uint32_t num_heads,
+                                                  uint32_t head_dim, cudaStream_t stream);
 
 }  // namespace flashinfer
 

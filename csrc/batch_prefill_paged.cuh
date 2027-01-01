@@ -20,6 +20,18 @@ static_assert(PAGED_KV_STRIDE_MODE == PAGED_KV_STRIDE_MODE_RUNTIME ||
                   PAGED_KV_STRIDE_MODE == PAGED_KV_STRIDE_MODE_INDEPENDENT,
               "Unsupported PAGED_KV_STRIDE_MODE");
 
+// Explicit instantiations owned by this host TU (batch_prefill.cu or
+// batch_prefill_paged.cu) to satisfy `extern template` declarations in both
+// paged and ragged per-mask kernel TUs without duplicating CUDA entry kernels.
+namespace flashinfer {
+template cudaError_t VariableLengthMergeStates<DTypeO, DTypeO, IdType>(
+    DTypeO* v, float* s, IdType* indptr, DTypeO* v_merged, float* s_merged, uint32_t max_seq_len,
+    uint32_t* seq_len, uint32_t num_heads, uint32_t head_dim, bool enable_pdl, cudaStream_t stream);
+template cudaError_t VariableLengthAttentionSum<DTypeO, DTypeO, IdType>(
+    DTypeO* v, IdType* indptr, DTypeO* v_sum, uint32_t max_seq_len, uint32_t* seq_len,
+    uint32_t num_heads, uint32_t head_dim, bool enable_pdl, cudaStream_t stream);
+}  // namespace flashinfer
+
 void BatchPrefillWithPagedKVCacheRun(TensorView float_workspace_buffer,
                                      TensorView int_workspace_buffer, Array<int64_t> plan_info_vec,
                                      TensorView q, TensorView paged_k_cache,

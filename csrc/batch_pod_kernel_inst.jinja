@@ -13,6 +13,13 @@
 using namespace flashinfer;
 
 namespace flashinfer {
+// Instantiated once per module in batch_pod.cu to avoid registering duplicate
+// merge entry kernels across mask_mode TUs.
+extern template cudaError_t VariableLengthMergeStates<DTypeO, DTypeO, IdType>(
+    DTypeO* v, float* s, IdType* indptr, DTypeO* v_merged, float* s_merged, uint32_t max_seq_len,
+    uint32_t* seq_len, uint32_t num_heads, uint32_t head_dim, bool enable_pdl,
+    cudaStream_t stream);
+
 constexpr auto use_custom_mask_p = {{ mask_mode_p }} == MaskMode::kCustom;
 constexpr auto use_custom_mask_d = {{ mask_mode_d }} == MaskMode::kCustom;
 // Not sure about the below declaration

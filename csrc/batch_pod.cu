@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <flashinfer/attention/cascade.cuh>
 #include <flashinfer/attention/variants.cuh>
 #include <flashinfer/pos_enc.cuh>
 
@@ -30,6 +31,12 @@ cudaError_t BatchPODWithKVCacheTensorDispatched(PrefillParams prefill_params,
                                                 typename DecodeParams::DTypeO* tmp_v_d,
                                                 float* tmp_s_d, bool enable_pdl,
                                                 cudaStream_t stream, int* sm_aware_sched);
+
+// Explicit instantiation owned by batch_pod.cu to satisfy `extern template`
+// declarations in the 16 per-mask kernel TUs without duplicating CUDA entry kernels.
+template cudaError_t VariableLengthMergeStates<DTypeO, DTypeO, IdType>(
+    DTypeO* v, float* s, IdType* indptr, DTypeO* v_merged, float* s_merged, uint32_t max_seq_len,
+    uint32_t* seq_len, uint32_t num_heads, uint32_t head_dim, bool enable_pdl, cudaStream_t stream);
 
 }  // namespace flashinfer
 
