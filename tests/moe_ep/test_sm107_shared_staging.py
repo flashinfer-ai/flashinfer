@@ -222,8 +222,7 @@ def test_shared_staging_separate_input(cuda_device):
         "padded_columns",
         "prequantized",
         "disabled",
-        "large_capacity",
-        "large_blocked_scales",
+        "excess_rows",
     ],
 )
 def test_shared_staging_fallback(cuda_device, monkeypatch, mode):
@@ -235,15 +234,17 @@ def test_shared_staging_fallback(cuda_device, monkeypatch, mode):
     )
     if mode == "disabled":
         monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "0")
-    capacity = 65_536 if mode == "large_capacity" else 137
+    capacity = 137
     hidden = 160 if mode == "padded_columns" else 128
     kind = "mxfp8_e5m2" if mode == "e5m2" else "mxfp8_e4m3"
     x = torch.randn((7, hidden * 2), device=cuda_device, dtype=torch.bfloat16)[:, ::2]
     if mode != "strided":
         x = x.contiguous()
     workspace = _workspace(capacity, hidden, cuda_device, kind)
-    if mode == "large_blocked_scales":
-        monkeypatch.setattr(workspace.shared_x_sf, "numel", lambda: 2**31 + 1)
+    if mode == "excess_rows":
+        monkeypatch.setattr(
+            workspace, "shared_staging_rows", lambda _: (2**31 - 1) // 128 * 128 + 1
+        )
     sf = None
     if mode == "prequantized":
         x, sf = quantize_mxfp8_block32(x, workspace.shared_x.dtype)

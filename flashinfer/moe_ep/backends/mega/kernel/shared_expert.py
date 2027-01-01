@@ -119,7 +119,8 @@ def stage_shared_inputs(
     elif x.shape[0] != count or (sf is not None and sf.shape[0] != count):
         # The layer caches validation by layout across changing live row counts.
         raise MoEEpConfigError("shared inputs and scales must match live token rows")
-    # The fused launch pads grid.y to 128 rows and uses int32 offsets.
+    # The fused launch pads grid.x to 128 rows (int32 row count), maps
+    # 1024-column blocks to grid.y (CUDA limit 65535), and uses int64 offsets.
     if (
         x.is_cuda
         and x.dtype == torch.bfloat16
@@ -127,9 +128,8 @@ def stage_shared_inputs(
         and x.shape[-1] % 128 == 0
         and shared.kind == "mxfp8_e4m3"
         and os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") != "0"
-        and staged_rows <= 65_535 // 128 * 128
-        and workspace.shared_x.numel() <= 2**31
-        and workspace.shared_x_sf.numel() <= 2**31
+        and staged_rows <= (2**31 - 1) // 128 * 128
+        and x.shape[-1] <= 65_535 * 1024
     ):
         stage = _shared_bf16_stager()
         if stage is not None:
