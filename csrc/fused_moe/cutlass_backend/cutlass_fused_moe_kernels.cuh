@@ -2927,7 +2927,7 @@ void doGatedActivation(ActivationOutputType* output, GemmOutputType const* gemm_
 template <class T, class GemmOutputType, class ScaleBiasType, class ActFn,
           TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType BlockScalingType,
           bool DISABLE_FP4_QUANT_FAST_MATH = false, typename NVFP4_4OVER6_CONFIG = std::false_type,
-          bool WriteFp8BlockScale = false>
+          bool WriteFp8BlockScale = false, bool ReuseFp8Activation = false>
 __global__ __launch_bounds__(MAX_ACTIVATION_THREADS_PER_BLOCK) void doActivationKernel(
     T* output, GemmOutputType const* gemm_result, float const* fp8_quant,
     ScaleBiasType const* bias_ptr, bool bias_is_broadcast, int64_t const* expert_first_token_offset,
@@ -2971,11 +2971,10 @@ __global__ __launch_bounds__(MAX_ACTIVATION_THREADS_PER_BLOCK) void doActivation
               : TmaWarpSpecializedGroupedGemmInput::MinKDimAlignmentMXFPX;
   int64_t const padded_inter_size = ceilDiv(inter_size, min_k_dim_alignment) * min_k_dim_alignment;
 
-  int64_t const num_valid_tokens = expert_first_token_offset[num_experts_per_node];
-
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaGridDependencySynchronize();
 #endif
+  int64_t const num_valid_tokens = expert_first_token_offset[num_experts_per_node];
   for (int64_t token = blockIdx.x; token < num_valid_tokens; token += gridDim.x) {
     size_t gemm_result_offset = token * inter_size * gated_size_mul;
     size_t output_offset = token * inter_size;
@@ -3064,8 +3063,11 @@ __global__ __launch_bounds__(MAX_ACTIVATION_THREADS_PER_BLOCK) void doActivation
         BlockScalingType == TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE &&
         fp8_token_dequant_scale != nullptr;
 
+    // Specialize the single-vector case so the other kernels do not have to
+    // keep an FP32 vector live across the reduction.
+    ComputeElem activation{};
     float token_quant_scale = quant_scale;
-    if (use_per_token_fp8_quant) {
+    if (ReuseFp8Activation || use_per_token_fp8_quant) {
       float thread_amax = 0.0f;
       for (int64_t elem_index = start_offset; elem_index < num_elems_in_col; elem_index += stride) {
         auto gate_act = compute_activation(elem_index);
@@ -3073,12 +3075,36 @@ __global__ __launch_bounds__(MAX_ACTIVATION_THREADS_PER_BLOCK) void doActivation
         for (int i = 0; i < ComputeElem::kElements; ++i) {
           thread_amax = fmaxf(thread_amax, fabsf(gate_act[i]));
         }
+        if constexpr (ReuseFp8Activation) {
+          activation = gate_act;
+          break;  // At most one vector per thread.
+        }
       }
 
-      using BlockReduce = cub::BlockReduce<float, MAX_ACTIVATION_THREADS_PER_BLOCK>;
-      __shared__ typename BlockReduce::TempStorage reduce_storage;
+      float row_amax;
+      if constexpr (ReuseFp8Activation) {
+        // The launcher rounds up to whole warps. Lanes past the end contribute zero.
+        __shared__ float warp_amax[MAX_ACTIVATION_THREADS_PER_BLOCK / WARP_SIZE];
+        CUTLASS_PRAGMA_UNROLL
+        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+          thread_amax = fmaxf(thread_amax, __shfl_xor_sync(0xffffffff, thread_amax, offset));
+        }
+        if (tid % WARP_SIZE == 0) {
+          warp_amax[tid / WARP_SIZE] = thread_amax;
+        }
+        __syncthreads();
+        if (tid == 0) {
+          row_amax = warp_amax[0];
+          for (int warp = 1; warp < blockDim.x / WARP_SIZE; ++warp) {
+            row_amax = fmaxf(row_amax, warp_amax[warp]);
+          }
+        }
+      } else {
+        using BlockReduce = cub::BlockReduce<float, MAX_ACTIVATION_THREADS_PER_BLOCK>;
+        __shared__ typename BlockReduce::TempStorage reduce_storage;
+        row_amax = BlockReduce(reduce_storage).Reduce(thread_amax, FloatMaxOp{});
+      }
       __shared__ float shared_token_quant_scale;
-      float const row_amax = BlockReduce(reduce_storage).Reduce(thread_amax, FloatMaxOp{});
       if (tid == 0) {
         float const quant = computeSafeFP8QuantScale(row_amax);
         float residual = 1.0f;
@@ -3095,7 +3121,8 @@ __global__ __launch_bounds__(MAX_ACTIVATION_THREADS_PER_BLOCK) void doActivation
     }
 
     for (int64_t elem_index = start_offset; elem_index < num_elems_in_col; elem_index += stride) {
-      auto post_act_val = compute_activation(elem_index) * token_quant_scale;
+      auto post_act_val =
+          (ReuseFp8Activation ? activation : compute_activation(elem_index)) * token_quant_scale;
 
       if constexpr (IsNVFP4 || IsMXFP8) {
         // We use GemmOutputType as the intermediate compute type as that should always be
@@ -3267,11 +3294,15 @@ void doActivation(T* output, GemmOutputType const* gemm_result, float const* fp8
           ? CVT_ELTS_PER_THREAD
           : (128 / std::min(sizeof_bits<T>::value, sizeof_bits<GemmOutputType>::value));
   int64_t const loads_per_row = std::max<int64_t>(inter_size / elem_per_thread, int64_t{1});
-  // The per-token FP8 quant path reduces the row amax with
-  // cub::BlockReduce<float, MAX_ACTIVATION_THREADS_PER_BLOCK>, which requires
-  // blockDim.x to match the compile-time block size, so force a full block there.
+  // Only the single-vector SwiGLU kernels support a variable number of warps
+  // for per-token FP8. The generic per-token reduction needs a full block.
+  bool const reuse_activation = std::is_same_v<T, __nv_fp8_e4m3> && !use_fpx_block_scaling &&
+                                fp8_token_dequant_scale &&
+                                loads_per_row <= MAX_ACTIVATION_THREADS_PER_BLOCK &&
+                                (activation_type.activation_type == ActivationType::Swiglu ||
+                                 activation_type.activation_type == ActivationType::SwigluBias);
   int64_t const threads =
-      fp8_token_dequant_scale != nullptr
+      fp8_token_dequant_scale && !reuse_activation
           ? MAX_ACTIVATION_THREADS_PER_BLOCK
           : std::min<int64_t>(MAX_ACTIVATION_THREADS_PER_BLOCK,
                               tensorrt_llm::common::roundUp(loads_per_row, int64_t{WARP_SIZE}));
@@ -3295,14 +3326,25 @@ void doActivation(T* output, GemmOutputType const* gemm_result, float const* fp8
                                    NVFP4ActivationKernelSelector<T, GemmOutputType, ScaleBiasType>{
                                        activation_type.activation_type});
   } else if constexpr (std::is_same_v<T, __nv_fp8_e4m3>) {
-    fn =
-        use_mxfp8_block_scaling
-            ? selectActivationKernel<T, GemmOutputType, ScaleBiasType,
-                                     TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::MXFPX,
-                                     false, std::false_type>(activation_type.activation_type)
-            : selectActivationKernel<T, GemmOutputType, ScaleBiasType,
-                                     TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE,
-                                     false, std::false_type>(activation_type.activation_type);
+    if (reuse_activation) {
+      constexpr auto scaling = TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE;
+      using SwiGLU = GLUAdaptor<cutlass::epilogue::thread::SiLu>;
+      fn = activation_type.activation_type == ActivationType::Swiglu
+               ? &doActivationKernel<T, GemmOutputType, ScaleBiasType, SwiGLU, scaling, false,
+                                     std::false_type, false, true>
+               : &doActivationKernel<T, GemmOutputType, ScaleBiasType, SwigluBiasAdaptor, scaling,
+                                     false, std::false_type, false, true>;
+    } else {
+      fn = use_mxfp8_block_scaling
+               ? selectActivationKernel<
+                     T, GemmOutputType, ScaleBiasType,
+                     TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::MXFPX, false,
+                     std::false_type>(activation_type.activation_type)
+               : selectActivationKernel<
+                     T, GemmOutputType, ScaleBiasType,
+                     TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NONE, false,
+                     std::false_type>(activation_type.activation_type);
+    }
   } else
 #endif
   {
