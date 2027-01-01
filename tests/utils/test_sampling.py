@@ -2533,9 +2533,7 @@ def test_top_p_renorm_probs_per_request(batch_size, vocab_size):
 @pytest.mark.parametrize("vocab_size", [64, 2047, 2048])
 @pytest.mark.parametrize("ulp_gap", [1, 2])
 @pytest.mark.parametrize("top_p", [0.49, 0.51])
-def test_top_p_renorm_probs_adjacent_float32_probabilities(
-    vocab_size, ulp_gap, top_p
-):
+def test_top_p_renorm_probs_adjacent_float32_probabilities(vocab_size, ulp_gap, top_p):
     # Regression test for #11649: TopPRenormProbKernel (vocab_size < 2048) must
     # separate 1-ULP and 2-ULP adjacent probabilities rather than exiting early.
     a = torch.tensor(0.5, dtype=torch.float32)
