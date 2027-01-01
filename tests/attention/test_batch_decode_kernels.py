@@ -1659,3 +1659,23 @@ def test_tensor_core_decode_cuda_graph_padding_without_split_kv():
 
     o = wrapper.run(q, kv_data)
     torch.testing.assert_close(o, o_ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("num_qo_heads,num_kv_heads", [(33, 16), (7, 4), (16, 0)])
+def test_batch_decode_rejects_non_divisible_gqa_heads(num_qo_heads, num_kv_heads):
+    ws = torch.empty(32 << 20, dtype=torch.uint8, device="cuda")
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        ws, "NHD", use_tensor_cores=False, backend="fa2"
+    )
+    with pytest.raises(ValueError, match="positive multiple of num_kv_heads"):
+        wrapper.plan(
+            torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda"),
+            torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
+            torch.tensor([16, 16], dtype=torch.int32, device="cuda"),
+            num_qo_heads,
+            num_kv_heads,
+            256,
+            16,
+            q_data_type=torch.float16,
+            kv_data_type=torch.float16,
+        )

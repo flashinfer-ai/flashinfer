@@ -2238,6 +2238,12 @@ class BatchDecodeWithPagedKVCacheWrapper:
             o_data_type = q_data_type
         o_data_type = canonicalize_torch_dtype(o_data_type)
 
+        if num_kv_heads <= 0 or num_qo_heads <= 0 or num_qo_heads % num_kv_heads != 0:
+            raise ValueError(
+                f"num_qo_heads ({num_qo_heads}) must be a positive multiple of "
+                f"num_kv_heads ({num_kv_heads})."
+            )
+
         if self._auto_prefers_trtllm_gen(
             q_data_type,
             kv_data_type,
@@ -2839,6 +2845,12 @@ class BatchDecodeWithPagedKVCacheWrapper:
         if o_data_type is None:
             o_data_type = q_data_type
         o_data_type = canonicalize_torch_dtype(o_data_type)
+
+        if num_kv_heads <= 0 or num_qo_heads <= 0 or num_qo_heads % num_kv_heads != 0:
+            raise ValueError(
+                f"num_qo_heads ({num_qo_heads}) must be a positive multiple of "
+                f"num_kv_heads ({num_kv_heads})."
+            )
 
         if use_token_head_sf:
             if kv_data_type not in (torch.float8_e4m3fn, torch.float8_e5m2):
