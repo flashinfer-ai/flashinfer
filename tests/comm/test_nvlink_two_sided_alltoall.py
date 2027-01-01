@@ -657,5 +657,41 @@ def test_moe_alltoall_prepare(
     )
 
 
+@pytest.mark.parametrize("expert_count", [8704, 16388])
+@pytest.mark.parametrize("top_k", [3, 4])
+def test_moe_alltoall_prepare_without_expert_statistics_large_expert_count(
+    expert_count: int, top_k: int
+):
+    """Regression test for #11690: omitting expert_statistics when expert_count spans
+    multiple static-copy packets must neither leave unconsumed FIFO packets across
+    consecutive prepare calls nor deadlock when exceeding STEP_DEPTH."""
+    if not torch.cuda.is_available():
+        pytest.skip("Requires CUDA device")
+    torch.cuda.set_device(0)
+
+    ws_words = kernels.prepare_workspace_size_per_rank(1) // 8
+    workspace = torch.zeros(1, ws_words, dtype=torch.uint64, device="cuda")
+
+    ids_first = torch.arange(1, top_k + 1, dtype=torch.int32, device="cuda").unsqueeze(
+        0
+    )
+    ids_second = torch.arange(
+        top_k + 1, 2 * top_k + 1, dtype=torch.int32, device="cuda"
+    ).unsqueeze(0)
+
+    out_first = kernels.prepare(
+        ids_first, None, None, workspace, 1, 0, 1, expert_count, expert_count, top_k
+    )
+    out_second = kernels.prepare(
+        ids_second, None, None, workspace, 1, 0, 1, expert_count, expert_count, top_k
+    )
+    torch.cuda.synchronize()
+
+    assert out_first[7] is None
+    assert out_second[7] is None
+    assert torch.equal(out_first[0][:1], ids_first)
+    assert torch.equal(out_second[0][:1], ids_second)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
