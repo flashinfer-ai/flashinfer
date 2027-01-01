@@ -5545,6 +5545,11 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
   }
 
   void check_moe() const override {
+    if (args->split_gemm1_mn_bias) {
+      check_optional_per_expert_float_tensor(gemm1_alpha, "gemm1_alpha");
+      check_optional_per_expert_float_tensor(gemm1_beta, "gemm1_beta");
+      check_optional_per_expert_float_tensor(gemm1_clamp_limit, "gemm1_clamp_limit");
+    }
     validateStepGemm1ActivationParams(gemm1_alpha, gemm1_beta, activation_type);
     TVM_FFI_ICHECK(activation_type != ActivationType::SwigluStep ||
                    (mDtypeAct == btg::Dtype::E2m1 && mDtypeWeights == btg::Dtype::E2m1))
@@ -5702,6 +5707,23 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
     auto const hidden_size_output = gemm2_output_hidden_size();
     gemm2_output = _alloc_tensor({max_num_padded_tokens_gemm2, hidden_size_output}, dl_bfloat16,
                                  hidden_states.device());
+
+    if (args->split_gemm1_mn_bias) {
+      // Expert-ordered MXFP8 input, its swizzled scales (128-row padding covers both layouts), and
+      // the BF16 pre-activation.
+      split_gemm1_input = _alloc_tensor({max_num_padded_tokens_gemm1, args->hidden_size}, dl_uint8,
+                                        hidden_states.device());
+      split_gemm1_input_scale =
+          _alloc_tensor({tensorrt_llm::computeSwizzledLayoutSFSize(max_num_padded_tokens_gemm1,
+                                                                   args->hidden_size / 32)},
+                        dl_uint8, hidden_states.device());
+      activation_output = _alloc_tensor({max_num_padded_tokens_gemm1, 2 * args->intermediate_size},
+                                        dl_bfloat16, hidden_states.device());
+      workspace.permuted_hidden_states = split_gemm1_input.data_ptr();
+      workspace.permuted_hidden_states_scale =
+          static_cast<float*>(split_gemm1_input_scale.data_ptr());
+      workspace.activation_output = activation_output.data_ptr();
+    }
 
     // Setup workspace pointers
     workspace.hidden_states_scale_linear = nullptr;  // FP4 doesn't use linear scale
@@ -5868,6 +5890,8 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
   int32_t max_num_padded_tokens_gemm1{};
   int32_t max_num_padded_tokens_gemm2{};
   Optional<Tensor> gemm1_output_scale;
+  Tensor split_gemm1_input;
+  Tensor split_gemm1_input_scale;
   TensorView topk_ids;      // [num_tokens, top_k] - pre-computed or output top-k expert indices
   TensorView topk_weights;  // [num_tokens, top_k] - pre-computed or output top-k routing weights
 
@@ -6721,7 +6745,7 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
     Optional<int64_t> valid_hidden_size, Optional<int64_t> valid_intermediate_size,
     Optional<TensorView> workspace_buffer, bool query_workspace_size, int64_t nvfp4_4over6_code,
     Array<Tensor> localized_weights, Array<int64_t> localized_streams, int64_t localized_sm_count,
-    Array<Tensor> fc2_input_out) {
+    Array<Tensor> fc2_input_out, bool split_gemm1_lora_delta) {
   auto const gemm1_bias_type_enum = gemm1_lora_delta.has_value()
                                         ? batchedGemm::gemm::BiasType::Mn
                                         : batchedGemm::gemm::BiasType::None;
@@ -6734,6 +6758,13 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
   int64_t const totalExpertsPerToken = top_k + nFusedShared;
   int64_t const totalLocalExperts = local_num_experts + nFusedShared;
 
+  if (split_gemm1_lora_delta) {
+    TVM_FFI_ICHECK(num_tokens > 0 && hidden_states_scale.has_value() &&
+                   hidden_states_scale.value().numel() > 0 && gemm1_weights_scale.numel() > 0)
+        << "Split FC1 requires nonempty tokens and block scales";
+    TVM_FFI_ICHECK_LE(intermediate_size, std::numeric_limits<int32_t>::max() / 2)
+        << "The split FC1 output width must fit in int32";
+  }
   int64_t hidden_states_scale_vec_size = -1;
   if (hidden_states_scale.has_value()) {
     hidden_states_scale_vec_size =
@@ -6814,6 +6845,39 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
     }
   }
 
+  if (split_gemm1_lora_delta) {
+    TVM_FFI_ICHECK(gemm1_lora_delta.has_value() && !gemm1_bias.has_value() &&
+                   mDtypeAct == btg::Dtype::MxE4m3 && mDtypeWeights == btg::Dtype::MxE2m1 &&
+                   static_cast<ActivationType>(act_type) == ActivationType::Swiglu &&
+                   !per_token_scales.has_value())
+        << "Split FC1 requires an MXFP8 x MXFP4 SwiGLU MoE with gemm1_lora_delta";
+    TVM_FFI_ICHECK(
+        static_cast<RoutingInputMode>(routing_input_mode) != RoutingInputMode::FromLogits &&
+        !is_da_body_preparation && da_routing_metadata.empty() && localized_weights.empty() &&
+        nFusedShared == 0 && !workspace_buffer.has_value() && !query_workspace_size)
+        << "Split FC1 requires ordinary precomputed routing with per-call workspace";
+    TVM_FFI_ICHECK(!valid_hidden_size.has_value() && !valid_intermediate_size.has_value() &&
+                   hidden_size > 0 && hidden_size % 128 == 0 && intermediate_size > 0 &&
+                   intermediate_size % 128 == 0)
+        << "Split FC1 requires unpadded hidden and intermediate sizes divisible by 128";
+    check_gemm1_bias_mn(gemm1_lora_delta, gemm1_bias_type_enum, num_tokens, top_k,
+                        intermediate_size);
+    auto const& delta = gemm1_lora_delta.value();
+    auto const& scales = hidden_states_scale.value();
+    TVM_FFI_ICHECK(hidden_states.IsContiguous() && scales.IsContiguous() && delta.IsContiguous() &&
+                   scales.dtype().bits == 8 && scales.dtype().lanes == 1 &&
+                   scales.numel() == static_cast<int64_t>(num_tokens) * hidden_size / 32 &&
+                   scales.device().device_type == kDLCUDA &&
+                   delta.device().device_type == kDLCUDA &&
+                   scales.device().device_id == hidden_states.device().device_id &&
+                   delta.device().device_id == hidden_states.device().device_id)
+        << "Split FC1 requires contiguous inputs, byte scales and LoRA delta on the same device";
+    TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(hidden_states.data_ptr()) % 16 == 0 &&
+                   reinterpret_cast<uintptr_t>(delta.data_ptr()) % 16 == 0 &&
+                   reinterpret_cast<uintptr_t>(scales.data_ptr()) % 4 == 0)
+        << "Split FC1 requires 16-byte aligned activations and delta, and 4-byte aligned scales";
+  }
+
   bool const localized = !localized_weights.empty();
   if (localized) {
     // uGPU localization covers the plain NVFP4 gated path; see MoE::Runner::runLocalized.
@@ -6844,6 +6908,7 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
     auto args = std::make_unique<tensorrt_llm::kernels::trtllmgen_moe::MoE::MoERunnerArgs>();
     args->num_tokens = num_tokens;
     args->num_experts = num_experts;
+    args->split_gemm1_mn_bias = split_gemm1_lora_delta;
     // For E2m1, hidden_size is already multiplied by 2 above, so use it directly
     args->hidden_size = hidden_size;
     // GEMM2's N: roundUp(valid_hidden_size, 128) when valid dims are given (the caller-visible
