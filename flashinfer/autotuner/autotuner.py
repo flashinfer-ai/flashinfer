@@ -5759,7 +5759,7 @@ class AutoTuner:
                 return list(hit_shortlist)
             ranked_cache.pop(cache_key, None)
             pre_candidates = _ProfilingCandidates.from_runners(
-                runners, inputs, [tactic_key], race_default=False
+                runners, inputs, [tactic_key], race_default=self._in_v2_context
             )
             has_stronger, preserved_tactic = self._stronger_winner(
                 cache_key,
@@ -5933,13 +5933,13 @@ class AutoTuner:
                 [tactic_key],
                 race_default=-1 in valid_tactics,
             )
-            # Exhaustive v1 choose_one records race_default=False even when a
-            # runner with a tactic-pool signature explicitly enumerates -1; only
-            # require default-race coverage for preservation under managed v2.
-            preserve_candidates = (
-                profiling_candidates
-                if self._active_managed_store is not None
-                else pre_candidates
+            # Match choose_one coverage requirements (race_default=self._in_v2_context):
+            # exhaustive v1 choose_one records race_default=False even when a
+            # runner with a tactic-pool signature explicitly enumerates -1, while
+            # v2 consumers always require default-race coverage. Rebuild after
+            # prepare so runner hash reflects the prepared runner.
+            preserve_candidates = _ProfilingCandidates.from_runners(
+                runners, inputs, [tactic_key], race_default=self._in_v2_context
             )
             has_stronger, preserved_tactic = self._stronger_winner(
                 cache_key,

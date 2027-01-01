@@ -1633,6 +1633,56 @@ def _dist_preserve_worker(
             with autotune(False):
                 served = tuner.choose_one("dp_op", [runner], cfg, inp)
             assert served == (runner, 2), f"rank {rank} served {served}"
+        elif mode == "shadowed_file":
+            # Both ranks load the same exhaustive v1 file winner (0), shadowed by
+            # different valid bounded in-memory winners (rank 0 -> 2, rank 1 -> 3).
+            # Preservation must follow serving precedence (memory first) rather
+            # than agreeing on the shadowed file winner and leaving divergent serving.
+            v1_path = str(root / "shared_exhaustive_v1.json")
+            root.mkdir(parents=True, exist_ok=True)
+            if rank == 0:
+                seed_tuner = AutoTuner()
+                AutoTuner._instance = seed_tuner
+                set_autotune_process_group(None)
+                with autotune(True, max_candidates=0):
+                    assert seed_tuner.choose_one("dp_op", [runner], cfg, inp) == (
+                        runner,
+                        0,
+                    )
+                seed_tuner.save_configs(v1_path)
+                AutoTuner._instance = tuner
+            dist.barrier()
+
+            desired_mem = 2 if rank == 0 else 3
+
+            def profile_mem(self, r, inputs, tactic, tc, **kw):
+                return 0.5 if tactic == desired_mem else 5.0
+
+            AutoTuner._profile_single_kernel = profile_mem
+            set_autotune_process_group(None)
+            with autotune(True, max_candidates=2):
+                assert tuner.choose_one("dp_op", [runner], cfg, inp) == (
+                    runner,
+                    desired_mem,
+                )
+            tuner.load_configs(v1_path)
+            assert tuner._file_configs
+            with autotune(False):
+                assert tuner.choose_one("dp_op", [runner], cfg, inp) == (
+                    runner,
+                    desired_mem,
+                )
+
+            AutoTuner._profile_single_kernel = profile
+            set_autotune_process_group(dist.group.WORLD)
+            dist.barrier()
+            with autotune(True, max_candidates=2):
+                ranked = tuner.rank_tactics("dp_op", [runner], cfg, inp, k=2)
+            assert ranked == [2, 3]
+            dist.barrier()
+            with autotune(False):
+                served = tuner.choose_one("dp_op", [runner], cfg, inp)
+            assert served == (runner, 2), f"rank {rank} served {served}"
         del root
     finally:
         set_autotune_process_group(None)
@@ -1921,6 +1971,7 @@ def test_stronger_winner_preservation_requires_coverage_validity_and_group_agree
         "different_winners",
         "same_winner",
         "warm_hit_different_winners",
+        "shadowed_file",
     ):
         rdzv = f"file://{tmp_path}/dist_preserve_{mode}.rdzv"
         procs = [
