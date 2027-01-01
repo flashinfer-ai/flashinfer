@@ -42,9 +42,13 @@ def gen_nvlink_two_sided_alltoall_module() -> JitSpec:
     )
 
 
-def gen_trtllm_mnnvl_comm_module() -> JitSpec:
+def gen_trtllm_mnnvl_comm_module(spin_timeout_ns: int = 0) -> JitSpec:
     # This MNNVL path is supported on Hopper/Blackwell datacenter targets only.
     # Thor (SM11x) and RTX/consumer (SM12x) are intentionally excluded here.
+    #
+    # ``spin_timeout_ns`` > 0 bounds every wait on a peer: past the deadline the
+    # kernel reports and traps instead of spinning forever. It is a separate
+    # module, so the default (and AOT) build keeps the unbounded wait unchanged.
     nvcc_flags = current_compilation_context.get_nvcc_flags_list(
         supported_major_versions=[9, 10]
     )
@@ -53,12 +57,21 @@ def gen_trtllm_mnnvl_comm_module() -> JitSpec:
     # volatile-load only peers from the Lamport buffer. Larger world sizes use a
     # compact deterministic fallback: the runtime benefit is thin there, while
     # rank-specializing every case significantly increases JIT compile time.
+    if spin_timeout_ns <= 0:
+        return gen_jit_spec(
+            "trtllm_mnnvl_comm",
+            [
+                jit_env.FLASHINFER_CSRC_DIR / "trtllm_mnnvl_allreduce.cu",
+            ],
+            extra_cuda_cflags=nvcc_flags,
+        )
     return gen_jit_spec(
-        "trtllm_mnnvl_comm",
+        f"trtllm_mnnvl_comm_spin_timeout_{spin_timeout_ns}",
         [
             jit_env.FLASHINFER_CSRC_DIR / "trtllm_mnnvl_allreduce.cu",
         ],
-        extra_cuda_cflags=nvcc_flags,
+        extra_cuda_cflags=nvcc_flags
+        + [f"-DFLASHINFER_MNNVL_SPIN_TIMEOUT_NS={spin_timeout_ns}ULL"],
     )
 
 

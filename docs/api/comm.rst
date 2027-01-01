@@ -197,6 +197,17 @@ memory do not support this lifecycle.
 
     .. automethod:: __init__
 
+The MNNVL all-reduce kernels poll peer-written Lamport buffers with no timeout
+by default, so a rank whose peer never publishes (it crashed, took another
+dispatch path, or its writes are never observed) spins forever. Setting
+``FLASHINFER_MNNVL_TIMEOUT_S`` before the first MNNVL all-reduce call bounds
+every such wait: a rank that waits longer than that many seconds reports which
+wait was stuck and traps, so the call fails with a CUDA error instead of
+hanging. The CUDA context is unusable afterwards, so the process must restart.
+Time a rank spends preempted by another CUDA context on its GPU counts towards
+the deadline, so choose a value well above any expected stall. Unset or ``0``
+keeps the unbounded wait and builds the same kernels as before.
+
 ``create_allreduce_fusion_workspace(backend="specialized", ...)`` builds a
 :class:`SpecializedAllReduceFusionWorkspace`: the state of FlashInfer's
 specialized all-reduce fusion kernels plus a fallback workspace of the stock

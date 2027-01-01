@@ -6,6 +6,7 @@ MNNVL (Multi-Node NVLink) communication operations for FlashInfer.
 import functools
 import math
 import logging
+import os
 from types import SimpleNamespace
 from typing import Optional, Tuple, Union
 from enum import Enum
@@ -354,9 +355,47 @@ class MNNVLAllReduceFusionWorkspace(AllReduceFusionWorkspace):
         self._destroyed = True
 
 
+def _spin_timeout_ns() -> int:
+    """``FLASHINFER_MNNVL_TIMEOUT_S``: seconds a rank may wait for a peer.
+
+    Unset or 0 keeps the unbounded wait. Past the deadline the kernel reports
+    which wait was stuck and traps, so a peer that never publishes fails the
+    step instead of hanging it. The value does not change the protocol, so
+    ranks that read different values still interoperate. Time a rank spends
+    preempted by another CUDA context on its GPU counts towards the deadline.
+    """
+    raw = os.environ.get("FLASHINFER_MNNVL_TIMEOUT_S", "0")
+    try:
+        seconds = float(raw)
+    except ValueError as e:
+        raise ValueError(
+            f"FLASHINFER_MNNVL_TIMEOUT_S must be a number of seconds, got {raw!r}"
+        ) from e
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(
+            "FLASHINFER_MNNVL_TIMEOUT_S must be a finite number of seconds >= 0, "
+            f"got {raw!r}"
+        )
+    # Round up, so a tiny positive value never turns the guard off.
+    ns = math.ceil(seconds * 1e9)
+    if ns >= 2**64:
+        raise ValueError(
+            f"FLASHINFER_MNNVL_TIMEOUT_S={raw!r} does not fit in 64-bit nanoseconds"
+        )
+    return ns
+
+
 @functools.cache
 def get_trtllm_mnnvl_comm_module():
-    module = gen_trtllm_mnnvl_comm_module().build_and_load()
+    timeout_ns = _spin_timeout_ns()
+    # Without a timeout, call the generator with no argument so the default
+    # module keeps its name and flags.
+    spec = (
+        gen_trtllm_mnnvl_comm_module(timeout_ns)
+        if timeout_ns
+        else gen_trtllm_mnnvl_comm_module()
+    )
+    module = spec.build_and_load()
 
     @register_custom_op(
         "flashinfer::trtllm_mnnvl_allreduce_fusion",
