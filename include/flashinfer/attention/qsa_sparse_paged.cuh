@@ -430,21 +430,21 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
     const uint32_t warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
     const int stride = p.num_splits;
     const int64_t indices_row = int64_t(row) * p.indices_stride_row;
+    // The trailing column holds the row's valid-entry count, never a token index.
+    const int valid_count = p.indices[indices_row + p.topk];
+    const int valid_limit = min(max(valid_count, 0), p.topk);
 
     // Lane l < kWarpTokens owns this warp's token l of every tile.
     const int owned_column = int(kWarpTokens * warp + lane);
     auto load_index = [&](int tile) {
       const int column = tile * int(kTileTokens) + owned_column;
-      return lane < kWarpTokens && tile < p.num_tiles && column < p.topk
+      return lane < kWarpTokens && tile < p.num_tiles && column < valid_limit
                  ? p.indices[indices_row + column]
                  : -1;
     };
-    // Tiles past the row's valid count are read here but never copied.
     int index0 = load_index(split), index1 = load_index(split + stride);
     int index2 = load_index(split + 2 * stride), index3 = load_index(split + 3 * stride);
     const int request = p.token_to_req[row];
-    // The trailing column holds the row's valid-entry count, never a token index.
-    const int valid_count = p.indices[indices_row + p.topk];
     const bool request_ok = request >= 0 && request < p.num_requests;
     const int64_t table_row =
         int64_t(min(max(request, 0), p.num_requests - 1)) * p.table_stride_req;
@@ -521,8 +521,7 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
       }
       return __ballot_sync(0xffffffffu, valid);
     };
-    const int tile_end =
-        min(p.num_tiles, (min(valid_count, p.topk) + int(kTileTokens) - 1) / int(kTileTokens));
+    const int tile_end = min(p.num_tiles, (valid_limit + int(kTileTokens) - 1) / int(kTileTokens));
     int page, offset, next_page, next_offset;
     int64_t data_offset, sf_offset = 0;
     uint8_t* const k_rows = &smem.k[0][kWarpTokens * warp][0];
