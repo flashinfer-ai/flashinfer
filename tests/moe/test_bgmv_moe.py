@@ -33,6 +33,7 @@ def reference_moe_bgmv_shrink(
     sorted_token_ids: torch.Tensor,  # [num_pairs]
     expert_ids: torch.Tensor,  # [num_pairs]
     lora_indices: torch.Tensor,  # [num_tokens]
+    per_pair_input: bool = False,
 ) -> torch.Tensor:
     """
     Reference shrink: for each (token, expert) pair, compute x @ lora_a^T.
@@ -41,6 +42,7 @@ def reference_moe_bgmv_shrink(
     """
     num_slices = len(lora_a_weights)
     num_pairs = sorted_token_ids.size(0)
+    num_tokens = lora_indices.size(0)
     rank = lora_a_weights[0].size(2)
     device = x.device
     dtype = x.dtype
@@ -49,19 +51,19 @@ def reference_moe_bgmv_shrink(
 
     for pair_idx in range(num_pairs):
         token_idx = sorted_token_ids[pair_idx].item()
-        if token_idx < 0 or token_idx >= x.size(0):
+        if token_idx < 0 or token_idx >= num_tokens:
             continue
         lora_id = lora_indices[token_idx].item()
         if lora_id < 0:
             continue
         expert_id = expert_ids[pair_idx].item()
-        x_tok = x[token_idx]  # [hidden_dim]
+        x_row = x[pair_idx if per_pair_input else token_idx]  # [hidden_dim]
 
         for s in range(num_slices):
             # lora_a shape: [max_loras, num_experts, rank, hidden_dim]
             w_a = lora_a_weights[s][lora_id, expert_id]  # [rank, hidden_dim]
-            # y[s, pair, :] = x_tok @ w_a^T
-            y[s, pair_idx] = x_tok @ w_a.t()
+            # y[s, pair, :] = x_row @ w_a^T
+            y[s, pair_idx] = x_row @ w_a.t()
 
     return y
 
@@ -223,10 +225,9 @@ def generate_test_data(
 # Tests
 # ============================================================
 
-# BGMV MoE kernels are tested on SM80-SM90 (A100, H100, B200) and the
-# datacenter Blackwell/Rubin parts. Skip on consumer Blackwell GPUs (SM120,
-# e.g. RTX 5090, RTX Pro 6000) where extended shared memory behavior may differ.
-_SUPPORTED_SM = {90, 100, 103, 107}
+# BGMV MoE kernels are tested on SM90+ (Hopper, datacenter/consumer Blackwell,
+# and Rubin), matching BGMV_MOE_SUPPORTED_MAJOR_VERSIONS = (9, 10, 11, 12).
+_SUPPORTED_SM = {90, 100, 103, 107, 110, 120, 121}
 
 
 def _skip_if_unsupported_sm():
@@ -370,6 +371,72 @@ class TestBgmvMoeShrink:
             rtol=1e-2,
             msg=f"Multi-slice shrink mismatch: tokens={num_tokens}, "
             f"hidden={hidden_size}, rank={rank}, slices={num_slices}, dtype={dtype}",
+        )
+
+    @pytest.mark.parametrize("num_tokens", [1, 4, 32])
+    @pytest.mark.parametrize("hidden_size", [384, 736, 2048])
+    @pytest.mark.parametrize("rank", [16, 32])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_shrink_per_pair_input_correctness(
+        self, num_tokens, hidden_size, rank, dtype
+    ):
+        """per_pair_input=True bypasses the direct decode kernel and dispatches
+        moe_bgmv_shrink_sliced_kernel across vec_size={8, 4, 2} (hidden_size={2048, 384, 736})
+        and both decode (num_pairs <= 32) and prefill (num_pairs = 64) regimes.
+        Regression test for SM120 opt-in shared-memory limit (#11710)."""
+        from flashinfer.fused_moe.bgmv_moe import bgmv_moe_shrink, fill_w_ptr
+
+        top_k = 2
+        num_loras = 4
+        num_slices = 1
+        num_experts = 8
+
+        data = generate_test_data(
+            num_tokens,
+            hidden_size,
+            rank,
+            num_experts,
+            top_k,
+            num_loras,
+            num_slices,
+            dtype,
+        )
+        num_pairs = data["num_pairs"]
+        x_per_pair = (
+            torch.randn(num_pairs, hidden_size, dtype=dtype, device="cuda") * 0.1
+        )
+
+        ref_out = reference_moe_bgmv_shrink(
+            x_per_pair,
+            data["lora_a_weights"],
+            data["sorted_token_ids"],
+            data["expert_ids"],
+            data["lora_indices"],
+            per_pair_input=True,
+        )
+
+        w_ptr = torch.zeros(num_slices, num_experts, dtype=torch.int64, device="cuda")
+        lora_stride = fill_w_ptr(w_ptr, data["lora_a_weights"][0], num_experts, 0)
+
+        cuda_out = torch.zeros(num_slices, num_pairs, rank, dtype=dtype, device="cuda")
+        bgmv_moe_shrink(
+            cuda_out,
+            x_per_pair,
+            w_ptr,
+            data["sorted_token_ids"],
+            data["expert_ids"],
+            data["lora_indices"],
+            lora_stride,
+            per_pair_input=True,
+        )
+
+        torch.testing.assert_close(
+            cuda_out.float(),
+            ref_out.float(),
+            atol=1e-2,
+            rtol=1e-2,
+            msg=f"Per-pair shrink mismatch: tokens={num_tokens}, "
+            f"hidden={hidden_size}, rank={rank}, dtype={dtype}",
         )
 
 
