@@ -4000,6 +4000,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 DeprecationWarning,
                 stacklevel=2,
             )
+            if q_len_per_req < 1:
+                raise ValueError(f"q_len_per_req must be >= 1, got {q_len_per_req}.")
             expected_q_len = actual_batch_size * q_len_per_req
             if q.size(0) != expected_q_len:
                 raise ValueError(
@@ -4008,8 +4010,19 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     f"For batch decode, q must have shape [batch_size * q_len_per_req, num_heads, head_dim]."
                 )
         else:
+            if actual_batch_size > 0 and (
+                q.size(0) < actual_batch_size or q.size(0) % actual_batch_size != 0
+            ):
+                raise ValueError(
+                    f"q.shape[0] ({q.size(0)}) must be a positive multiple of "
+                    f"planned batch_size ({actual_batch_size}). "
+                    "For batch decode, q must have shape "
+                    "[batch_size * q_len_per_req, num_heads, head_dim]."
+                )
             # Infer runtime q_len from q.size(0). Doesn't need to match planned q_len
-            q_len_per_req = q.size(0) // actual_batch_size
+            q_len_per_req = (
+                q.size(0) // actual_batch_size if actual_batch_size > 0 else 1
+            )
 
         if not self.use_tensor_cores and not self._uses_cudnn and q_len_per_req > 1:
             raise ValueError(

@@ -1659,3 +1659,42 @@ def test_tensor_core_decode_cuda_graph_padding_without_split_kv():
 
     o = wrapper.run(q, kv_data)
     torch.testing.assert_close(o, o_ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("bad_q_rows", [0, 2, 5])
+def test_batch_decode_rejects_mismatched_q_batch_size(bad_q_rows):
+    batch_size = 4
+    num_qo_heads, num_kv_heads, head_dim, page_size = 32, 16, 256, 16
+    k = torch.zeros(16, page_size, num_kv_heads, head_dim, dtype=torch.float16, device="cuda")
+    v = torch.full((16, page_size, num_kv_heads, head_dim), 3.0, dtype=torch.float16, device="cuda")
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        torch.empty(32 << 20, dtype=torch.uint8, device="cuda"),
+        "NHD",
+        backend="fa2",
+    )
+    wrapper.plan(
+        torch.arange(0, 17, 4, dtype=torch.int32, device="cuda"),
+        torch.arange(16, dtype=torch.int32, device="cuda"),
+        torch.full((batch_size,), page_size, dtype=torch.int32, device="cuda"),
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        data_type=torch.float16,
+        q_data_type=torch.float16,
+    )
+
+    q = torch.zeros(bad_q_rows, num_qo_heads, head_dim, dtype=torch.float16, device="cuda")
+    out_buf = torch.full((batch_size, num_qo_heads, head_dim), -7.0, dtype=torch.float16, device="cuda")
+    lse_buf = torch.full((batch_size, num_qo_heads), -7.0, dtype=torch.float32, device="cuda")
+    with pytest.raises(ValueError, match="positive multiple of planned batch_size"):
+        wrapper.run(
+            q,
+            (k, v),
+            out=out_buf[:bad_q_rows] if bad_q_rows <= batch_size else None,
+            lse=lse_buf[:bad_q_rows] if bad_q_rows <= batch_size else None,
+            return_lse=True,
+        )
+    if bad_q_rows <= batch_size:
+        assert (out_buf[bad_q_rows:] == -7.0).all()
+        assert (lse_buf[bad_q_rows:] == -7.0).all()
