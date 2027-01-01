@@ -46,7 +46,7 @@ Tensor specifications:
 import functools
 import logging
 from types import SimpleNamespace
-from typing import Dict, Optional
+from typing import Optional
 
 import torch
 
@@ -131,15 +131,6 @@ def get_dcp_alltoall_module():
 # ─── Public API ───────────────────────────────────────────────────────────
 
 
-# Module-level keep-alive for MNNVL workspace handles. The kernel uses raw
-# pointers from the strided tensor, but the underlying fabric memory is owned
-# by the MnnvlMemory wrapper — when its refcount hits zero, ``__del__`` calls
-# ``close_mnnvl_memory`` and unmaps the VA. Without a stable reference outside
-# the returned tensor, any caller-side ``view`` / ``slice`` / ``clone`` that
-# drops the original tensor would silently free the workspace under the kernel.
-_workspace_keepalive: Dict[int, MnnvlMemory] = {}
-
-
 @flashinfer_api
 def decode_cp_a2a_workspace_size(cp_size: int) -> int:
     r"""Return the workspace size (in bytes) per rank for the given CP group size.
@@ -211,7 +202,11 @@ def decode_cp_a2a_allocate_mnnvl_workspace(
 
     mnnvl_mem = MnnvlMemory(mapping, ws_bytes)
     workspace = mnnvl_mem.as_torch_strided_tensor(torch.int64)
-    _workspace_keepalive[workspace.data_ptr()] = mnnvl_mem
+    # The returned tensor's DLPack storage retains ``mnnvl_mem`` (passed as
+    # ``owner``), including through views and slices, and releases it once the
+    # last tensor or storage view is gone, so ``MnnvlMemory.__del__`` can unmap
+    # the fabric memory.  A module-level reference would keep every workspace
+    # allocated for the lifetime of the process.
     logger.info(
         "Rank %d: DCP MNNVL workspace allocated — shape=%s, stride=%s",
         mapping.cp_rank,
