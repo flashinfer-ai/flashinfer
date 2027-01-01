@@ -143,7 +143,37 @@ _PARENT_ENV = "FLASHINFER_BF16_CUTE_DSL_PRECOMPILE_PARENT"
 def _exit_with_parent() -> None:
     """End this worker once the process that started it is gone (also if it
     was already gone when the worker started)."""
+    if os.name not in ("nt", "posix"):
+        return
     parent = int(os.environ[_PARENT_ENV])
+    if os.name == "nt":
+        import ctypes
+
+        dll = getattr(ctypes, "WinDLL", ctypes.CDLL)
+        kernel32 = dll("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_bool,
+            ctypes.c_uint32,
+        ]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        handle = kernel32.OpenProcess(0x00100000, False, parent)  # SYNCHRONIZE
+        if not handle:
+            os._exit(1)
+
+        def watch_windows():
+            try:
+                kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)  # INFINITE
+            finally:
+                kernel32.CloseHandle(handle)
+            os._exit(1)
+
+        threading.Thread(target=watch_windows, daemon=True).start()
+        return
     if os.getppid() != parent:
         os._exit(1)
 
@@ -189,7 +219,14 @@ class _CompileWorkers:
     """
 
     _ENTRY = (
-        "import pickle, sys; sys.path = pickle.load(sys.stdin.buffer); "
+        "import os, pickle, site, sys; "
+        f"os.name == 'nt' and os.environ.get({_WORKER_ENV!r}) == '1' and ("
+        "sys.stdout and sys.stdout.flush(), "
+        f"os.environ.__setitem__({_WORKER_ENV!r}, str(os.dup(1))), "
+        "os.dup2(2, 1), "
+        "site.main()"
+        "); "
+        "sys.path = pickle.load(sys.stdin.buffer); "
         "from flashinfer.gemm.gemm_bf16_cute_dsl_precompile import _worker_main; "
         "_worker_main()"
     )
@@ -206,26 +243,45 @@ class _CompileWorkers:
         self._busy_lock = busy_lock
         try:
             for _ in range(workers):
-                read_fd, write_fd = os.pipe()
-                try:
+                if os.name == "nt":
+                    # Windows Popen does not support pass_fds; carry the result
+                    # stream on stdout, defer site startup with -S until _ENTRY
+                    # has moved fd 1 to stderr, then restore site.
                     proc = subprocess.Popen(
-                        [sys.executable, "-c", self._ENTRY],
+                        [sys.executable, "-S", "-c", self._ENTRY],
                         stdin=subprocess.PIPE,
-                        pass_fds=(write_fd,),
+                        stdout=subprocess.PIPE,
                         env=dict(
                             env,
                             **{
-                                _WORKER_ENV: str(write_fd),
+                                _WORKER_ENV: "1",
                                 _PARENT_ENV: str(os.getpid()),
                             },
                         ),
                     )
-                except BaseException:
-                    os.close(read_fd)
-                    raise
-                finally:
-                    os.close(write_fd)
-                self._workers.append((proc, os.fdopen(read_fd, "rb")))
+                    out = proc.stdout
+                else:
+                    read_fd, write_fd = os.pipe()
+                    try:
+                        proc = subprocess.Popen(
+                            [sys.executable, "-c", self._ENTRY],
+                            stdin=subprocess.PIPE,
+                            pass_fds=(write_fd,),
+                            env=dict(
+                                env,
+                                **{
+                                    _WORKER_ENV: str(write_fd),
+                                    _PARENT_ENV: str(os.getpid()),
+                                },
+                            ),
+                        )
+                    except BaseException:
+                        os.close(read_fd)
+                        raise
+                    finally:
+                        os.close(write_fd)
+                    out = os.fdopen(read_fd, "rb")
+                self._workers.append((proc, out))
                 # The caller's import paths: editable/source installs load the
                 # same FlashInfer in the workers. A worker that already exited
                 # is noticed by its driver thread.
