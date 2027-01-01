@@ -19,6 +19,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <map>
 #include <mutex>
 #include <set>
@@ -3585,8 +3588,14 @@ static MhcPath mhc_select_path(int T, bool has_norm, bool packed) {
 // norm and only when FLASHINFER_MHC_PRE_PACKED_COLLAPSE=1 is set in the
 // environment (read at each call).
 static bool mhc_packed_collapse_requested() {
+#ifdef _WIN32
+  wchar_t v[2] = {0, 0};
+  const DWORD n = GetEnvironmentVariableW(L"FLASHINFER_MHC_PRE_PACKED_COLLAPSE", v, 2);
+  return n == 1 && v[0] == L'1';
+#else
   const char* v = std::getenv("FLASHINFER_MHC_PRE_PACKED_COLLAPSE");
   return v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
 }
 
 static bool mhc_fp32_collapse(int T, bool has_norm, bool packed) {
