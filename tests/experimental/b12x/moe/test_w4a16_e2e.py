@@ -4271,3 +4271,50 @@ def test_w4a16_small_m_occupancy_is_captured_for_graph_replay(tokens, monkeypatc
     for output in outputs.values():
         assert torch.isfinite(output).all() and torch.count_nonzero(output)
         _assert_matches_oracle(output, expected, activation="silu")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("m", [8, 16, 32, 64])
+def test_w4a16_tile_k32_fc2_matches_oracle_for_large_route_blocks(m, monkeypatch):
+    """A tile_k=32 activation row holds four int4s, so the smem swizzle must not
+    move data into the next row once route blocks have more than 8 rows."""
+    from b12x.moe._shared.kernels.w4a16 import kernel as w4a16_kernel
+
+    torch.manual_seed(20261129 + m)
+    experts, hidden_size, intermediate_size, topk = 8, 2560, 192, 4
+    monkeypatch.setattr(w4a16_kernel, "_FUSED_CACHE", {})
+    # The 32x512 FC2 tile only has a register budget for 8-row route blocks.
+    for m_blocks in (1, 2, 3, 4):
+        monkeypatch.setitem(
+            w4a16_kernel._W4A16_REGS_SM121, (256, m_blocks, 32, 2, False), 255
+        )
+    compile_fused = w4a16_kernel.compile_w4a16_fused_moe
+    pinned = []
+
+    def compile_with_tile_k32_fc2(*args, **kwargs):
+        kwargs["force_tile_config"] = (128, 128, 32, 512)
+        pinned.append(kwargs["moe_block_size"])
+        return compile_fused(*args, **kwargs)
+
+    monkeypatch.setattr(
+        w4a16_kernel, "compile_w4a16_fused_moe", compile_with_tile_k32_fc2
+    )
+    weights = _make_weights(
+        experts=experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        activation="silu",
+    )
+    x = (torch.randn(m, hidden_size, device="cuda") * 0.125).to(torch.bfloat16)
+    topk_ids = (
+        torch.rand(m, experts, device="cuda").topk(topk, dim=1).indices.to(torch.int32)
+    )
+    topk_weights = torch.softmax(torch.randn(m, topk, device="cuda"), dim=-1)
+
+    actual = _run_w4a16(x, *weights, topk_ids, topk_weights, activation="silu")
+    expected = _reference_w4a16(x, *weights, topk_ids, topk_weights, activation="silu")
+    torch.cuda.synchronize()
+
+    # run_w4a16_moe can call the compile entry point more than once per launch.
+    assert set(pinned) == {select_route_block_size_m(m, topk, experts)}
+    _assert_matches_oracle(actual, expected, activation="silu")
