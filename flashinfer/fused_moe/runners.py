@@ -2533,6 +2533,11 @@ class _CutlassRunnerBase(MoERunner):
         )
         return inputs[0]
 
+    def release_profile_workspace(self) -> None:
+        inner = self._inner
+        if inner is not None:
+            inner.release_profile_workspace()
+
     def _cache_key_extras(self) -> tuple:
         return super()._cache_key_extras() + (
             self._device_arch,

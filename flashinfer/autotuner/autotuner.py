@@ -1470,6 +1470,17 @@ class TunableRunner(ABC):
         """
         return None
 
+    def release_profile_workspace(self) -> None:
+        """Release temporary workspace allocated during profiling preparation.
+
+        Called by ``AutoTuner`` in a ``finally`` block once profiling for a
+        configuration finishes (after near-tie re-timing, and on OOM or other
+        exceptions). Runners that retain GPU buffers allocated during
+        ``forward(..., do_preparation=True)`` should override this method to
+        free them without changing the runner's identity/hash.
+        """
+        return None
+
     def __call__(self, inputs, **kwargs):
         return self.forward(inputs, **kwargs)
 
@@ -4716,6 +4727,7 @@ class AutoTuner:
             for _step, p in enumerate(profiles):
                 tensors = None
                 prepared_input_batches = None
+                prepared_runners: list[TunableRunner] = []
                 try:
                     # Check the cache before synthesizing profile inputs.
                     # `_prepare_input_tensors` launches a GPU kernel per
@@ -4975,6 +4987,7 @@ class AutoTuner:
                                     "do_preparation" in runner_parameters[r_id]
                                     and valid_tactics
                                 ):
+                                    prepared_runners.append(r)
                                     handled = r.precompile_tactics(
                                         tensors, valid_tactics, p, **kwargs
                                     )
@@ -5230,6 +5243,9 @@ class AutoTuner:
                         "[Autotuner]: OOM detected, falling back to default tactic"
                     )
                     return runners[0], -1
+                finally:
+                    if prepared_runners:
+                        self._release_runner_profile_workspaces(prepared_runners)
 
                 if pbar is not None:
                     pbar.update(1)
@@ -5618,7 +5634,7 @@ class AutoTuner:
             )
             return [-1]
 
-        with self._lock:
+        with self._lock, contextlib.ExitStack() as cleanup:
             if self._tuning_overrides_active:
                 tuning_config = self._apply_tuning_overrides(tuning_config)
             if self._effective_measure_policy is not None:
@@ -5818,6 +5834,7 @@ class AutoTuner:
 
             try:
                 if valid_tactics and "do_preparation" in runner_arg_names:
+                    cleanup.callback(self._release_runner_profile_workspaces, [runner])
                     runner(tensors, tactic=-1, do_preparation=True, **kwargs)
             except (torch.cuda.OutOfMemoryError, MemoryError):
                 if _tune_process_group is None:
@@ -5910,6 +5927,18 @@ class AutoTuner:
                 selection_kind="ranking",
             )
             return ranked[:k]
+
+    @staticmethod
+    def _release_runner_profile_workspaces(runners: Sequence[TunableRunner]) -> None:
+        for r in runners:
+            try:
+                r.release_profile_workspace()
+            except Exception as exc:
+                logger.debug(
+                    "[Autotuner]: release_profile_workspace failed for %s: %s",
+                    type(r).__name__,
+                    exc,
+                )
 
     def _stop_on_lost_cuda_context(
         self,
