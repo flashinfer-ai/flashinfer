@@ -1247,7 +1247,7 @@ static __global__ void oneShotAllReduceKernel(AllReduceParams<T> params) {
 #pragma unroll
     for (int ii = 0; ii < RANKS_PER_NODE; ++ii) {
       if constexpr (PUSH_MODE) {
-        vals[ii].load(&buffers[params.local_rank][ii * params.elts_total + iter_offset]);
+        vals[ii].load(&local_shared_buffer[ii * params.elts_total + iter_offset]);
       } else {
         vals[ii].load(&buffers[ii][iter_offset]);
       }
@@ -1259,7 +1259,8 @@ static __global__ void oneShotAllReduceKernel(AllReduceParams<T> params) {
 #pragma unroll
     for (int rank = 0; rank < RANKS_PER_NODE; ++rank) {
       // Always reduce from rank 0 to ensure stable reduce order.
-      int ii = (rank + RANKS_PER_NODE - params.local_rank) % RANKS_PER_NODE;
+      // In PUSH_MODE, vals[rank] is already indexed by absolute rank.
+      int ii = PUSH_MODE ? rank : (rank + RANKS_PER_NODE - params.local_rank) % RANKS_PER_NODE;
       sums = vec_add<T, VEC_SIZE>(sums, vals[ii]);
     }
     // Store to the destination buffer.
@@ -1392,7 +1393,8 @@ static __global__ void __launch_bounds__(512, 1) twoShotAllReduceKernel(AllReduc
 #pragma unroll
     for (int rank = 0; rank < RANKS_PER_NODE; ++rank) {
       // Always reduce from rank 0 to ensure stable reduce order.
-      int ii = (rank + RANKS_PER_NODE - params.local_rank) % RANKS_PER_NODE;
+      // In PUSH_MODE, vals[rank] is already indexed by absolute rank.
+      int ii = PUSH_MODE ? rank : (rank + RANKS_PER_NODE - params.local_rank) % RANKS_PER_NODE;
       sums = vec_add<T, VEC_SIZE>(sums, vals[ii]);
     }
 
