@@ -166,6 +166,29 @@ def test_empty_and_wide_bitmap():
     assert ids.shape == (0, 8) and bits.shape == (0, 0)
 
 
+def test_empty_page_table_bitmap_bounds():
+    q = torch.ones(1, 1, 64, dtype=torch.float16, device="cuda")
+    cache = torch.empty(0, 16, 1, 64, dtype=q.dtype, device=q.device)
+
+    def run(base):
+        return flashinfer.qsa_fused_scorer_topk(
+            q,
+            cache,
+            _i32([]),
+            _i32([0, 0]),
+            _i32([0]),
+            1,
+            return_bitmap=True,
+            blk_base=_i32([base]),
+        )
+
+    ids, bits = run(0)
+    assert ids.item() == -1 and bits.shape == (1, 0)
+    for base in (-1, 1):
+        with pytest.raises(ValueError, match="bounds"):
+            run(base)
+
+
 def test_graph_replay():
     q = torch.ones(2, 1, 64, device="cuda", dtype=torch.float16)
     cache = torch.zeros(3, 16, 1, 64, device="cuda", dtype=q.dtype)

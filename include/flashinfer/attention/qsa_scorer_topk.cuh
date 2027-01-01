@@ -127,9 +127,11 @@ __global__ void ScorerTopk(Params p, const T* q, const T* k) {
   const int end = mapped ? p.indptr[req + 1] : -1;
   int length = p.lengths[row];
   const int base = p.block_bases ? p.block_bases[row] : 0;
+  // A zero-width bitmap can have a null data pointer. Still validate explicit block bases.
+  const bool check_bitmap = p.bitmap || p.block_bases;
   if (begin < 0 || end < begin || end > p.num_entries || length < 0 ||
       length > int64_t(end - begin) * p.page_size ||
-      (p.bitmap && (base < 0 || base + (int64_t(length) + 3) / 4 > p.num_blocks))) {
+      (check_bitmap && (base < 0 || base + (int64_t(length) + 3) / 4 > p.num_blocks))) {
     if (p.error && threadIdx.x == 0) atomicOr(p.error, 4);
     length = 0;
   }
