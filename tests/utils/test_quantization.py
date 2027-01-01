@@ -41,6 +41,29 @@ def test_packbits(num_elements, bitorder):
     assert torch.equal(x_packed_ref.cpu(), x_packed.cpu())
 
 
+@pytest.mark.parametrize("shape", [(3, 10), (8, 65536), (2, 3, 14), (3, 0), (0,)])
+@pytest.mark.parametrize("layout", ["contiguous", "transposed", "every_other"])
+@pytest.mark.parametrize("bitorder", ["big", "little"])
+def test_packbits_flattens_like_numpy(shape, layout, bitorder):
+    # numpy.packbits flattens its input too when it gets no axis.
+    torch.manual_seed(42)
+    x = torch.rand(shape, device="cuda:0") < 0.5
+    if layout == "transposed":
+        x = x.transpose(0, -1)
+    elif layout == "every_other":
+        x = x[..., ::2]  # flatten() keeps the stride of 2
+    x_packed = flashinfer.quantization.packbits(x, bitorder)
+
+    assert torch.equal(numpy_packbits_ref(x.cpu(), bitorder), x_packed.cpu())
+
+
+@pytest.mark.parametrize("num_elements", [0, 8])
+def test_packbits_rejects_unknown_bitorder(num_elements):
+    x = torch.zeros(num_elements, dtype=torch.bool, device="cuda:0")
+    with pytest.raises(RuntimeError, match="bitorder must be"):
+        flashinfer.quantization.packbits(x, "middle")
+
+
 @pytest.mark.parametrize("batch_size", [1, 10, 99, 128, 777, 999])
 @pytest.mark.parametrize("bitorder", ["big", "little"])
 def test_segment_packbits(batch_size, bitorder):
