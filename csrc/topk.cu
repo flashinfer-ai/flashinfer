@@ -48,6 +48,7 @@ void radix_topk(TensorView input, TensorView output_indices,
   CHECK_INPUT(output_indices);
   CHECK_DIM(2, input);           // input: (batch_size, d)
   CHECK_DIM(2, output_indices);  // output_indices: (batch_size, top_k)
+  TVM_FFI_ICHECK_GT(top_k, 0) << "top_k must be positive, got " << top_k;
   if (maybe_output_values.has_value()) {
     CHECK_INPUT(maybe_output_values.value());
     CHECK_DIM(2, maybe_output_values.value());  // output_values: (batch_size, top_k)
@@ -187,6 +188,7 @@ void radix_topk_ragged_transform(TensorView input, TensorView output_indices, Te
   CHECK_DIM(2, output_indices);  // output_indices: (num_rows, top_k)
   CHECK_DIM(1, offsets);         // offsets: (num_rows,)
   CHECK_DIM(1, lengths);         // lengths: (num_rows,)
+  TVM_FFI_ICHECK_GT(top_k, 0) << "top_k must be positive, got " << top_k;
   if (maybe_row_starts.has_value()) {
     CHECK_INPUT(maybe_row_starts.value());
     CHECK_DIM(1, maybe_row_starts.value());

@@ -1723,6 +1723,8 @@ def test_input_validation():
     # seq_lens must be int32
     with pytest.raises(ValueError, match="int32"):
         flashinfer.top_k_varlen(logits, seq_lens.long(), top_k)
+    with pytest.raises(RuntimeError, match="top_k must be positive"):
+        flashinfer.top_k_varlen(logits, seq_lens, 0, backend="radix_cutlass")
 
 
 def _malformed_hints(batch, top_k):
