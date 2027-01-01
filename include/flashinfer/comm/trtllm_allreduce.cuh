@@ -627,6 +627,7 @@ struct Reducer<T, RanksPerNode, true> {
     }
     vec_t<T, VEC_SIZE> sum_vec, val;
     val.load(local_input_buffer);
+    remove_neg_zero<T, VEC_SIZE>(val);
 #pragma unroll
     for (int ii = 1; ii < RanksPerNode; ++ii) {
       val.store_global_volatile(buffers[ii]);
@@ -688,6 +689,7 @@ struct Reducer<T, RanksPerNode, false> {
     }
     vec_t<T, VEC_SIZE> sum_vec, val;
     val.load(local_input_buffer);
+    remove_neg_zero<T, VEC_SIZE>(val);
     val.store_global_volatile(reinterpret_cast<int4*>(local_shared_buffer));
     sum_vec = val;
 #pragma unroll
@@ -719,11 +721,12 @@ __global__ void lamport_style_one_shot_all_reduce_norm_kernel(AllReduceParams<T>
 
   int token_id = cluster_id;
   int cluster_offset = token_id * params.fusion_params.hidden_size;
-  int block_offset = cluster_block_rank * params.fusion_params.hidden_size / ClusterSize;
+  int block_offset = cluster_block_rank * static_cast<int>(blockDim.x * VEC_SIZE);
   int thread_offset = tid * VEC_SIZE;
 
   int inner_token_offset = block_offset + thread_offset;
   int global_offset = cluster_offset + inner_token_offset;
+  bool const valid = inner_token_offset < params.fusion_params.hidden_size;
 
   T const* bias_buffer = reinterpret_cast<T const*>(params.fusion_params.bias_buffer);
   T const* residual_buffer = reinterpret_cast<T const*>(params.fusion_params.residual_buffer);
@@ -738,26 +741,30 @@ __global__ void lamport_style_one_shot_all_reduce_norm_kernel(AllReduceParams<T>
   weight_buffer += inner_token_offset;
 
   vec_t<T, VEC_SIZE> weight_vec, bias_vec, residual_vec;
-  residual_vec.load(residual_buffer);
-  if constexpr (Bias) {
-    bias_vec.load(bias_buffer);
-  }
-  if constexpr (Affine) {
-    weight_vec.load(weight_buffer);
+  if (valid) {
+    residual_vec.load(residual_buffer);
+    if constexpr (Bias) {
+      bias_vec.load(bias_buffer);
+    }
+    if constexpr (Affine) {
+      weight_vec.load(weight_buffer);
+    }
   }
 
   cudaGridDependencySynchronize();
 
   float acc = 0.f;
   vec_t<T, VEC_SIZE> sum_vec;
-  sum_vec = Reducer<T, RanksPerNode, PushMode>::allreduce(params, global_offset);
+  if (valid) {
+    sum_vec = Reducer<T, RanksPerNode, PushMode>::allreduce(params, global_offset);
 
-  if constexpr (Bias) {
-    sum_vec = vec_add<T, VEC_SIZE>(sum_vec, bias_vec);
+    if constexpr (Bias) {
+      sum_vec = vec_add<T, VEC_SIZE>(sum_vec, bias_vec);
+    }
+    sum_vec = vec_add<T, VEC_SIZE>(sum_vec, residual_vec);
+    sum_vec.store(intermediate_buffer);
+    acc = accumulate<T, VEC_SIZE>(acc, sum_vec);
   }
-  sum_vec = vec_add<T, VEC_SIZE>(sum_vec, residual_vec);
-  sum_vec.store(intermediate_buffer);
-  acc = accumulate<T, VEC_SIZE>(acc, sum_vec);
   acc = block_reduce_sum(acc);
   if (ClusterSize > 1) {
     if (threadIdx.x == 0) {
@@ -778,8 +785,10 @@ __global__ void lamport_style_one_shot_all_reduce_norm_kernel(AllReduceParams<T>
   }
 
   float denom = rsqrtf(acc / params.fusion_params.hidden_size + params.fusion_params.eps);
-  sum_vec = rms_norm<T, Affine, VEC_SIZE>(denom, sum_vec, weight_vec);
-  sum_vec.store(local_final_output_buffer);
+  if (valid) {
+    sum_vec = rms_norm<T, Affine, VEC_SIZE>(denom, sum_vec, weight_vec);
+    sum_vec.store(local_final_output_buffer);
+  }
 
   cudaTriggerProgrammaticLaunchCompletion();
 #endif
@@ -796,7 +805,7 @@ int heuristic_min_warp_number(int tp_size, int hidden_size) {
   }
 }
 
-template <typename T, int RanksPerNode, bool Bias, bool Affine>
+template <typename T, int RanksPerNode, bool Bias, bool Affine, bool PushMode = true>
 cudaError_t lamport_style_one_shot_all_reduce_norm_kernel_launcher(AllReduceParams<T> params,
                                                                    bool launch_with_pdl,
                                                                    cudaStream_t stream) {
@@ -809,14 +818,31 @@ cudaError_t lamport_style_one_shot_all_reduce_norm_kernel_launcher(AllReducePara
   int warp_min_number = heuristic_min_warp_number(RanksPerNode, params.fusion_params.hidden_size);
   // Clamp to the largest cluster the device can launch.
   static const int max_cluster_size = std::min(
-      GetMaxClusterSize(
-          reinterpret_cast<void const*>(
-              lamport_style_one_shot_all_reduce_norm_kernel<1, T, RanksPerNode, Bias, Affine>),
-          details::kWarpSize),
+      GetMaxClusterSize(reinterpret_cast<void const*>(lamport_style_one_shot_all_reduce_norm_kernel<
+                                                      1, T, RanksPerNode, Bias, Affine, PushMode>),
+                        details::kWarpSize),
       details::kClusterMaxSize);
-  int cluster_size =
+  int target_cluster_size =
       std::min(((warps_per_token + warp_min_number - 1) / warp_min_number), max_cluster_size);
-  int cta_size = warps_per_token / cluster_size * details::kWarpSize;
+  static constexpr int kMaxWarpsPerCta = details::kMaxCtaSize / details::kWarpSize;
+  int cluster_size = 1;
+  bool found_exact_divisor = false;
+  for (int cand = target_cluster_size; cand >= 1; --cand) {
+    if (warps_per_token % cand == 0 && (warps_per_token / cand) <= kMaxWarpsPerCta) {
+      cluster_size = cand;
+      found_exact_divisor = true;
+      break;
+    }
+  }
+  if (!found_exact_divisor) {
+    cluster_size = std::max(1, target_cluster_size);
+    while (cluster_size < max_cluster_size &&
+           (warps_per_token + cluster_size - 1) / cluster_size > kMaxWarpsPerCta) {
+      ++cluster_size;
+    }
+  }
+  int warps_per_cta = (warps_per_token + cluster_size - 1) / cluster_size;
+  int cta_size = warps_per_cta * details::kWarpSize;
   FLASHINFER_CHECK(cta_size <= details::kMaxCtaSize, "cta_size must be less than or equal to ",
                    details::kMaxCtaSize);
   int cta_num = token_num * cluster_size;
@@ -838,14 +864,14 @@ cudaError_t lamport_style_one_shot_all_reduce_norm_kernel_launcher(AllReducePara
     attribute[1].val.programmaticStreamSerializationAllowed = 1;
     kernel_config.numAttrs++;
   }
-#define LAUNCH_LAMPORT_KERNEL(CLUSTER_SIZE)                                                \
-  if (cluster_size == CLUSTER_SIZE) {                                                      \
-    FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(                                               \
-        &kernel_config,                                                                    \
-        lamport_style_one_shot_all_reduce_norm_kernel<CLUSTER_SIZE, T, RanksPerNode, Bias, \
-                                                      Affine>,                             \
-        params));                                                                          \
-    return cudaSuccess;                                                                    \
+#define LAUNCH_LAMPORT_KERNEL(CLUSTER_SIZE)                                                        \
+  if (cluster_size == CLUSTER_SIZE) {                                                              \
+    FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(                                                       \
+        &kernel_config,                                                                            \
+        lamport_style_one_shot_all_reduce_norm_kernel<CLUSTER_SIZE, T, RanksPerNode, Bias, Affine, \
+                                                      PushMode>,                                   \
+        params));                                                                                  \
+    return cudaSuccess;                                                                            \
   }
   LAUNCH_LAMPORT_KERNEL(1);
   LAUNCH_LAMPORT_KERNEL(2);
