@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Opt-in Nemotron static scheduler with the original grouped FC1/FC2 work order.
 
-A scheduler warp builds four 128-entry prefix/count arrays after routing counts
+A scheduler warp builds four local-expert prefix/count arrays after routing counts
 are ready. Direct searches replace per-work traversal through expert groups.
 Work IDs, worker assignment, producer/consumer pipelines, and readiness peeks
 are unchanged. This is not CLC and does not separate FC1 and FC2 launches.
@@ -24,7 +24,9 @@ class GroupedLookupScheduler:
         @cute.struct
         class Storage:
             base: base_storage
-            metadata: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 512], 16]
+            metadata: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Int32, 4 * params.expert_cnt], 16
+            ]
 
         return Storage
 
@@ -45,7 +47,7 @@ class GroupedLookupScheduler:
         )
         result.metadata = cute.make_tensor(
             sched_storage.metadata.data_ptr(),
-            cute.make_layout((128, 4), stride=(1, 128)),
+            cute.make_layout((params.expert_cnt, 4), stride=(1, params.expert_cnt)),
         )
         result.next_id = Int32(block_idx[2])
         result.stride = Int32(grid_dim[2])
@@ -69,16 +71,17 @@ class GroupedLookupScheduler:
             block_carry = Int32(0)
             data_carry = Int32(0)
             sf_carry = Int32(0)
-            for chunk in cutlass.range_constexpr(4):
+            for chunk in cutlass.range_constexpr((params.expert_cnt + 31) // 32):
                 expert = Int32(chunk * 32) + lane
                 tokens = Int32(0)
-                if cutlass.const_expr(params.expert_token_sizes is not None):
-                    tokens = params.expert_token_sizes[expert]
-                else:
-                    previous = Int32(0)
-                    if expert > Int32(0):
-                        previous = params.expert_token_prefix_sum[expert - Int32(1)]
-                    tokens = params.expert_token_prefix_sum[expert] - previous
+                if expert < params.expert_cnt:
+                    if cutlass.const_expr(params.expert_token_sizes is not None):
+                        tokens = params.expert_token_sizes[expert]
+                    else:
+                        previous = Int32(0)
+                        if expert > Int32(0):
+                            previous = params.expert_token_prefix_sum[expert - Int32(1)]
+                        tokens = params.expert_token_prefix_sum[expert] - previous
                 blocks = (tokens + Int32(m - 1)) // Int32(m)
                 data = ((tokens + Int32(data_pad - 1)) // Int32(data_pad)) * Int32(
                     data_pad
@@ -103,10 +106,11 @@ class GroupedLookupScheduler:
                 blocks = blocks + block_carry
                 data = data + data_carry
                 sf = sf + sf_carry
-                self.metadata[expert, 0] = blocks
-                self.metadata[expert, 1] = data
-                self.metadata[expert, 2] = sf
-                self.metadata[expert, 3] = tokens
+                if expert < params.expert_cnt:
+                    self.metadata[expert, 0] = blocks
+                    self.metadata[expert, 1] = data
+                    self.metadata[expert, 2] = sf
+                    self.metadata[expert, 3] = tokens
                 block_carry = cute.arch.shuffle_sync(
                     blocks, offset=31, mask=0xFFFFFFFF, mask_and_clamp=31
                 )
@@ -121,7 +125,7 @@ class GroupedLookupScheduler:
     @cute.jit
     def upper_bound(self, value):
         lo = Int32(0)
-        hi = Int32(128)
+        hi = Int32(self.base.params.expert_cnt)
         while lo < hi:
             mid = (lo + hi) // Int32(2)
             if self.metadata[mid, 0] <= value:
@@ -137,7 +141,7 @@ class GroupedLookupScheduler:
         params = self.base.params
         n1 = self.base._num_fc1_intermediate_blocks
         n2 = self.base._num_fc2_hidden_blocks
-        total_blocks = self.metadata[127, 0]
+        total_blocks = self.metadata[params.expert_cnt - 1, 0]
         work = self.base._ext.WorkTileInfo(
             expert_idx=Int32(-1),
             tile_m_idx=Int32(0),
@@ -155,14 +159,15 @@ class GroupedLookupScheduler:
             if cutlass.const_expr(not self.single_group):
                 target_blocks = (Int32(params.group_hint) - Int32(1)) // n1 + Int32(1)
                 end_expert = cutlass.min(
-                    self.upper_bound(target_blocks - Int32(1)), Int32(127)
+                    self.upper_bound(target_blocks - Int32(1)),
+                    Int32(params.expert_cnt - 1),
                 )
                 group_end = self.metadata[end_expert, 0]
                 while tile >= group_end * (n1 + n2):
                     group_start = group_end
                     end_expert = cutlass.min(
                         self.upper_bound(group_start + target_blocks - Int32(1)),
-                        Int32(127),
+                        Int32(params.expert_cnt - 1),
                     )
                     group_end = self.metadata[end_expert, 0]
             relative = tile - group_start * (n1 + n2)

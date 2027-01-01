@@ -2,7 +2,9 @@
 
 Experimental GB300/SM103 operator for (hidden, intermediate) sizes (768, 4096)
 and (1536, 7168),
-128 local experts, 512 global experts and top-k 10. Owner: helenn.
+16, 64 or 128 local experts, 512 global experts and top-k 10. Owner: helenn.
+For Super with 16 local experts (EP32), input staging skips activation quantization
+when all ten routes are padding or belong to other ranks.
 It owns local kernels and workspace; the caller owns NVLS gather/reduce-scatter.
 There is no distributed initialization, MCore dependency or automatic dispatch.
 
@@ -17,8 +19,8 @@ from flashinfer.fused_moe.nemotron_mxfp8 import (
 weights = pack_nemotron_mxfp8_weights(w1, s1, w2, s2)
 plan = prepare_nemotron_mxfp8_local_experts(
     weights,
-    max_tokens=4 * local_capacity,
-    local_expert_offset=128 * ep_rank,
+    max_tokens=ep_size * local_capacity,
+    local_expert_offset=(512 // ep_size) * ep_rank,
 )
 plan.run(gathered_x, global_ids, probabilities, out=nvls_fp32_partial)
 
@@ -28,17 +30,17 @@ refit_nemotron_mxfp8_weights(weights, new_w1, new_s1, new_w2, new_s2)
 
 ## Contract
 
-Canonical weights are contiguous E4M3 `[128,4096,768]` / `[128,768,4096]`.
-Scales are unswizzled E8M0 bytes `[128,4096,24]` / `[128,768,128]`.
+Canonical weights are contiguous E4M3 `[E,I,H]` / `[E,H,I]`.
+Scales are unswizzled E8M0 bytes `[E,I,H/32]` / `[E,H,I/32]`.
 Packing changes layout without requantization. Plans use exact gathered capacity
-`T`, with BF16 input `[T,768]`, int64 global IDs `[T,10]`, FP32 probabilities
-`[T,10]` and caller-provided FP32 output `[T,768]`. Tensors must be contiguous,
+`T`, with BF16 input `[T,H]`, int64 global IDs `[T,10]`, FP32 probabilities
+`[T,10]` and caller-provided FP32 output `[T,H]`. Tensors must be contiguous,
 16-byte aligned, non-overlapping and on the selected CUDA device.
 
 IDs must be -1 (padding) or in `[0,512)`. Routes outside the selected local
 expert range contribute zero. Routing values are not scanned on the host.
 Invalid contribution slots may contain stale data; assembly masks their loads.
-`contribution_view()` borrows BF16 `[T,10,768]` storage for diagnostics.
+`contribution_view()` borrows BF16 `[T,10,H]` storage for diagnostics.
 
 The plan runs on the current stream. Warm before capture; keep plans, packed
 weights and graph inputs/outputs alive until graphs are destroyed and queued

@@ -60,7 +60,17 @@ class DataPreprocess:
     _amax_threads_per_cta: int = 128
     _amax_load_vec: int = 8  # 8 bf16 = 16 B per load
 
-    def __init__(self, topk: int, hidden: int, quant_type: Literal["nvfp4", "mxfp8_e5m2", "mxfp8_e4m3"]) -> None:
+    def __init__(
+        self,
+        topk: int,
+        hidden: int,
+        quant_type: Literal["nvfp4", "mxfp8_e5m2", "mxfp8_e4m3"],
+        *,
+        skip_unrouted: bool = False,
+    ) -> None:
+        self.skip_unrouted = skip_unrouted
+        if skip_unrouted and (topk > 32 or quant_type == "nvfp4"):
+            raise ValueError("skip_unrouted requires MXFP8 and at most one warp of routing IDs")
         self.topk = int(topk)
         # The routing repack assigns one lane per topk slot, so topk cannot
         # exceed the CTA width.
@@ -450,6 +460,24 @@ class DataPreprocess:
         topk_idx_output: cute.Tensor,
         topk_weights_output: cute.Tensor,
     ) -> None:
+        token_idx = cute.arch.block_idx()[0]
+        tid = cute.arch.thread_idx()[0]
+        quantize = True
+        if cutlass.const_expr(self.skip_unrouted):
+            # Each warp reads the same IDs so the quantization barriers stay CTA-uniform.
+            lane = cute.arch.lane_idx()
+            expert = Int32(-1)
+            if lane < self.topk:
+                expert = Int32(topk_idx[token_idx, lane])
+            quantize = cute.arch.vote_any_sync(expert >= Int32(0))
+        if quantize:
+            self._quantize_mxfp8_row(activation_bf16, activation_quant, activation_sf, token_idx, tid)
+        self._repack_routing(
+            token_idx, tid, topk_idx, topk_weights, token_padding_info, topk_idx_output, topk_weights_output
+        )
+
+    @cute.jit
+    def _quantize_mxfp8_row(self, activation_bf16, activation_quant, activation_sf, token_idx, tid):
         # Adjacent lanes jointly quantize one 32-element scale block. Each lane
         # owns one contiguous 16-byte output vector, so every STG.128 is
         # coalesced across the warp. The final scale block may contain only the
@@ -469,8 +497,6 @@ class DataPreprocess:
             quant_subrounds_per_stage * threads
         )
         num_groups: cutlass.Constexpr[int] = (chunks_per_thread + load_rounds_per_stage - 1) // load_rounds_per_stage
-        token_idx = cute.arch.block_idx()[0]
-        tid = cute.arch.thread_idx()[0]
 
         data_rcp_limit = Float32(self._mxfp8_data_rcp_limit)
         fp32_max = Fp32Max
@@ -568,10 +594,6 @@ class DataPreprocess:
                             self._mark_alignment(q_quant_chunk[(None,), (quant_chunk_idx,)], quant_vec),
                         )
                         activation_sf[token_idx, (0, quant_chunk_idx // Int32(2))] = tail_sf_e8m0
-
-        self._repack_routing(
-            token_idx, tid, topk_idx, topk_weights, token_padding_info, topk_idx_output, topk_weights_output
-        )
 
     # # This might not be needed right now.
     # @cute.kernel
