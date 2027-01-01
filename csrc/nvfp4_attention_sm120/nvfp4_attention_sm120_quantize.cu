@@ -72,6 +72,17 @@ void check_shape(TensorView x, std::initializer_list<int64_t> shape, const char*
 
 constexpr int CVT_FP4_ELTS_PER_THREAD = 16;
 
+__device__ __forceinline__ void store_swizzled_scale(uint8_t* tile_base, int offset, int num_cols,
+                                                     int row_stride, uint8_t scale) {
+  // The tile offset is in the packed stream for one head. With interleaved
+  // heads, map its storage row back through the actual tensor stride.
+  if (row_stride != num_cols) {
+    const int row = offset / num_cols;
+    offset += row * (row_stride - num_cols);
+  }
+  tile_base[offset] = scale;
+}
+
 template <typename T>
 struct TypeConverter {
   using Type = half2;
@@ -212,13 +223,15 @@ __global__ void scaled_fp4_quant_kernel(const T* input, uint8_t* output, uint8_t
     uint32_t col_id_local = threadIdx.x % NUM_THREADS_PER_TOKEN;
     uint32_t offset_local = (col_id_local / 4) * 256 + (token_id_local % 16) * 16 +
                             (token_id_local / 16) * 4 + (col_id_local % 4);
-    reinterpret_cast<uint8_t*>(output_sf_save_base + offset_local)[0] = SFValueFP8;
+    store_swizzled_scale(output_sf_save_base, offset_local, head_dim / 16, stride_seq_output_sf,
+                         SFValueFP8);
   } else {
     if (threadIdx.x % 2 == 0) {
       uint32_t col_id_local = (threadIdx.x % NUM_THREADS_PER_TOKEN) / 2;
       uint32_t offset_local = (col_id_local / 4) * 256 + (token_id_local % 16) * 16 +
                               (token_id_local / 16) * 4 + (col_id_local % 4);
-      reinterpret_cast<uint8_t*>(output_sf_save_base + offset_local)[0] = SFValueFP8;
+      store_swizzled_scale(output_sf_save_base, offset_local, head_dim / 16, stride_seq_output_sf,
+                           SFValueFP8);
     }
   }
 }
@@ -230,7 +243,7 @@ __global__ void scaled_fp4_quant_trans_kernel(const T* input, uint8_t* output, u
                                               int stride_seq_input, int stride_bz_output,
                                               int stride_h_output, int stride_d_output,
                                               int stride_bz_output_sf, int stride_h_output_sf,
-                                              int stride_d_output_sf) {
+                                              int stride_d_output_sf, int num_scale_cols) {
   static_assert(std::is_same<T, half>::value || std::is_same<T, nv_bfloat16>::value,
                 "Only half and bfloat16 input are supported");
   using PackedVec = PackedVec<T>;
@@ -344,14 +357,16 @@ __global__ void scaled_fp4_quant_trans_kernel(const T* input, uint8_t* output, u
         token_block_id * BLOCK_SIZE / CVT_FP4_ELTS_PER_THREAD + threadIdx.x % NUM_THREADS_PER_SEQ;
     uint32_t offset_local = (col_id_local / 4) * 256 + (col_id_local % 4) +
                             (row_id_local / 16) * 4 + (row_id_local % 16) * 16;
-    reinterpret_cast<uint8_t*>(output_sf_save_base + offset_local)[0] = SFValueFP8;
+    store_swizzled_scale(output_sf_save_base, offset_local, num_scale_cols, stride_d_output_sf,
+                         SFValueFP8);
   } else {
     if (threadIdx.x % 2 == 0) {
       uint32_t col_id_local = token_block_id * BLOCK_SIZE / CVT_FP4_ELTS_PER_THREAD +
                               (threadIdx.x % NUM_THREADS_PER_SEQ) / 2;
       uint32_t offset_local = (col_id_local / 4) * 256 + (col_id_local % 4) +
                               (row_id_local / 16) * 4 + (row_id_local % 16) * 16;
-      reinterpret_cast<uint8_t*>(output_sf_save_base + offset_local)[0] = SFValueFP8;
+      store_swizzled_scale(output_sf_save_base, offset_local, num_scale_cols, stride_d_output_sf,
+                           SFValueFP8);
     }
   }
 }
@@ -537,6 +552,7 @@ void scaled_fp4_quant_trans(TensorView input, TensorView output, TensorView outp
   int num_tokens, num_heads;
   int stride_seq_input;
   int stride_d_output, stride_d_output_sf;
+  const int num_scale_cols = output_sf.size(3);
   int stride_h_input, stride_h_output, stride_h_output_sf;
   if (tensor_layout == 0) {
     num_tokens = input.size(1);
@@ -581,7 +597,8 @@ void scaled_fp4_quant_trans(TensorView input, TensorView output, TensorView outp
           reinterpret_cast<uint8_t*>(output.data_ptr()),
           reinterpret_cast<uint8_t*>(output_sf.data_ptr()), batch_size, num_heads, num_tokens,
           stride_bz_input, stride_h_input, stride_seq_input, stride_bz_output, stride_h_output,
-          stride_d_output, stride_bz_output_sf, stride_h_output_sf, stride_d_output_sf);
+          stride_d_output, stride_bz_output_sf, stride_h_output_sf, stride_d_output_sf,
+          num_scale_cols);
     });
   });
 }
