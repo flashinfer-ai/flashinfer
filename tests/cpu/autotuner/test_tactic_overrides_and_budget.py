@@ -1692,7 +1692,7 @@ def _dist_preserve_worker(
 def test_stronger_winner_preservation_requires_coverage_validity_and_group_agreement(
     tmp_path, monkeypatch
 ):
-    import multiprocessing as mp
+    from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
@@ -1965,7 +1965,6 @@ def test_stronger_winner_preservation_requires_coverage_validity_and_group_agree
     #    missing, or warm shortlist hit with different winners) must retire and
     #    publish the newly ranked winner on ALL ranks, while matching eligible
     #    exhaustive winners stay preserved.
-    ctx = mp.get_context("spawn")
     for mode in (
         "one_missing",
         "different_winners",
@@ -1973,18 +1972,12 @@ def test_stronger_winner_preservation_requires_coverage_validity_and_group_agree
         "warm_hit_different_winners",
         "shadowed_file",
     ):
-        rdzv = f"file://{tmp_path}/dist_preserve_{mode}.rdzv"
-        procs = [
-            ctx.Process(
-                target=_dist_preserve_worker,
-                args=(rank, 2, rdzv, str(tmp_path / f"dist_{mode}"), mode),
-            )
-            for rank in range(2)
-        ]
-        for proc in procs:
-            proc.start()
-        for proc in procs:
-            proc.join(timeout=60)
-            assert proc.exitcode == 0, (
-                f"mode={mode} worker failed with exitcode={proc.exitcode}"
+        with file_rendezvous() as init_method:
+            run_processes(
+                _dist_preserve_worker,
+                [
+                    (rank, 2, init_method, str(tmp_path / f"dist_{mode}"), mode)
+                    for rank in range(2)
+                ],
+                timeout=60,
             )
