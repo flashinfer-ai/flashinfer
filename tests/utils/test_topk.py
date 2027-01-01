@@ -2411,6 +2411,68 @@ def test_top_k_renorm_probs_multi_cta_trivial_row_after_ordinary_row(determinist
         torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-7)
 
 
+@pytest.mark.parametrize("rows,vocab", [(65538, 65536), (32770, 131072)])
+def test_top_k_mask_logits_and_renorm_probs_int64_row_offsets(rows, vocab):
+    """Row offsets past 2^32 elements must use 64-bit indexing in single- and multi-CTA radix kernels."""
+    _race_num_sms()
+    torch.cuda.empty_cache()
+    needed_bytes = rows * vocab * 2 * 2 + (1 << 30)  # input + output fp16 + headroom
+    if torch.cuda.mem_get_info()[0] < needed_bytes:
+        pytest.skip(f"needs ~{needed_bytes / (1 << 30):.1f} GiB free VRAM")
+
+    device = "cuda"
+    # Mask logits: row -2 (k=vocab, trivial) starts at 2^32, row -1 (k=1) at 2^32 + vocab.
+    logits = torch.zeros((rows, vocab), dtype=torch.float16, device=device)
+    logits[0, 3] = 1.0
+    logits[1, 5] = 0.5
+    logits[-2, 9] = 1.5
+    logits[-1, 7] = 2.0
+    k_arr = torch.ones(rows, dtype=torch.int32, device=device)
+    k_arr[1] = vocab
+    k_arr[-2] = vocab
+
+    # Poison allocator cache so unwritten rows past 2^32 surface as NaN.
+    _poison = torch.full_like(logits, float("nan"))
+    del _poison
+    out = flashinfer.sampling.top_k_mask_logits(logits, k_arr)
+    assert int(out[-2].isnan().sum().item()) == 0
+    assert int(out[-1].isnan().sum().item()) == 0
+    assert out[0, 3].item() == 1.0 and out[0, 7].item() == float("-inf")
+    assert out[-1, 7].item() == 2.0 and out[-1, 3].item() == float("-inf")
+    assert bool((out[1] == logits[1]).all()) and bool((out[-2] == logits[-2]).all())
+    del out, logits
+
+    # Renorm probs (both non-deterministic and deterministic paths, k=1 and trivial k=vocab).
+    probs = torch.zeros((rows, vocab), dtype=torch.float16, device=device)
+    probs[0, 5] = 0.5
+    probs[0, 1] = 0.25
+    probs[1, 9] = 0.25
+    probs[1, 1] = 0.25
+    probs[-2, 11] = 0.25
+    probs[-2, 1] = 0.25
+    probs[-1, 13] = 0.5
+    probs[-1, 1] = 0.25
+
+    for deterministic in (False, True):
+        _poison = torch.full_like(probs, float("nan"))
+        del _poison
+        renorm = flashinfer.sampling.top_k_renorm_probs(
+            probs, k_arr, is_deterministic=deterministic
+        )
+        assert int(renorm[-2].isnan().sum().item()) == 0
+        assert int(renorm[-1].isnan().sum().item()) == 0
+        assert abs(renorm[0, 5].item() - 1.0) < 1e-2 and renorm[0, 1].item() == 0.0
+        assert abs(renorm[-1, 13].item() - 1.0) < 1e-2 and renorm[-1, 1].item() == 0.0
+        assert (
+            abs(renorm[1, 9].item() - 0.5) < 1e-2
+            and abs(renorm[1, 1].item() - 0.5) < 1e-2
+            and abs(renorm[-2, 11].item() - 0.5) < 1e-2
+            and abs(renorm[-2, 1].item() - 0.5) < 1e-2
+        )
+        del renorm
+    del probs
+
+
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_top_k_page_table_transform_multi_cta_publishes_all_indices(
     deterministic, set_topk_algo
