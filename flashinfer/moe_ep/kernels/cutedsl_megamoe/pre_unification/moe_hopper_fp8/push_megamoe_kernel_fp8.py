@@ -160,6 +160,7 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
         load_balance_mode: str = "static",
         use_dual_warp_gather_b: bool = False,
         l2_prefetch_bytes_per_cta: int = 0,
+        split_reduce_tail: bool = False,
         **base_kwargs,
     ) -> None:
         from ..hopper.workload import validate_hopper_dispatch_mode
@@ -245,6 +246,9 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
         self.receiver_repairs = False
         self.rank_dedup = False
         self.dedup_combine = False
+        self._split_reduce_tail = (
+            bool(split_reduce_tail) and not bool(fc2_in_kernel_topk_reduce)
+        )
 
         self.world_size = int(world_size)
         self.local_rank = int(local_rank)
@@ -351,6 +355,9 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
 
     def region_view(self, name: str, *, shared: bool = False):
         return self.push_comm.region_view(name, shared=shared)
+
+    def _view_shared(self, base, name: str):
+        return self.push_comm._view_shared(base, name)
 
     # ------------------------------------------------------------------
     # __call__: Launch comm kernel -> PDL main kernel -> optional TopkReduce
@@ -530,8 +537,11 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
             fc1_c=fc1_c,
         )
 
-        # 3) Standalone TopkReduce when not reducing in-kernel.
-        if cutlass.const_expr(not self.fc2_in_kernel_topk_reduce):
+        # 3) Standalone TopkReduce when not reducing in-kernel or split.
+        if cutlass.const_expr(
+            not self.fc2_in_kernel_topk_reduce
+            and not getattr(self, "_split_reduce_tail", False)
+        ):
             score = (
                 topk_weights if cutlass.const_expr(not self.apply_topk_in_fc1) else None
             )
@@ -551,6 +561,7 @@ class Sm90MegaMoESwapABFp8PushKernel(Sm90SwapABSwigluFp8Fc12Kernel):
                 output_activation,
                 score,
                 stream,
+                topk_idx=topk_idx,
             )
 
     # ------------------------------------------------------------------

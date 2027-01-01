@@ -268,7 +268,7 @@
     "pre_unification/moe_hopper_fp8/mxfp4_cutedsl.py": "6de7fe5696c18d1a8d1eaea0c945da5314b1b86b3afae1883ac096df06b85296",
     "pre_unification/moe_hopper_fp8/mxfp4_policy.py": "818e6e45773da0f7cc7a589e4ac6c95b379367f38c7c8544c892fd7b5a755557",
     "pre_unification/moe_hopper_fp8/mxfp4_reduce_tail.py": "f7637f29e7117bc73ae4fa5b0fb89ed7e2218a6eb2dfbb7b43c4e91e5b0861e3",
-    "pre_unification/moe_hopper_fp8/push_megamoe_kernel_fp8.py": "26df7dd89fb407b613c9200ffa897998c0a6f17e0da4121cf76d9e7b3ba26ff5",
+    "pre_unification/moe_hopper_fp8/push_megamoe_kernel_fp8.py": "bc514604a0cbf5aaf59d1c1fd5d8e4093e040d11ad2b7f82c56bec50b11c8c21",
     "pre_unification/moe_hopper_fp8/push_tail.py": "7d4a157873e6079eff96382fe4c975c76a56666ff46927d446993291c2619205",
     "pre_unification/moe_hopper_fp8/push_token_comm.py": "970a60edaacc0d82a25abc1cb64090a25bf90a1755757f156e2b756a7c336bfe",
     "pre_unification/moe_hopper_fp8/sm90_tma_gather.py": "f356a17d03ef6852af607fbbadf00179ef0063f33fb9297014bb2aa9d460e78e",

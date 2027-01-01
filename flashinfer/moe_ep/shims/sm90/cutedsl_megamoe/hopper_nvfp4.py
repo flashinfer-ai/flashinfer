@@ -368,6 +368,29 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
             inputs, num_tokens=num_tokens, sync=sync, reset_counters=reset_counters
         )
 
+    def run_with_addend(
+        self,
+        inputs: MegaMoEHopperFp8Inputs,
+        *,
+        num_tokens: Optional[int] = None,
+        sync: bool = True,
+        reset_counters: bool = False,
+        output_addend: Optional[torch.Tensor] = None,
+        before_reduce: Optional[Callable[[], None]] = None,
+        selection_tokens: Optional[int] = None,
+    ) -> Optional[torch.Tensor]:
+        self._select_nvfp4_fc1_schedule(
+            inputs, num_tokens=num_tokens, selection_tokens=selection_tokens
+        )
+        return super().run_with_addend(
+            inputs,
+            num_tokens=num_tokens,
+            sync=sync,
+            reset_counters=reset_counters,
+            output_addend=output_addend,
+            before_reduce=before_reduce,
+        )
+
     def make_launch_thunk(
         self,
         inputs: MegaMoEHopperFp8Inputs,
@@ -439,6 +462,7 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
             ("dispatch_pull", c.dispatch_pull_batch, c.dispatch_pull_rotate),
             ("fc2_row_store", c.fc2_row_store),
             ("optional_fields", _OPTIONAL_VALUES(c)),
+            ("split_reduce_tail", c.split_reduce_tail),
             *MegaMoEHopperFp8Frontend._mega_compile_key(self),
         )
 
@@ -600,6 +624,7 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
 
     def _push_kernel_extra_kwargs(self) -> Dict[str, Any]:
         return {
+            **super()._push_kernel_extra_kwargs(),
             "nvfp4_fc1_k256_overlap": self._nvfp4_fc1_k256_overlap,
             "nvfp4_conversion": self.config.nvfp4_conversion,
         }
