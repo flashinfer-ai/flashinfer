@@ -40,15 +40,16 @@ def test_fingerprint_tracks_source_edits(tmp_path, monkeypatch):
 
 
 def test_cache_dir_resolution_order(monkeypatch):
-    for name in ("B12X_COMPILE_CACHE_DIR", "XDG_CACHE_HOME"):
-        monkeypatch.delenv(name, raising=False)
+    from flashinfer.jit import env as jit_env
 
-    assert compiler._cute_compile_cache_dir() == (
-        Path.home() / ".cache" / "b12x" / "compile"
-    )
-
+    monkeypatch.delenv("B12X_COMPILE_CACHE_DIR", raising=False)
     monkeypatch.setenv("XDG_CACHE_HOME", "/xdg")
-    assert compiler._cute_compile_cache_dir() == Path("/xdg/b12x/compile")
+    monkeypatch.setattr(jit_env, "FLASHINFER_CACHE_DIR", Path("/fi/.cache/flashinfer"))
+
+    # Defaults under the FlashInfer cache dir; XDG_CACHE_HOME is not consulted.
+    assert compiler._cute_compile_cache_dir() == Path(
+        "/fi/.cache/flashinfer/b12x/compile"
+    )
 
     monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", "/explicit")
     assert compiler._cute_compile_cache_dir() == Path("/explicit")
