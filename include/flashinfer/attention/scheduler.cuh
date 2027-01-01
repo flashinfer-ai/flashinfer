@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cuda/std/bit>
 #include <sstream>
 #include <vector>
 
@@ -185,7 +186,8 @@ inline cudaError_t BatchDecodeWithPagedKVCacheWorkEstimationDispatched(
     FLASHINFER_CUDA_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&num_blocks_per_sm, kernel,
                                                                        num_threads, smem_size));
     max_grid_size = num_blocks_per_sm * num_sm;
-    if (batch_size * gdy >= max_grid_size) {
+    // The split-KV merge only dispatches power-of-two head dimensions.
+    if (batch_size * gdy >= max_grid_size || !cuda::std::has_single_bit(HEAD_DIM)) {
       split_kv = false;
       max_num_pages_per_batch = 1;
       for (uint32_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
