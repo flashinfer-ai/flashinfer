@@ -492,8 +492,6 @@ __global__ void PersistentVariableLengthAttentionSumKernel(DTypeIn* __restrict__
   constexpr uint32_t head_dim = vec_size * bdx;
   extern __shared__ uint8_t smem[];
   DTypeIn* v_smem = (DTypeIn*)smem;
-
-  vec_t<float, vec_size> v_sum_vec;
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;");
 #endif
@@ -528,6 +526,8 @@ __global__ void PersistentVariableLengthAttentionSumKernel(DTypeIn* __restrict__
           (iter * bdy + ty) < num_index_sets);
       cp_async::commit_group();
     }
+    vec_t<float, vec_size> v_sum_vec;
+    v_sum_vec.fill(0.f);
 #pragma unroll 4
     for (uint32_t iter = 0; iter < ceil_div(num_index_sets, bdy); ++iter) {
       cp_async::wait_group<num_smem_stages - 1>();
