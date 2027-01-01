@@ -190,6 +190,12 @@ void BatchDecodeWithPagedKVCacheRun(TensorView float_workspace_buffer,
   DISPATCH_context(
       DTypeQ, DTypeKV, DTypeO, IdType, HEAD_DIM_QK, HEAD_DIM_VO, POS_ENCODING_MODE,
       USE_SLIDING_WINDOW, USE_LOGITS_SOFT_CAP, AttentionVariant, Params, [&] {
+        TVM_FFI_ICHECK_EQ(head_dim_qk, HEAD_DIM_QK)
+            << "q.size(2) (" << head_dim_qk << ") does not match planned HEAD_DIM_QK ("
+            << HEAD_DIM_QK << ")";
+        TVM_FFI_ICHECK_EQ(head_dim_vo, HEAD_DIM_VO)
+            << "paged_v_cache.size(3) (" << head_dim_vo << ") does not match planned HEAD_DIM_VO ("
+            << HEAD_DIM_VO << ")";
         paged_kv_t<DTypeKV, IdType> paged_kv(
             num_kv_heads, page_size, HEAD_DIM_QK, batch_size, kv_layout,
             static_cast<DTypeKV*>(paged_k_cache.data_ptr()),
