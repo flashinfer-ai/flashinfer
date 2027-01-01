@@ -36,6 +36,10 @@ def is_ce_ring_plan(plan: dict) -> bool:
     return type(plan["fc2"]["bm"]) is int and plan["fc2"]["bm"] in (32, 64, 128)
 
 
+def plan_row_bands(plan: dict) -> int:
+    return int(plan["fc2"].get("row_bands", 1))
+
+
 def supports_colband_ce(hidden_size: int, num_bands: int) -> bool:
     if num_bands not in (1, 2, 4) or hidden_size % num_bands != 0:
         return False
@@ -48,7 +52,15 @@ def _validate_plan(plan, config):
     if type(plan["version"]) is not int or plan["version"] != 1 or plan["kind"] != "tp":
         raise ValueError("expected a version=1, kind='tp' plan")
     _keys(plan["fc1"], ("tile", "gather"), "plan.fc1")
-    _keys(plan["fc2"], ("bm", "release_columns"), "plan.fc2")
+    fc2 = plan["fc2"]
+    if (
+        type(fc2) is not dict
+        or not {"bm", "release_columns"}.issubset(fc2)
+        or not set(fc2).issubset({"bm", "release_columns", "row_bands"})
+    ):
+        raise ValueError(
+            "plan.fc2 must contain bm, release_columns, and optional row_bands"
+        )
     tile = plan["fc1"]["tile"]
     if (
         type(tile) is not list
@@ -64,11 +76,20 @@ def _validate_plan(plan, config):
         raise ValueError("ReLU2 FC1 BM8 requires BN128")
     if config.local_intermediate_size % tile[1]:
         raise ValueError("FC1 output width must be divisible by its tile BN")
-    fc2_bm = plan["fc2"]["bm"]
-    fc2_cols = plan["fc2"]["release_columns"]
-    if type(fc2_bm) is not int or type(fc2_cols) is not int:
-        raise ValueError("plan.fc2 bm and release_columns must be ints")
+    fc2_bm = fc2["bm"]
+    fc2_cols = fc2["release_columns"]
+    row_bands = fc2.get("row_bands", 1)
+    if (
+        type(fc2_bm) is not int
+        or type(fc2_cols) is not int
+        or type(row_bands) is not int
+    ):
+        raise ValueError("plan.fc2 bm, release_columns, and row_bands must be ints")
+    if row_bands not in (1, 2, 3, 4):
+        raise ValueError("plan.fc2 row_bands must be 1, 2, 3, or 4")
     if fc2_bm in (8, 16):
+        if row_bands != 1:
+            raise ValueError("SM-push FC2 BM8/16 requires row_bands=1")
         if fc2_cols not in (512, 1024, 2048):
             raise ValueError(
                 "plan.fc2 requires BM8/16 and release_columns 512/1024/2048"
@@ -82,6 +103,10 @@ def _validate_plan(plan, config):
         if not supports_colband_ce(config.hidden_size, num_bands):
             raise ValueError(
                 "CE ring requires 1, 2, or 4 bands of 128-aligned power-of-2 16B packs"
+            )
+        if row_bands > 1 and (num_bands != 1 or config.output_layout != "replicated"):
+            raise ValueError(
+                "row_bands > 1 requires replicated AllReduce with release_columns == hidden_size"
             )
     else:
         raise ValueError("plan.fc2 requires BM8/16 or CE-ring BM32/64/128")

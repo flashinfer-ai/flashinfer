@@ -1288,3 +1288,70 @@ def test_ce_ring_with_decode_fc1_mixed_plan(group, gather):
         out = layer.forward(data.x, data.ids, data.router_weights, sh)
         torch.cuda.synchronize()
         _check_ce_ring_output(group, data, out, sh, output_layout="sharded")
+
+
+@pytest.mark.parametrize("row_bands", [2, 3, 4])
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_ce_ring_row_bands_ar_and_graph(group, row_bands, with_shared):
+    world = dist.get_world_size(group)
+    if world < 4:
+        pytest.skip("row_bands > 1 requires TP4 or TP8")
+    tokens = 513
+    data, weights = _fixture(tokens, SwiGLU())
+    plan = {
+        "version": 1,
+        "kind": "tp",
+        "fc1": {"tile": [64, 128], "gather": True},
+        "fc2": {"bm": 128, "release_columns": data.x.shape[1], "row_bands": row_bands},
+    }
+    cfg = Sm12xMoETpConfig(
+        num_experts=data.w2.shape[0],
+        hidden_size=data.x.shape[1],
+        local_intermediate_size=data.w2.shape[2] * 2,
+        top_k=data.ids.shape[1],
+        max_total_tokens=tokens,
+        activation=SwiGLU(),
+        output_layout="replicated",
+        enable_pdl=True,
+        plan=plan,
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        layer.warmup(tokens, with_shared=with_shared)
+        sh = (
+            (torch.randn_like(data.x) * 0.1).bfloat16().contiguous()
+            if with_shared
+            else None
+        )
+        out = layer.forward(data.x, data.ids, data.router_weights, sh)
+        torch.cuda.synchronize()
+        _check_ce_ring_output(group, data, out, sh, output_layout="replicated")
+
+        if with_shared and row_bands == 2:
+            sx = data.x.clone()
+            ssh = sh.clone()
+            sids = data.ids.clone()
+            swt = data.router_weights.clone()
+            g_out = torch.empty_like(data.x)
+            cap_s = torch.cuda.Stream(device=data.x.device)
+            layer.rebind_stream()
+            with torch.cuda.stream(cap_s):
+                layer.forward(sx, sids, swt, ssh, out=g_out)
+            cap_s.synchronize()
+            dist.barrier(group=group)
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=cap_s):
+                layer.forward(sx, sids, swt, ssh, out=g_out)
+            dist.barrier(group=group)
+            for step, scale in enumerate((1.0, -0.5, 0.75)):
+                swt.copy_(data.router_weights * scale)
+                ssh.fill_(0.05 * (step + 1))
+                g_out.fill_(float("nan"))
+                torch.cuda.synchronize()
+                dist.barrier(group=group)
+                g.replay()
+                torch.cuda.synchronize()
+                _check_ce_ring_output(
+                    group, data, g_out, ssh, output_layout="replicated", factor=scale
+                )
+            del g

@@ -1489,6 +1489,149 @@ class CuteDslSm120PcieCeAllReduceRing(CuteDslSm120PcieCeRingBase):
                 local_in.record_stream(self.comm_stream)
                 out.record_stream(self.comm_stream)
 
+    def run_row_band_async(
+        self,
+        routed_2d: torch.Tensor,
+        out_2d: torch.Tensor,
+        *,
+        caller_stream: torch.cuda.Stream,
+        overlapped: bool,
+    ) -> Optional[Tuple[torch.cuda.Event, torch.cuda.Event]]:
+        """Launch contiguous 0-ACK slow-hop AR for one row micro-batch."""
+        t_valid, hidden = routed_2d.shape
+        world = self.world
+        assert tuple(out_2d.shape) == (t_valid, hidden)
+        assert t_valid >= world and hidden % 8 == 0
+        row_bytes = hidden * 2
+        band_packs = hidden // 8
+        w_big = 3 if (self.slow_hops and t_valid >= 16) else 1
+        depth = 3 if t_valid >= world * 3 else 1
+        starts, pieces_per_chunk = _compute_piped_row_geometry(
+            t_valid, world, self.slow_hops, w_big, depth
+        )
+        max_chunk_rows = max(starts[c + 1] - starts[c] for c in range(world))
+        if max_chunk_rows * row_bytes > self.slot_bytes:
+            raise ValueError("CE ring row-band chunk exceeds per-step slot_bytes")
+
+        ev_idx = 0
+
+        def next_event() -> torch.cuda.Event:
+            nonlocal ev_idx
+            if ev_idx >= len(self._ev_pool):
+                self._ev_pool.append(torch.cuda.Event())
+            ev = self._ev_pool[ev_idx]
+            ev_idx += 1
+            return ev
+
+        work_stream = self.comm_stream if overlapped else caller_stream
+        ops = self.ops if overlapped else self.ops_idle
+
+        fork_ev = next_event()
+        fork_ev.record(caller_stream)
+        self.copy_stream.wait_event(fork_ev)
+        if overlapped:
+            self.comm_stream.wait_event(fork_ev)
+
+        steps = self.steps
+        pos = self.my_pos
+        send_rank = self.send_rank
+        in_base = routed_2d.data_ptr()
+        out_base = out_2d.data_ptr()
+
+        def chunk_at(step: int, is_send: bool) -> int:
+            if step < world - 1:
+                return (pos - step - (0 if is_send else 1)) % world
+            kk = step - (world - 1)
+            return (pos + (1 if is_send else 0) - kk) % world
+
+        def piece_rows(chunk: int, piece: int) -> Tuple[int, int]:
+            c0, c1 = starts[chunk], starts[chunk + 1]
+            clen = c1 - c0
+            np_ = pieces_per_chunk[chunk]
+            return (clen * piece) // np_, (clen * (piece + 1)) // np_
+
+        ev_ready: Dict[Tuple[int, int], torch.cuda.Event] = {}
+
+        def emit_send(step: int, piece: int):
+            chunk = chunk_at(step, True)
+            lo, hi = piece_rows(chunk, piece)
+            nbytes = (hi - lo) * row_bytes
+            lo_bytes = lo * row_bytes
+            if step == 0:
+                src = in_base + (starts[chunk] + lo) * row_bytes
+            elif step >= world:
+                src = self._piped_slot_ptr(self.rank, 1, 0, step - 1, lo_bytes)
+            else:
+                src = out_base + (starts[chunk] + lo) * row_bytes
+            if step > 0:
+                self.copy_stream.wait_event(ev_ready[(step - 1, piece)])
+            dst = self._piped_slot_ptr(send_rank, 1, 0, step, lo_bytes)
+            _d2d_async(dst, src, nbytes, self.copy_stream)
+            _write_u32(
+                self.copy_stream, self._piped_flag_addr(send_rank, 0, step, piece), 1
+            )
+
+        c0 = chunk_at(0, True)
+        for piece in range(pieces_per_chunk[c0]):
+            emit_send(0, piece)
+
+        for step in range(steps):
+            reduce_phase = step < world - 1
+            chunk = chunk_at(step, False)
+            for piece in range(pieces_per_chunk[chunk]):
+                lo, hi = piece_rows(chunk, piece)
+                lo_bytes = lo * row_bytes
+                packs = (hi - lo) * band_packs
+                global_r0 = starts[chunk] + lo
+                my_flag = self._piped_flag_addr(self.rank, 0, step, piece)
+                self.wait_clear(
+                    cutlass.Int64(my_flag), cuda_drv.CUstream(work_stream.cuda_stream)
+                )
+                landed = self._piped_slot_ptr(self.rank, 1, 0, step, lo_bytes)
+                if reduce_phase:
+                    self._launch_with(
+                        ops,
+                        work_stream,
+                        RingAddMode.ADD_CONTIG,
+                        in_base + global_r0 * row_bytes,
+                        landed,
+                        contig_dst_ptr=out_base + global_r0 * row_bytes,
+                        total_packs=packs,
+                        valid_packs=packs,
+                    )
+                    ev_ad = next_event()
+                    ev_ad.record(work_stream)
+                    ev_ready[(step, piece)] = ev_ad
+                    if step + 1 < steps:
+                        emit_send(step + 1, piece)
+                else:
+                    ev_arr = next_event()
+                    ev_arr.record(work_stream)
+                    ev_ready[(step, piece)] = ev_arr
+                    if step + 1 < steps:
+                        emit_send(step + 1, piece)
+                    self._launch_with(
+                        ops,
+                        work_stream,
+                        RingAddMode.COPY_CONTIG,
+                        landed,
+                        out_ptr=out_base + global_r0 * row_bytes,
+                        total_packs=packs,
+                        valid_packs=packs,
+                    )
+
+        ev_c = next_event()
+        ev_c.record(self.copy_stream)
+        routed_2d.record_stream(self.copy_stream)
+        if overlapped:
+            ev_m = next_event()
+            ev_m.record(self.comm_stream)
+            routed_2d.record_stream(self.comm_stream)
+            out_2d.record_stream(self.comm_stream)
+            return ev_c, ev_m
+        caller_stream.wait_event(ev_c)
+        return None
+
 
 def make_pcie_ce_tp_comm(
     group,

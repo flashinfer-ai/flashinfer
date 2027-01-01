@@ -19,6 +19,7 @@ from .config import (
     _canonical_weights,
     _validate_plan,
     is_ce_ring_plan,
+    plan_row_bands,
     supports_colband_ce,
 )
 
@@ -165,6 +166,39 @@ class Sm12xMoETpLayer:
             activation=cfg.activation.type,
         )
         if tokens >= CE_RING_MIN_TOKENS and supports_colband_ce(cfg.hidden_size, 4):
+            if cfg.output_layout == "replicated" and self.world_size > 2:
+                row_bands = (
+                    4
+                    if tokens >= CE_RING_TP8_FUSED_MIN_TOKENS
+                    else (
+                        2 if tokens >= (4096 if self.world_size == 8 else 6144) else 1
+                    )
+                )
+                if row_bands > 1 and tokens >= row_bands * self.world_size * 3:
+                    mb_tokens = (tokens + row_bands - 1) // row_bands
+                    mb_tile, mb_gather = fc1.select_tactic(
+                        total_rows=mb_tokens * cfg.top_k,
+                        n=cfg.local_intermediate_size,
+                        k=cfg.hidden_size,
+                        num_experts=cfg.num_experts,
+                        num_sms=self.num_sms,
+                        activation=cfg.activation.type,
+                    )
+                    fc1_bm = max(32, mb_tile[0])
+                    fc1_bn = mb_tile[1] if mb_tile[0] >= 32 else 128
+                    fc2_bm = (
+                        128 if (mb_tokens * cfg.top_k) // cfg.num_experts >= 64 else 64
+                    )
+                    return {
+                        "version": 1,
+                        "kind": "tp",
+                        "fc1": {"tile": [fc1_bm, fc1_bn], "gather": mb_gather},
+                        "fc2": {
+                            "bm": fc2_bm,
+                            "release_columns": cfg.hidden_size,
+                            "row_bands": row_bands,
+                        },
+                    }
             fc1_bm = max(32, tile[0])
             fc1_bn = tile[1] if tile[0] >= 32 else 128
             use_b1 = (
@@ -237,14 +271,21 @@ class Sm12xMoETpLayer:
     def _make_bucket(self, tokens, plan):
         from ...fused_moe.cute_dsl.blackwell_sm12x import moe_fp4_fc1_act_q1 as fc1
         from ...fused_moe.cute_dsl.blackwell_sm12x import (
+            moe_fp4_fc2_finalize as fc2_mod,
+        )
+        from ...fused_moe.cute_dsl.blackwell_sm12x import (
             moe_fp4_q0_route_triton as route,
+        )
+        from ...fused_moe.cute_dsl.blackwell_sm12x._moe_utils.moe_epilogue import (
+            EpiMethod,
         )
         from ...quantization.fp4_quantization import gen_fp4_quantization_sm120f_module
 
         cfg = self.config
         tile = (*plan["fc1"]["tile"], 128)
         gather, bm = plan["fc1"]["gather"], plan["fc2"]["bm"]
-        key = (tokens, tile, gather, bm)
+        row_bands = plan_row_bands(plan)
+        key = (tokens, tile, gather, bm, row_bands)
         if key in self._buckets:
             return self._buckets[key]
         if torch.cuda.is_current_stream_capturing():
@@ -266,6 +307,113 @@ class Sm12xMoETpLayer:
             device=self.device,
         )
         decode = tile[0] == 8
+        if row_bands > 1:
+            if self.world_size < 4:
+                raise ValueError("row_bands > 1 requires TP4 or TP8")
+            if tokens < row_bands * self.world_size:
+                raise ValueError("tokens too small for requested row_bands")
+            base, rem = divmod(tokens, row_bands)
+            slices = []
+            cur = 0
+            for i in range(row_bands):
+                ln = base + (1 if i < rem else 0)
+                slices.append((cur, cur + ln))
+                cur += ln
+            max_mb_tokens = max(e - s for s, e in slices)
+            metas = {}
+            for s, e in slices:
+                ln = e - s
+                if ln not in metas:
+                    if gather:
+                        metas[ln] = route.make_nvfp4_route_meta_workspace(
+                            ids[:ln],
+                            cfg.num_experts,
+                            tile_m=tile[0] if decode else None,
+                        )
+                    else:
+                        metas[ln] = route.make_nvfp4_q0_route_workspace(
+                            x[:ln], ids[:ln], cfg.num_experts
+                        )
+            q0 = (
+                torch.empty(
+                    (max_mb_tokens, cfg.hidden_size // 2),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                if gather
+                else None
+            )
+            sf0 = (
+                torch.empty(
+                    (max_mb_tokens, cfg.hidden_size // 16),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                if gather
+                else None
+            )
+            raw = (
+                gen_fp4_quantization_sm120f_module().build_and_load()
+                if gather
+                else None
+            )
+            fc1_work = (
+                route.make_nvfp4_worklist_workspace(
+                    max_mb_tokens * cfg.top_k, cfg.num_experts, tile[0], self.device
+                )
+                if decode and not gather
+                else (None, None)
+            )
+            fc1_op = fc1.CuteDslSm120GroupedNvfp4Fc1ActQ1Op(
+                n=cfg.local_intermediate_size,
+                k=cfg.hidden_size,
+                tile=tile,
+                out_dtype=torch.uint8,
+                enable_pdl=cfg.enable_pdl,
+                gather=gather,
+                **dict(self._activation),
+            )
+            fc2_op = fc2_mod.CuteDslSm120GroupedNvfp4Fc2FinalizeOp(
+                cfg.hidden_size,
+                cfg.local_intermediate_size,
+                (bm, 128, 128),
+                EpiMethod.WG_SCATTER,
+                cfg.enable_pdl,
+            )
+            bucket = SimpleNamespace(
+                tokens=tokens,
+                tile=tile,
+                gather=gather,
+                row_bands=row_bands,
+                slices=tuple(slices),
+                max_mb_tokens=max_mb_tokens,
+                metas=metas,
+                meta=None,
+                q0=q0,
+                sf0=sf0,
+                quantizer=raw,
+                fc1_work=fc1_work,
+                fc2_work=(None, None),
+                fc1_op=fc1_op,
+                fc2_op=fc2_op,
+                q1=torch.empty(
+                    (max_mb_tokens * cfg.top_k, cfg.local_intermediate_size // 2),
+                    dtype=torch.uint8,
+                    device=self.device,
+                ),
+                sf1=torch.zeros(
+                    fc1.out_sf_shape(
+                        max_mb_tokens * cfg.top_k,
+                        cfg.local_intermediate_size,
+                        cfg.num_experts,
+                    ),
+                    dtype=torch.uint8,
+                    device=self.device,
+                ),
+                dummy=(x, ids, weights),
+            )
+            self._buckets[key] = bucket
+            return bucket
         if gather:
             meta = route.make_nvfp4_route_meta_workspace(
                 ids, cfg.num_experts, tile_m=tile[0] if decode else None
@@ -554,6 +702,17 @@ class Sm12xMoETpLayer:
             for tensor in (hidden_states, topk_ids, topk_weights):
                 tensor.record_stream(stream)
             if is_ce_ring_plan(plan):
+                if plan_row_bands(plan) > 1:
+                    return self._workspace.run_row_band_ce(
+                        self,
+                        hidden_states,
+                        topk_ids,
+                        topk_weights,
+                        shared_out,
+                        bucket,
+                        plan,
+                        out=out,
+                    )
                 self._prefix(
                     hidden_states,
                     topk_ids,

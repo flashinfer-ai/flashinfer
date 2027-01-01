@@ -142,17 +142,32 @@ class _TpTuningProtocol:
         measured, rejected = [], []
         previous = deepcopy(layer._plans.get(tokens))
         try:
-            candidates = list(itertools.product((8, 16), (512, 1024, 2048)))
+            candidates = [
+                (bm, width, 1)
+                for bm, width in itertools.product((8, 16), (512, 1024, 2048))
+            ]
             if tokens >= CE_RING_MIN_TOKENS and supports_colband_ce(
                 layer.config.hidden_size, 4
             ):
-                candidates = [(128, layer.config.hidden_size // b) for b in (1, 2, 4)]
-            for bm, width in candidates:
+                if layer.config.output_layout == "replicated" and layer.world_size > 2:
+                    candidates = [
+                        (128, layer.config.hidden_size, rb)
+                        for rb in (1, 2, 3, 4)
+                        if rb == 1 or tokens // rb >= 512
+                    ] + [(128, layer.config.hidden_size // 4, 1)]
+                else:
+                    candidates = [
+                        (128, layer.config.hidden_size // b, 1) for b in (1, 2, 4)
+                    ]
+            for bm, width, row_bands in candidates:
+                fc2_plan = {"bm": bm, "release_columns": width}
+                if row_bands > 1:
+                    fc2_plan["row_bands"] = row_bands
                 plan = {
                     "version": 1,
                     "kind": "tp",
                     "fc1": deepcopy(fixed_fc1),
-                    "fc2": {"bm": bm, "release_columns": width},
+                    "fc2": fc2_plan,
                 }
                 layer._warmup_plan(tokens, plan, self.shared is not None)
                 capture, error = None, None

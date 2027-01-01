@@ -17,6 +17,7 @@ from ....comm.cuda_ipc import cudart
 from ....comm.pcie_ipc_collectives._lifecycle import bind_stream, joint_check
 from ....comm.pcie_ipc_collectives._topology import collect_pcie_ipc_topology
 from ....fused_moe.cute_dsl.blackwell_sm12x import moe_fp4_fc1_act_q1 as fc1
+from ....fused_moe.cute_dsl.blackwell_sm12x import moe_fp4_q0_route_triton as route
 from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils.heuristic import tile_count
 from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils.moe_epilogue import EpiMethod
 from ....fused_moe.cute_dsl.blackwell_sm12x.kernel_moe_fp4_fc2_finalize import (
@@ -27,8 +28,9 @@ from ....fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_fc2_finalize import (
     compiled_kernel as prod_fc2_compiled,
 )
 from ....fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_q0_route_triton import _overlaps
+from ....quantization.nvfp4_quantization_utils import nvfp4_4over6_code
 from ....utils import ceil_div
-from ..config import is_ce_ring_plan
+from ..config import is_ce_ring_plan, plan_row_bands
 from .kernel_fc2_colband import (
     FC2_COLBAND_RESERVE_SMS,
     get_compiled_band_pack_shared,
@@ -41,6 +43,7 @@ from .kernel_fc2_colband import (
 from .kernel_fc2_tp_fusion import CuteDslSm120MoeNvfp4Fc2TpFusion, make_args, make_cfg
 from .comm import (
     CE_ADD_DEFAULT_CTAS,
+    CuteDslSm120PcieCeAllReduceRing,
     TpCollective,
     make_pcie_ce_tp_comm,
     make_pcie_tp_comm,
@@ -48,6 +51,7 @@ from .comm import (
     tp8_signal_layout,
 )
 
+_FC1_ACCEPTS_WORK_CNT = "work_cnt" in inspect.signature(fc1.make_args).parameters
 _PROD_FC2_ACCEPTS_WORK_CNT = (
     "work_cnt" in inspect.signature(prod_fc2_make_args).parameters
 )
@@ -653,7 +657,7 @@ class Nvfp4Fc2TpFusionWorkspace:
             max_pieces = max(4, needed_pieces)
             ring_slots = 2 if self.world_size == 2 else 4
 
-        max_t_pad = self.world_size * max_shard_rows
+        max_t_pad = max(self.world_size * max_shard_rows, self.max_num_tokens + 2)
         error = None
         ce_routed = ce_work_cnt = ce_band_done = ce_band_ready = ce_band_tiles_total = (
             None
@@ -875,10 +879,317 @@ class Nvfp4Fc2TpFusionWorkspace:
             t.record_stream(stream)
         return out
 
+    def _run_row_band_mb(
+        self,
+        layer,
+        x_i,
+        ids_i,
+        rw_i,
+        sh_i,
+        bucket,
+        plan,
+        buf_idx: int,
+        *,
+        reserve_sms: int,
+        stream: torch.cuda.Stream,
+    ):
+        cfg, weights = self.config, layer.weights
+        assert (
+            self._ce_routed is not None
+            and self._ce_work_cnt is not None
+            and self._ce_zero_stream is not None
+            and self._ce_ev_route_done is not None
+            and self._ce_ev_zero_done is not None
+        )
+        t_i = x_i.shape[0]
+        meta = bucket.metas[t_i]
+        buf_ofs = buf_idx * bucket.max_mb_tokens
+        routed_i = self._ce_routed[buf_ofs : buf_ofs + t_i]
+        fc1_bm = bucket.tile[0] if bucket.tile[0] == 8 else None
+        fc1_wc = getattr(self, "fc1_work_cnt", None)
+        need_fc1_wc = (
+            _FC1_ACCEPTS_WORK_CNT
+            and fc1_wc is not None
+            and not fc1.is_swapab(bucket.tile)
+            and bucket.fc1_work[0] is None
+        )
+
+        self._ce_ev_route_done.record(stream)
+        with torch.cuda.stream(self._ce_zero_stream):
+            self._ce_zero_stream.wait_event(self._ce_ev_route_done)
+            if sh_i is not None:
+                routed_i.copy_(sh_i)
+                sh_i.record_stream(self._ce_zero_stream)
+            else:
+                routed_i.zero_()
+            if need_fc1_wc:
+                fc1_wc.zero_()
+            if _PROD_FC2_ACCEPTS_WORK_CNT:
+                self._ce_work_cnt.zero_()
+            self._ce_ev_zero_done.record(self._ce_zero_stream)
+            routed_i.record_stream(self._ce_zero_stream)
+            self._ce_work_cnt.record_stream(self._ce_zero_stream)
+            if need_fc1_wc:
+                fc1_wc.record_stream(self._ce_zero_stream)
+
+        if bucket.gather:
+            route.nvfp4_route_meta_triton(
+                ids_i,
+                rw_i,
+                cfg.num_experts,
+                workspace=meta,
+                tile_m=fc1_bm,
+            )
+            q0_i, sf0_i = bucket.q0[:t_i], bucket.sf0[:t_i]
+            bucket.quantizer.fp4_quantize(
+                x_i,
+                weights["w1_input_global_scale"],
+                q0_i,
+                sf0_i,
+                16,
+                False,
+                False,
+                False,
+                False,
+                cfg.enable_pdl,
+                nvfp4_4over6_code(None),
+            )
+            fc1_wl = (
+                (meta.worklist, meta.workcount) if fc1_bm is not None else (None, None)
+            )
+        else:
+            route.nvfp4_q0_route_triton(
+                x_i,
+                ids_i,
+                rw_i,
+                cfg.num_experts,
+                weights["w1_input_global_scale"],
+                workspace=meta,
+                enable_pdl=cfg.enable_pdl,
+            )
+            q0_i, sf0_i = meta.q_out, meta.scale_out
+            fc1_wl = bucket.fc1_work
+            if fc1_bm is not None and fc1_wl[0] is not None:
+                route.build_nvfp4_worklist(
+                    meta.offsets,
+                    fc1_wl[0],
+                    fc1_wl[1],
+                    fc1_bm,
+                    total_rows=ids_i.numel(),
+                )
+
+        sms = max(1, self.num_sms - reserve_sms)
+        stream.wait_event(self._ce_ev_zero_done)
+        fc1_op = bucket.fc1_op
+        fc1_extra = {"work_cnt": fc1_wc} if need_fc1_wc else {}
+        fc1_args = fc1.make_args(
+            q0_i,
+            sf0_i,
+            weights["w1"],
+            weights["w1_scale"],
+            bucket.q1[: t_i * cfg.top_k],
+            bucket.sf1,
+            meta.offsets,
+            weights["w1_global_scale"],
+            weights["w1_input_global_scale"],
+            weights["w2_input_global_scale"],
+            fc1_op.cfg.epi,
+            fc1_op.cfg.TILE,
+            token_map=meta.token_map if bucket.gather else None,
+            worklist=fc1_wl[0],
+            workcount=fc1_wl[1],
+            **fc1_extra,
+        )
+        fc1_grid = fc1_op.get_grid_size(t_i * cfg.top_k, cfg.num_experts, sms)
+        fc1_fn = fc1.compiled_kernel(
+            fc1_args, op=fc1_op, grid_x=fc1_grid, sm_version=self.sm_version
+        )
+        fc1_fn(*fc1_args)
+
+        fc2_op = bucket.fc2_op
+        fc2_extra = (
+            {"work_cnt": self._ce_work_cnt} if _PROD_FC2_ACCEPTS_WORK_CNT else {}
+        )
+        fc2_args = prod_fc2_make_args(
+            bucket.q1[: t_i * cfg.top_k],
+            bucket.sf1,
+            weights["w2"],
+            weights["w2_scale"],
+            routed_i,
+            meta.token_map,
+            meta.token_weights,
+            meta.offsets,
+            weights["w2_global_scale"],
+            weights["w2_input_global_scale"],
+            fc2_op.cfg.epi,
+            fc2_op.cfg.TILE,
+            **fc2_extra,
+        )
+        fc2_fn = prod_fc2_compiled(
+            fc2_args, op=fc2_op, grid_x=sms, sm_version=self.sm_version
+        )
+        fc2_fn(*fc2_args)
+        return routed_i
+
+    def run_row_band_ce(
+        self,
+        layer,
+        x,
+        ids,
+        topk_weights,
+        shared_out,
+        bucket,
+        plan,
+        *,
+        out=None,
+    ):
+        self.check_stream()
+        if not isinstance(self._ce_ring, CuteDslSm120PcieCeAllReduceRing):
+            raise RuntimeError("row_bands > 1 requires TP4/TP8 CE ring AllReduce")
+        if out is None:
+            out = self.output[: self.output_rows(bucket.tokens)]
+        inputs = (
+            x,
+            ids,
+            topk_weights,
+            bucket.q1,
+            bucket.sf1,
+            *layer.weights.values(),
+            *((shared_out,) if shared_out is not None else ()),
+        )
+        self._validate_out(out, bucket.tokens, inputs)
+        stream = torch.cuda.current_stream(self.device)
+        pending = None
+        last_idx = len(bucket.slices) - 1
+        for i, (r0, r1) in enumerate(bucket.slices):
+            sh_i = shared_out[r0:r1] if shared_out is not None else None
+            reserve = 0 if i == 0 else FC2_COLBAND_RESERVE_SMS
+            routed_i = self._run_row_band_mb(
+                layer,
+                x[r0:r1],
+                ids[r0:r1],
+                topk_weights[r0:r1],
+                sh_i,
+                bucket,
+                plan,
+                i & 1,
+                reserve_sms=reserve,
+                stream=stream,
+            )
+            if pending is not None:
+                ev_c, ev_m = pending
+                stream.wait_event(ev_c)
+                stream.wait_event(ev_m)
+                pending = None
+            pending = self._ce_ring.run_row_band_async(
+                routed_i,
+                out[r0:r1],
+                caller_stream=stream,
+                overlapped=(i < last_idx),
+            )
+        for t in (*inputs, out, *self._internal()):
+            t.record_stream(stream)
+        return out
+
     def warmup(self, layer, bucket, plan):
         cfg, weights = self.config, layer.weights
         ce_ring = is_ce_ring_plan(plan)
+        row_bands = plan_row_bands(plan)
         shared = bucket.dummy[0]
+        if row_bands > 1:
+            error = None
+            try:
+                fc1_op = bucket.fc1_op
+                fc1_wc = getattr(self, "fc1_work_cnt", None)
+                need_fc1_wc = (
+                    _FC1_ACCEPTS_WORK_CNT
+                    and fc1_wc is not None
+                    and not fc1.is_swapab(bucket.tile)
+                    and bucket.fc1_work[0] is None
+                )
+                fc1_extra = {"work_cnt": fc1_wc} if need_fc1_wc else {}
+                for t_i, meta in bucket.metas.items():
+                    q0_i = bucket.q0[:t_i] if bucket.gather else meta.q_out
+                    sf0_i = bucket.sf0[:t_i] if bucket.gather else meta.scale_out
+                    fc1_wl = (
+                        (meta.worklist, meta.workcount)
+                        if bucket.gather and bucket.tile[0] == 8
+                        else bucket.fc1_work
+                    )
+                    sample = fc1.make_args(
+                        q0_i,
+                        sf0_i,
+                        weights["w1"],
+                        weights["w1_scale"],
+                        bucket.q1[: t_i * cfg.top_k],
+                        bucket.sf1,
+                        meta.offsets,
+                        weights["w1_global_scale"],
+                        weights["w1_input_global_scale"],
+                        weights["w2_input_global_scale"],
+                        fc1_op.cfg.epi,
+                        fc1_op.cfg.TILE,
+                        token_map=meta.token_map if bucket.gather else None,
+                        worklist=fc1_wl[0],
+                        workcount=fc1_wl[1],
+                        **fc1_extra,
+                    )
+                    for sms in (
+                        self.num_sms,
+                        max(1, self.num_sms - FC2_COLBAND_RESERVE_SMS),
+                    ):
+                        fc1.compiled_kernel(
+                            sample,
+                            op=fc1_op,
+                            grid_x=fc1_op.get_grid_size(
+                                t_i * cfg.top_k, cfg.num_experts, sms
+                            ),
+                            sm_version=self.sm_version,
+                        )
+            except Exception as exception:
+                error = f"{type(exception).__name__}: {exception}"
+            self._phase(error, "compiling FC1")
+            self._ensure_ce_ring()
+            error = None
+            try:
+                fc2_op = bucket.fc2_op
+                fc2_extra = (
+                    {"work_cnt": self._ce_work_cnt}
+                    if _PROD_FC2_ACCEPTS_WORK_CNT
+                    else {}
+                )
+                for t_i, meta in bucket.metas.items():
+                    fc2_args = prod_fc2_make_args(
+                        bucket.q1[: t_i * cfg.top_k],
+                        bucket.sf1,
+                        weights["w2"],
+                        weights["w2_scale"],
+                        self._ce_routed[:t_i],
+                        meta.token_map,
+                        meta.token_weights,
+                        meta.offsets,
+                        weights["w2_global_scale"],
+                        weights["w2_input_global_scale"],
+                        fc2_op.cfg.epi,
+                        fc2_op.cfg.TILE,
+                        **fc2_extra,
+                    )
+                    for sms in (
+                        self.num_sms,
+                        max(1, self.num_sms - FC2_COLBAND_RESERVE_SMS),
+                    ):
+                        prod_fc2_compiled(
+                            fc2_args,
+                            op=fc2_op,
+                            grid_x=sms,
+                            sm_version=self.sm_version,
+                        )
+            except Exception as exception:
+                error = f"{type(exception).__name__}: {exception}"
+            self._phase(error, "compiling warmed kernels")
+            self.run_row_band_ce(layer, *bucket.dummy, shared, bucket, plan)
+            torch.cuda.synchronize(self.device)
+            return
         error = None
         try:
             activation = dict(layer._activation)
