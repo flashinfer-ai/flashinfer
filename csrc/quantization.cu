@@ -21,13 +21,19 @@ using namespace flashinfer;
 
 void packbits(TensorView x, const std::string& bitorder, TensorView y) {
   CHECK_INPUT(x);
-  auto device = x.device();
+  CHECK_INPUT(y);
+  CHECK_DEVICE(x, y);
+  CHECK_DIM(1, x);
+  CHECK_DIM(1, y);
+  CHECK_INPUT_TYPE(y, dl_uint8);
+  TVM_FFI_ICHECK(x.dtype() == dl_bool || x.dtype() == dl_uint8 || x.dtype() == dl_int8);
+  TVM_FFI_ICHECK_EQ(y.numel(), (x.numel() + 7) / 8);
   TVM_FFI_ICHECK(bitorder == "big" || bitorder == "little") << "bitorder must be 'big' or 'little'";
 
   int64_t num_elements = x.numel();
   auto stream = get_stream(x.device());
   cudaError_t status = quantization::PackBits(
-      static_cast<bool*>(x.data_ptr()), static_cast<uint8_t*>(y.data_ptr()), num_elements,
+      x.data_ptr(), static_cast<uint8_t*>(y.data_ptr()), num_elements,
       bitorder == "big" ? quantization::BitOrder::kBig : quantization::BitOrder::kLittle, stream);
 
   TVM_FFI_ICHECK(status == cudaSuccess)

@@ -36,6 +36,8 @@ void csf_expand(TensorView fixed, TensorView exceptions, TensorView exc_offsets,
                 bool swap_row_halves, int64_t local_expert_offset);
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(packbits, packbits);
+// A distinct entry point lets Python recognize providers with byte-mask semantics.
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(packbits_bytes, packbits);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(segment_packbits, segment_packbits);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(per_token_group_quant_8bit, per_token_group_quant_8bit);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(csf_encode_rows, csf_encode_rows);
