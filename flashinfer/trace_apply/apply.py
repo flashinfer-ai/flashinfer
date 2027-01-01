@@ -33,7 +33,9 @@ import importlib
 import inspect
 import logging
 import os
+import pickle
 import sys
+import types
 import warnings
 from collections import Counter
 from dataclasses import dataclass
@@ -92,15 +94,32 @@ def _signature(fn: Callable) -> inspect.Signature | None:
 
 
 def bind_namespace(
-    original: Callable, args: tuple, kwargs: dict[str, Any]
+    original: Callable,
+    args: tuple,
+    kwargs: dict[str, Any],
+    decorator_keywords: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Bind args/kwargs to ``original``'s signature → flat ``{param: value}``."""
+    """Bind args/kwargs to ``original``'s signature → flat ``{param: value}``.
+
+    ``decorator_keywords`` are keywords a decorator of the API takes outside
+    ``original``'s signature (see ``_decorator_keywords``). They are left out
+    of the binding. With them the binding would fail and lose the call's
+    defaults and positionals. For such an API, a call that still does not
+    bind raises TypeError. Apply then hands it to the API, which reports it.
+    Examples are an unknown keyword and an argument passed twice."""
     sig = _signature(original)
     if sig is None:
         return dict(kwargs)
+    kwargs = {
+        k: v
+        for k, v in kwargs.items()
+        if k not in decorator_keywords or k in sig.parameters
+    }
     try:
         bound = sig.bind_partial(*args, **kwargs)
     except TypeError:
+        if decorator_keywords:
+            raise
         return dict(kwargs)
     bound.apply_defaults()
     return dict(bound.arguments)
@@ -315,6 +334,55 @@ def _resolve_entry(value: Any) -> _Entry:
 # ---------------------------------------------------------------------------
 
 
+def _load_by_qualname(module: str, qualname: str) -> Any:
+    obj: Any = importlib.import_module(module)
+    for part in qualname.split("."):
+        obj = getattr(obj, part)
+    return obj
+
+
+class _ApplyWrapper:
+    """The callable Apply puts in place of an API.
+
+    An attribute it does not hold is read from the original when asked for.
+    Some API bodies read their own attributes through the module name. One is
+    ``mm_fp4.suitable_auto_backends``, which ``@backend_requirement`` sets when
+    called. A function wrapper had no such attribute before the first native
+    call and a stale copy after it. So a call Apply handed back failed or used
+    another call's backends. ``__get__`` binds it like a function."""
+
+    def __init__(self, fn: Callable, original: Callable):
+        self._fn = fn
+        self._original = original
+        # name, doc, __wrapped__; not __dict__, whose copy would go stale
+        functools.update_wrapper(self, original, updated=())
+
+    def __call__(self, *args, **kwargs):
+        return self._fn(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        if name in ("_fn", "_original"):
+            raise AttributeError(name)
+        return getattr(self._original, name)
+
+    def __get__(self, obj, objtype=None):
+        return self if obj is None else types.MethodType(self, obj)
+
+    def __reduce__(self):
+        # by name, as pickle saves a function; the closure in _fn cannot be saved.
+        # Like pickle for a function, refuse when the name does not refer to this object.
+        try:
+            bound = _load_by_qualname(self.__module__, self.__qualname__)
+        except (ImportError, AttributeError):
+            bound = None
+        if bound is not self:
+            raise pickle.PicklingError(
+                f"Can't pickle {self!r}: it's not the same object as "
+                f"{self.__module__}.{self.__qualname__}"
+            )
+        return _load_by_qualname, (self.__module__, self.__qualname__)
+
+
 def _make_wrapper(
     *,
     fi_api: str,
@@ -436,8 +504,9 @@ def _make_wrapper(
         return result
 
     # idempotency marker (so install() won't double-wrap)
-    wrapper._trace_apply = True  # type: ignore[attr-defined]
-    return wrapper
+    applied = _ApplyWrapper(wrapper, original)
+    applied._trace_apply = True  # type: ignore[attr-defined]
+    return applied
 
 
 def _resolve_name(
@@ -487,11 +556,20 @@ def _resolve_name(
 # ---------------------------------------------------------------------------
 
 
+def _decorator_keywords(api: Callable) -> tuple[str, ...]:
+    """Keywords a decorator of the live ``api`` takes outside its signature.
+
+    ``@backend_requirement`` (which sets ``is_backend_supported``) takes
+    ``skip_check``; an API without it rejects that keyword."""
+    return ("skip_check",) if hasattr(api, "is_backend_supported") else ()
+
+
 def _stateless_namespace_builder(
     bind_target: Callable,
+    decorator_keywords: tuple[str, ...] = (),
 ) -> Callable[[tuple, dict], dict]:
     def build(args: tuple, kwargs: dict) -> dict:
-        return bind_namespace(bind_target, args, kwargs)
+        return bind_namespace(bind_target, args, kwargs, decorator_keywords)
 
     return build
 
@@ -764,7 +842,16 @@ def enable_apply(solutions: dict[str, Any] | None = None) -> int:
             ]
             is_inplace = _is_inplace_api(original)
             stateful_adapter = None
-            build_ns = _stateless_namespace_builder(original)
+            # A call with a decorator keyword is bound only for a template that
+            # opts in (binds_decorator_keywords). Other templates bind such a
+            # call as before.
+            opt_in = any(
+                getattr(template, "binds_decorator_keywords", False)
+                for template in templates
+            )
+            build_ns = _stateless_namespace_builder(
+                original, _decorator_keywords(current) if opt_in else ()
+            )
             if plan_capture.is_stateful(fi_api):
                 stateful_adapter = plan_capture.adapter_for(fi_api)
                 if hasattr(owner, stateful_adapter.plan_attr):

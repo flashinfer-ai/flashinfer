@@ -214,8 +214,10 @@ def test_gemm_trace_check_tolerances_match_unit_tests():
     assert mm_mxfp8_trace.check([ref], [torch.tensor([1.0, 0.15])])
     assert not mm_mxfp8_trace.check([ref], [torch.tensor([1.0, 0.25])])
 
-    assert mm_fp4_trace.check([ref], [torch.tensor([1.0, 0.2])])
-    assert not mm_fp4_trace.check([ref], [torch.tensor([1.0, 0.3])])
+    # mm_fp4's reference decodes the kernel's own FP4 inputs, so its check
+    # is elementwise (tests/trace/test_mm_fp4_reference_correctness.py).
+    assert mm_fp4_trace.check([ref], [torch.tensor([1.0, 0.01])])
+    assert not mm_fp4_trace.check([ref], [torch.tensor([1.0, 0.05])])
 
     assert bmm_mxfp8_trace.check([ref], [torch.tensor([1.0, 0.1])])
     assert not bmm_mxfp8_trace.check([ref], [torch.tensor([1.0, 0.2])])
