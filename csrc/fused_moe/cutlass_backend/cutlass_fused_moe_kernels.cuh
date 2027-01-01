@@ -2046,6 +2046,107 @@ struct NVFP4ExpandInputRowsKernelSelector {
   }
 };
 
+#ifdef ENABLE_FP8
+// Humming uses one FP8 quantization scale per source token. Keep a row in
+// registers across the reduction and broadcast its FP8 bytes to local experts.
+template <class Input, int Vectors>
+__global__ void expandInputRowsPerTokenFp8Kernel(Input const* input, __nv_fp8_e4m3* output,
+                                                 float const* scales, float* permuted_scales,
+                                                 Fp8TokenRoutes routes, int64_t num_rows,
+                                                 int64_t hidden_size, int k, int num_experts,
+                                                 int64_t const* expert_offsets, float* dequant,
+                                                 float const* residual, float const** scale_ptrs) {
+  constexpr int Elements = 128 / sizeof_bits<Input>::value;
+  using InputVec = cutlass::Array<Input, Elements>;
+  using FloatVec = cutlass::Array<float, Elements>;
+  using OutputVec = cutlass::Array<__nv_fp8_e4m3, Elements>;
+  using Amax = AbsMaxOp<Input>;
+  using Reduce = cub::BlockReduce<float, EXPAND_THREADS_PER_BLOCK>;
+  __shared__ typename Reduce::TempStorage storage;
+  __shared__ int rows[WARP_SIZE];
+  __shared__ float quant;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaGridDependencySynchronize();
+#endif
+  int const tid = threadIdx.x;
+  int64_t const token = blockIdx.x;
+  // Initialize even when no tokens are active on this rank.
+  if (scale_ptrs && token == 0) {
+    for (int e = tid; e < num_experts; e += blockDim.x) {
+      scale_ptrs[e] = dequant + expert_offsets[e];
+    }
+  }
+
+  if (!routes.num_active_tokens || token < *routes.num_active_tokens) {
+    int row = -1;
+    unsigned expert = 0;
+    if (tid < WARP_SIZE) {
+      int const id = tid < k ? routes.selected_experts[token * k + tid] : -1;
+      expert = static_cast<unsigned>(id) - static_cast<unsigned>(routes.start_expert);
+      // The routing scan only writes an inverse entry for the first occurrence
+      // of each local expert. Remote and duplicate entries can hold stale data.
+      unsigned const peers = __match_any_sync(0xffffffff, id);
+      if (tid < k && expert < num_experts && __ffs(peers) == tid + 1) {
+        row = routes.inverse[tid * num_rows + token];
+      }
+      rows[tid] = row;
+    }
+
+    if (__syncthreads_or(row >= 0)) {
+      int64_t const width = hidden_size / Elements;
+      auto const* src = reinterpret_cast<InputVec const*>(input) + token * width;
+      InputVec values[Vectors];
+      auto max_abs = Amax::zero();
+      CUTLASS_PRAGMA_UNROLL
+      for (int v = 0; v < Vectors; ++v) {
+        int const i = tid + v * EXPAND_THREADS_PER_BLOCK;
+        if (i < width) {
+          values[v] = src[i];
+          CUTLASS_PRAGMA_UNROLL
+          for (int j = 0; j < Elements; ++j) {
+            max_abs = Amax::update(max_abs, values[v][j]);
+          }
+        }
+      }
+      float const amax = Reduce(storage).Reduce(Amax::to_float(max_abs), FloatMaxOp{});
+      if (tid == 0) {
+        quant = computeSafeFP8QuantScale(amax);
+      }
+      __syncthreads();
+
+      if (row >= 0) {
+        dequant[row] = (1.0f / quant) * (residual ? residual[expert] : 1.0f);
+        if (permuted_scales) {
+          permuted_scales[row] = scales ? scales[token * k + tid] : 1.0f;
+        }
+      }
+      CUTLASS_PRAGMA_UNROLL
+      for (int v = 0; v < Vectors; ++v) {
+        int const i = tid + v * EXPAND_THREADS_PER_BLOCK;
+        if (i < width) {
+          auto converted = arrayConvert<InputVec, FloatVec>(values[v]);
+          CUTLASS_PRAGMA_UNROLL
+          for (int j = 0; j < Elements; ++j) {
+            converted[j] *= quant;
+          }
+          auto const bytes = arrayConvert<FloatVec, OutputVec>(converted);
+          for (int slot = 0; slot < k; ++slot) {
+            int const dst = rows[slot];
+            if (dst >= 0) {
+              reinterpret_cast<OutputVec*>(output)[dst * width + i] = bytes;
+            }
+          }
+        }
+      }
+    }
+  }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+#endif
+
 template <class InputActivationsType, class ExpandedActivationsType>
 void expandInputRowsKernelLauncher(
     InputActivationsType const* unpermuted_input, ExpandedActivationsType* permuted_output,
@@ -2058,7 +2159,7 @@ void expandInputRowsKernelLauncher(
     TmaWarpSpecializedGroupedGemmInput::ElementSF const* input_sf, bool const swizzled_input_sf,
     void const* prequant_scales, float* fp8_token_dequant_scale,
     float const* fp8_expert_residual_scale, float const** fp8_token_scale_ptr_array,
-    bool enable_pdl, cudaStream_t stream) {
+    bool enable_pdl, cudaStream_t stream, Fp8TokenRoutes routes) {
 #ifdef ENABLE_FP4
   TLLM_CHECK_WITH_INFO((std::is_same_v<ExpandedActivationsType, Fp4Type> && fc1_act_sf_flat) ||
                            !use_per_expert_act_scale,
@@ -2151,6 +2252,29 @@ void expandInputRowsKernelLauncher(
   attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl;
   config.numAttrs = 1;
   config.attrs = attrs;
+#ifdef ENABLE_FP8
+  if constexpr (std::is_same_v<ExpandedActivationsType, __nv_fp8_e4m3> &&
+                !std::is_same_v<InputActivationsType, __nv_fp8_e4m3>) {
+    // One warp resolves the routes. Limit register buffering to four 16-byte
+    // vectors per thread and keep the existing path for wider rows and top-1.
+    constexpr int64_t tile =
+        EXPAND_THREADS_PER_BLOCK * (128 / sizeof_bits<InputActivationsType>::value);
+    if (fp8_token_dequant_scale && !prequant_scales && routes.inverse && num_rows > 0 && k > 1 &&
+        k <= WARP_SIZE && hidden_size <= 4 * tile) {
+      auto kernel =
+          hidden_size <= tile       ? &expandInputRowsPerTokenFp8Kernel<InputActivationsType, 1>
+          : hidden_size <= 2 * tile ? &expandInputRowsPerTokenFp8Kernel<InputActivationsType, 2>
+          : hidden_size <= 3 * tile ? &expandInputRowsPerTokenFp8Kernel<InputActivationsType, 3>
+                                    : &expandInputRowsPerTokenFp8Kernel<InputActivationsType, 4>;
+      config.gridDim = num_rows;
+      check_cuda_error(cudaLaunchKernelEx(
+          &config, kernel, unpermuted_input, permuted_output, unpermuted_scales, permuted_scales,
+          routes, num_rows, hidden_size, k, num_experts_per_node, expert_first_token_offset,
+          fp8_token_dequant_scale, fp8_expert_residual_scale, fp8_token_scale_ptr_array));
+      return;
+    }
+  }
+#endif
   cudaLaunchKernelEx(
       &config, func, unpermuted_input, permuted_output, unpermuted_scales, permuted_scales,
       permuted_row_to_unpermuted_row, permuted_token_selected_experts, num_rows, hidden_size, k,
@@ -2403,7 +2527,7 @@ void padEmptyFp8BlockScaleMoeInput(T* permuted_input, int64_t const* expert_firs
       TmaWarpSpecializedGroupedGemmInput::ElementSF const* input_sf, bool const swizzled_input_sf, \
       void const* prequant_scales, float* fp8_token_dequant_scale,                                 \
       float const* fp8_expert_residual_scale, float const** fp8_token_scale_ptr_array,             \
-      bool enable_pdl, cudaStream_t stream)
+      bool enable_pdl, cudaStream_t stream, Fp8TokenRoutes routes)
 
 // Instantiate the data types that are used by the external pytorch op
 // INSTANTIATE_EXPAND_INPUT_ROWS(float, float);
@@ -5048,7 +5172,9 @@ void CutlassMoeFCRunner<
           fc1_fp4_act_scale_, input_sf, swizzled_input_sf,
           (use_w4afp8 && !use_fp8_input) ? quant_params.groupwise.fc1.act_scales : nullptr,
           fp8_token_dequant_scale, fp8_expert_residual_scale, act_fp8_token_scale_ptr_array,
-          enable_pdl, stream);
+          enable_pdl, stream,
+          Fp8TokenRoutes{token_selected_experts, unpermuted_row_to_permuted_row,
+                         num_active_tokens_ptr, start_expert});
     }
 
     int64_t* gemm_expert_first_token_offset = expert_first_token_offset_;

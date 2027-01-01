@@ -5253,6 +5253,100 @@ def test_moe_fp8_mxfp4_humming_prescale_hopper_correctness(
 
 @pytest.mark.skipif(
     not is_sm90a_supported(torch.device("cuda")),
+    reason="Humming per-token FP8 expansion requires SM90",
+)
+@pytest.mark.parametrize(
+    "width,dtype",
+    [
+        (512, torch.bfloat16),
+        (2304, torch.float16),
+        (4352, torch.bfloat16),
+        (6400, torch.float16),
+        (8448, torch.bfloat16),  # wider than the register-buffered path
+    ],
+)
+@_CUTLASS_MOE_ARCH_SKIP
+def test_humming_fp8_token_expansion(width, dtype):
+    """Compare multi-route expansion with explicitly repeated top-1 inputs."""
+    torch.manual_seed(17)
+    device = torch.device("cuda")
+    local, rows, live, inter = 4, 35, 33, 512
+
+    def weight(n, k):
+        packed = torch.randint(
+            256, (local, n, k // 2), device=device, dtype=torch.uint8
+        )
+        scales = _make_humming_e8m0_weight_scale(
+            (local, n, k // 32), device, 116, 120, per_expert_exponent_offsets=True
+        )
+        return fused_moe.preprocess_moe_weights_for_sm90_mixed_gemm_humming(
+            packed, scales
+        )
+
+    w1, sf1, res1 = weight(2 * inter, width)
+    w2, sf2, res2 = weight(width, inter)
+    kwargs = dict(
+        quant_scales=[
+            sf1.view(torch.int32),
+            res1 * 64.0,
+            torch.ones((), device=device),
+            sf2.view(torch.int32),
+            res2 * 64.0,
+        ],
+        use_w4_group_scaling=True,
+        use_wfp4afp8_humming=True,
+        ep_size=2,
+        ep_rank=1,
+        use_fused_finalize=False,
+        profile_ids=[-1, -1],
+    )
+    x = (torch.randn(rows, width, device=device) * 0.05).to(dtype)
+    x[0].zero_()
+    x[live:] = float("nan")
+    # Rank 1 owns [4, 8). Include all-local, mixed and remote-only rows.
+    ids = torch.tensor(
+        [[7, 4, 6, 5], [0, 6, 1, 4], [3, 2, 1, 0]], device=device, dtype=torch.int32
+    ).repeat(12, 1)[:rows]
+    ids[live:] = ids[0].clone()
+    scales = torch.tensor([0.5, 0.25, 0.125, 0.0625], device=device).repeat(rows, 1)
+    out = torch.full_like(x, 7)
+    fused_moe.cutlass_fused_moe(
+        x,
+        ids,
+        scales,
+        w1,
+        w2,
+        dtype,
+        output=out,
+        num_active_tokens=torch.tensor([live], device=device, dtype=torch.int32),
+        **kwargs,
+    )
+
+    # Top-1 takes the original per-route kernel. Preserve expert row order
+    # and apply the routing weights in FP32 before rounding the final sum.
+    top_k = ids.shape[1]
+    expanded = x[:live].repeat_interleave(top_k, dim=0)
+    single = torch.empty_like(expanded)
+    fused_moe.cutlass_fused_moe(
+        expanded,
+        ids[:live].reshape(-1, 1),
+        torch.ones((live * top_k, 1), device=device),
+        w1,
+        w2,
+        dtype,
+        output=single,
+        **kwargs,
+    )
+    expected = torch.zeros_like(x[:live], dtype=torch.float32)
+    for slot in range(top_k):
+        expected += single[slot::top_k].float() * scales[:live, slot : slot + 1]
+    assert torch.isfinite(expected).all() and expected.abs().max() > 0
+    torch.testing.assert_close(out[:live], expected.to(dtype), rtol=0, atol=0)
+    assert torch.all(out[live:] == 7)
+
+
+@pytest.mark.skipif(
+    not is_sm90a_supported(torch.device("cuda")),
     reason="FP8xMXFP4 Humming tiny-amax regression requires SM90",
 )
 @pytest.mark.parametrize("tiny_stage", ["input", "post_activation"])

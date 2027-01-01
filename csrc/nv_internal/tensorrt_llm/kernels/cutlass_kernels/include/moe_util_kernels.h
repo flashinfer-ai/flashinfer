@@ -58,6 +58,13 @@ void threeStepBuildExpertMapsSortFirstToken(
     int64_t const num_experts_per_token, int const start_expert_id, bool enable_pdl,
     cudaStream_t stream);
 
+struct Fp8TokenRoutes {
+  int const* selected_experts;
+  int const* inverse;
+  int const* num_active_tokens;
+  int start_expert;
+};
+
 template <class InputActivationsType, class ExpandedActivationsType>
 void expandInputRowsKernelLauncher(
     InputActivationsType const* unpermuted_input, ExpandedActivationsType* permuted_output,
@@ -70,7 +77,7 @@ void expandInputRowsKernelLauncher(
     TmaWarpSpecializedGroupedGemmInput::ElementSF const* input_sf, bool const swizzled_input_sf,
     void const* prequant_scales, float* fp8_token_dequant_scale,
     float const* fp8_expert_residual_scale, float const** fp8_token_scale_ptr_array,
-    bool enable_pdl, cudaStream_t stream);
+    bool enable_pdl, cudaStream_t stream, Fp8TokenRoutes routes = {});
 
 template <class OutputType, class GemmOutputType, class ScaleBiasType>
 void finalizeMoeRoutingKernelLauncher(
