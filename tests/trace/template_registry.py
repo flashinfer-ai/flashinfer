@@ -45,6 +45,7 @@ _TRACE_REGISTRATION_MODULES = (
     "flashinfer.comm.dcp_alltoall",
     "flashinfer.comm.dcp_lse_reduce",
     "flashinfer.comm.mnnvl_cutedsl_ag",
+    "flashinfer.comm.mnnvl_cutedsl_ar_dual_norm",
     "flashinfer.comm.mnnvl_cutedsl_moe_finalize",
     "flashinfer.comm.pcie_ipc_ar",
     "flashinfer.comm.pcie_ipc_collectives.all_gather",
