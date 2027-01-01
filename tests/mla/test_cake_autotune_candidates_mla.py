@@ -5163,6 +5163,8 @@ def test_tuned_auto_across_max_seq_len_matches_the_unmemoized_selection(
     tile fewer in the same bucket; skipped where the first stage's tuned
     winner is not monolithic CuTe DSL, whose key reads the KV tile count."""
     _require_cake_arch()
+    # Untuned values must fall back to a runner other than the tuned winner.
+    monkeypatch.setattr(core, "_mla_auto_leads_with_cute_dsl", lambda *args: False)
     case = _make_case(batch_size=4, page_size=64)
     max_seq_lens = [1024, 1000, 897, 896, 800, 769, 768, 1024, 640, 513, 512, 897]
     max_seq_lens += [300, 1024]

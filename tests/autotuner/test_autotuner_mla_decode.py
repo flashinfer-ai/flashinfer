@@ -124,3 +124,52 @@ def test_autotune_dispatcher_runs_with_auto_backend_and_caller_counter():
     assert out.shape == (query.shape[0], 1, _NUM_HEADS, _KV_LORA_RANK)
     assert out.isfinite().all()
     assert torch.count_nonzero(caller_counter_buffer).item() == 0
+
+
+@pytest.mark.parametrize("q_len", [1, 2])
+def test_untuned_auto_runs_its_first_candidate_in_a_graph(monkeypatch, q_len):
+    """An untuned call (no entry, as in a decode graph captured at the context
+    capacity) runs the candidate ``_mla_auto_leads_with_cute_dsl`` puts first,
+    and the captured graph replays it correctly as the KV lengths change."""
+    _skip_if_not_blackwell()
+    from flashinfer.mla import _core
+
+    query, kv_cache, block_tables, seq_lens, workspace_buffer = _make_inputs()
+    query = torch.randn(
+        query.size(0), q_len, _NUM_HEADS, _HEAD_DIM, device=query.device
+    ).to(query.dtype)
+    AutoTuner.get().clear_cache()
+
+    selections = []
+    choose_one = AutoTuner.choose_one
+
+    def spy(self, op, runners, *args, **kwargs):
+        selected = choose_one(self, op, runners, *args, **kwargs)
+        selections.append((list(runners), selected))
+        return selected
+
+    monkeypatch.setattr(AutoTuner, "choose_one", spy)
+
+    def run():
+        return _call_decode(query, kv_cache, block_tables, seq_lens, workspace_buffer)
+
+    run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    runners, (runner, tactic) = selections[-1]
+    assert runner is runners[0] and tactic == -1
+    cute_first = _core._mla_auto_leads_with_cute_dsl(
+        query, _KV_LORA_RANK, _QK_ROPE_HEAD_DIM, _PAGE_SIZE
+    )
+    is_trt = isinstance(runner, _core._BatchMLAPagedAttentionTrtllmGenBackend)
+    assert is_trt != cute_first
+
+    for kv_len in (_MAX_SEQ_LEN // 2, _MAX_SEQ_LEN - 3, 17):
+        seq_lens.fill_(kv_len)
+        graph.replay()
+        expected = _call_decode(
+            query, kv_cache, block_tables, seq_lens, workspace_buffer, "trtllm-gen"
+        )
+        torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-2)
