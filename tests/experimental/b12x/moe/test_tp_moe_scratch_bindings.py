@@ -924,6 +924,61 @@ def test_w4a16_decode_scratch_covers_direct_topk_geometry(
     )
 
 
+@pytest.mark.parametrize("tokens", (1, 2, 8))
+def test_w4a16_fc1_n_tail_scratch_covers_rounded_width(
+    monkeypatch: pytest.MonkeyPatch,
+    tokens: int,
+) -> None:
+    """A gated packed FC1 with N = 64 mod 128 runs tiles with a logical N tail,
+    and its split-K slots span N rounded up to 128. Small workspaces, where the
+    route-slot term binds instead of the SM cap, must be planned at that width."""
+    from b12x.moe._shared.kernels.w4a16.host import (
+        max_packed_route_slots,
+        packed_gemm_scratch_elements,
+        select_route_block_size_m,
+    )
+
+    monkeypatch.setattr(tp_moe_impl, "get_num_sm", lambda _device: 188)
+    topk = 10
+    experts = 512
+    intermediate_size = 160
+    weight_plan = _weight_plan(
+        "w4a16",
+        experts=experts,
+        k=2560,
+        n=intermediate_size,
+        w4a16_layout=PreparedWeightLayout.MMA_PACKED,
+    )
+    plan = plan_tp_moe_scratch(
+        _caps(
+            weight_plan=weight_plan,
+            max_tokens=tokens,
+            num_topk=topk,
+            core_token_counts=(tokens,),
+            decode_config=MoeDecodeConfig(
+                backend="w4a16",
+                route_planner="internal",
+                max_active_clusters=None,
+                w4a16_route_mode="packed",
+            ),
+        )
+    )
+    specs = {spec.name: spec for spec in plan._core_workspace_plan.tensor_specs}
+    block_size = select_route_block_size_m(tokens, topk, experts)
+    slots = max(
+        max_packed_route_slots(tokens * topk, block_size, experts),
+        tokens * topk * block_size,
+    )
+    assert tp_moe_impl._tensor_numel(specs["fc1_c_tmp"].shape) >= (
+        packed_gemm_scratch_elements(
+            size_n=384,
+            route_slots=slots,
+            moe_block_size=block_size,
+            sms=188,
+        )
+    )
+
+
 def test_w4a16_topk6_bucket_binds_with_planned_scratch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
