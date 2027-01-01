@@ -6035,6 +6035,60 @@ def _nat_check(case, out, ref, *, enable_alltoall=False):
 
 
 @pytest.mark.parametrize(
+    "rows,active,top_k", [(257, None, 1), (513, 481, 32), (8193, None, 8)]
+)
+@_CUTLASS_MOE_ARCH_SKIP
+def test_moe_segmented_expert_sort(rows, active, top_k):
+    """Exercise partial segments, all 32 slot bits and a scan with >256 segments."""
+    local, width = 32, 256
+    tokens = torch.arange(rows, device="cuda", dtype=torch.int32)
+    slots = torch.arange(top_k, device="cuda", dtype=torch.int32)
+    # Rank 1 owns [32, 64). Mix local, partially local and remote-only rows.
+    # Even tokens concentrate traffic on the same experts across segments.
+    ids = (tokens[:, None] // 32 + slots) % local
+    ids[::2] = slots
+    rank = tokens[:, None] % 3
+    ids += local * ((rank == 0) | ((rank == 1) & (slots % 2 == 0))).int()
+    count = None
+    if active is not None:
+        count = torch.tensor([active], device="cuda", dtype=torch.int32)
+        ids[active:] = slots + local
+    scales = (slots + 1).float().expand(rows, -1).contiguous()
+
+    # Each expert writes the squared input to its own column. Distinct slot
+    # weights make errors in the inverse map visible without a second MoE call.
+    x = torch.zeros((rows, width), device="cuda", dtype=torch.float16)
+    x[:, 0] = tokens % 7 + 1
+    w1 = x.new_zeros((local, width, width))
+    w1[:, 0, 0] = 1
+    w2 = torch.zeros_like(w1)
+    w2[:, :, 0] = torch.eye(local, width, device=x.device, dtype=x.dtype)
+    out = torch.full_like(x, _NAT_FILL)
+    fused_moe.cutlass_fused_moe(
+        x,
+        ids,
+        scales,
+        w1,
+        w2,
+        x.dtype,
+        quant_scales=None,
+        ep_size=2,
+        ep_rank=1,
+        activation_type=ActivationType.Relu2,
+        use_fused_finalize=False,
+        profile_ids=[-1, -1],
+        output=out,
+        num_active_tokens=count,
+    )
+    expected = torch.zeros_like(x)
+    values = x[:, :1].square() * scales * (ids >= local)
+    expected.scatter_(1, (ids % local).long(), values.to(x.dtype))
+    if active is not None:
+        expected[active:] = _NAT_FILL
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
     "num_rows,num_active,dtype",
     [(128, 50, torch.bfloat16), (512, 300, torch.bfloat16), (128, 50, torch.float16)],
 )
@@ -6046,7 +6100,7 @@ def test_moe_num_active_tokens(num_rows, num_active, dtype, enable_alltoall, bia
     untouched, the live rows match the unbounded kernel, and the fp32 output is the bf16 or fp16
     output's accumulation before its final rounding: both bounded calls take the default tactic
     and the unfused finalize. (128, 50) takes the fused single-block expert-map prologue,
-    (512, 300) the three-step one. Biases are read in the GEMM dtype for both output dtypes."""
+    (512, 300) uses the segmented sort. Biases are read in the GEMM dtype for both output dtypes."""
     case = _num_active_tokens_case(num_rows, num_active, bias=bias, dtype=dtype)
     ref = _nat_reference(case, enable_alltoall=enable_alltoall, profile_ids=[-1, -1])
     out_half = _nat_bounded(

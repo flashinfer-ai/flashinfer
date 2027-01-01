@@ -954,7 +954,120 @@ void mergeExpertPrefixSum(int const* blocked_expert_counts, int const* blocked_e
                      unpermuted_row_to_permuted_row, num_tokens);
 }
 
-// threeStepBuildExpertMapsSortFirstToken uses three kernels to achieve the sort of
+// One warp covers a segment of 32 tokens. Each bit in an expert's mask identifies
+// a token in the segment, so a popcount gives both the count and the stable rank.
+constexpr int kExpertMapWarps = 4;
+constexpr int kMaxSegmentExperts = 1024;
+
+__global__ void buildExpertMasksKernel(int const* token_selected_experts, unsigned* masks,
+                                       unsigned* first_slots, int64_t num_tokens,
+                                       int const* num_active_tokens_ptr, int num_experts, int top_k,
+                                       int start_expert_id, int64_t num_segments) {
+  extern __shared__ unsigned expert_masks[];
+  int const warp = threadIdx.x / WARP_SIZE;
+  int const lane = threadIdx.x % WARP_SIZE;
+  unsigned* local_masks = expert_masks + warp * num_experts;
+  for (int e = lane; e < num_experts; e += WARP_SIZE) {
+    local_masks[e] = 0;
+  }
+  __syncwarp();
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaGridDependencySynchronize();
+#endif
+  int64_t const segment = blockIdx.x * kExpertMapWarps + warp;
+  int64_t const token = segment * WARP_SIZE + lane;
+  if (token < num_tokens) {
+    unsigned slots = 0;
+    // The count can change on graph replay. Never read routing ids from inactive rows.
+    if (!num_active_tokens_ptr || token < *num_active_tokens_ptr) {
+      unsigned const bit = 1u << lane;
+      for (int k = 0; k < top_k; ++k) {
+        unsigned const e = static_cast<unsigned>(token_selected_experts[token * top_k + k]) -
+                           static_cast<unsigned>(start_expert_id);
+        // Match the block scan's first occurrence rule for duplicate expert ids.
+        if (e < num_experts && !(atomicOr(&local_masks[e], bit) & bit)) {
+          slots |= 1u << k;
+        }
+      }
+    }
+    first_slots[token] = slots;
+  }
+  __syncwarp();
+  if (segment < num_segments) {
+    for (int e = lane; e < num_experts; e += WARP_SIZE) {
+      masks[e * num_segments + segment] = local_masks[e];
+    }
+  }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+// Scan consecutive runs of segments in parallel, one block per local expert.
+template <int Threads>
+__global__ void scanExpertMasksKernel(unsigned const* masks, int* segment_offsets,
+                                      int* expert_counts, int64_t num_segments) {
+  using BlockScan = cub::BlockScan<int, Threads>;
+  __shared__ typename BlockScan::TempStorage storage;
+  int64_t const per_thread = (num_segments + Threads - 1) / Threads;
+  int64_t const first = threadIdx.x * per_thread;
+  int64_t const last = min(first + per_thread, num_segments);
+  int64_t const base = blockIdx.x * num_segments;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaGridDependencySynchronize();
+#endif
+  int sum = 0;
+  for (int64_t s = first; s < last; ++s) {
+    sum += __popc(masks[base + s]);
+  }
+  int offset, total;
+  BlockScan(storage).ExclusiveSum(sum, offset, total);
+  for (int64_t s = first; s < last; ++s) {
+    segment_offsets[base + s] = offset;
+    offset += __popc(masks[base + s]);
+  }
+  if (threadIdx.x == 0) {
+    expert_counts[blockIdx.x] = total;
+  }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+__global__ void scatterExpertRowsKernel(int const* token_selected_experts, unsigned const* masks,
+                                        unsigned const* first_slots, int const* segment_offsets,
+                                        int64_t const* expert_first_token_offset,
+                                        int* permuted_token_selected_experts,
+                                        int* permuted_row_to_unpermuted_row,
+                                        int* unpermuted_row_to_permuted_row, int64_t num_tokens,
+                                        int top_k, int start_expert_id, int64_t num_segments) {
+  int64_t const token = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  int64_t const segment = token / WARP_SIZE;
+  unsigned const earlier_lanes = (1u << (token % WARP_SIZE)) - 1;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaGridDependencySynchronize();
+#endif
+  if (token < num_tokens) {
+    for (unsigned slots = first_slots[token]; slots; slots &= slots - 1) {
+      int const k = __ffs(slots) - 1;
+      int const e = token_selected_experts[token * top_k + k] - start_expert_id;
+      int64_t const index = e * num_segments + segment;
+      int const row = expert_first_token_offset[e] + segment_offsets[index] +
+                      __popc(masks[index] & earlier_lanes);
+      int const expanded = k * num_tokens + token;
+      permuted_row_to_unpermuted_row[row] = expanded;
+      permuted_token_selected_experts[row] = e;
+      unpermuted_row_to_permuted_row[expanded] = row;
+    }
+  }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+// The block-scan fallback uses three kernels to achieve the sort of
 // token_selected_experts
 
 // 1. blockExpertPrefixSumKernel launches [num_experts_per_node, num_blocks_per_seq] CTAs; each CTA
@@ -992,6 +1105,51 @@ void threeStepBuildExpertMapsSortFirstToken(
     int const* num_active_tokens_ptr, int64_t const num_experts_per_node,
     int64_t const num_experts_per_token, int const start_expert_id, bool enable_pdl,
     cudaStream_t stream) {
+  // Keep the small-batch path and use one bit per route slot for larger batches.
+  // Two words per (expert, segment) and one per token fit in the existing E x T
+  // scratch for T > 256 and E >= 2. Each block-count buffer holds at least E ints.
+  if (num_tokens > 256 && num_experts_per_node >= 2 && num_experts_per_node <= kMaxSegmentExperts &&
+      num_experts_per_token <= WARP_SIZE) {
+    int64_t const segments = tensorrt_llm::common::ceilDiv(num_tokens, int64_t{WARP_SIZE});
+    int64_t const entries = num_experts_per_node * segments;
+    auto* masks = reinterpret_cast<unsigned*>(blocked_row_to_unpermuted_row);
+    int* offsets = blocked_row_to_unpermuted_row + entries;
+    auto* first_slots = reinterpret_cast<unsigned*>(offsets + entries);
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = enable_pdl;
+    cudaLaunchConfig_t config{};
+    config.stream = stream;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    config.gridDim = tensorrt_llm::common::ceilDiv(segments, int64_t{kExpertMapWarps});
+    config.blockDim = kExpertMapWarps * WARP_SIZE;
+    config.dynamicSmemBytes = kExpertMapWarps * num_experts_per_node * sizeof(unsigned);
+    check_cuda_error(cudaLaunchKernelEx(&config, buildExpertMasksKernel, token_selected_experts,
+                                        masks, first_slots, num_tokens, num_active_tokens_ptr,
+                                        num_experts_per_node, num_experts_per_token,
+                                        start_expert_id, segments));
+
+    auto scan = config;
+    scan.gridDim = num_experts_per_node;
+    scan.blockDim = 256;
+    scan.dynamicSmemBytes = 0;
+    check_cuda_error(cudaLaunchKernelEx(&scan, scanExpertMasksKernel<256>, masks, offsets,
+                                        blocked_expert_counts, segments));
+    globalExpertPrefixSum(blocked_expert_counts, blocked_expert_counts_cumsum,
+                          expert_first_token_offset, num_experts_per_node, num_tokens,
+                          /*num_blocks_per_seq=*/1, enable_pdl, stream);
+    sync_check_cuda_error(stream);
+
+    config.dynamicSmemBytes = 0;
+    check_cuda_error(cudaLaunchKernelEx(
+        &config, scatterExpertRowsKernel, token_selected_experts, masks, first_slots, offsets,
+        expert_first_token_offset, permuted_token_selected_experts, permuted_row_to_unpermuted_row,
+        unpermuted_row_to_permuted_row, num_tokens, num_experts_per_token, start_expert_id,
+        segments));
+    return;
+  }
+
   int64_t const num_tokens_per_block = computeNumTokensPerBlock(num_tokens, num_experts_per_node);
   int64_t const num_blocks_per_seq =
       tensorrt_llm::common::ceilDiv(num_tokens, num_tokens_per_block);
