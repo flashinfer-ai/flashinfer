@@ -6173,6 +6173,31 @@ def test_moe_num_active_tokens_every_gemm2_tactic():
 
 
 @_CUTLASS_MOE_ARCH_SKIP
+def test_cutlass_tune_expert_routes(monkeypatch):
+    """Profile skewed EP routes while computing the original, independently routed output."""
+    from flashinfer.autotuner import AutoTuner
+
+    monkeypatch.setenv("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0")
+    monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
+    rows = 32
+    case = _num_active_tokens_case(rows, rows)
+    ref = _nat_reference(case, profile_ids=[-1, -1])
+    # Each sample favors one local expert. Leave padding between successive prefixes.
+    samples = fused_moe.CUTLASS_TUNE_ROUTE_SAMPLES
+    routes = torch.full((samples, rows + 3, 2), -1, device="cuda", dtype=torch.int32)
+    routes[:, :rows, 0] = 4 + torch.arange(samples, device="cuda")[:, None] % 4
+    routes[:, :rows, 1] = torch.arange(rows, device="cuda") % 4
+    original = routes.clone()
+    with autotune(True, tuning_buckets=(16, rows)):
+        tuned = _nat_reference(case, tune_expert_routes=routes)
+    with autotune(False, tuning_buckets=(16, rows)):
+        cached = _nat_reference(case)
+    assert torch.equal(routes, original)
+    torch.testing.assert_close(tuned, ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(cached, tuned, rtol=1e-2, atol=1e-2)
+
+
+@_CUTLASS_MOE_ARCH_SKIP
 def test_moe_num_active_tokens_autotune():
     """Autotuning a bounded fp32 call profiles the unfused runner (GEMM2 buffers in the GEMM
     dtype) and keeps the contract; the call outside the tuning context reuses the winner."""

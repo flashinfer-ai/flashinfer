@@ -359,6 +359,10 @@ def _make_wrapper(
                 # by a device token count keeps the original kernel.
                 bump_stat(fi_api, "fallback_num_active_tokens")
                 return original(*args, **kwargs)
+            if namespace.get("tune_expert_routes") is not None:
+                # Run the requested profiling through the original CUTLASS autotuner.
+                bump_stat(fi_api, "fallback_tune_expert_routes")
+                return original(*args, **kwargs)
             template = (
                 templates[0]
                 if template_dispatch is None

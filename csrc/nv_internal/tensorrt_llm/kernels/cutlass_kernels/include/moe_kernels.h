@@ -1133,7 +1133,8 @@ struct GemmProfilerBackend {
   }
 
   void prepare(int num_tokens, char* workspace, void const* expert_weights, bool enable_pdl,
-               cudaStream_t stream);
+               cudaStream_t stream, int const* tune_expert_routes = nullptr,
+               int64_t route_rows = 0);
 
   std::map<std::string, std::pair<size_t, size_t>> getProfilerWorkspaces(int maxM, bool is_tma_ws);
   size_t getWorkspaceSize(int maxM);
@@ -1232,7 +1233,8 @@ struct GemmProfilerBackend {
         "Sm90Wfp4Afp8ScaleMode must be set exactly for SM90 FP8 activation x packed MXFP4 weight.");
   }
 
-  void prepareRouting(int num_tokens, char* workspace, bool enable_pdl, cudaStream_t stream);
+  void prepareRouting(int num_tokens, char* workspace, bool enable_pdl, cudaStream_t stream,
+                      int const* tune_expert_routes, int64_t route_rows);
   void prepareQuantParams(int num_tokens, char* workspace, cudaStream_t stream);
   void prepareTmaWsInputs(int num_tokens, char* workspace, void const* expert_weights,
                           TmaWarpSpecializedGroupedGemmInput::EpilogueFusion fusion, bool swap_ab,

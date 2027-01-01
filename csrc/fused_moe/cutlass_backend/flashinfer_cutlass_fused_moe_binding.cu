@@ -756,9 +756,29 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
                       int64_t tp_rank, int64_t ep_size, int64_t ep_rank, int64_t cluster_size,
                       int64_t cluster_rank, bool enable_alltoall, bool min_latency_mode,
                       int64_t gemm_idx, int64_t profile_id, bool do_preparation, bool enable_pdl,
-                      ActivationType activation_type) {
+                      ActivationType activation_type, Optional<TensorView> tune_expert_routes) {
     std::lock_guard<std::mutex> lock(mMutex);
     ffi::CUDADeviceGuard device_guard(input.device().device_id);
+
+    if (tune_expert_routes.has_value()) {
+#ifdef USING_OSS_CUTLASS_MOE_GEMM
+      TVM_FFI_ICHECK(do_preparation && !min_latency_mode && !mUseDeepSeekFP8BlockScaling)
+          << "tune_expert_routes requires standard CUTLASS profiling preparation";
+      auto const& routes = tune_expert_routes.value();
+      CHECK_INPUT_TYPE(routes, dl_int32);
+      CHECK_CONTIGUOUS(routes);
+      CHECK_DIM(3, routes);
+      TVM_FFI_ICHECK(routes.device().device_type == kDLCUDA &&
+                     routes.device().device_id == input.device().device_id)
+          << "tune_expert_routes must be on the input CUDA device";
+      TVM_FFI_ICHECK(routes.size(0) == profiler_backend::NUM_ROUTING_SAMPLES &&
+                     routes.size(1) >= input.size(0) && routes.size(2) == top_k)
+          << "tune_expert_routes must have shape [" << profiler_backend::NUM_ROUTING_SAMPLES
+          << ", rows, " << top_k << "] with at least " << input.size(0) << " rows";
+#else
+      TVM_FFI_ICHECK(false) << "tune_expert_routes requires the OSS CUTLASS MoE GEMM";
+#endif
+    }
 
     // TODO: support profiling under fp8 block scaling in the future
     if (mUseDeepSeekFP8BlockScaling) {
@@ -838,8 +858,17 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
       mProfileWorkspace =
           alloc_tensor({static_cast<int64_t>(profile_workspace_size)}, dl_int8, input.device());
 
-      mProfiler->prepare(num_rows, static_cast<char*>(mProfileWorkspace.value().data_ptr()),
-                         expert_weights_ptr, enable_pdl, stream);
+      auto* workspace = static_cast<char*>(mProfileWorkspace.value().data_ptr());
+#ifdef USING_OSS_CUTLASS_MOE_GEMM
+      if (tune_expert_routes.has_value()) {
+        auto const& routes = tune_expert_routes.value();
+        mProfiler->prepare(num_rows, workspace, expert_weights_ptr, enable_pdl, stream,
+                           static_cast<int const*>(routes.data_ptr()), routes.size(1));
+      } else
+#endif
+      {
+        mProfiler->prepare(num_rows, workspace, expert_weights_ptr, enable_pdl, stream);
+      }
     }
 
     // Profile specific tactic. Assuming at least one preparation phase has been executed already.
@@ -858,12 +887,12 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
                  int64_t tp_rank, int64_t ep_size, int64_t ep_rank, int64_t cluster_size,
                  int64_t cluster_rank, bool enable_alltoall, bool min_latency_mode,
                  int64_t gemm_idx, int64_t profile_id, bool do_preparation, bool enable_pdl,
-                 int64_t activation_type) {
+                 int64_t activation_type, Optional<TensorView> tune_expert_routes) {
             runGemmProfile(input, fc1_expert_weights, fc1_expert_biases, fc2_expert_weights,
                            fc2_expert_biases, top_k, tp_size, tp_rank, ep_size, ep_rank,
                            cluster_size, cluster_rank, enable_alltoall, min_latency_mode, gemm_idx,
                            profile_id, do_preparation, enable_pdl,
-                           static_cast<ActivationType>(activation_type));
+                           static_cast<ActivationType>(activation_type), tune_expert_routes);
           });
     } else if (name == "get_tactic_num") {
       return Function::FromTyped([this]() -> int64_t { return getTacticNum(); });

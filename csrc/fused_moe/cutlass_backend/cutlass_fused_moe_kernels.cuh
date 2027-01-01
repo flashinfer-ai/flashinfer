@@ -5822,7 +5822,8 @@ std::map<std::string, std::pair<size_t, size_t>> GemmProfilerBackend::getProfile
 }
 
 void GemmProfilerBackend::prepareRouting(int num_tokens, char* workspace_ptr_char, bool enable_pdl,
-                                         cudaStream_t stream) {
+                                         cudaStream_t stream, int const* tune_expert_routes,
+                                         int64_t route_rows) {
   auto workspaces = getProfilerWorkspaces(num_tokens, mSM >= 90);
 #define GET_WS_PTR_BASE(type, name)                                                   \
   auto* name##_base =                                                                 \
@@ -5860,11 +5861,22 @@ void GemmProfilerBackend::prepareRouting(int num_tokens, char* workspace_ptr_cha
     int64_t const num_expanded_tokens = num_tokens * mK;
     int const start_expert_id = mNumExpertsPerNode * mParallelismConfig.ep_rank;
 
-    uint32_t num_threads = 256;
-    dim3 grid_dim{(num_tokens + num_threads - 1) / num_threads, NUM_ROUTING_SAMPLES, 1};
-    prepareFakeRouterBuffers<<<grid_dim, num_threads, 0, stream>>>(token_selected_experts_base,
-                                                                   num_tokens, mK, mNumExperts);
-    sync_check_cuda_error(stream);
+    if (tune_expert_routes) {
+      // Each sample contributes its first num_tokens rows. Pack the prefixes into the
+      // profiler workspace so later iterations can keep their existing sample stride.
+      TLLM_CHECK_WITH_INFO(route_rows >= num_tokens, "tune_expert_routes has too few rows");
+      size_t const sample_bytes = num_expanded_tokens * sizeof(int);
+      check_cuda_error(cudaMemcpy2DAsync(token_selected_experts_base, sample_bytes,
+                                         tune_expert_routes, route_rows * mK * sizeof(int),
+                                         sample_bytes, NUM_ROUTING_SAMPLES,
+                                         cudaMemcpyDeviceToDevice, stream));
+    } else {
+      uint32_t num_threads = 256;
+      dim3 grid_dim{(num_tokens + num_threads - 1) / num_threads, NUM_ROUTING_SAMPLES, 1};
+      prepareFakeRouterBuffers<<<grid_dim, num_threads, 0, stream>>>(token_selected_experts_base,
+                                                                     num_tokens, mK, mNumExperts);
+      sync_check_cuda_error(stream);
+    }
 
     for (int64_t i = 0; i < NUM_ROUTING_SAMPLES; i++) {
       int64_t* expert_first_token_offset =
@@ -6165,14 +6177,15 @@ void GemmProfilerBackend::prepareTmaWsInputs(
 }
 
 void GemmProfilerBackend::prepare(int num_tokens, char* workspace_ptr_char,
-                                  void const* expert_weights, bool enable_pdl,
-                                  cudaStream_t stream) {
+                                  void const* expert_weights, bool enable_pdl, cudaStream_t stream,
+                                  int const* tune_expert_routes, int64_t route_rows) {
   mSampleIndex = 0;
 
   auto workspace_size = getWorkspaceSize(num_tokens);
   populateRandomBuffer(workspace_ptr_char, workspace_size, stream);
 
-  prepareRouting(num_tokens, workspace_ptr_char, enable_pdl, stream);
+  prepareRouting(num_tokens, workspace_ptr_char, enable_pdl, stream, tune_expert_routes,
+                 route_rows);
   prepareQuantParams(num_tokens, workspace_ptr_char, stream);
   if (isHummingPreMmaScaleMode()) {
     auto workspaces = getProfilerWorkspaces(num_tokens, mSM >= 90);
