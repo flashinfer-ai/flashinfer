@@ -21,6 +21,8 @@ def select_side(problem, world):
 
 def require_nccl_only_process():
     """Fail before allocating communication state in an incompatible framework."""
+    if os.environ.get("MEGAMOE_ALLOW_TORCH_NVSHMEM", "0") == "1":
+        return
     modules = [name for name in sys.modules
                if name == 'nvshmem' or name.startswith('nvshmem.')]
     libraries = []

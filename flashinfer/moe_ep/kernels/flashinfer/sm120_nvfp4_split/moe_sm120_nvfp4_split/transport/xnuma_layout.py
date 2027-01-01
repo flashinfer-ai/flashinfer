@@ -30,6 +30,9 @@ rank's segment 0 (symmetric), right after the P2P arena allocations:
   rscr  [n_cross * MAX_SCATTER_Q][16] i32  (rlc/ocomb) scatter CTA scratch (per-warp, per-fsplit counts)
   oslot [n_cross][fsplit][ceil(T/fsplit)][topk] i32  (ocomb) forwarder: expert of each local route (-1 none)
   ostate [n_cross][fsplit][ceil(T/fsplit)] i32       (ocomb) forwarder: token partial sent
+  frx   [n_cross][fwords] u64    (rflags) flagged records received from each cross source
+  ftx   [n_cross][fwords] u64    (rflags) flagged records this rank builds for each cross owner
+  fsx   [n_cross][128] i32       (rflags, span) sender scratch: per-expert list offsets, R at [126]
 
 record = i32 counts[experts] + i32 lists[experts][tokens_per_rank], where a list
 entry is ``token * topk + slot``. Chunked dispatch (``chunks`` > 0) appends to
@@ -37,12 +40,30 @@ each record (inbox/txrec stride ``record_stride``) ``map[tokens]`` i32
 (``packed_row | chunk << 24`` for a token routed to the owner), the rows per
 chunk (i32 [chunks]) and one aux row
 per packed row (``sf_row_bytes`` scales | ``topk`` f32 weights). slot = 16 B header (int64 entry) + one BF16
-hidden row. Each rank sends one record and one input span per cross owner and
+hidden row.
+
+Flagged records (``rflags``; chunked or span dispatch, not pack): the record
+put carries no commit signal. Every 8-byte word of it is ``tag << 32 | payload`` with
+``tag`` = the low 32 bits of the call epoch, so the owner sees each word
+arrive on its own (the NIC writes an aligned 8-byte word atomically, but the
+words of one put land in no particular order). Words, in put order:
+``offs[E + 1]`` (exclusive prefix of the per-expert route counts; offs[E] =
+R), ``lists[R]`` (``token * topk + slot | local_expert << 24``, expert-major),
+``map[T]``, ``rows per chunk[chunks]`` and the aux rows (``aux_row_bytes / 4``
+words per packed row), i.e. map at word E + 1 + R. K1 CTA 0 waits for offs
+and lists and writes the plain record (counts + lists) into ``inbox`` for
+the forwarder; the pull checks the map / aux words it reads. Span dispatch
+(``chunks`` = 0): the record is only ``offs[E + 1] | lists[R]`` (the pull
+reads scales and weights from the span) and the span put itself carries the
+dispatch commit (``dsig``), which K1 CTA 0 waits for next to the record words.
+
+Each rank sends one record and one input span per cross owner and
 receives at most ``tokens_per_rank * topk`` rows back per cross owner.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Dict
 
@@ -59,8 +80,148 @@ MAX_SCATTER_Q = 16  # scatter CTAs per cross source (MEGAMOE_XNUMA_SCATTER_Q) th
 
 
 def max_chunks(n_cross: int, experts_per_rank: int) -> int:
-    """Largest chunk count the K1 landed-chunk mask allows."""
-    return max(1, min(MAX_CHUNKS, experts_per_rank, 64 // max(1, n_cross)))
+    """Largest chunk count the K1 landed-chunk mask allows (128-bit mask)."""
+    return max(1, min(MAX_CHUNKS, experts_per_rank, 128 // max(1, n_cross)))
+
+
+def select_xnuma_tile_fwd(
+    world: int, tokens_per_rank: int, rlc: bool = False, ocomb: bool = False
+) -> bool:
+    """Resolve whether per-tile streaming return (forwarder_tile_kernel) is active."""
+    env = os.environ.get("MEGAMOE_XNUMA_TILE_FWD")
+    if env is not None:
+        req = env != "0"
+    else:
+        req = (
+            (not rlc)
+            and (not ocomb)
+            and (
+                tokens_per_rank >= 32
+                or (world >= 16 and tokens_per_rank >= 16)
+                or (world <= 8 and tokens_per_rank <= 16)
+            )
+        )
+    return bool(req and not rlc and not ocomb)
+
+
+def select_xnuma_direct_ret(
+    tile_fwd: bool = False, rlc: bool = False, ocomb: bool = False, pack: bool = False
+) -> bool:
+    """Opt-in P1-b low-VRAM direct RDMA return (shadow combine_output -> remote CO)."""
+    env = os.environ.get("MEGAMOE_XNUMA_DIRECT_RET", "0").strip().lower()
+    req = env in ("1", "true", "yes", "on")
+    return bool(req and tile_fwd and not rlc and not ocomb and not pack)
+
+
+def select_xnuma_fuse_scatter_k3(
+    tokens_per_rank: int,
+    world: int,
+    hidden: int,
+    *,
+    ocomb: bool = False,
+) -> bool:
+    """Whether XnumaTransport compiles & runs fused scatter+K3."""
+    env = os.environ.get("MEGAMOE_XNUMA_FUSE_SCATTER_K3", "").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        req = False
+    elif env in ("1", "true", "yes", "on"):
+        req = not ocomb
+    else:
+        req = (not ocomb) and (tokens_per_rank >= 32 or world >= 16)
+    return bool(req and (hidden % 8 == 0))
+
+
+def select_xnuma_combine_k(
+    *,
+    rlc: bool,
+    ocomb: bool,
+    direct_ret: bool,
+    fuse_scatter_k3: bool,
+    compact_shadow_co: bool,
+    world: int,
+    n_cross: int,
+    topk: int,
+) -> int:
+    """Compact dim-1 of seg0 ``combine_output`` to ``n_same`` when cross-NUMA
+    partials never touch ``seg0.combine_output`` (P1-4)."""
+    env = os.environ.get("MEGAMOE_XNUMA_COMPACT_SAME_NUMA_CO", "1").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return topk
+    n_same = world - n_cross
+    if (
+        rlc
+        and not ocomb
+        and not direct_ret
+        and fuse_scatter_k3
+        and compact_shadow_co
+        and 0 < n_same < topk
+    ):
+        return n_same
+    return topk
+
+
+def select_xnuma_compact_shadow_co(rlc: bool = False) -> bool:
+    """Compact cross-NUMA RLC shadow combine buffer ([T, 1, H] vs [T, K, H])."""
+    env = os.environ.get("MEGAMOE_XNUMA_COMPACT_SHADOW_CO", "1").strip().lower()
+    req = env not in ("0", "false", "no", "off")
+    return bool(req and rlc)
+
+
+
+DEFAULT_STAGE_RING_SLOTS = 512
+
+
+def select_xnuma_stage_ring_slots(
+    rlc: bool,
+    ocomb: bool,
+    direct_ret: bool,
+    ret_cta_slots: int,
+    env_val: Optional[str] = None,
+) -> int:
+    """Select per-(peer, fsplit) send-stage ring capacity in slots (P1-2).
+
+    Returns 0 to disable ringing (stage_stride == ret_stride), or a positive
+    slot count (< ret_cta_slots) when RLC non-direct-ret forwarders use a
+    bounded send staging ring with gin.quiet(fw) on wrap.
+    """
+    if not (rlc and not ocomb and not direct_ret):
+        return 0
+    raw = os.environ.get("MEGAMOE_XNUMA_STAGE_RING_SLOTS") if env_val is None else env_val
+    if raw is None or raw.strip() == "":
+        ring = DEFAULT_STAGE_RING_SLOTS
+    else:
+        s = raw.strip().lower()
+        if s in ("0", "false", "no", "off", "none"):
+            return 0
+        ring = max(128, _up(int(s), 64))
+    return ring if ret_cta_slots > ring else 0
+
+
+def select_xnuma_fp8_combine(
+    rlc: bool = False, direct_ret: bool = False, hidden: int = 0
+) -> bool:
+    """FP8 (E4M3 + FP32 scale per 32 elems) quantized cross-NUMA RLC combine.
+
+    Enabled by default when RLC is active without direct_ret and hidden % 32 == 0;
+    opt out with ``MEGAMOE_XNUMA_FP8_COMBINE=0``.
+    """
+    env = os.environ.get("MEGAMOE_XNUMA_FP8_COMBINE", "1").strip().lower()
+    req = env not in ("0", "false", "no", "off")
+    return bool(req and rlc and not direct_ret and hidden > 0 and hidden % 32 == 0)
+
+
+def select_xnuma_fp8_scale_bytes() -> int:
+    """Bytes per 32-element block scale for FP8 cross-NUMA combine.
+
+    ``MEGAMOE_XNUMA_FP8_SCALE_FMT``: ``bf16`` (2 B, default; -5.5% wire & VRAM)
+    or ``fp32`` (4 B).
+    """
+    fmt = os.environ.get("MEGAMOE_XNUMA_FP8_SCALE_FMT", "bf16").strip().lower()
+    if fmt in ("bf16", "bfloat16", "2"):
+        return 2
+    if fmt in ("fp32", "f32", "4"):
+        return 4
+    raise ValueError(f"unsupported MEGAMOE_XNUMA_FP8_SCALE_FMT={fmt!r}")
 
 
 def _up(value: int, align: int) -> int:
@@ -90,14 +251,42 @@ class XnumaLayout:
     # Forwarder-side owner combine (p2p_split, K2 unchanged): the forwarder
     # sums each token's route rows of a cross source into one BF16 partial.
     ocomb: bool = False
+    # Flagged records (chunked or span, not pack): the record put has no commit signal,
+    # every 8 B word carries the epoch (see the module docstring).
+    rflags: bool = False
+    # Per-tile streaming return (forwarder_tile_kernel): stripes routes across fsplit CTAs.
+    tile_fwd: bool = False
+    # Opt-in P1-b low-VRAM direct RDMA return: puts rows directly into remote combine_output,
+    # eliminating both ret and stage buffers (ret_stride == 0).
+    direct_ret: bool = False
+    # Compact record layout: counts[E] | offs[E] | packed_entries[<= fmax_routes].
+    compact_rec: bool = False
+    # Opt-in FP8 quantized cross-NUMA RLC combine: E4M3 payload + FP32 scale per 32 elems.
+    fp8_combine: bool = False
+    fp8_scale_bytes: int = -1
+    # Minimum per-(peer, fsplit) return/stage stride in bytes for mixed-bucket workspaces.
+    min_ret_stride: int = 0
+    # P1-2: Per-(peer, fsplit) send-stage ring capacity in slots for RLC forwarders.
+    # -1 = auto from MEGAMOE_XNUMA_STAGE_RING_SLOTS (default 512), 0 = full ret_cta_slots.
+    stage_ring_slots: int = -1
+    # Minimum per-(peer, fsplit) send-stage stride in bytes (for mixed-bucket workspaces).
+    min_stage_stride: int = 0
 
     def __post_init__(self):
+        if self.fp8_scale_bytes < 0:
+            object.__setattr__(self, "fp8_scale_bytes", select_xnuma_fp8_scale_bytes())
+        if self.fp8_scale_bytes not in (2, 4):
+            raise ValueError(f"fp8_scale_bytes must be 2 or 4, got {self.fp8_scale_bytes}")
         if self.fsplit not in (1, 2, 4):
             raise ValueError("fsplit must be 1, 2 or 4")
         if self.n_cross <= 0 or self.n_cross >= self.world:
             raise ValueError("xnuma needs 0 < n_cross < world")
         if self.rlc and self.ocomb:
             raise ValueError("rlc and ocomb are exclusive")
+        if self.direct_ret and (not self.tile_fwd or self.rlc or self.ocomb or self.pack):
+            raise ValueError("xnuma direct_ret requires tile_fwd=True without rlc, ocomb, or pack")
+        if self.fp8_combine and (not self.rlc or self.direct_ret or self.hidden % 32 != 0):
+            raise ValueError("xnuma fp8_combine requires rlc=True, direct_ret=False, and hidden % 32 == 0")
         if self.experts_per_rank > 64:
             raise ValueError("xnuma forwarder tracks completed experts in a 64-bit mask (experts_per_rank <= 64)")
         if self.chunks:
@@ -105,13 +294,20 @@ class XnumaLayout:
                 raise ValueError("xnuma chunked dispatch replaces pack")
             if not 1 <= self.chunks <= min(self.experts_per_rank, MAX_CHUNKS):
                 raise ValueError(f"xnuma chunks must be in 1..min(experts_per_rank, {MAX_CHUNKS})")
-            if self.n_cross * self.chunks > 64:
-                raise ValueError("xnuma chunked dispatch tracks landed chunks in a 64-bit mask (n_cross * chunks <= 64)")
+            if self.n_cross * self.chunks > 128:
+                raise ValueError("xnuma chunked dispatch tracks landed chunks in a 128-bit mask (n_cross * chunks <= 128)")
             if self.tokens_per_rank >= 1 << 24:
                 raise ValueError("xnuma chunked map packs the row index in 24 bits")
+        if self.rflags:
+            if self.pack:
+                raise ValueError("xnuma flagged records do not support the packed dispatch")
+            if self.tokens_per_rank * self.topk >= 1 << 24:
+                raise ValueError("xnuma flagged record entries pack token * topk + slot in 24 bits")
 
     @property
     def record_i32(self) -> int:
+        if self.compact_rec:
+            return 2 * self.experts_per_rank + self.fmax_routes
         return self.experts_per_rank * (1 + self.tokens_per_rank)
 
     @property
@@ -136,6 +332,25 @@ class XnumaLayout:
         return _up(self.record_bytes + self.map_bytes + self.tokens_per_rank * self.aux_row_bytes, 256)
 
     @property
+    def fmax_routes(self) -> int:
+        """Most routes one source can send one owner."""
+        return self.tokens_per_rank * min(self.topk, self.experts_per_rank)
+
+    @property
+    def fwords(self) -> int:
+        """Flagged record capacity in 8 B words: offs | lists, plus map | chunk
+        rows | aux rows with the chunked dispatch."""
+        T = self.tokens_per_rank
+        if not self.chunks:
+            return self.experts_per_rank + 1 + self.fmax_routes
+        return (self.experts_per_rank + 1 + self.fmax_routes + T + self.chunks
+                + T * (self.aux_row_bytes // 4))
+
+    @property
+    def fstride(self) -> int:
+        return _up(self.fwords * 8, 4096)
+
+    @property
     def sender_ctas(self) -> int:
         return self.n_cross * (1 + self.chunks) if self.chunks else self.n_cross
 
@@ -152,8 +367,15 @@ class XnumaLayout:
         return self.hidden * 2  # BF16 combine row
 
     @property
+    def ret_row_bytes(self) -> int:
+        if self.fp8_combine:
+            # E4M3 data [hidden] + block-32 scales [hidden // 32] * fp8_scale_bytes, 16 B aligned.
+            return _up(self.hidden + (self.hidden // 32) * self.fp8_scale_bytes, 16)
+        return self.row_bytes
+
+    @property
     def slot_bytes(self) -> int:
-        return 16 + self.row_bytes
+        return 16 + self.ret_row_bytes
 
     @property
     def max_routes(self) -> int:
@@ -186,6 +408,42 @@ class XnumaLayout:
         return _up((self.experts_per_rank + 2) * 4, 256)
 
     @property
+    def ret_cta_slots(self) -> int:
+        """Worst-case return rows owned by one forwarder CTA."""
+        if self.direct_ret:
+            return 0
+        if self.tile_fwd:
+            return (self.max_routes + self.fsplit - 1) // self.fsplit
+        if self.ocomb or self.rlc:
+            return (self.tokens_per_rank + self.fsplit - 1) // self.fsplit
+        max_e_per_cta = (self.experts_per_rank + self.fsplit - 1) // self.fsplit
+        return self.tokens_per_rank * min(self.topk, max_e_per_cta)
+
+    @property
+    def ret_stride(self) -> int:
+        return max(self.ret_cta_slots * self.slot_bytes, int(self.min_ret_stride))
+
+    @property
+    def effective_stage_ring_slots(self) -> int:
+        if not (self.rlc and not self.ocomb and not self.direct_ret):
+            return 0
+        if self.stage_ring_slots < 0:
+            return select_xnuma_stage_ring_slots(
+                self.rlc, self.ocomb, self.direct_ret, self.ret_cta_slots
+            )
+        if self.stage_ring_slots == 0 or self.ret_cta_slots <= self.stage_ring_slots:
+            return 0
+        return int(self.stage_ring_slots)
+
+    @property
+    def stage_stride(self) -> int:
+        if self.direct_ret:
+            return max(0, int(self.min_stage_stride))
+        ring = self.effective_stage_ring_slots
+        base = ring * self.slot_bytes if ring > 0 else self.ret_cta_slots * self.slot_bytes
+        return max(base, int(self.min_stage_stride))
+
+    @property
     def offsets(self) -> Dict[str, int]:
         o = {}
         o["inbox"] = 0
@@ -202,9 +460,10 @@ class XnumaLayout:
         o["pscr"] = o["sscr"] + self.n_cross * self.experts_per_rank * SENDER_THREADS * 4
         pscr_bytes = self.n_cross * (SENDER_THREADS + self.tokens_per_rank) * 4 if self.pack else 0
         o["ret"] = _up(o["pscr"] + pscr_bytes, 4096)
-        ret_bytes = self.n_cross * self.fsplit * self.max_routes * self.slot_bytes
+        ret_bytes = self.n_cross * self.fsplit * self.ret_stride
+        stage_bytes = self.n_cross * self.fsplit * self.stage_stride
         o["stage"] = o["ret"] + _up(ret_bytes, 4096)
-        o["pstage"] = o["stage"] + _up(ret_bytes, 4096)
+        o["pstage"] = o["stage"] + _up(stage_bytes, 4096)
         o["end"] = o["pstage"] + (self.n_cross * self.pack_stride if self.pack else 0)
         if self.chunks:
             G = self.chunks
@@ -225,6 +484,13 @@ class XnumaLayout:
         o["oslot"] = o["rscr"] + sc * _up(self.n_cross * MAX_SCATTER_Q * 16 * 4, 256)
         o["ostate"] = o["oslot"] + oc * _up(self.n_cross * self.fsplit * self.ocomb_tokens * self.topk * 4, 256)
         o["end"] = o["ostate"] + oc * _up(self.n_cross * self.fsplit * self.ocomb_tokens * 4, 256)
+        if self.rflags:
+            o["frx"] = _up(o["end"], 4096)
+            o["ftx"] = o["frx"] + self.n_cross * self.fstride
+            o["end"] = o["ftx"] + self.n_cross * self.fstride
+            if not self.chunks:
+                o["fsx"] = _up(o["end"], 256)
+                o["end"] = o["fsx"] + _up(self.n_cross * CSCR_SMALL * 4, 256)
         return o
 
     @property
@@ -237,4 +503,13 @@ class XnumaLayout:
         return _up(self.offsets["end"], 4096)
 
 
-__all__ = ["XnumaLayout"]
+__all__ = [
+    "XnumaLayout",
+    "select_xnuma_tile_fwd",
+    "select_xnuma_direct_ret",
+    "select_xnuma_fp8_combine",
+    "select_xnuma_fp8_scale_bytes",
+    "select_xnuma_compact_shadow_co",
+    "select_xnuma_fuse_scatter_k3",
+    "select_xnuma_combine_k",
+]

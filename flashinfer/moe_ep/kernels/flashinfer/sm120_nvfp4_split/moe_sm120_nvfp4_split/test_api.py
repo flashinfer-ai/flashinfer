@@ -183,12 +183,16 @@ def test_p2p_dispatch_admission_does_not_depend_on_rank_local_combine() -> None:
     body = [n for n in backend.orelse
             if not (isinstance(n, ast.If) and "_DIAG_JITTER_US" in ast.unparse(n.test))
             and not stamp(n)]
-    gate, push, preparation = body[:3]
+    gate = body[0]
     # The admission barrier is compile-time elided only where the K2
     # finalizer's end-of-call barrier covers it (reset_barrier_elided).
     assert isinstance(gate, ast.If) and not gate.orelse
     assert ast.unparse(gate.test) == "cutlass.const_expr(not self.reset_barrier_elided)"
     admission = gate.body[0]
+    # Direct P2P path sits in the else-branch of _use_dedicated_xwait.
+    ded_if = next(n for n in body[1:] if isinstance(n, ast.If) and "_use_dedicated_xwait" in ast.unparse(n.test))
+    direct_body = [n for n in ded_if.orelse if not stamp(n)]
+    push, preparation = direct_body[:2]
     assert isinstance(push, ast.If) and "self.push" in ast.unparse(push.test)
     assert [n.value.func.attr for n in push.body
             if isinstance(n, ast.Expr) and not stamp(n)] == ["push_inputs"]
@@ -220,7 +224,10 @@ def test_reset_barrier_elision_requires_finalizer_and_plain_p2p(monkeypatch):
     assert make().reset_barrier_elided
     assert not make(call_end_barrier=False).reset_barrier_elided
     assert not make(rank_local_combine=True).reset_barrier_elided
+    assert make(xnuma=object()).reset_barrier_elided
+    monkeypatch.setenv("MEGAMOE_XNUMA_ELIDE_RESET_BARRIER", "0")
     assert not make(xnuma=object()).reset_barrier_elided
+    monkeypatch.delenv("MEGAMOE_XNUMA_ELIDE_RESET_BARRIER", raising=False)
     assert not make(comm_backend="gin").reset_barrier_elided
     partial = make()
     partial.barrier_peer_mask = 0b0111

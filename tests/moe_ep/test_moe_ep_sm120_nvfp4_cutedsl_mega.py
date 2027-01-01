@@ -88,7 +88,6 @@ def _make_layer(
     knobs=None,
     input_norm_const=1.0,
     quantize_input=True,
-    numerical_contract="ordinary_topk",
 ):
     from flashinfer.moe_ep import (
         BootstrapConfig,
@@ -113,7 +112,6 @@ def _make_layer(
                 gate_up_clamp=10.0,
                 input_norm_const=input_norm_const,
                 knobs=knobs,
-                numerical_contract=numerical_contract,
             ),
             quantize_input=quantize_input,
             preprocess_weights=True,
@@ -201,12 +199,8 @@ def test_sm120_nvfp4_rank_cache_and_combine_graph_epochs(rank_local_combine) -> 
         "rank_local_combine": rank_local_combine,
     }
     baseline = _make_layer(rank, 4, problem, knobs=base_knobs)
-    candidate = _make_layer(
-        rank, 4, problem, knobs=candidate_knobs, numerical_contract="owner_bf16"
-    )
-    second_layer = _make_layer(
-        rank, 4, problem, knobs=candidate_knobs, numerical_contract="owner_bf16"
-    )
+    candidate = _make_layer(rank, 4, problem, knobs=candidate_knobs)
+    second_layer = _make_layer(rank, 4, problem, knobs=candidate_knobs)
     try:
         inputs = problem["inputs"]
         for layer in (baseline, candidate, second_layer):

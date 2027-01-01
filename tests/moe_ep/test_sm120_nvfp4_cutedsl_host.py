@@ -320,48 +320,7 @@ def test_cold_execution_rejects_capture_before_synchronization(monkeypatch) -> N
         frontend._ensure_execution()
 
 
-def test_numerical_contract_validation():
-    config = Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(2048, 6)
-    assert config.numerical_contract == "owner_bf16"
-    with pytest.raises(ValueError, match="unknown NVFP4 numerical contract"):
-        Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-            2048, 6, numerical_contract="unknown"
-        )
-    # The default contract permits rank-local combine; ordinary_topk forbids it.
-    Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-        2048, 6, knobs={"rank_local_combine": True}
-    )
-    with pytest.raises(ValueError, match="owner_bf16"):
-        Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-            2048,
-            6,
-            knobs={"rank_local_combine": True},
-            numerical_contract="ordinary_topk",
-        )
-
-
-def test_pool_separates_numerical_contracts(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    fleet = FleetParams(
-        num_experts=256, max_tokens_per_rank=8192, token_hidden_size=4096
-    )
-
-    def key(contract):
-        backend = Sm120Nvfp4Nvfp4CutedslMegaKernelBackend(
-            Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-                2048, 6, numerical_contract=contract
-            )
-        )
-        backend.bind_ep_bootstrap(
-            BootstrapConfig(world_size=4, rank=0, auto_bootstrap=False)
-        )
-        return backend._workspace_pool_key(fleet)
-
-    assert key("ordinary_topk") != key("owner_bf16")
-
-
-@pytest.mark.parametrize("contract", ["ordinary_topk", "owner_bf16"])
-def test_frontend_passes_contract_and_gate_up_width(monkeypatch, contract):
+def test_frontend_passes_gate_up_width(monkeypatch):
     bootstrap_paths()
     from moe_sm120_nvfp4_split import api
     from moe_sm120_nvfp4_split.runtime import green_context
@@ -388,13 +347,13 @@ def test_frontend_passes_contract_and_gate_up_width(monkeypatch, contract):
     )
     frontend = object.__new__(runtime.MegaMoESm120Nvfp4Frontend)
     frontend.config = runtime.MegaMoESm120Nvfp4Config(
-        0, 4, 64, 6, 256, 4096, 2048, numerical_contract=contract
+        0, 4, 64, 6, 256, 4096, 2048
     )
     frontend.workspace = SimpleNamespace(
         _topology=SimpleNamespace(same_numa_peer_count=3, cross_numa_peer_count=0)
     )
     frontend._select_spec(64)
-    assert seen["numerical_contract"] == contract
+    assert seen["numerical_contract"] == "owner_bf16"
     assert seen["problem"].intermediate == 4096
     assert seen["problem"].tokens_per_rank == 64
 

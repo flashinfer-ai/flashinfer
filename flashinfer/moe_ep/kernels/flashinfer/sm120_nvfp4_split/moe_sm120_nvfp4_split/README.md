@@ -155,7 +155,8 @@ table knob > default rule) and part of the kernel config / cache key:
   map for cross sources.
 - `xnuma_chunks` (p2p_split chunked dispatch, "scheme A"; default
   `heuristic.select_xnuma_chunks`: gated anchors per EP and model signature
-  on the 110-SM device, a call taking its nearest measured anchor's decision;
+  on the 110-SM device, a call taking its nearest measured anchor's decision,
+  bounded above by `XNUMA_CHUNKS_MAX_TOKENS` (EP8: 384 tokens per rank);
   `--xnuma_chunks G` with 0 = off, `MEGAMOE_XNUMA_CHUNKS=G`, table knob;
   replaces `xnuma_pack`): the sender
   runs one record CTA and G chunk CTAs per cross owner. The record CTA puts
@@ -179,6 +180,36 @@ table knob > default rule) and part of the kernel config / cache key:
   cross dispatch is rarely the head (half the row bytes; K1 also waits for
   the whole sender kernel), so the gate keeps it off at EP8 T16-T128 and
   turns it on where the routed rows dominate (DSv4.1 EP8 T512: -2.2 %).
+  Above 384 tokens per rank at EP8 the span dispatch is kept: the chunked
+  sender puts each cross owner only its routed rows, so skewed routes
+  (power-law hot experts, owners without routes) offer the hot owners' NICs
+  more than a line rate, while the span dispatch puts the same span to every
+  cross owner. On the RoCE fabric the switch then ECN-marks and DCQCN cuts the
+  senders' QP rates, which recover slowly: with chunks, single EP8 calls
+  stalled for 10-110 ms (DSv4.1 power-law T512 10.6 ms, GLM-5.3 power-law
+  T1024 and T4096, DSv4.1 T4096) against no such stall at T256 / T384, where
+  the chunks still gain 0.4-1.8 % on DSv4.1 (W4A8 has the same bound at 256:
+  its rows are twice the bytes). Phase stamps `sender_rec_built` /
+  `sender_rec_put` / `sender_chunk_put` mark the sender steps and
+  `k1_xwait_in` / `x_arrive_first` / `x_arrive_last` when K1 CTA 0 starts
+  waiting and sees the first / last cross record; `MEGAMOE_XNUMA_DIAG_ARRIVAL=1`
+  (diagnostic) makes each record CTA also wait for its peer's record.
+- Flagged records (`XnumaLayout.rflags`, p2p_split chunked or span dispatch,
+  not pack; `MEGAMOE_XNUMA_RECORD_FLAGS=0|1`, default
+  `heuristic.select_xnuma_record_flags`: EP8 128..256 tokens per rank, plus
+  GLM-5.3 T64): the record goes as a plain put without the strong commit
+  signal (an RDMA atomic executed after the write). Every 8-byte word is
+  `epoch_lo32 << 32 | payload` (the NIC places an aligned 8-byte word
+  atomically, the words of one put land in any order). Chunked: `offs[E + 1]
+  | lists[R] (entry | expert << 24) | map[T] | rows per chunk | aux rows
+  (NVFP4 scales | weights)`; K1 CTA 0 polls offs and lists, installs them and
+  writes the plain counts + lists into the inbox for the forwarder, the pull
+  polls the map and aux words it reads. Span: only `offs | lists`, the span
+  put carries the dispatch commit, which K1 CTA 0 waits for next to the
+  record words. Every 2^31 calls the sender rewrites its whole flagged region,
+  so the 32-bit tag cannot alias. EP8 vs 7ec2bbfa: DSv4.1 T128 -1.3 % (span),
+  T256 -1.7 % (chunks), GLM-5.3 T64 / T128 / T256 -1.0 / -0.6 / -1.2 % (span);
+  T16 and DSv4.1 T64 within 0.4 % (off).
 
 Default-on front path (`=0` restores the old form): `MEGA_SPLIT_FUSED_RESET`
 issues the graph-owned replay reset as one fill kernel instead of a chain of

@@ -36,6 +36,11 @@ import pytest
             "MegaMoESm120W4A8Config",
         ),
         (
+            "shims.sm120.split_mxfp8_cutedsl",
+            "runtime",
+            "MegaMoESm120W8A8Config",
+        ),
+        (
             "shims.sm120.nvfp4_split_cutedsl",
             "runtime",
             "MegaMoESm120Nvfp4Config",

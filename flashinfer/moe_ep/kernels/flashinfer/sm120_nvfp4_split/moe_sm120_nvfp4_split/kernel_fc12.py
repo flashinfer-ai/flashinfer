@@ -41,6 +41,8 @@ from .sm120_mma import (
     get_layout_sfa_tv,
     get_layout_sfb_tv,
     issue_m64n8k64_nvfp4,
+    issue_m64n8k64_nvfp4_packed_sf,
+    issue_m64n8k64_nvfp4_packed_sfa,
     issue_m64n8k64_nvfp4_packed_sfb,
     make_sm120_ldmatrix_atom,
     make_swapab_m64n8k128_tiled_mma,
@@ -308,8 +310,12 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
         # Eight compute warps cannot each reserve256 registers.
         self.fc1_channel_tile = mma_tiler_mnk[0]
         self.fc2_channel_tile = mma_tiler_mnk[0]
-        self.epi_reg_cnt = 128 if mma_tiler_mnk[0] == 128 else 256
-        self.task_reg_cnt = 64 if mma_tiler_mnk[0] == 128 else 72
+        if mma_tiler_mnk[0] == 128 and mma_tiler_mnk[1] >= 64:
+            self.epi_reg_cnt = 184
+            self.task_reg_cnt = 72
+        else:
+            self.epi_reg_cnt = 128 if mma_tiler_mnk[0] == 128 else 256
+            self.task_reg_cnt = 64 if mma_tiler_mnk[0] == 128 else 72
         self.use_warpgroup_reg_realloc = True
 
         self.smem_capacity = utils.get_smem_capacity_in_bytes(self.arch)
@@ -329,7 +335,6 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
         return (
             self.weight_eviction_policy == "evict_first"
             and (self.mainloop_opt & 64) != 0
-            and os.environ.get("MEGA_SPLIT_HOT_WEIGHT_NORMAL", "1") == "1"
         )
 
     def _validate_mma_tiler_and_cluster_shape(self) -> None:
@@ -340,8 +345,8 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
         if m not in (64, 128):
             raise ValueError(f"SM120 NVFP4 swap-AB requires mma_tiler M=64 or 128; got {m}.")
 
-        if m == 128 and ((n, k) not in ((16, 128), (32, 128)) or (cm, cn) != (1, 1)):
-            raise ValueError("experimental M128 requires N32 K128 cluster1")
+        if m == 128 and ((n, k) not in ((16, 128), (32, 128), (64, 128), (128, 128)) or (cm, cn) != (1, 1)):
+            raise ValueError("experimental M128 requires N in (16,32,64,128) K128 cluster1")
         if n not in (16, 32, 64, 128):
             raise ValueError(
                 "SM120 NVFP4 swap-AB supports N in (16,32,64,128); "
@@ -534,8 +539,8 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
         if self.scheduler_phase_mode == "fc2":
             c_bytes_total = 0
             if self.k2_staged_store:
-                # BF16 output staging tile, rows padded to 144 bytes.
-                c_bytes_total = self.mma_tiler[1] * 72 * 2
+                # BF16 output staging tile, rows padded by 8 BF16 (+16B) for bank-conflict-free 16B loads.
+                c_bytes_total = self.mma_tiler[1] * (self.mma_tiler[0] + 8) * 2
         else:
             downproj_per_cta = self.mma_tiler[0] // 2
             c_bytes_total = (
@@ -618,14 +623,11 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
         if (
             self.scheduler_phase_mode == "fc1"
             and (self.mainloop_opt & 16) != 0
-            and self.mma_tiler[1] == 128
+            and self.mma_tiler[1] in (16, 32, 64, 128)
         ):
             budget = self.smem_capacity // self.occupancy - self.fixed_smem_overhead
             nb = self.num_ab_stage
             na = min(5, (budget - nb * self.b_bytes_per_stage) // self.a_bytes_per_stage)
-            spec = os.environ.get("MEGA_SPLIT_K1_AB_STAGES")
-            if spec:
-                na, nb = (int(x) for x in spec.split(","))
             need = na * self.a_bytes_per_stage + nb * self.b_bytes_per_stage
             if need <= budget and na >= nb >= 2:
                 self.num_a_stage, self.num_b_stage = na, nb
@@ -704,7 +706,7 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
         TMEM allocator state).
         """
         extra = 0
-        if self.scheduler_phase_mode == "fc1" and self.fc1_utility_postprocess:
+        if self.scheduler_phase_mode != "fc2" and self.fc1_utility_postprocess:
             extra = self.mma_tiler[1] * (self.mma_tiler[0] // 2) * 4 + 144
         return self._SmemMiscBudget + extra
 
@@ -804,7 +806,15 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
         num_ab_stage = (
             smem_capacity // occupancy - fixed_overhead
         ) // ab_bytes_per_stage
-        num_ab_stage = min(num_ab_stage, 5)
+        _max_cap = (
+            10
+            if (
+                self.scheduler_phase_mode == "fused"
+                and self.num_ab_stages_override is not None
+            )
+            else 5
+        )
+        num_ab_stage = min(num_ab_stage, _max_cap)
         return num_acc_stage, num_ab_stage, num_sched_stages
 
     def get_workspace_size_in_bytes(
@@ -1079,10 +1089,16 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
             # the hidden dim to its codegen-time const but keep ``topk``
             # caller-supplied (lean = 1 const, MegaMoE = num_topk const,
             # both already folded by the caller) and ``token_max`` runtime.
+            fc2_output_hidden_static = (
+                self.rlc_hi_hidden
+                if getattr(self, "rlc_alias_hidden_elems", 0) > 0
+                and getattr(self, "rank_local_combine", False)
+                else hidden_static
+            )
             fc2_output = cute.make_tensor(
                 fc2_output.iterator,
                 cute.make_layout(
-                    (fc2_output.shape[0], fc2_output.shape[1], hidden_static),
+                    (fc2_output.shape[0], fc2_output.shape[1], fc2_output_hidden_static),
                     stride=fc2_output.stride,
                 ),
             )
@@ -1400,7 +1416,11 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
             is_swap_ab=True,
             expert_token_prefix_sum=offs,
             expert_token_sizes=expert_token_sizes,
-            phase_mode=self.scheduler_generation_mode,
+            phase_mode=(
+                "fc2"
+                if (self.scheduler_phase_mode == "fused" and self.k1_ready_queue)
+                else self.scheduler_generation_mode
+            ),
             fc1_ready_major=self.k1_ready_major,
             fc2_token_stripe=self.k2_token_stripe,
         )
@@ -1605,6 +1625,17 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
             trace_role = ROLE_K2
         if cutlass.const_expr(self.green_trace_role is not None):
             trace_role = self.green_trace_role
+        import os as _os_pdl
+        _pdl_k1_launch = (
+            _os_pdl.environ.get("MEGAMOE_PDL_K1_DRAIN", "auto").strip().lower()
+            not in ("0", "false", "off")
+            or _os_pdl.environ.get("MEGAMOE_PDL_K1_FWD", "auto").strip().lower()
+            not in ("0", "false", "off")
+        )
+        if cutlass.const_expr(self.scheduler_phase_mode == "fc1" and _pdl_k1_launch):
+            # Signal PDL dependents (K2_drain and/or cross-NUMA forwarder) at K1 entry
+            # so freed K1 SMs are reclaimed continuously without waiting for straggler CTAs.
+            cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(green_trace is not None):
             if warp_idx == cutlass.Int32(0):
                 if cute.arch.lane_idx() == cutlass.Int32(0):
@@ -1630,7 +1661,12 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
         tidx, _, _ = cute.arch.thread_idx()
 
         utility_enabled = cutlass.const_expr(
-            self.scheduler_phase_mode == "fc1" and self.fc1_utility_postprocess
+            self.scheduler_phase_mode != "fc2" and self.fc1_utility_postprocess
+        )
+        use_aux_fc2_ready = cutlass.const_expr(
+            token_comm_args is not None
+            and self.scheduler_phase_mode == "fused"
+            and not utility_enabled
         )
         if cutlass.const_expr(utility_enabled):
             assert self.mma_tiler[1] in (16, 32)
@@ -1879,358 +1915,364 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                 utility_seq = cutlass.Int32(0)
                 work_tile_info = sched_consumer.consume_work()
                 while work_tile_info.is_valid_tile:
-                    cute.arch.mbarrier_wait(handoff_bar, utility_seq & 1)
-                    real_fc1_output, _ = ext.get_gmem_tensor("c", fc1_output_gemm, work_tile_info)
-                    real_fc1_output_sf, _ = ext.get_gmem_tensor("sfc", fc1_output_sf_gemm, work_tile_info)
-                    fc1_col_base = work_tile_info.tile_m_idx * cutlass.Int32(self.mma_tiler[0] // 2)
-                    tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(self.mma_tiler[1])
-                    fc1_norm_value = cutlass.Float32(1.0)
-                    if cutlass.const_expr(fc1_norm_const is not None):
-                        fc1_norm_value = cutlass.Float32(fc1_norm_const[work_tile_info.expert_idx])
-                    token = lane_idx
-                    if token < work_tile_info.valid_tokens_in_tile:
-                        raw_token = tile_token_base + token
-                        # NVFP4 uses two independent E4M3 scales for each 32-channel row.
-                        for block in cutlass.range_constexpr(self.mma_tiler[0] // 32):
-                            values = cute.make_rmem_tensor((16,), cutlass.Float32)
-                            amax = cutlass.Float32(0.0)
-                            for vec in cutlass.range_constexpr(4):
-                                v0, v1, v2, v3 = utility_load_f32x4(handoff.iterator + token * (self.mma_tiler[0] // 2) + block * 16 + vec * 4)
-                                values[vec*4] = v0
-                                values[vec*4+1] = v1
-                                values[vec*4+2] = v2
-                                values[vec*4+3] = v3
-                            for j in cutlass.range_constexpr(16):
-                                amax = cute.arch.fmax(amax, cute.math.absf(values[j]))
-                            raw_scale = cute.arch.fmin(cutlass.Float32(Fp8E4M3FNMax),
-                                amax * cutlass.Float32(Nvfp4E2M1RcpLimit) * fc1_norm_value)
-                            scale = cvt_f32_to_f8_to_f32(raw_scale, self.sf_dtype)
-                            inv = cutlass.Float32(0.0)
-                            if scale > cutlass.Float32(0.0):
-                                inv = cute.arch.fmin(cute.arch.rcp_approx(scale) * fc1_norm_value, cutlass.Float32(Fp32Max))
-                            real_fc1_output_sf[raw_token, fc1_col_base + block * 16, 0] = raw_scale.to(self.sf_dtype)
-                            for chunk in cutlass.range_constexpr(2):
-                                word = cutlass.Uint32(0)
-                                for j in cutlass.range_constexpr(4):
-                                    byte = pack_e2m1x2(values[chunk*8+j*2] * inv, values[chunk*8+j*2+1] * inv)
-                                    word = word | (cutlass.Uint32(byte) << cutlass.Uint32(j*8))
-                                ptr = (cute.recast_ptr(real_fc1_output.iterator, dtype=cutlass.Uint8)
-                                    + raw_token * (real_fc1_output.stride[0] // cutlass.Int32(2))
-                                    + fc1_col_base // cutlass.Int32(2) + block * 8 + chunk * 4).align(4)
-                                out = cute.make_tensor(cute.recast_ptr(ptr, dtype=cutlass.Uint32), cute.make_layout(1))
-                                out[0] = word
-                    cute.arch.fence_acq_rel_gpu()
-                    cute.arch.sync_warp()
-                    if cutlass.const_expr(
-                        self.fc1_producer_tiles_per_ready_block == 1
-                    ):
-                        counter_slot = (
-                            work_tile_info.cumulative_token_block_count
-                            + work_tile_info.tile_n_idx
-                        )
+                    if cutlass.const_expr(self.scheduler_phase_mode == "fused"):
+                        _u_is_fc1 = work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1)
                     else:
-                        counter_slot = (
-                            work_tile_info.cumulative_token_block_count
-                            + (
-                                work_tile_info.tile_n_idx
-                                // cutlass.Int32(
+                        _u_is_fc1 = True
+                    if _u_is_fc1:
+                        cute.arch.mbarrier_wait(handoff_bar, utility_seq & 1)
+                        real_fc1_output, _ = ext.get_gmem_tensor("c", fc1_output_gemm, work_tile_info)
+                        real_fc1_output_sf, _ = ext.get_gmem_tensor("sfc", fc1_output_sf_gemm, work_tile_info)
+                        fc1_col_base = work_tile_info.tile_m_idx * cutlass.Int32(self.mma_tiler[0] // 2)
+                        tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(self.mma_tiler[1])
+                        fc1_norm_value = cutlass.Float32(1.0)
+                        if cutlass.const_expr(fc1_norm_const is not None):
+                            fc1_norm_value = cutlass.Float32(fc1_norm_const[work_tile_info.expert_idx])
+                        token = lane_idx
+                        if token < work_tile_info.valid_tokens_in_tile:
+                            raw_token = tile_token_base + token
+                            # NVFP4 uses two independent E4M3 scales for each 32-channel row.
+                            for block in cutlass.range_constexpr(self.mma_tiler[0] // 32):
+                                values = cute.make_rmem_tensor((16,), cutlass.Float32)
+                                amax = cutlass.Float32(0.0)
+                                for vec in cutlass.range_constexpr(4):
+                                    v0, v1, v2, v3 = utility_load_f32x4(handoff.iterator + token * (self.mma_tiler[0] // 2) + block * 16 + vec * 4)
+                                    values[vec*4] = v0
+                                    values[vec*4+1] = v1
+                                    values[vec*4+2] = v2
+                                    values[vec*4+3] = v3
+                                for j in cutlass.range_constexpr(16):
+                                    amax = cute.arch.fmax(amax, cute.math.absf(values[j]))
+                                raw_scale = cute.arch.fmin(cutlass.Float32(Fp8E4M3FNMax),
+                                    amax * cutlass.Float32(Nvfp4E2M1RcpLimit) * fc1_norm_value)
+                                scale = cvt_f32_to_f8_to_f32(raw_scale, self.sf_dtype)
+                                inv = cutlass.Float32(0.0)
+                                if scale > cutlass.Float32(0.0):
+                                    inv = cute.arch.fmin(cute.arch.rcp_approx(scale) * fc1_norm_value, cutlass.Float32(Fp32Max))
+                                real_fc1_output_sf[raw_token, fc1_col_base + block * 16, 0] = raw_scale.to(self.sf_dtype)
+                                for chunk in cutlass.range_constexpr(2):
+                                    word = cutlass.Uint32(0)
+                                    for j in cutlass.range_constexpr(4):
+                                        byte = pack_e2m1x2(values[chunk*8+j*2] * inv, values[chunk*8+j*2+1] * inv)
+                                        word = word | (cutlass.Uint32(byte) << cutlass.Uint32(j*8))
+                                    ptr = (cute.recast_ptr(real_fc1_output.iterator, dtype=cutlass.Uint8)
+                                        + raw_token * (real_fc1_output.stride[0] // cutlass.Int32(2))
+                                        + fc1_col_base // cutlass.Int32(2) + block * 8 + chunk * 4).align(4)
+                                    out = cute.make_tensor(cute.recast_ptr(ptr, dtype=cutlass.Uint32), cute.make_layout(1))
+                                    out[0] = word
+                        cute.arch.fence_acq_rel_gpu()
+                        cute.arch.sync_warp()
+                        if cutlass.const_expr(
+                            self.fc1_producer_tiles_per_ready_block == 1
+                        ):
+                            counter_slot = (
+                                work_tile_info.cumulative_token_block_count
+                                + work_tile_info.tile_n_idx
+                            )
+                        else:
+                            counter_slot = (
+                                work_tile_info.cumulative_token_block_count
+                                + (
+                                    work_tile_info.tile_n_idx
+                                    // cutlass.Int32(
+                                        self.fc1_producer_tiles_per_ready_block
+                                    )
+                                )
+                                * cutlass.Int32(
                                     self.fc1_producer_tiles_per_ready_block
                                 )
                             )
-                            * cutlass.Int32(
-                                self.fc1_producer_tiles_per_ready_block
-                            )
-                        )
-                    if cutlass.const_expr(token_comm_args is not None):
-                        if cutlass.const_expr(True):
-                            ready_bundle_idx = (
-                                work_tile_info.tile_m_idx
-                                // cutlass.Int32(
-                                    fc1_tiles_per_fc2_k_tile
-                                    * self.fc2_ready_bundle_k_tiles
-                                )
-                            )
-                            bundle_begin = (
-                                ready_bundle_idx
-                                * cutlass.Int32(self.fc2_ready_bundle_k_tiles)
-                            )
-                            bundle_k_tiles = cutlass.min(
-                                cutlass.Int32(self.fc2_ready_bundle_k_tiles),
-                                k_tile_cnt_fc2 - bundle_begin,
-                            )
-                            ready_old = cutlass.Int32(0)
-                            if lane_idx == cutlass.Int32(0):
-                                ready_old = cute.arch.atomic_add(
-                                    fc1_done_counter.iterator
-                                    + counter_slot * fc2_ready_bundle_cnt
-                                    + ready_bundle_idx,
-                                    cutlass.Int32(1),
-                                    # The last completer publishes the K2
-                                    # descriptor.  Acquire the preceding
-                                    # release sequence so that publication
-                                    # transitively exposes every producer
-                                    # CTA's rank-local FC1 data and scale stores.
-                                    sem="acq_rel",
-                                    scope="gpu",
-                                )
-                            if cutlass.const_expr(
-                                k2_ready_queue_state is not None
-                            ):
-                                ready_old = cute.arch.shuffle_sync(
-                                    ready_old,
-                                    offset=0,
-                                    mask=0xFFFFFFFF,
-                                    mask_and_clamp=31,
-                                )
-                                if cutlass.const_expr(
-                                    self.fc1_producer_tiles_per_ready_block == 1
-                                ):
-                                    ready_tile_n_idx = (
-                                        work_tile_info.tile_n_idx
-                                    )
-                                    ready_tile_valid_tokens = (
-                                        work_tile_info.valid_tokens_in_tile
-                                    )
-                                    producer_tiles_in_ready_block = (
-                                        cutlass.Int32(1)
-                                    )
-                                else:
-                                    ready_tile_n_idx = (
-                                        work_tile_info.tile_n_idx
-                                        * cutlass.Int32(self.mma_tiler[1])
-                                        // cutlass.Int32(
-                                            self.k2_ready_tile_tokens
-                                        )
-                                    )
-                                    packed_expert_count = (
-                                        token_comm_args.expert_recv_count_sum[
-                                            work_tile_info.expert_idx
-                                        ]
-                                    )
-                                    expert_token_count = cutlass.Int32(
-                                        cutlass.Int64(packed_expert_count)
-                                        & cutlass.Int64(0xFFFFFFFF)
-                                    )
-                                    ready_tile_valid_tokens = cutlass.min(
-                                        cutlass.Int32(
-                                            self.k2_ready_tile_tokens
-                                        ),
-                                        expert_token_count
-                                        - ready_tile_n_idx
-                                        * cutlass.Int32(
-                                            self.k2_ready_tile_tokens
-                                        ),
-                                    )
-                                    producer_tiles_in_ready_block = (
-                                        ready_tile_valid_tokens
-                                        + cutlass.Int32(
-                                            self.fc1_ready_tile_tokens - 1
-                                        )
-                                    ) // cutlass.Int32(
-                                        self.fc1_ready_tile_tokens
-                                    )
-                                bundle_expected = (
-                                    bundle_k_tiles
-                                    * cutlass.Int32(
+                        if cutlass.const_expr(token_comm_args is not None):
+                            if cutlass.const_expr(True):
+                                ready_bundle_idx = (
+                                    work_tile_info.tile_m_idx
+                                    // cutlass.Int32(
                                         fc1_tiles_per_fc2_k_tile
+                                        * self.fc2_ready_bundle_k_tiles
                                     )
-                                    * producer_tiles_in_ready_block
                                 )
-                                bundle_complete = (
-                                    (ready_old & cutlass.Int32(0xFFFF))
-                                    + cutlass.Int32(1)
-                                    == bundle_expected
+                                bundle_begin = (
+                                    ready_bundle_idx
+                                    * cutlass.Int32(self.fc2_ready_bundle_k_tiles)
                                 )
-                                all_bundles_complete = cutlass.Int32(0)
-                                if bundle_complete:
-                                    completed_bundle_old = cutlass.Int32(0)
-                                    if lane_idx == cutlass.Int32(0):
-                                        # Pack the ready-block bundle count in
-                                        # the high 16 bits of its first
-                                        # contribution counter.  Queue
-                                        # publication must not depend on the
-                                        # final K bundle happening to finish
-                                        # after every earlier bundle.
-                                        completed_bundle_old = cute.arch.atomic_add(
-                                            fc1_done_counter.iterator
-                                            + counter_slot * fc2_ready_bundle_cnt,
-                                            cutlass.Int32(1 << 16),
-                                            sem="acq_rel",
-                                            scope="gpu",
-                                        )
-                                    completed_bundle_old = cute.arch.shuffle_sync(
-                                        completed_bundle_old,
+                                bundle_k_tiles = cutlass.min(
+                                    cutlass.Int32(self.fc2_ready_bundle_k_tiles),
+                                    k_tile_cnt_fc2 - bundle_begin,
+                                )
+                                ready_old = cutlass.Int32(0)
+                                if lane_idx == cutlass.Int32(0):
+                                    ready_old = cute.arch.atomic_add(
+                                        fc1_done_counter.iterator
+                                        + counter_slot * fc2_ready_bundle_cnt
+                                        + ready_bundle_idx,
+                                        cutlass.Int32(1),
+                                        # The last completer publishes the K2
+                                        # descriptor.  Acquire the preceding
+                                        # release sequence so that publication
+                                        # transitively exposes every producer
+                                        # CTA's rank-local FC1 data and scale stores.
+                                        sem="acq_rel",
+                                        scope="gpu",
+                                    )
+                                if cutlass.const_expr(
+                                    k2_ready_queue_state is not None
+                                    and self.scheduler_phase_mode != "fused"
+                                ):
+                                    ready_old = cute.arch.shuffle_sync(
+                                        ready_old,
                                         offset=0,
                                         mask=0xFFFFFFFF,
                                         mask_and_clamp=31,
                                     )
-                                    completed_bundle_count = (
-                                        completed_bundle_old
-                                        >> cutlass.Int32(16)
-                                    ) + cutlass.Int32(1)
-                                    if (
-                                        completed_bundle_count
-                                        == cutlass.Int32(fc2_ready_bundle_cnt)
+                                    if cutlass.const_expr(
+                                        self.fc1_producer_tiles_per_ready_block == 1
                                     ):
-                                        all_bundles_complete = cutlass.Int32(1)
-                                if all_bundles_complete != cutlass.Int32(0):
-                                    # Acquire every FC1 producer's release
-                                    # before this last producer publishes the
-                                    # descriptor and its ready flag.
-                                    cute.arch.fence_acq_rel_gpu()
-                                    hidden_tiles = (
-                                        self.hidden
-                                        + self.fc2_channel_tile
-                                        - 1
-                                    ) // self.fc2_channel_tile
-                                    queue_bundle_count = (
-                                        hidden_tiles
-                                        + self.k2_ready_queue_bundle
-                                        - 1
-                                    ) // self.k2_ready_queue_bundle
-                                    k2_token_tiles_per_ready_block = (
-                                        self.k2_ready_tile_tokens
-                                        // self.k2_token_tile_tokens
-                                    )
-                                    valid_k2_token_tiles = (
-                                        ready_tile_valid_tokens
-                                        + cutlass.Int32(
-                                            self.k2_token_tile_tokens - 1
+                                        ready_tile_n_idx = (
+                                            work_tile_info.tile_n_idx
                                         )
-                                    ) // cutlass.Int32(
-                                        self.k2_token_tile_tokens
-                                    )
-                                    queue_entry_count = (
-                                        cutlass.Int32(queue_bundle_count)
-                                        * valid_k2_token_tiles
-                                    )
-                                    queue_base = cutlass.Int32(0)
-                                    if lane_idx == cutlass.Int32(0):
-                                        queue_base = cute.arch.atomic_add(
-                                            k2_ready_queue_state.iterator
-                                            + cutlass.Int32(1),
-                                            queue_entry_count,
-                                            scope="gpu",
+                                        ready_tile_valid_tokens = (
+                                            work_tile_info.valid_tokens_in_tile
                                         )
-                                    queue_base = cute.arch.shuffle_sync(
-                                        queue_base,
-                                        offset=0,
-                                        mask=0xFFFFFFFF,
-                                        mask_and_clamp=31,
-                                    )
-                                    queue_store_iters = (
-                                        queue_bundle_count
-                                        * k2_token_tiles_per_ready_block
-                                        + 31
-                                    ) // 32
-                                    for queue_store_iter in cutlass.range_constexpr(
-                                        0, queue_store_iters
-                                    ):
-                                        queue_entry_idx = (
-                                            lane_idx
+                                        producer_tiles_in_ready_block = (
+                                            cutlass.Int32(1)
+                                        )
+                                    else:
+                                        ready_tile_n_idx = (
+                                            work_tile_info.tile_n_idx
+                                            * cutlass.Int32(self.mma_tiler[1])
+                                            // cutlass.Int32(
+                                                self.k2_ready_tile_tokens
+                                            )
+                                        )
+                                        packed_expert_count = (
+                                            token_comm_args.expert_recv_count_sum[
+                                                work_tile_info.expert_idx
+                                            ]
+                                        )
+                                        expert_token_count = cutlass.Int32(
+                                            cutlass.Int64(packed_expert_count)
+                                            & cutlass.Int64(0xFFFFFFFF)
+                                        )
+                                        ready_tile_valid_tokens = cutlass.min(
+                                            cutlass.Int32(
+                                                self.k2_ready_tile_tokens
+                                            ),
+                                            expert_token_count
+                                            - ready_tile_n_idx
+                                            * cutlass.Int32(
+                                                self.k2_ready_tile_tokens
+                                            ),
+                                        )
+                                        producer_tiles_in_ready_block = (
+                                            ready_tile_valid_tokens
                                             + cutlass.Int32(
-                                                queue_store_iter * 32
+                                                self.fc1_ready_tile_tokens - 1
                                             )
+                                        ) // cutlass.Int32(
+                                            self.fc1_ready_tile_tokens
                                         )
-                                        if queue_entry_idx < queue_entry_count:
-                                            k2_token_tile = (
-                                                queue_entry_idx
-                                                // cutlass.Int32(
-                                                    queue_bundle_count
-                                                )
-                                            )
-                                            queue_bundle_idx = (
-                                                queue_entry_idx
-                                                % cutlass.Int32(
-                                                    queue_bundle_count
-                                                )
-                                            )
-                                            queue_pos = (
-                                                queue_base + queue_entry_idx
-                                            )
-                                            desc_base = (
-                                                queue_pos * cutlass.Int32(7)
-                                            )
-                                            k2_ready_queue_desc[
-                                                desc_base + cutlass.Int32(0)
-                                            ] = work_tile_info.expert_idx
-                                            k2_ready_queue_desc[
-                                                desc_base + cutlass.Int32(1)
-                                            ] = (
-                                                ready_tile_n_idx
-                                                * cutlass.Int32(
-                                                    k2_token_tiles_per_ready_block
-                                                )
-                                                + k2_token_tile
-                                            )
-                                            k2_ready_queue_desc[
-                                                desc_base + cutlass.Int32(2)
-                                            ] = work_tile_info.cumulative_data_physical_row
-                                            k2_ready_queue_desc[
-                                                desc_base + cutlass.Int32(3)
-                                            ] = work_tile_info.cumulative_sf_physical_row
-                                            k2_ready_queue_desc[
-                                                desc_base + cutlass.Int32(4)
-                                            ] = work_tile_info.cumulative_token_block_count
-                                            k2_ready_queue_desc[
-                                                desc_base + cutlass.Int32(5)
-                                            ] = cutlass.min(
-                                                cutlass.Int32(
-                                                    self.k2_token_tile_tokens
-                                                ),
-                                                ready_tile_valid_tokens
-                                                - k2_token_tile
-                                                * cutlass.Int32(
-                                                    self.k2_token_tile_tokens
-                                                ),
-                                            )
-                                            k2_ready_queue_desc[
-                                                desc_base + cutlass.Int32(6)
-                                            ] = (
-                                                queue_bundle_idx
-                                                * cutlass.Int32(
-                                                    self.k2_ready_queue_bundle
-                                                )
-                                            )
-                                    cute.arch.sync_warp()
-                                    for queue_store_iter in cutlass.range_constexpr(
-                                        0, queue_store_iters
-                                    ):
-                                        queue_entry_idx = (
-                                            lane_idx
-                                            + cutlass.Int32(
-                                                queue_store_iter * 32
-                                            )
+                                    bundle_expected = (
+                                        bundle_k_tiles
+                                        * cutlass.Int32(
+                                            fc1_tiles_per_fc2_k_tile
                                         )
-                                        if queue_entry_idx < queue_entry_count:
-                                            queue_pos = (
-                                                queue_base + queue_entry_idx
-                                            )
-                                            # The release store orders this
-                                            # lane's descriptor writes; no
-                                            # second explicit GPU fence is
-                                            # required.
-                                            cute.arch.store(
-                                                k2_ready_queue_ready.iterator
-                                                + queue_pos,
-                                                cutlass.Int32(1),
-                                                sem="release",
+                                        * producer_tiles_in_ready_block
+                                    )
+                                    bundle_complete = (
+                                        (ready_old & cutlass.Int32(0xFFFF))
+                                        + cutlass.Int32(1)
+                                        == bundle_expected
+                                    )
+                                    all_bundles_complete = cutlass.Int32(0)
+                                    if bundle_complete:
+                                        completed_bundle_old = cutlass.Int32(0)
+                                        if lane_idx == cutlass.Int32(0):
+                                            # Pack the ready-block bundle count in
+                                            # the high 16 bits of its first
+                                            # contribution counter.  Queue
+                                            # publication must not depend on the
+                                            # final K bundle happening to finish
+                                            # after every earlier bundle.
+                                            completed_bundle_old = cute.arch.atomic_add(
+                                                fc1_done_counter.iterator
+                                                + counter_slot * fc2_ready_bundle_cnt,
+                                                cutlass.Int32(1 << 16),
+                                                sem="acq_rel",
                                                 scope="gpu",
                                             )
-                    else:
-                        if lane_idx == cutlass.Int32(0):
-                            cute.arch.atomic_add(
-                                fc1_done_counter.iterator + counter_slot,
-                                cutlass.Int32(1),
-                                sem="release",
-                                scope="gpu",
-                            )
-                    # Ready publication and handoff reuse are separate dependencies.
-                    # Every store/publication lane must finish before EMPTY is released.
-                    cute.arch.sync_warp()
-                    if lane_idx == 0:
-                        cute.arch.mbarrier_arrive(handoff_bar + 1)
-                    utility_seq += 1
+                                        completed_bundle_old = cute.arch.shuffle_sync(
+                                            completed_bundle_old,
+                                            offset=0,
+                                            mask=0xFFFFFFFF,
+                                            mask_and_clamp=31,
+                                        )
+                                        completed_bundle_count = (
+                                            completed_bundle_old
+                                            >> cutlass.Int32(16)
+                                        ) + cutlass.Int32(1)
+                                        if (
+                                            completed_bundle_count
+                                            == cutlass.Int32(fc2_ready_bundle_cnt)
+                                        ):
+                                            all_bundles_complete = cutlass.Int32(1)
+                                    if all_bundles_complete != cutlass.Int32(0):
+                                        # Acquire every FC1 producer's release
+                                        # before this last producer publishes the
+                                        # descriptor and its ready flag.
+                                        cute.arch.fence_acq_rel_gpu()
+                                        hidden_tiles = (
+                                            self.hidden
+                                            + self.fc2_channel_tile
+                                            - 1
+                                        ) // self.fc2_channel_tile
+                                        queue_bundle_count = (
+                                            hidden_tiles
+                                            + self.k2_ready_queue_bundle
+                                            - 1
+                                        ) // self.k2_ready_queue_bundle
+                                        k2_token_tiles_per_ready_block = (
+                                            self.k2_ready_tile_tokens
+                                            // self.k2_token_tile_tokens
+                                        )
+                                        valid_k2_token_tiles = (
+                                            ready_tile_valid_tokens
+                                            + cutlass.Int32(
+                                                self.k2_token_tile_tokens - 1
+                                            )
+                                        ) // cutlass.Int32(
+                                            self.k2_token_tile_tokens
+                                        )
+                                        queue_entry_count = (
+                                            cutlass.Int32(queue_bundle_count)
+                                            * valid_k2_token_tiles
+                                        )
+                                        queue_base = cutlass.Int32(0)
+                                        if lane_idx == cutlass.Int32(0):
+                                            queue_base = cute.arch.atomic_add(
+                                                k2_ready_queue_state.iterator
+                                                + cutlass.Int32(1),
+                                                queue_entry_count,
+                                                scope="gpu",
+                                            )
+                                        queue_base = cute.arch.shuffle_sync(
+                                            queue_base,
+                                            offset=0,
+                                            mask=0xFFFFFFFF,
+                                            mask_and_clamp=31,
+                                        )
+                                        queue_store_iters = (
+                                            queue_bundle_count
+                                            * k2_token_tiles_per_ready_block
+                                            + 31
+                                        ) // 32
+                                        for queue_store_iter in cutlass.range_constexpr(
+                                            0, queue_store_iters
+                                        ):
+                                            queue_entry_idx = (
+                                                lane_idx
+                                                + cutlass.Int32(
+                                                    queue_store_iter * 32
+                                                )
+                                            )
+                                            if queue_entry_idx < queue_entry_count:
+                                                k2_token_tile = (
+                                                    queue_entry_idx
+                                                    // cutlass.Int32(
+                                                        queue_bundle_count
+                                                    )
+                                                )
+                                                queue_bundle_idx = (
+                                                    queue_entry_idx
+                                                    % cutlass.Int32(
+                                                        queue_bundle_count
+                                                    )
+                                                )
+                                                queue_pos = (
+                                                    queue_base + queue_entry_idx
+                                                )
+                                                desc_base = (
+                                                    queue_pos * cutlass.Int32(7)
+                                                )
+                                                k2_ready_queue_desc[
+                                                    desc_base + cutlass.Int32(0)
+                                                ] = work_tile_info.expert_idx
+                                                k2_ready_queue_desc[
+                                                    desc_base + cutlass.Int32(1)
+                                                ] = (
+                                                    ready_tile_n_idx
+                                                    * cutlass.Int32(
+                                                        k2_token_tiles_per_ready_block
+                                                    )
+                                                    + k2_token_tile
+                                                )
+                                                k2_ready_queue_desc[
+                                                    desc_base + cutlass.Int32(2)
+                                                ] = work_tile_info.cumulative_data_physical_row
+                                                k2_ready_queue_desc[
+                                                    desc_base + cutlass.Int32(3)
+                                                ] = work_tile_info.cumulative_sf_physical_row
+                                                k2_ready_queue_desc[
+                                                    desc_base + cutlass.Int32(4)
+                                                ] = work_tile_info.cumulative_token_block_count
+                                                k2_ready_queue_desc[
+                                                    desc_base + cutlass.Int32(5)
+                                                ] = cutlass.min(
+                                                    cutlass.Int32(
+                                                        self.k2_token_tile_tokens
+                                                    ),
+                                                    ready_tile_valid_tokens
+                                                    - k2_token_tile
+                                                    * cutlass.Int32(
+                                                        self.k2_token_tile_tokens
+                                                    ),
+                                                )
+                                                k2_ready_queue_desc[
+                                                    desc_base + cutlass.Int32(6)
+                                                ] = (
+                                                    queue_bundle_idx
+                                                    * cutlass.Int32(
+                                                        self.k2_ready_queue_bundle
+                                                    )
+                                                )
+                                        cute.arch.sync_warp()
+                                        for queue_store_iter in cutlass.range_constexpr(
+                                            0, queue_store_iters
+                                        ):
+                                            queue_entry_idx = (
+                                                lane_idx
+                                                + cutlass.Int32(
+                                                    queue_store_iter * 32
+                                                )
+                                            )
+                                            if queue_entry_idx < queue_entry_count:
+                                                queue_pos = (
+                                                    queue_base + queue_entry_idx
+                                                )
+                                                # The release store orders this
+                                                # lane's descriptor writes; no
+                                                # second explicit GPU fence is
+                                                # required.
+                                                cute.arch.store(
+                                                    k2_ready_queue_ready.iterator
+                                                    + queue_pos,
+                                                    cutlass.Int32(1),
+                                                    sem="release",
+                                                    scope="gpu",
+                                                )
+                        else:
+                            if lane_idx == cutlass.Int32(0):
+                                cute.arch.atomic_add(
+                                    fc1_done_counter.iterator + counter_slot,
+                                    cutlass.Int32(1),
+                                    sem="release",
+                                    scope="gpu",
+                                )
+                        # Ready publication and handoff reuse are separate dependencies.
+                        # Every store/publication lane must finish before EMPTY is released.
+                        cute.arch.sync_warp()
+                        if lane_idx == 0:
+                            cute.arch.mbarrier_arrive(handoff_bar + 1)
+                        utility_seq += 1
                     work_tile_info = sched_consumer.consume_work()
 
         # TMA-B hands FC2 counter slots to the otherwise-idle warp 7 through
@@ -2238,10 +2280,7 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
         # releases TMA-B with a CTA-local named barrier.
         if warp_idx == self.sm120_aux_warp_id:
             aux_lane_idx = cute.arch.lane_idx()
-            if cutlass.const_expr(
-                token_comm_args is not None
-                and self.scheduler_phase_mode == "fused"
-            ):
+            if cutlass.const_expr(use_aux_fc2_ready):
                 aux_running = cutlass.Boolean(True)
                 aux_ready_slot = cutlass.Int32(0)
                 while aux_running:
@@ -2307,7 +2346,7 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                 cute.arch.warpgroup_reg_dealloc(self.task_reg_cnt)
 
             if cutlass.const_expr(
-                self.scheduler_phase_mode == "fc1"
+                self.scheduler_phase_mode != "fc2"
                 and self.k1_ready_queue
                 and k2_ready_queue_state is not None
             ):
@@ -2479,18 +2518,32 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                         scheduler.publish_work()
                         iket.range_pop()
 
-                scheduler.current_work = ext.WorkTileInfo(
-                    expert_idx=cutlass.Int32(WorkTileState.DONE),
-                    tile_m_idx=cutlass.Int32(0),
-                    tile_n_idx=cutlass.Int32(0),
-                    cumulative_data_physical_row=cutlass.Int32(0),
-                    cumulative_sf_physical_row=cutlass.Int32(0),
-                    cumulative_token_block_count=cutlass.Int32(0),
-                    valid_tokens_in_tile=cutlass.Int32(0),
-                    phase_and_peek=cutlass.Int32(BlockPhase.None_),
-                    fc1_counter_index=cutlass.Int32(0),
-                    valid_tokens_in_cluster=cutlass.Int32(0),
-                )
+                if cutlass.const_expr(self.scheduler_phase_mode == "fused"):
+                    if cutlass.const_expr(not early_internal_init):
+                        scheduler.internal_init(
+                            warp_idx=warp_idx,
+                            sched_warp_id=self.sched_warp_id,
+                        )
+                    scheduler.gen_next_work()
+                    while scheduler.current_work.is_valid_tile:
+                        ext.prefetch_for_expert(scheduler.current_work.expert_idx)
+                        iket.range_push("schedule_fc2_tile")
+                        scheduler.publish_work()
+                        iket.range_pop()
+                        scheduler.gen_next_work()
+                else:
+                    scheduler.current_work = ext.WorkTileInfo(
+                        expert_idx=cutlass.Int32(WorkTileState.DONE),
+                        tile_m_idx=cutlass.Int32(0),
+                        tile_n_idx=cutlass.Int32(0),
+                        cumulative_data_physical_row=cutlass.Int32(0),
+                        cumulative_sf_physical_row=cutlass.Int32(0),
+                        cumulative_token_block_count=cutlass.Int32(0),
+                        valid_tokens_in_tile=cutlass.Int32(0),
+                        phase_and_peek=cutlass.Int32(BlockPhase.None_),
+                        fc1_counter_index=cutlass.Int32(0),
+                        valid_tokens_in_cluster=cutlass.Int32(0),
+                    )
             elif cutlass.const_expr(
                 self.scheduler_phase_mode == "fc2"
                 and k2_ready_queue_state is not None
@@ -2817,14 +2870,25 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                             mcast_mask=a_full_mcast_mask,
                             cache_policy=weight_cache_policy)
                         if cutlass.const_expr(UseScaleTma):
-                            cute.copy(
-                                tma_atom_fc1_weight_sf,
-                                tAgSFA_slice[(None, handle.count)],
-                                tAsSFA[(None, handle.index)],
-                                tma_bar_ptr=handle.barrier,
-                                tma_desc_ptr=desc_ptr_sfa,
-                                mcast_mask=sfa_full_mcast_mask,
-                            )
+                            if cutlass.const_expr(getattr(self, "max_tokens_per_rank", 0) <= 64):
+                                cute.copy(
+                                    tma_atom_fc1_weight_sf,
+                                    tAgSFA_slice[(None, handle.count)],
+                                    tAsSFA[(None, handle.index)],
+                                    tma_bar_ptr=handle.barrier,
+                                    tma_desc_ptr=desc_ptr_sfa,
+                                    mcast_mask=sfa_full_mcast_mask,
+                                    cache_policy=weight_cache_policy,
+                                )
+                            else:
+                                cute.copy(
+                                    tma_atom_fc1_weight_sf,
+                                    tAgSFA_slice[(None, handle.count)],
+                                    tAsSFA[(None, handle.index)],
+                                    tma_bar_ptr=handle.barrier,
+                                    tma_desc_ptr=desc_ptr_sfa,
+                                    mcast_mask=sfa_full_mcast_mask,
+                                )
                 else:
                     # ── fc2 phase A-side (no readiness gate) ─────────────
                     iket.range_push("tma_weight_fc2")
@@ -2901,14 +2965,27 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                             mcast_mask=a_full_mcast_mask,
                          cache_policy=cutlass.Int64(0x12F0000000000000 if self.weight_eviction_policy == "evict_first" else 0))
                         if cutlass.const_expr(UseScaleTma):
-                            cute.copy(
-                                tma_atom_fc2_weight_sf,
-                                tAgSFA_slice[(None, handle.count)],
-                                tAsSFA[(None, handle.index)],
-                                tma_bar_ptr=handle.barrier,
-                                tma_desc_ptr=desc_ptr_sfa,
-                                mcast_mask=sfa_full_mcast_mask,
-                            )
+                            if cutlass.const_expr(getattr(self, "max_tokens_per_rank", 0) <= 64):
+                                cute.copy(
+                                    tma_atom_fc2_weight_sf,
+                                    tAgSFA_slice[(None, handle.count)],
+                                    tAsSFA[(None, handle.index)],
+                                    tma_bar_ptr=handle.barrier,
+                                    tma_desc_ptr=desc_ptr_sfa,
+                                    mcast_mask=sfa_full_mcast_mask,
+                                    cache_policy=cutlass.Int64(
+                                        0x12F0000000000000 if self.weight_eviction_policy == "evict_first" else 0
+                                    ),
+                                )
+                            else:
+                                cute.copy(
+                                    tma_atom_fc2_weight_sf,
+                                    tAgSFA_slice[(None, handle.count)],
+                                    tAsSFA[(None, handle.index)],
+                                    tma_bar_ptr=handle.barrier,
+                                    tma_desc_ptr=desc_ptr_sfa,
+                                    mcast_mask=sfa_full_mcast_mask,
+                                )
                         iket.range_pop()
 
                 iket.range_pop()
@@ -3109,9 +3186,7 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                         iket.range_pop()
                         cute.arch.fence_acq_rel_gpu()
                         cute.arch.fence_proxy("async.global")
-                    elif cutlass.const_expr(
-                        self.scheduler_phase_mode == "fused"
-                    ):
+                    elif cutlass.const_expr(use_aux_fc2_ready):
                         b_lane_idx = cute.arch.lane_idx()
                         if b_lane_idx == cutlass.Int32(0):
                             sFc2ReadySlot[b_ready_slot] = counter_slot
@@ -3212,9 +3287,7 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                                             ready_wait_start = read_globaltimer()
                                             k2_ready_wait_calls += cutlass.Int64(1)
                                 iket.range_push("tma_token_fc2_bundle_wait")
-                                if cutlass.const_expr(
-                                    self.scheduler_phase_mode == "fc2"
-                                ):
+                                if cutlass.const_expr(not use_aux_fc2_ready):
                                     if cutlass.const_expr(
                                         self.fc2_ready_wait_enabled
                                     ):
@@ -3290,10 +3363,7 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                                 mcast_mask=sfb_full_mcast_mask,
                             )
                     iket.range_pop()
-                    if cutlass.const_expr(
-                        token_comm_args is not None
-                        and self.scheduler_phase_mode == "fused"
-                    ):
+                    if cutlass.const_expr(use_aux_fc2_ready):
                         b_ready_slot = cutlass.Int32(1) - b_ready_slot
                 iket.range_pop()
                 work_tile_info = sched_consumer.consume_work()
@@ -3321,10 +3391,7 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                             k2_ready_wait_ns,
                             scope="gpu",
                         )
-            if cutlass.const_expr(
-                token_comm_args is not None
-                and self.scheduler_phase_mode == "fused"
-            ):
+            if cutlass.const_expr(use_aux_fc2_ready):
                 b_lane_idx = cute.arch.lane_idx()
                 if b_lane_idx == cutlass.Int32(0):
                     sFc2ReadySlot[b_ready_slot] = cutlass.Int32(-1)
@@ -3392,8 +3459,16 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
             tCsB = thr_mma.partition_B(sB_compute)
             tCrA = tiled_mma.make_fragment_A(tCsA[None, None, None, 0])
             tCrB = tiled_mma.make_fragment_B(tCsB[None, None, None, 0])
-            tCrSFA = partition_fragment_sfa_for_sm120_mma(
-                tiled_mma, sSFA[None, None, 0], mma_tidx
+            sfa_warp_idx = mma_tidx // cutlass.Int32(32)
+            sfa_lane_idx = mma_tidx % cutlass.Int32(32)
+            sfa_lane_row = (
+                sfa_warp_idx * cutlass.Int32(16)
+                + sfa_lane_idx // cutlass.Int32(4)
+                + (sfa_lane_idx % cutlass.Int32(2)) * cutlass.Int32(8)
+            )
+            sfa_lane_byte_base = (
+                (sfa_lane_row % cutlass.Int32(32)) * cutlass.Int32(16)
+                + (sfa_lane_row // cutlass.Int32(32)) * cutlass.Int32(4)
             )
             tCrSFB = partition_fragment_sfb_for_sm120_mma(
                 tiled_mma, sSFB[None, None, 0], mma_tidx
@@ -3418,14 +3493,6 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                 cute.nvgpu.CopyUniversalOp(),
                 self.sf_dtype,
             )
-            smem_tiled_copy_SFA = cute.make_tiled_copy(
-                atom_copy_scale,
-                get_layout_sfa_tv(tiled_mma),
-                (
-                    cute.size(tiled_mma.permutation_mnk[0]),
-                    cute.size(tiled_mma.permutation_mnk[2]),
-                ),
-            )
             smem_tiled_copy_SFB = cute.make_tiled_copy(
                 atom_copy_scale,
                 get_layout_sfb_tv(tiled_mma),
@@ -3440,11 +3507,8 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
             tCsB_copy_view = thr_copy_ldmatrix_B.partition_S(sB_compute)
             tCrA_copy_view = thr_copy_ldmatrix_A.retile(tCrA)
             tCrB_copy_view = thr_copy_ldmatrix_B.retile(tCrB)
-            thr_copy_SFA = smem_tiled_copy_SFA.get_slice(mma_tidx)
             thr_copy_SFB = smem_tiled_copy_SFB.get_slice(mma_tidx)
-            tCsSFA_copy_view = thr_copy_SFA.partition_S(sSFA)
             tCsSFB_copy_view = thr_copy_SFB.partition_S(sSFB)
-            tCrSFA_copy_view = thr_copy_SFA.retile(tCrSFA)
             tCrSFB_copy_view = thr_copy_SFB.retile(tCrSFB)
 
             acc_shape = tiled_mma.partition_shape_C(
@@ -3467,6 +3531,8 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
             k2_trace_tma_b_timed_calls = cutlass.Int64(0)
             k2_trace_mainloop_ns = cutlass.Int64(0)
             k2_trace_store_ns = cutlass.Int64(0)
+            xprog_expert = cutlass.Int32(-1)
+            xprog_tokens = cutlass.Int32(0)
 
             while work_tile_info.is_valid_tile:
                 if cutlass.const_expr(_ps.ENABLED and self.scheduler_phase_mode == "fc1"):
@@ -3543,2186 +3609,1042 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                             k2_trace_mainloop_start = read_globaltimer()
 
                 if cutlass.const_expr(self.compact_token_rows and self.mma_tiler[1] == 128 and self.scheduler_phase_mode == "fc1" and not self.k1_dual_n64):
+                    _compact_bucket = cutlass.Int32(2)
                     if work_tile_info.valid_tokens_in_tile <= cutlass.Int32(32):
-                        accumulators = cute.make_rmem_tensor(tiled_mma.partition_shape_C((self.mma_tiler[0], 32)), self.acc_dtype)
-                        accumulators.fill(0.0)
-
-                        a_consumer.reset()
-                        b_consumer.reset()
-                        peek_a_full_status = cutlass.Boolean(1)
-                        peek_b_full_status = cutlass.Boolean(1)
-                        if k_tile_cnt > 0:
-                            peek_a_full_status = a_consumer.try_wait()
-                            peek_b_full_status = b_consumer.try_wait()
-
-                        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                            trace_k_detail = cutlass.Int32(0)
-                            if trace_compute_detail != cutlass.Int32(0):
-                                if trace_all_k_detail != cutlass.Int32(0):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile < cutlass.Int32(2):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile == cutlass.Int32(11):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile == cutlass.Int32(12):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile == cutlass.Int32(23):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile == cutlass.Int32(24):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile + cutlass.Int32(2) >= k_tile_cnt:
-                                    trace_k_detail = cutlass.Int32(1)
-
-                            if trace_k_detail != cutlass.Int32(0):
-                                if is_phase_linear1:
-                                    iket.range_push("sm120_fc1_wait_a")
-                                else:
-                                    iket.range_push("sm120_fc2_wait_a")
-                            k2_trace_a_wait_start = cutlass.Int64(0)
-                            k2_trace_a_wait_active = cutlass.Boolean(0)
-                            if cutlass.const_expr(green_trace is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        if peek_a_full_status == cutlass.Boolean(0):
-                                            k2_trace_tma_a_wait_calls += cutlass.Int64(1)
-                                            if (
-                                                (
-                                                    k_tile
-                                                    + fc2_detail_tiles_seen
-                                                    + cta_linear_id
-                                                )
-                                                % cutlass.Int32(
-                                                    TRACE_TMA_WAIT_SAMPLE_STRIDE
-                                                )
-                                                == cutlass.Int32(0)
-                                            ):
-                                                k2_trace_a_wait_start = read_globaltimer()
-                                                k2_trace_a_wait_active = cutlass.Boolean(1)
-                                                k2_trace_tma_a_timed_calls += (
-                                                    cutlass.Int64(1)
-                                                )
-                            handle_a = a_consumer.wait_and_advance(peek_a_full_status)
-                            if cutlass.const_expr(green_trace is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        if k2_trace_a_wait_active:
-                                            k2_trace_tma_a_wait_ns += (
-                                                read_globaltimer()
-                                                - k2_trace_a_wait_start
-                                            )
-                            if trace_k_detail != cutlass.Int32(0):
-                                iket.range_pop()
-                                if is_phase_linear1:
-                                    iket.range_push("sm120_fc1_wait_b")
-                                else:
-                                    iket.range_push("sm120_fc2_wait_b")
-                            k2_trace_b_wait_start = cutlass.Int64(0)
-                            k2_trace_b_wait_active = cutlass.Boolean(0)
-                            if cutlass.const_expr(green_trace is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        if peek_b_full_status == cutlass.Boolean(0):
-                                            k2_trace_tma_b_wait_calls += cutlass.Int64(1)
-                                            if (
-                                                (
-                                                    k_tile
-                                                    + fc2_detail_tiles_seen
-                                                    + cta_linear_id
-                                                )
-                                                % cutlass.Int32(
-                                                    TRACE_TMA_WAIT_SAMPLE_STRIDE
-                                                )
-                                                == cutlass.Int32(0)
-                                            ):
-                                                k2_trace_b_wait_start = read_globaltimer()
-                                                k2_trace_b_wait_active = cutlass.Boolean(1)
-                                                k2_trace_tma_b_timed_calls += (
-                                                    cutlass.Int64(1)
-                                                )
-                            handle_b = b_consumer.wait_and_advance(peek_b_full_status)
-                            if cutlass.const_expr(green_trace is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        if k2_trace_b_wait_active:
-                                            k2_trace_tma_b_wait_ns += (
-                                                read_globaltimer()
-                                                - k2_trace_b_wait_start
-                                            )
-                            if trace_k_detail != cutlass.Int32(0):
-                                iket.range_pop()
-                            peek_a_full_status = cutlass.Boolean(1)
-                            peek_b_full_status = cutlass.Boolean(1)
-                            if handle_a.count + 1 < k_tile_cnt:
-                                peek_a_full_status = a_consumer.try_wait()
-                            if handle_b.count + 1 < k_tile_cnt:
-                                peek_b_full_status = b_consumer.try_wait()
-
-                            tCsA_p = tCsA_copy_view[None, None, None, handle_a.index]
-                            tCsB_p = tCsB_copy_view[None, None, None, handle_b.index]
-                            tCsSFA_p = tCsSFA_copy_view[None, None, None, handle_a.index]
-                            tCsSFB_p = tCsSFB_copy_view[None, None, None, handle_b.index]
-                            sfa_m_group = work_tile_info.tile_m_idx % cutlass.Int32(
-                                self.mma_tiler_sfa[0] // self.mma_tiler[0]
-                            )
-                            # partition_fragment_SFA packs the two M64 groups of the
-                            # staged M128 scale tile eight bytes apart. Select the
-                            # group in SMEM so the RMEM fragment is statically indexed.
-                            tCsSFA_selected = cute.make_tensor(
-                                tCsSFA_p.iterator + sfa_m_group * cutlass.Int32(8),
-                                tCsSFA_p.layout,
-                            )
-                            tCsSFA_p_filtered = cute.filter_zeros(tCsSFA_selected)
-                            tCrSFA_copy_view_filtered = cute.filter_zeros(tCrSFA_copy_view)
-                            cute.copy(
-                                smem_tiled_copy_A,
-                                tCsA_p[None, None, 0],
-                                tCrA_copy_view[None, None, 0],
-                            )
-                            for row_ng in cutlass.range_constexpr(0, 1):
-                                cute.copy(smem_tiled_copy_B, tCsB_p[None, row_ng, 0], tCrB_copy_view[None, row_ng, 0])
-                            cute.copy(
-                                smem_tiled_copy_SFA,
-                                tCsSFA_p_filtered[None, None, 0],
-                                tCrSFA_copy_view_filtered[None, None, 0],
-                            )
-                            if cutlass.const_expr(self.mma_tiler[1] < 128):
-                                sfb_tiles_per_tma = 128 // self.mma_tiler[1]
-                                sfb_tile_slot = (
-                                    work_tile_info.tile_n_idx
-                                    % cutlass.Int32(sfb_tiles_per_tma)
-                                )
-                                sfb_stage_byte_offset = (
-                                    handle_b.index
-                                    * cutlass.Int32(cute.cosize(sfb_smem_layout))
-                                )
-                                for ng in cutlass.range_constexpr(0, 4):
-                                    lane_scale_row = (
-                                        sfb_tile_slot
-                                        * cutlass.Int32(self.mma_tiler[1])
-                                        + cutlass.Int32(ng * MMA_N)
-                                        + lane_idx // cutlass.Int32(4)
-                                    )
-                                    sfb_lane_byte_base = (
-                                        (lane_scale_row % cutlass.Int32(32))
-                                        * cutlass.Int32(16)
-                                        + (lane_scale_row // cutlass.Int32(32))
-                                        * cutlass.Int32(4)
-                                        + sfb_stage_byte_offset
-                                    )
-                                    rSFBCompactI32[ng * 2] = lds_b32_raw(
-                                        sSFB.iterator + sfb_lane_byte_base
-                                    )
-                                    rSFBCompactI32[ng * 2 + 1] = lds_b32_raw(
-                                        sSFB.iterator
-                                        + sfb_lane_byte_base
-                                        + cutlass.Int32(512)
-                                    )
-                            else:
-                                tCsSFB_p_filtered = cute.filter_zeros(tCsSFB_p)
-                                tCrSFB_copy_view_filtered = cute.filter_zeros(
-                                    tCrSFB_copy_view
-                                )
-                                cute.copy(
-                                    smem_tiled_copy_SFB,
-                                    tCsSFB_p_filtered[None, None, 0],
-                                    tCrSFB_copy_view_filtered[None, 0, None, 0],
-                                )
-
-                            if trace_k_detail != cutlass.Int32(0):
-                                if is_phase_linear1:
-                                    iket.range_push("sm120_fc1_k128_compute")
-                                else:
-                                    iket.range_push("sm120_fc2_k128_compute")
-                            for k_inner_mma in cutlass.range_constexpr(0, 2):
-                                if cutlass.const_expr(k_inner_mma + 1 < 2):
-                                    k_inner_next = k_inner_mma + 1
-                                    cute.copy(
-                                        smem_tiled_copy_A,
-                                        tCsA_p[None, None, k_inner_next],
-                                        tCrA_copy_view[None, None, k_inner_next],
-                                    )
-                                    for row_ng in cutlass.range_constexpr(0, 1):
-                                        cute.copy(smem_tiled_copy_B, tCsB_p[None, row_ng, k_inner_next], tCrB_copy_view[None, row_ng, k_inner_next])
-                                    cute.copy(
-                                        smem_tiled_copy_SFA,
-                                        tCsSFA_p_filtered[None, None, k_inner_next],
-                                        tCrSFA_copy_view_filtered[
-                                            None, None, k_inner_next
-                                        ],
-                                    )
-                                    if cutlass.const_expr(self.mma_tiler[1] == 128):
-                                        cute.copy(
-                                            smem_tiled_copy_SFB,
-                                            tCsSFB_p_filtered[
-                                                None, None, k_inner_next
-                                            ],
-                                            tCrSFB_copy_view_filtered[
-                                                None, 0, None, k_inner_next
-                                            ],
-                                        )
-                                for ng in cutlass.range_constexpr(0, 4):
-                                    if cutlass.const_expr(self.mma_tiler[1] < 128):
-                                        issue_m64n8k64_nvfp4_packed_sfb(
-                                            tiled_mma,
-                                            accumulators[None, None, ng],
-                                            tCrA,
-                                            tCrB,
-                                            tCrSFA,
-                                            rSFBCompactI32,
-                                            n_group=ng,
-                                            active_n_groups=4,
-                                            sfa_m_group=0,
-                                            k_inner=k_inner_mma,
-                                            a_dtype=self.a_dtype,
-                                            b_dtype=self.b_dtype,
-                                            sf_dtype=self.sf_dtype,
-                                        )
-                                    else:
-                                        issue_m64n8k64_nvfp4(
-                                            tiled_mma,
-                                            accumulators[None, None, ng],
-                                            tCrA,
-                                            tCrB,
-                                            tCrSFA,
-                                            tCrSFB,
-                                            n_group=ng,
-                                            active_n_groups=4,
-                                            sfa_m_group=0,
-                                            k_inner=k_inner_mma,
-                                            a_dtype=self.a_dtype,
-                                            b_dtype=self.b_dtype,
-                                            sf_dtype=self.sf_dtype,
-                                        )
-                            if trace_k_detail != cutlass.Int32(0):
-                                iket.range_pop()
-                            # Experimental: retain a proxy fence in every reader lane.
-                            # Each warp rendezvous precedes its elected empty arrival;
-                            # producer reuse still waits for all four warp arrivals.
-                            if cutlass.const_expr(self.scheduler_phase_mode == "fc1"):
-                                cute.arch.fence_proxy("async.shared", space="cta")
-                                cute.arch.sync_warp()
-                            handle_a.release()
-                            handle_b.release()
-
-                        if cutlass.const_expr(green_trace is not None):
-                            if compute_warp == cutlass.Int32(0):
-                                if lane_idx == cutlass.Int32(0):
-                                    k2_trace_mainloop_ns += (
-                                        read_globaltimer()
-                                        - k2_trace_mainloop_start
-                                    )
-                        trace_post_mainloop_start = cutlass.Int64(0)
-                        if cutlass.const_expr(green_trace is not None):
-                            if compute_warp == cutlass.Int32(0):
-                                if lane_idx == cutlass.Int32(0):
-                                    trace_post_mainloop_start = read_globaltimer()
-                        iket.range_pop()
-                        if self.scheduler_phase_mode != "fc2" and is_phase_linear1:
-                            iket.range_push("sm120_fc1_epilogue")
-                            real_fc1_output, _ = ext.get_gmem_tensor(
-                                "c", fc1_output_gemm, work_tile_info,
-                            )
-                            real_fc1_output_sf, _ = ext.get_gmem_tensor(
-                                "sfc", fc1_output_sf_gemm, work_tile_info,
-                            )
-                            if cutlass.const_expr(token_comm_args is not None):
-                                real_topk_scores, _ = ext.get_gmem_tensor(
-                                    "topk", topk_scores, work_tile_info,
-                                )
-                            fc1_col_base = (
-                                work_tile_info.tile_m_idx * cutlass.Int32(downproj_per_cta)
-                            )
-                            tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(
-                                self.mma_tiler[1]
-                            )
-                            # SF tensor K coordinates are element coordinates.  The
-                            # within-block vec mode is stride-zero, so block starts
-                            # are 0, sf_vec_size, 2*sf_vec_size, ... .
-                            warp_pair = compute_warp // cutlass.Int32(2)
-                            sf_col = fc1_col_base + warp_pair * cutlass.Int32(16)
-                            fc1_alpha_value = cutlass.Float32(1.0)
-                            fc1_norm_value = cutlass.Float32(1.0)
-                            if cutlass.const_expr(fc1_alpha is not None):
-                                fc1_alpha_value = cutlass.Float32(
-                                    fc1_alpha[work_tile_info.expert_idx]
-                                )
-                            if cutlass.const_expr(fc1_norm_const is not None):
-                                fc1_norm_value = cutlass.Float32(
-                                    fc1_norm_const[work_tile_info.expert_idx]
-                                )
-
-                            for ng_pair in cutlass.range_constexpr(0, 4 // 2):
-                                acc0 = accumulators[None, None, ng_pair * 2]
-                                acc1 = accumulators[None, None, ng_pair * 2 + 1]
-
-                                token0 = lane_t * cutlass.Int32(2)
-                                token1 = token0 + cutlass.Int32(1)
-                                token2 = token0 + cutlass.Int32(MMA_N)
-                                token3 = token1 + cutlass.Int32(MMA_N)
-                                token_pair_base = cutlass.Int32(ng_pair * 2 * MMA_N)
-                                tile_token0 = token_pair_base + token0
-                                tile_token1 = token_pair_base + token1
-                                tile_token2 = token_pair_base + token2
-                                tile_token3 = token_pair_base + token3
-
-                                gate0 = acc0[0] * fc1_alpha_value
-                                gate1 = acc0[1] * fc1_alpha_value
-                                gate2 = acc1[0] * fc1_alpha_value
-                                gate3 = acc1[1] * fc1_alpha_value
-                                up0 = acc0[2] * fc1_alpha_value
-                                up1 = acc0[3] * fc1_alpha_value
-                                up2 = acc1[2] * fc1_alpha_value
-                                up3 = acc1[3] * fc1_alpha_value
-                                if cutlass.const_expr(self.gate_up_clamp is not None):
-                                    limit = cutlass.Float32(self.gate_up_clamp)
-                                    gate0 = clamp_gate_upper_f32(gate0, limit)
-                                    gate1 = clamp_gate_upper_f32(gate1, limit)
-                                    gate2 = clamp_gate_upper_f32(gate2, limit)
-                                    gate3 = clamp_gate_upper_f32(gate3, limit)
-                                    up0 = clamp_symmetric_f32(up0, limit)
-                                    up1 = clamp_symmetric_f32(up1, limit)
-                                    up2 = clamp_symmetric_f32(up2, limit)
-                                    up3 = clamp_symmetric_f32(up3, limit)
-                                val0 = up0 * gate0 * cute.arch.rcp_approx(
-                                    cute.math.exp2(gate0 * (-Log2E))
-                                    + cutlass.Float32(1.0)
-                                )
-                                val1 = up1 * gate1 * cute.arch.rcp_approx(
-                                    cute.math.exp2(gate1 * (-Log2E))
-                                    + cutlass.Float32(1.0)
-                                )
-                                val2 = up2 * gate2 * cute.arch.rcp_approx(
-                                    cute.math.exp2(gate2 * (-Log2E))
-                                    + cutlass.Float32(1.0)
-                                )
-                                val3 = up3 * gate3 * cute.arch.rcp_approx(
-                                    cute.math.exp2(gate3 * (-Log2E))
-                                    + cutlass.Float32(1.0)
-                                )
-
-                                raw_token0 = tile_token_base + tile_token0
-                                raw_token1 = tile_token_base + tile_token1
-                                raw_token2 = tile_token_base + tile_token2
-                                raw_token3 = tile_token_base + tile_token3
-                                if cutlass.const_expr(token_comm_args is not None):
-                                    if tile_token0 < work_tile_info.valid_tokens_in_tile:
-                                        val0 = val0 * cutlass.Float32(
-                                            real_topk_scores[raw_token0]
-                                        )
-                                    if tile_token1 < work_tile_info.valid_tokens_in_tile:
-                                        val1 = val1 * cutlass.Float32(
-                                            real_topk_scores[raw_token1]
-                                        )
-                                    if tile_token2 < work_tile_info.valid_tokens_in_tile:
-                                        val2 = val2 * cutlass.Float32(
-                                            real_topk_scores[raw_token2]
-                                        )
-                                    if tile_token3 < work_tile_info.valid_tokens_in_tile:
-                                        val3 = val3 * cutlass.Float32(
-                                            real_topk_scores[raw_token3]
-                                        )
-
-                                if tile_token0 >= work_tile_info.valid_tokens_in_tile:
-                                    val0 = cutlass.Float32(0.0)
-                                if tile_token1 >= work_tile_info.valid_tokens_in_tile:
-                                    val1 = cutlass.Float32(0.0)
-                                if tile_token2 >= work_tile_info.valid_tokens_in_tile:
-                                    val2 = cutlass.Float32(0.0)
-                                if tile_token3 >= work_tile_info.valid_tokens_in_tile:
-                                    val3 = cutlass.Float32(0.0)
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_push("sm120_fc1_epi_amax_reduce")
-                                amax0 = cute.math.absf(val0)
-                                amax1 = cute.math.absf(val1)
-                                amax2 = cute.math.absf(val2)
-                                amax3 = cute.math.absf(val3)
-                                for xor_mask in (4, 8, 16):
-                                    peer_lane = lane_idx ^ cutlass.Int32(xor_mask)
-                                    amax0 = cute.arch.fmax(
-                                        amax0, cute.arch.shuffle_sync(amax0, peer_lane)
-                                    )
-                                    amax1 = cute.arch.fmax(
-                                        amax1, cute.arch.shuffle_sync(amax1, peer_lane)
-                                    )
-                                    amax2 = cute.arch.fmax(
-                                        amax2, cute.arch.shuffle_sync(amax2, peer_lane)
-                                    )
-                                    amax3 = cute.arch.fmax(
-                                        amax3, cute.arch.shuffle_sync(amax3, peer_lane)
-                                    )
-                                if lane_g == cutlass.Int32(0):
-                                    sFc1Swiglu[token0, compute_warp] = amax0
-                                    sFc1Swiglu[token1, compute_warp] = amax1
-                                    sFc1Swiglu[token2, compute_warp] = amax2
-                                    sFc1Swiglu[token3, compute_warp] = amax3
-
-                                cute.arch.barrier(
-                                    barrier_id=self.epilog_sync_bar_id,
-                                    number_of_threads=32 * len(self.compute_warp_id),
-                                )
-
-                                amax0 = cutlass.Float32(0.0)
-                                amax1 = cutlass.Float32(0.0)
-                                amax2 = cutlass.Float32(0.0)
-                                amax3 = cutlass.Float32(0.0)
-                                if lane_g == cutlass.Int32(0):
-                                    pair_first_warp = warp_pair * cutlass.Int32(2)
-                                    for warp_offset in cutlass.range_constexpr(0, 2):
-                                        warp = pair_first_warp + cutlass.Int32(warp_offset)
-                                        amax0 = cute.arch.fmax(
-                                            amax0, sFc1Swiglu[token0, warp]
-                                        )
-                                        amax1 = cute.arch.fmax(
-                                            amax1, sFc1Swiglu[token1, warp]
-                                        )
-                                        amax2 = cute.arch.fmax(
-                                            amax2, sFc1Swiglu[token2, warp]
-                                        )
-                                        amax3 = cute.arch.fmax(
-                                            amax3, sFc1Swiglu[token3, warp]
-                                        )
-                                amax0 = cute.arch.shuffle_sync(amax0, lane_t)
-                                amax1 = cute.arch.shuffle_sync(amax1, lane_t)
-                                amax2 = cute.arch.shuffle_sync(amax2, lane_t)
-                                amax3 = cute.arch.shuffle_sync(amax3, lane_t)
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_pop()
-
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_push("sm120_fc1_epi_quant_pack")
-                                raw_scale0 = cute.arch.fmin(
-                                    cutlass.Float32(Fp8E4M3FNMax),
-                                    amax0 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                    * fc1_norm_value,
-                                )
-                                raw_scale1 = cute.arch.fmin(
-                                    cutlass.Float32(Fp8E4M3FNMax),
-                                    amax1 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                    * fc1_norm_value,
-                                )
-                                raw_scale2 = cute.arch.fmin(
-                                    cutlass.Float32(Fp8E4M3FNMax),
-                                    amax2 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                    * fc1_norm_value,
-                                )
-                                raw_scale3 = cute.arch.fmin(
-                                    cutlass.Float32(Fp8E4M3FNMax),
-                                    amax3 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                    * fc1_norm_value,
-                                )
-                                scale0 = cvt_f32_to_f8_to_f32(raw_scale0, self.sf_dtype)
-                                scale1 = cvt_f32_to_f8_to_f32(raw_scale1, self.sf_dtype)
-                                scale2 = cvt_f32_to_f8_to_f32(raw_scale2, self.sf_dtype)
-                                scale3 = cvt_f32_to_f8_to_f32(raw_scale3, self.sf_dtype)
-                                inv0 = cutlass.Float32(0.0)
-                                inv1 = cutlass.Float32(0.0)
-                                inv2 = cutlass.Float32(0.0)
-                                inv3 = cutlass.Float32(0.0)
-                                if scale0 > cutlass.Float32(0.0):
-                                    inv0 = cute.arch.fmin(
-                                        cute.arch.rcp_approx(scale0) * fc1_norm_value,
-                                        cutlass.Float32(Fp32Max),
-                                    )
-                                if scale1 > cutlass.Float32(0.0):
-                                    inv1 = cute.arch.fmin(
-                                        cute.arch.rcp_approx(scale1) * fc1_norm_value,
-                                        cutlass.Float32(Fp32Max),
-                                    )
-                                if scale2 > cutlass.Float32(0.0):
-                                    inv2 = cute.arch.fmin(
-                                        cute.arch.rcp_approx(scale2) * fc1_norm_value,
-                                        cutlass.Float32(Fp32Max),
-                                    )
-                                if scale3 > cutlass.Float32(0.0):
-                                    inv3 = cute.arch.fmin(
-                                        cute.arch.rcp_approx(scale3) * fc1_norm_value,
-                                        cutlass.Float32(Fp32Max),
-                                    )
-
-                                if (
-                                    lane_g == cutlass.Int32(0)
-                                    and (compute_warp & cutlass.Int32(1)) == cutlass.Int32(0)
-                                ):
-                                    if tile_token0 < work_tile_info.valid_tokens_in_tile:
-                                        real_fc1_output_sf[raw_token0, sf_col, 0] = (
-                                            raw_scale0
-                                        ).to(self.sf_dtype)
-                                    if tile_token1 < work_tile_info.valid_tokens_in_tile:
-                                        real_fc1_output_sf[raw_token1, sf_col, 0] = (
-                                            raw_scale1
-                                        ).to(self.sf_dtype)
-                                    if tile_token2 < work_tile_info.valid_tokens_in_tile:
-                                        real_fc1_output_sf[raw_token2, sf_col, 0] = (
-                                            raw_scale2
-                                        ).to(self.sf_dtype)
-                                    if tile_token3 < work_tile_info.valid_tokens_in_tile:
-                                        real_fc1_output_sf[raw_token3, sf_col, 0] = (
-                                            raw_scale3
-                                        ).to(self.sf_dtype)
-
-                                q0 = cutlass.Float32(0.0)
-                                q1 = cutlass.Float32(0.0)
-                                q2 = cutlass.Float32(0.0)
-                                q3 = cutlass.Float32(0.0)
-                                if tile_token0 < work_tile_info.valid_tokens_in_tile:
-                                    q0 = val0 * inv0
-                                if tile_token1 < work_tile_info.valid_tokens_in_tile:
-                                    q1 = val1 * inv1
-                                if tile_token2 < work_tile_info.valid_tokens_in_tile:
-                                    q2 = val2 * inv2
-                                if tile_token3 < work_tile_info.valid_tokens_in_tile:
-                                    q3 = val3 * inv3
-
-                                rFc1OutputLocal[0] = q0
-                                rFc1OutputLocal[1] = q1
-                                rFc1OutputLocal[2] = q2
-                                rFc1OutputLocal[3] = q3
-                                partner_lane = lane_idx ^ cutlass.Int32(4)
-                                peer_q0 = cute.arch.shuffle_sync(q0, partner_lane)
-                                peer_q1 = cute.arch.shuffle_sync(q1, partner_lane)
-                                peer_q2 = cute.arch.shuffle_sync(q2, partner_lane)
-                                peer_q3 = cute.arch.shuffle_sync(q3, partner_lane)
-                                if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
-                                    byte_col = (
-                                        compute_warp * cutlass.Int32(4)
-                                        + (lane_g >> cutlass.Int32(1))
-                                    )
-                                    sFc1OutputBytes[tile_token0, byte_col] = pack_e2m1x2(
-                                        q0, peer_q0
-                                    )
-                                    sFc1OutputBytes[tile_token1, byte_col] = pack_e2m1x2(
-                                        q1, peer_q1
-                                    )
-                                    sFc1OutputBytes[tile_token2, byte_col] = pack_e2m1x2(
-                                        q2, peer_q2
-                                    )
-                                    sFc1OutputBytes[tile_token3, byte_col] = pack_e2m1x2(
-                                        q3, peer_q3
-                                    )
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_pop()
-
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_push("sm120_fc1_epi_pack_smem")
-                                cute.arch.barrier(
-                                    barrier_id=self.epilog_sync_bar_id,
-                                    number_of_threads=32 * len(self.compute_warp_id),
-                                )
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_pop()
-
-                            chunks_per_row = downproj_per_cta // 8
-                            # N16 has fewer chunks than compute threads. Round up;
-                            # the existing valid-token guard protects every GMEM store
-                            # and the corresponding scratch load for inactive threads.
-                            store_iters = (
-                                self.mma_tiler[1] * chunks_per_row
-                                + 32 * len(self.compute_warp_id) - 1
-                            ) // (32 * len(self.compute_warp_id))
-                            for store_iter in cutlass.range_constexpr(
-                                0, store_iters
-                            ):
-                                linear_chunk = (
-                                    tidx
-                                    + cutlass.Int32(
-                                        store_iter
-                                        * 32
-                                        * len(self.compute_warp_id)
-                                    )
-                                )
-                                store_token = linear_chunk // cutlass.Int32(
-                                    chunks_per_row
-                                )
-                                store_byte = (
-                                    linear_chunk
-                                    % cutlass.Int32(chunks_per_row)
-                                ) * cutlass.Int32(4)
-                                scratch_ptr = (
-                                    sFc1OutputBytes.iterator
-                                    + store_token * cutlass.Int32(downproj_per_cta // 2)
-                                    + store_byte
-                                ).align(4)
-                                scratch_i32 = cute.make_tensor(
-                                    cute.recast_ptr(scratch_ptr, dtype=cutlass.Int32),
-                                    cute.make_layout(1),
-                                )
-                                if (
-                                    store_token
-                                    < work_tile_info.valid_tokens_in_tile
-                                ):
-                                    output_row = tile_token_base + store_token
-                                    output_col = fc1_col_base + store_byte * cutlass.Int32(2)
-                                    output_ptr = (
-                                        cute.recast_ptr(
-                                            real_fc1_output.iterator,
-                                            dtype=cutlass.Uint8,
-                                        )
-                                        + output_row
-                                        * (
-                                            real_fc1_output.stride[0]
-                                            // cutlass.Int32(2)
-                                        )
-                                        + output_col // cutlass.Int32(2)
-                                    ).align(4)
-                                    output_i32 = cute.make_tensor(
-                                        cute.recast_ptr(
-                                            output_ptr,
-                                            dtype=cutlass.Int32,
-                                        ),
-                                        cute.make_layout(1),
-                                    )
-                                    output_i32[0] = scratch_i32[0]
-                            # K2 consumes this rank-local expert-pool data from a
-                            # distinct Green Context. GPU scope orders the local HBM
-                            # stores; the K2 TMA warp performs the async-proxy acquire.
-                            cute.arch.fence_acq_rel_gpu()
-                            cute.arch.barrier(
-                                barrier_id=self.epilog_sync_bar_id,
-                                number_of_threads=32 * len(self.compute_warp_id),
-                            )
-                            if cutlass.const_expr(
-                                self.fc1_producer_tiles_per_ready_block == 1
-                            ):
-                                counter_slot = (
-                                    work_tile_info.cumulative_token_block_count
-                                    + work_tile_info.tile_n_idx
-                                )
-                            else:
-                                counter_slot = (
-                                    work_tile_info.cumulative_token_block_count
-                                    + (
-                                        work_tile_info.tile_n_idx
-                                        // cutlass.Int32(
-                                            self.fc1_producer_tiles_per_ready_block
-                                        )
-                                    )
-                                    * cutlass.Int32(
-                                        self.fc1_producer_tiles_per_ready_block
-                                    )
-                                )
-                            if cutlass.const_expr(token_comm_args is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    ready_bundle_idx = (
-                                        work_tile_info.tile_m_idx
-                                        // cutlass.Int32(
-                                            fc1_tiles_per_fc2_k_tile
-                                            * self.fc2_ready_bundle_k_tiles
-                                        )
-                                    )
-                                    bundle_begin = (
-                                        ready_bundle_idx
-                                        * cutlass.Int32(self.fc2_ready_bundle_k_tiles)
-                                    )
-                                    bundle_k_tiles = cutlass.min(
-                                        cutlass.Int32(self.fc2_ready_bundle_k_tiles),
-                                        k_tile_cnt_fc2 - bundle_begin,
-                                    )
-                                    ready_old = cutlass.Int32(0)
-                                    if lane_idx == cutlass.Int32(0):
-                                        ready_old = cute.arch.atomic_add(
-                                            fc1_done_counter.iterator
-                                            + counter_slot * fc2_ready_bundle_cnt
-                                            + ready_bundle_idx,
-                                            cutlass.Int32(1),
-                                            # The last completer publishes the K2
-                                            # descriptor.  Acquire the preceding
-                                            # release sequence so that publication
-                                            # transitively exposes every producer
-                                            # CTA's rank-local FC1 data and scale stores.
-                                            sem="acq_rel",
-                                            scope="gpu",
-                                        )
-                                    if cutlass.const_expr(
-                                        k2_ready_queue_state is not None
-                                    ):
-                                        ready_old = cute.arch.shuffle_sync(
-                                            ready_old,
-                                            offset=0,
-                                            mask=0xFFFFFFFF,
-                                            mask_and_clamp=31,
-                                        )
-                                        if cutlass.const_expr(
-                                            self.fc1_producer_tiles_per_ready_block == 1
-                                        ):
-                                            ready_tile_n_idx = (
-                                                work_tile_info.tile_n_idx
-                                            )
-                                            ready_tile_valid_tokens = (
-                                                work_tile_info.valid_tokens_in_tile
-                                            )
-                                            producer_tiles_in_ready_block = (
-                                                cutlass.Int32(1)
-                                            )
-                                        else:
-                                            ready_tile_n_idx = (
-                                                work_tile_info.tile_n_idx
-                                                * cutlass.Int32(self.mma_tiler[1])
-                                                // cutlass.Int32(
-                                                    self.k2_ready_tile_tokens
-                                                )
-                                            )
-                                            packed_expert_count = (
-                                                token_comm_args.expert_recv_count_sum[
-                                                    work_tile_info.expert_idx
-                                                ]
-                                            )
-                                            expert_token_count = cutlass.Int32(
-                                                cutlass.Int64(packed_expert_count)
-                                                & cutlass.Int64(0xFFFFFFFF)
-                                            )
-                                            ready_tile_valid_tokens = cutlass.min(
-                                                cutlass.Int32(
-                                                    self.k2_ready_tile_tokens
-                                                ),
-                                                expert_token_count
-                                                - ready_tile_n_idx
-                                                * cutlass.Int32(
-                                                    self.k2_ready_tile_tokens
-                                                ),
-                                            )
-                                            producer_tiles_in_ready_block = (
-                                                ready_tile_valid_tokens
-                                                + cutlass.Int32(
-                                                    self.fc1_ready_tile_tokens - 1
-                                                )
-                                            ) // cutlass.Int32(
-                                                self.fc1_ready_tile_tokens
-                                            )
-                                        bundle_expected = (
-                                            bundle_k_tiles
-                                            * cutlass.Int32(
-                                                fc1_tiles_per_fc2_k_tile
-                                            )
-                                            * producer_tiles_in_ready_block
-                                        )
-                                        bundle_complete = (
-                                            (ready_old & cutlass.Int32(0xFFFF))
-                                            + cutlass.Int32(1)
-                                            == bundle_expected
-                                        )
-                                        all_bundles_complete = cutlass.Int32(0)
-                                        if bundle_complete:
-                                            completed_bundle_old = cutlass.Int32(0)
-                                            if lane_idx == cutlass.Int32(0):
-                                                # Pack the ready-block bundle count in
-                                                # the high 16 bits of its first
-                                                # contribution counter.  Queue
-                                                # publication must not depend on the
-                                                # final K bundle happening to finish
-                                                # after every earlier bundle.
-                                                completed_bundle_old = cute.arch.atomic_add(
-                                                    fc1_done_counter.iterator
-                                                    + counter_slot * fc2_ready_bundle_cnt,
-                                                    cutlass.Int32(1 << 16),
-                                                    sem="acq_rel",
-                                                    scope="gpu",
-                                                )
-                                            completed_bundle_old = cute.arch.shuffle_sync(
-                                                completed_bundle_old,
-                                                offset=0,
-                                                mask=0xFFFFFFFF,
-                                                mask_and_clamp=31,
-                                            )
-                                            completed_bundle_count = (
-                                                completed_bundle_old
-                                                >> cutlass.Int32(16)
-                                            ) + cutlass.Int32(1)
-                                            if (
-                                                completed_bundle_count
-                                                == cutlass.Int32(fc2_ready_bundle_cnt)
-                                            ):
-                                                all_bundles_complete = cutlass.Int32(1)
-                                        if all_bundles_complete != cutlass.Int32(0):
-                                            # Acquire every FC1 producer's release
-                                            # before this last producer publishes the
-                                            # descriptor and its ready flag.
-                                            cute.arch.fence_acq_rel_gpu()
-                                            hidden_tiles = (
-                                                self.hidden
-                                                + self.fc2_channel_tile
-                                                - 1
-                                            ) // self.fc2_channel_tile
-                                            queue_bundle_count = (
-                                                hidden_tiles
-                                                + self.k2_ready_queue_bundle
-                                                - 1
-                                            ) // self.k2_ready_queue_bundle
-                                            k2_token_tiles_per_ready_block = (
-                                                self.k2_ready_tile_tokens
-                                                // self.k2_token_tile_tokens
-                                            )
-                                            valid_k2_token_tiles = (
-                                                ready_tile_valid_tokens
-                                                + cutlass.Int32(
-                                                    self.k2_token_tile_tokens - 1
-                                                )
-                                            ) // cutlass.Int32(
-                                                self.k2_token_tile_tokens
-                                            )
-                                            queue_entry_count = (
-                                                cutlass.Int32(queue_bundle_count)
-                                                * valid_k2_token_tiles
-                                            )
-                                            queue_base = cutlass.Int32(0)
-                                            if lane_idx == cutlass.Int32(0):
-                                                queue_base = cute.arch.atomic_add(
-                                                    k2_ready_queue_state.iterator
-                                                    + cutlass.Int32(1),
-                                                    queue_entry_count,
-                                                    scope="gpu",
-                                                )
-                                            queue_base = cute.arch.shuffle_sync(
-                                                queue_base,
-                                                offset=0,
-                                                mask=0xFFFFFFFF,
-                                                mask_and_clamp=31,
-                                            )
-                                            queue_store_iters = (
-                                                queue_bundle_count
-                                                * k2_token_tiles_per_ready_block
-                                                + 31
-                                            ) // 32
-                                            for queue_store_iter in cutlass.range_constexpr(
-                                                0, queue_store_iters
-                                            ):
-                                                queue_entry_idx = (
-                                                    lane_idx
-                                                    + cutlass.Int32(
-                                                        queue_store_iter * 32
-                                                    )
-                                                )
-                                                if queue_entry_idx < queue_entry_count:
-                                                    k2_token_tile = (
-                                                        queue_entry_idx
-                                                        // cutlass.Int32(
-                                                            queue_bundle_count
-                                                        )
-                                                    )
-                                                    queue_bundle_idx = (
-                                                        queue_entry_idx
-                                                        % cutlass.Int32(
-                                                            queue_bundle_count
-                                                        )
-                                                    )
-                                                    queue_pos = (
-                                                        queue_base + queue_entry_idx
-                                                    )
-                                                    desc_base = (
-                                                        queue_pos * cutlass.Int32(7)
-                                                    )
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(0)
-                                                    ] = work_tile_info.expert_idx
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(1)
-                                                    ] = (
-                                                        ready_tile_n_idx
-                                                        * cutlass.Int32(
-                                                            k2_token_tiles_per_ready_block
-                                                        )
-                                                        + k2_token_tile
-                                                    )
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(2)
-                                                    ] = work_tile_info.cumulative_data_physical_row
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(3)
-                                                    ] = work_tile_info.cumulative_sf_physical_row
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(4)
-                                                    ] = work_tile_info.cumulative_token_block_count
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(5)
-                                                    ] = cutlass.min(
-                                                        cutlass.Int32(
-                                                            self.k2_token_tile_tokens
-                                                        ),
-                                                        ready_tile_valid_tokens
-                                                        - k2_token_tile
-                                                        * cutlass.Int32(
-                                                            self.k2_token_tile_tokens
-                                                        ),
-                                                    )
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(6)
-                                                    ] = (
-                                                        queue_bundle_idx
-                                                        * cutlass.Int32(
-                                                            self.k2_ready_queue_bundle
-                                                        )
-                                                    )
-                                            cute.arch.sync_warp()
-                                            for queue_store_iter in cutlass.range_constexpr(
-                                                0, queue_store_iters
-                                            ):
-                                                queue_entry_idx = (
-                                                    lane_idx
-                                                    + cutlass.Int32(
-                                                        queue_store_iter * 32
-                                                    )
-                                                )
-                                                if queue_entry_idx < queue_entry_count:
-                                                    queue_pos = (
-                                                        queue_base + queue_entry_idx
-                                                    )
-                                                    # The release store orders this
-                                                    # lane's descriptor writes; no
-                                                    # second explicit GPU fence is
-                                                    # required.
-                                                    cute.arch.store(
-                                                        k2_ready_queue_ready.iterator
-                                                        + queue_pos,
-                                                        cutlass.Int32(1),
-                                                        sem="release",
-                                                        scope="gpu",
-                                                    )
-                            else:
-                                if lane_idx == cutlass.Int32(0):
-                                    cute.arch.atomic_add(
-                                        fc1_done_counter.iterator + counter_slot,
-                                        cutlass.Int32(1),
-                                        sem="release",
-                                        scope="gpu",
-                                    )
-                        else:
-                            iket.range_push("sm120_fc2_store")
-                            hidden_base = (
-                                work_tile_info.tile_m_idx * cutlass.Int32(self.mma_tiler[0])
-                            )
-                            tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(
-                                self.mma_tiler[1]
-                            )
-                            fc2_alpha_value = cutlass.Float32(1.0)
-                            if cutlass.const_expr(fc2_alpha is not None):
-                                fc2_alpha_value = cutlass.Float32(
-                                    fc2_alpha[work_tile_info.expert_idx]
-                                )
-                            for ng in cutlass.range_constexpr(0, 4):
-                                acc = accumulators[None, None, ng]
-
-                                token0 = cutlass.Int32(ng * MMA_N) + lane_t * cutlass.Int32(2)
-                                token1 = token0 + cutlass.Int32(1)
-                                hidden0 = hidden_base + compute_warp * cutlass.Int32(16) + lane_g
-                                hidden1 = hidden0 + cutlass.Int32(8)
-                                pool_token0 = (
-                                    work_tile_info.cumulative_data_physical_row
-                                    + tile_token_base
-                                    + token0
-                                )
-                                pool_token1 = (
-                                    work_tile_info.cumulative_data_physical_row
-                                    + tile_token_base
-                                    + token1
-                                )
-                                if cutlass.const_expr(self.fc2_packed_store):
-                                    partner_lane = lane_idx ^ cutlass.Int32(4)
-                                    rFc2Store[0] = (acc[0] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                    rFc2Store[1] = cute.arch.shuffle_sync(
-                                        acc[0] * fc2_alpha_value, partner_lane
-                                    ).to(self.fc2_output_dtype)
-                                    rFc2Store[2] = (acc[2] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                    rFc2Store[3] = cute.arch.shuffle_sync(
-                                        acc[2] * fc2_alpha_value, partner_lane
-                                    ).to(self.fc2_output_dtype)
-                                    rFc2Store[4] = (acc[1] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                    rFc2Store[5] = cute.arch.shuffle_sync(
-                                        acc[1] * fc2_alpha_value, partner_lane
-                                    ).to(self.fc2_output_dtype)
-                                    rFc2Store[6] = (acc[3] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                    rFc2Store[7] = cute.arch.shuffle_sync(
-                                        acc[3] * fc2_alpha_value, partner_lane
-                                    ).to(self.fc2_output_dtype)
-                                if token0 < work_tile_info.valid_tokens_in_tile:
-                                    if cutlass.const_expr(self.fc2_packed_store):
-                                        if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
-                                            if cutlass.const_expr(
-                                                token_comm_args is not None
-                                                and not self.token_back_by_dispatch
-                                            ):
-                                                md0 = TokenSrcMetadata.load(
-                                                    token_comm_args.token_src_metadata.iterator.toint()
-                                                    + cutlass.Int64(pool_token0)
-                                                    * cutlass.Int64(TokenSrcMetadata.nbytes)
-                                                )
-                                                local_row0 = cute.slice_(
-                                                    fc2_output,
-                                                    (md0.src_token, md0.src_topk, None),
-                                                )
-                                                row0 = cute.make_tensor(
-                                                    token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
-                                                        local_row0.iterator, md0.src_rank
-                                                    ),
-                                                    local_row0.layout,
-                                                )
-                                            else:
-                                                row0 = cute.slice_(
-                                                    fc2_output, (pool_token0, 0, None)
-                                                )
-                                            row0_hidden0 = (
-                                                row0.iterator + hidden0
-                                            ).align(4)
-                                            row0_hidden1 = (
-                                                row0.iterator + hidden1
-                                            ).align(4)
-                                            row0_i32_0 = cute.make_tensor(
-                                                cute.recast_ptr(
-                                                    row0_hidden0, dtype=cutlass.Int32
-                                                ),
-                                                cute.make_layout(1),
-                                            )
-                                            row0_i32_1 = cute.make_tensor(
-                                                cute.recast_ptr(
-                                                    row0_hidden1, dtype=cutlass.Int32
-                                                ),
-                                                cute.make_layout(1),
-                                            )
-                                            row0_i32_0[0] = rFc2StoreI32[0]
-                                            row0_i32_1[0] = rFc2StoreI32[1]
-                                    else:
-                                        if cutlass.const_expr(
-                                            token_comm_args is not None
-                                            and not self.token_back_by_dispatch
-                                        ):
-                                            md0 = TokenSrcMetadata.load(
-                                                token_comm_args.token_src_metadata.iterator.toint()
-                                                + cutlass.Int64(pool_token0)
-                                                * cutlass.Int64(TokenSrcMetadata.nbytes)
-                                            )
-                                            local_row0 = cute.slice_(
-                                                fc2_output,
-                                                (md0.src_token, md0.src_topk, None),
-                                            )
-                                            peer_row0 = cute.make_tensor(
-                                                token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
-                                                    local_row0.iterator, md0.src_rank
-                                                ),
-                                                local_row0.layout,
-                                            )
-                                            peer_row0[hidden0] = (acc[0] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                            peer_row0[hidden1] = (acc[2] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                        else:
-                                            fc2_output[pool_token0, 0, hidden0] = (acc[0] * fc2_alpha_value).to(
-                                                self.fc2_output_dtype
-                                            )
-                                            fc2_output[pool_token0, 0, hidden1] = (acc[2] * fc2_alpha_value).to(
-                                                self.fc2_output_dtype
-                                            )
-                                if token1 < work_tile_info.valid_tokens_in_tile:
-                                    if cutlass.const_expr(self.fc2_packed_store):
-                                        if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
-                                            if cutlass.const_expr(
-                                                token_comm_args is not None
-                                                and not self.token_back_by_dispatch
-                                            ):
-                                                md1 = TokenSrcMetadata.load(
-                                                    token_comm_args.token_src_metadata.iterator.toint()
-                                                    + cutlass.Int64(pool_token1)
-                                                    * cutlass.Int64(TokenSrcMetadata.nbytes)
-                                                )
-                                                local_row1 = cute.slice_(
-                                                    fc2_output,
-                                                    (md1.src_token, md1.src_topk, None),
-                                                )
-                                                row1 = cute.make_tensor(
-                                                    token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
-                                                        local_row1.iterator, md1.src_rank
-                                                    ),
-                                                    local_row1.layout,
-                                                )
-                                            else:
-                                                row1 = cute.slice_(
-                                                    fc2_output, (pool_token1, 0, None)
-                                                )
-                                            row1_hidden0 = (
-                                                row1.iterator + hidden0
-                                            ).align(4)
-                                            row1_hidden1 = (
-                                                row1.iterator + hidden1
-                                            ).align(4)
-                                            row1_i32_0 = cute.make_tensor(
-                                                cute.recast_ptr(
-                                                    row1_hidden0, dtype=cutlass.Int32
-                                                ),
-                                                cute.make_layout(1),
-                                            )
-                                            row1_i32_1 = cute.make_tensor(
-                                                cute.recast_ptr(
-                                                    row1_hidden1, dtype=cutlass.Int32
-                                                ),
-                                                cute.make_layout(1),
-                                            )
-                                            row1_i32_0[0] = rFc2StoreI32[2]
-                                            row1_i32_1[0] = rFc2StoreI32[3]
-                                    else:
-                                        if cutlass.const_expr(
-                                            token_comm_args is not None
-                                            and not self.token_back_by_dispatch
-                                        ):
-                                            md1 = TokenSrcMetadata.load(
-                                                token_comm_args.token_src_metadata.iterator.toint()
-                                                + cutlass.Int64(pool_token1)
-                                                * cutlass.Int64(TokenSrcMetadata.nbytes)
-                                            )
-                                            local_row1 = cute.slice_(
-                                                fc2_output,
-                                                (md1.src_token, md1.src_topk, None),
-                                            )
-                                            peer_row1 = cute.make_tensor(
-                                                token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
-                                                    local_row1.iterator, md1.src_rank
-                                                ),
-                                                local_row1.layout,
-                                            )
-                                            peer_row1[hidden0] = (acc[1] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                            peer_row1[hidden1] = (acc[3] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                        else:
-                                            fc2_output[pool_token1, 0, hidden0] = (acc[1] * fc2_alpha_value).to(
-                                                self.fc2_output_dtype
-                                            )
-                                            fc2_output[pool_token1, 0, hidden1] = (acc[3] * fc2_alpha_value).to(
-                                                self.fc2_output_dtype
-                                            )
-
-                            if cutlass.const_expr(
-                                combine_ready_flags is not None
-                                and fc2_block_done_counter is not None
-                            ):
-                                # The last hidden tile for this token block publishes
-                                # one ready flag per source (token, top-k) row.
-                                cute.arch.fence_acq_rel_sys()
-                                cute.arch.barrier(
-                                    barrier_id=self.epilog_sync_bar_id,
-                                    number_of_threads=32 * len(self.compute_warp_id),
-                                )
-                                self.token_comm_hook_fc2_tile_complete(
-                                    token_comm_args,
-                                    combine_ready_flags,
-                                    fc2_block_done_counter,
-                                    work_tile_info,
-                                    compute_warp=compute_warp,
-                                    lane_idx=lane_idx,
-                                )
-
-                            if cutlass.const_expr(self.token_back_by_dispatch):
-                                # token-back consumes this tile from the local FC2
-                                # workspace only after all four compute warps have
-                                # made their disjoint hidden slices system-visible.
-                                # Publish exactly once per scheduler FC2 work tile.
-                                # Grouped token-back aggregates completion per expert.
-                                cute.arch.fence_acq_rel_sys()
-                                cute.arch.barrier(
-                                    barrier_id=self.epilog_sync_bar_id,
-                                    number_of_threads=32 * len(self.compute_warp_id),
-                                )
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        counter_slot = work_tile_info.expert_idx
-                                        cute.arch.atomic_add(
-                                            token_comm_args.fc2_done_counter.iterator
-                                            + counter_slot,
-                                            cutlass.Int32(1),
-                                            sem="release",
-                                            scope="sys",
-                                        )
-                        if cutlass.const_expr(green_trace is not None):
-                            if compute_warp == cutlass.Int32(0):
-                                if lane_idx == cutlass.Int32(0):
-                                    k2_trace_store_ns += (
-                                        read_globaltimer() - trace_post_mainloop_start
-                                    )
-
+                        _compact_bucket = cutlass.Int32(0)
                     elif work_tile_info.valid_tokens_in_tile <= cutlass.Int32(64):
-                        accumulators = cute.make_rmem_tensor(tiled_mma.partition_shape_C((self.mma_tiler[0], 64)), self.acc_dtype)
-                        accumulators.fill(0.0)
+                        _compact_bucket = cutlass.Int32(1)
+                    for _cb_idx in cutlass.range_constexpr(0, 3):
+                        if _compact_bucket == cutlass.Int32(_cb_idx):
+                            accumulators = cute.make_rmem_tensor(
+                                tiled_mma.partition_shape_C((self.mma_tiler[0], 32 if _cb_idx == 0 else 64))
+                                if _cb_idx < 2 else acc_shape,
+                                self.acc_dtype,
+                            )
+                            accumulators.fill(0.0)
 
-                        a_consumer.reset()
-                        b_consumer.reset()
-                        peek_a_full_status = cutlass.Boolean(1)
-                        peek_b_full_status = cutlass.Boolean(1)
-                        if k_tile_cnt > 0:
-                            peek_a_full_status = a_consumer.try_wait()
-                            peek_b_full_status = b_consumer.try_wait()
-
-                        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                            trace_k_detail = cutlass.Int32(0)
-                            if trace_compute_detail != cutlass.Int32(0):
-                                if trace_all_k_detail != cutlass.Int32(0):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile < cutlass.Int32(2):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile == cutlass.Int32(11):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile == cutlass.Int32(12):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile == cutlass.Int32(23):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile == cutlass.Int32(24):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile + cutlass.Int32(2) >= k_tile_cnt:
-                                    trace_k_detail = cutlass.Int32(1)
-
-                            if trace_k_detail != cutlass.Int32(0):
-                                if is_phase_linear1:
-                                    iket.range_push("sm120_fc1_wait_a")
-                                else:
-                                    iket.range_push("sm120_fc2_wait_a")
-                            k2_trace_a_wait_start = cutlass.Int64(0)
-                            k2_trace_a_wait_active = cutlass.Boolean(0)
-                            if cutlass.const_expr(green_trace is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        if peek_a_full_status == cutlass.Boolean(0):
-                                            k2_trace_tma_a_wait_calls += cutlass.Int64(1)
-                                            if (
-                                                (
-                                                    k_tile
-                                                    + fc2_detail_tiles_seen
-                                                    + cta_linear_id
-                                                )
-                                                % cutlass.Int32(
-                                                    TRACE_TMA_WAIT_SAMPLE_STRIDE
-                                                )
-                                                == cutlass.Int32(0)
-                                            ):
-                                                k2_trace_a_wait_start = read_globaltimer()
-                                                k2_trace_a_wait_active = cutlass.Boolean(1)
-                                                k2_trace_tma_a_timed_calls += (
-                                                    cutlass.Int64(1)
-                                                )
-                            handle_a = a_consumer.wait_and_advance(peek_a_full_status)
-                            if cutlass.const_expr(green_trace is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        if k2_trace_a_wait_active:
-                                            k2_trace_tma_a_wait_ns += (
-                                                read_globaltimer()
-                                                - k2_trace_a_wait_start
-                                            )
-                            if trace_k_detail != cutlass.Int32(0):
-                                iket.range_pop()
-                                if is_phase_linear1:
-                                    iket.range_push("sm120_fc1_wait_b")
-                                else:
-                                    iket.range_push("sm120_fc2_wait_b")
-                            k2_trace_b_wait_start = cutlass.Int64(0)
-                            k2_trace_b_wait_active = cutlass.Boolean(0)
-                            if cutlass.const_expr(green_trace is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        if peek_b_full_status == cutlass.Boolean(0):
-                                            k2_trace_tma_b_wait_calls += cutlass.Int64(1)
-                                            if (
-                                                (
-                                                    k_tile
-                                                    + fc2_detail_tiles_seen
-                                                    + cta_linear_id
-                                                )
-                                                % cutlass.Int32(
-                                                    TRACE_TMA_WAIT_SAMPLE_STRIDE
-                                                )
-                                                == cutlass.Int32(0)
-                                            ):
-                                                k2_trace_b_wait_start = read_globaltimer()
-                                                k2_trace_b_wait_active = cutlass.Boolean(1)
-                                                k2_trace_tma_b_timed_calls += (
-                                                    cutlass.Int64(1)
-                                                )
-                            handle_b = b_consumer.wait_and_advance(peek_b_full_status)
-                            if cutlass.const_expr(green_trace is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        if k2_trace_b_wait_active:
-                                            k2_trace_tma_b_wait_ns += (
-                                                read_globaltimer()
-                                                - k2_trace_b_wait_start
-                                            )
-                            if trace_k_detail != cutlass.Int32(0):
-                                iket.range_pop()
+                            a_consumer.reset()
+                            b_consumer.reset()
                             peek_a_full_status = cutlass.Boolean(1)
                             peek_b_full_status = cutlass.Boolean(1)
-                            if handle_a.count + 1 < k_tile_cnt:
+                            if k_tile_cnt > 0:
                                 peek_a_full_status = a_consumer.try_wait()
-                            if handle_b.count + 1 < k_tile_cnt:
                                 peek_b_full_status = b_consumer.try_wait()
 
-                            tCsA_p = tCsA_copy_view[None, None, None, handle_a.index]
-                            tCsB_p = tCsB_copy_view[None, None, None, handle_b.index]
-                            tCsSFA_p = tCsSFA_copy_view[None, None, None, handle_a.index]
-                            tCsSFB_p = tCsSFB_copy_view[None, None, None, handle_b.index]
-                            sfa_m_group = work_tile_info.tile_m_idx % cutlass.Int32(
-                                self.mma_tiler_sfa[0] // self.mma_tiler[0]
-                            )
-                            # partition_fragment_SFA packs the two M64 groups of the
-                            # staged M128 scale tile eight bytes apart. Select the
-                            # group in SMEM so the RMEM fragment is statically indexed.
-                            tCsSFA_selected = cute.make_tensor(
-                                tCsSFA_p.iterator + sfa_m_group * cutlass.Int32(8),
-                                tCsSFA_p.layout,
-                            )
-                            tCsSFA_p_filtered = cute.filter_zeros(tCsSFA_selected)
-                            tCrSFA_copy_view_filtered = cute.filter_zeros(tCrSFA_copy_view)
-                            cute.copy(
-                                smem_tiled_copy_A,
-                                tCsA_p[None, None, 0],
-                                tCrA_copy_view[None, None, 0],
-                            )
-                            for row_ng in cutlass.range_constexpr(0, 2):
-                                cute.copy(smem_tiled_copy_B, tCsB_p[None, row_ng, 0], tCrB_copy_view[None, row_ng, 0])
-                            cute.copy(
-                                smem_tiled_copy_SFA,
-                                tCsSFA_p_filtered[None, None, 0],
-                                tCrSFA_copy_view_filtered[None, None, 0],
-                            )
-                            if cutlass.const_expr(self.mma_tiler[1] < 128):
-                                sfb_tiles_per_tma = 128 // self.mma_tiler[1]
-                                sfb_tile_slot = (
-                                    work_tile_info.tile_n_idx
-                                    % cutlass.Int32(sfb_tiles_per_tma)
+                            for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                                trace_k_detail = cutlass.Int32(0)
+                                if trace_compute_detail != cutlass.Int32(0):
+                                    if trace_all_k_detail != cutlass.Int32(0):
+                                        trace_k_detail = cutlass.Int32(1)
+                                    if k_tile < cutlass.Int32(2):
+                                        trace_k_detail = cutlass.Int32(1)
+                                    if k_tile == cutlass.Int32(11):
+                                        trace_k_detail = cutlass.Int32(1)
+                                    if k_tile == cutlass.Int32(12):
+                                        trace_k_detail = cutlass.Int32(1)
+                                    if k_tile == cutlass.Int32(23):
+                                        trace_k_detail = cutlass.Int32(1)
+                                    if k_tile == cutlass.Int32(24):
+                                        trace_k_detail = cutlass.Int32(1)
+                                    if k_tile + cutlass.Int32(2) >= k_tile_cnt:
+                                        trace_k_detail = cutlass.Int32(1)
+
+                                if trace_k_detail != cutlass.Int32(0):
+                                    if is_phase_linear1:
+                                        iket.range_push("sm120_fc1_wait_a")
+                                    else:
+                                        iket.range_push("sm120_fc2_wait_a")
+                                k2_trace_a_wait_start = cutlass.Int64(0)
+                                k2_trace_a_wait_active = cutlass.Boolean(0)
+                                if cutlass.const_expr(green_trace is not None):
+                                    if compute_warp == cutlass.Int32(0):
+                                        if lane_idx == cutlass.Int32(0):
+                                            if peek_a_full_status == cutlass.Boolean(0):
+                                                k2_trace_tma_a_wait_calls += cutlass.Int64(1)
+                                                if (
+                                                    (
+                                                        k_tile
+                                                        + fc2_detail_tiles_seen
+                                                        + cta_linear_id
+                                                    )
+                                                    % cutlass.Int32(
+                                                        TRACE_TMA_WAIT_SAMPLE_STRIDE
+                                                    )
+                                                    == cutlass.Int32(0)
+                                                ):
+                                                    k2_trace_a_wait_start = read_globaltimer()
+                                                    k2_trace_a_wait_active = cutlass.Boolean(1)
+                                                    k2_trace_tma_a_timed_calls += (
+                                                        cutlass.Int64(1)
+                                                    )
+                                handle_a = a_consumer.wait_and_advance(peek_a_full_status)
+                                if cutlass.const_expr(green_trace is not None):
+                                    if compute_warp == cutlass.Int32(0):
+                                        if lane_idx == cutlass.Int32(0):
+                                            if k2_trace_a_wait_active:
+                                                k2_trace_tma_a_wait_ns += (
+                                                    read_globaltimer()
+                                                    - k2_trace_a_wait_start
+                                                )
+                                if trace_k_detail != cutlass.Int32(0):
+                                    iket.range_pop()
+                                    if is_phase_linear1:
+                                        iket.range_push("sm120_fc1_wait_b")
+                                    else:
+                                        iket.range_push("sm120_fc2_wait_b")
+                                k2_trace_b_wait_start = cutlass.Int64(0)
+                                k2_trace_b_wait_active = cutlass.Boolean(0)
+                                if cutlass.const_expr(green_trace is not None):
+                                    if compute_warp == cutlass.Int32(0):
+                                        if lane_idx == cutlass.Int32(0):
+                                            if peek_b_full_status == cutlass.Boolean(0):
+                                                k2_trace_tma_b_wait_calls += cutlass.Int64(1)
+                                                if (
+                                                    (
+                                                        k_tile
+                                                        + fc2_detail_tiles_seen
+                                                        + cta_linear_id
+                                                    )
+                                                    % cutlass.Int32(
+                                                        TRACE_TMA_WAIT_SAMPLE_STRIDE
+                                                    )
+                                                    == cutlass.Int32(0)
+                                                ):
+                                                    k2_trace_b_wait_start = read_globaltimer()
+                                                    k2_trace_b_wait_active = cutlass.Boolean(1)
+                                                    k2_trace_tma_b_timed_calls += (
+                                                        cutlass.Int64(1)
+                                                    )
+                                handle_b = b_consumer.wait_and_advance(peek_b_full_status)
+                                if cutlass.const_expr(green_trace is not None):
+                                    if compute_warp == cutlass.Int32(0):
+                                        if lane_idx == cutlass.Int32(0):
+                                            if k2_trace_b_wait_active:
+                                                k2_trace_tma_b_wait_ns += (
+                                                    read_globaltimer()
+                                                    - k2_trace_b_wait_start
+                                                )
+                                if trace_k_detail != cutlass.Int32(0):
+                                    iket.range_pop()
+                                peek_a_full_status = cutlass.Boolean(1)
+                                peek_b_full_status = cutlass.Boolean(1)
+                                if handle_a.count + 1 < k_tile_cnt:
+                                    peek_a_full_status = a_consumer.try_wait()
+                                if handle_b.count + 1 < k_tile_cnt:
+                                    peek_b_full_status = b_consumer.try_wait()
+
+                                tCsA_p = tCsA_copy_view[None, None, None, handle_a.index]
+                                tCsB_p = tCsB_copy_view[None, None, None, handle_b.index]
+                                tCsSFB_p = tCsSFB_copy_view[None, None, None, handle_b.index]
+                                sfa_m_group = work_tile_info.tile_m_idx % cutlass.Int32(
+                                    self.mma_tiler_sfa[0] // self.mma_tiler[0]
                                 )
-                                sfb_stage_byte_offset = (
-                                    handle_b.index
-                                    * cutlass.Int32(cute.cosize(sfb_smem_layout))
+                                sfa_stage_byte_offset = (
+                                    sfa_lane_byte_base
+                                    + sfa_m_group * cutlass.Int32(8)
+                                    + handle_a.index * cutlass.Int32(cute.cosize(sfa_smem_layout))
                                 )
-                                for ng in cutlass.range_constexpr(0, 8):
-                                    lane_scale_row = (
-                                        sfb_tile_slot
-                                        * cutlass.Int32(self.mma_tiler[1])
-                                        + cutlass.Int32(ng * MMA_N)
-                                        + lane_idx // cutlass.Int32(4)
-                                    )
-                                    sfb_lane_byte_base = (
-                                        (lane_scale_row % cutlass.Int32(32))
-                                        * cutlass.Int32(16)
-                                        + (lane_scale_row // cutlass.Int32(32))
-                                        * cutlass.Int32(4)
-                                        + sfb_stage_byte_offset
-                                    )
-                                    rSFBCompactI32[ng * 2] = lds_b32_raw(
-                                        sSFB.iterator + sfb_lane_byte_base
-                                    )
-                                    rSFBCompactI32[ng * 2 + 1] = lds_b32_raw(
-                                        sSFB.iterator
-                                        + sfb_lane_byte_base
-                                        + cutlass.Int32(512)
-                                    )
-                            else:
-                                tCsSFB_p_filtered = cute.filter_zeros(tCsSFB_p)
-                                tCrSFB_copy_view_filtered = cute.filter_zeros(
-                                    tCrSFB_copy_view
+                                sfa_word_k0 = lds_b32_raw(sSFA.iterator + sfa_stage_byte_offset)
+                                sfa_word_k1 = lds_b32_raw(
+                                    sSFA.iterator + sfa_stage_byte_offset + cutlass.Int32(512)
                                 )
                                 cute.copy(
-                                    smem_tiled_copy_SFB,
-                                    tCsSFB_p_filtered[None, None, 0],
-                                    tCrSFB_copy_view_filtered[None, 0, None, 0],
+                                    smem_tiled_copy_A,
+                                    tCsA_p[None, None, 0],
+                                    tCrA_copy_view[None, None, 0],
                                 )
-
-                            if trace_k_detail != cutlass.Int32(0):
-                                if is_phase_linear1:
-                                    iket.range_push("sm120_fc1_k128_compute")
+                                if cutlass.const_expr(_cb_idx < 2):
+                                    for row_ng in cutlass.range_constexpr(0, 1 if _cb_idx == 0 else 2):
+                                        cute.copy(smem_tiled_copy_B, tCsB_p[None, row_ng, 0], tCrB_copy_view[None, row_ng, 0])
                                 else:
-                                    iket.range_push("sm120_fc2_k128_compute")
-                            for k_inner_mma in cutlass.range_constexpr(0, 2):
-                                if cutlass.const_expr(k_inner_mma + 1 < 2):
-                                    k_inner_next = k_inner_mma + 1
-                                    cute.copy(
-                                        smem_tiled_copy_A,
-                                        tCsA_p[None, None, k_inner_next],
-                                        tCrA_copy_view[None, None, k_inner_next],
+                                    cute.copy(smem_tiled_copy_B, tCsB_p[None, None, 0], tCrB_copy_view[None, None, 0])
+                                if cutlass.const_expr(self.mma_tiler[1] < 128):
+                                    sfb_tiles_per_tma = 128 // self.mma_tiler[1]
+                                    sfb_tile_slot = (
+                                        work_tile_info.tile_n_idx
+                                        % cutlass.Int32(sfb_tiles_per_tma)
                                     )
-                                    for row_ng in cutlass.range_constexpr(0, 2):
-                                        cute.copy(smem_tiled_copy_B, tCsB_p[None, row_ng, k_inner_next], tCrB_copy_view[None, row_ng, k_inner_next])
-                                    cute.copy(
-                                        smem_tiled_copy_SFA,
-                                        tCsSFA_p_filtered[None, None, k_inner_next],
-                                        tCrSFA_copy_view_filtered[
-                                            None, None, k_inner_next
-                                        ],
+                                    sfb_stage_byte_offset = (
+                                        handle_b.index
+                                        * cutlass.Int32(cute.cosize(sfb_smem_layout))
                                     )
-                                    if cutlass.const_expr(self.mma_tiler[1] == 128):
-                                        cute.copy(
-                                            smem_tiled_copy_SFB,
-                                            tCsSFB_p_filtered[
-                                                None, None, k_inner_next
-                                            ],
-                                            tCrSFB_copy_view_filtered[
-                                                None, 0, None, k_inner_next
-                                            ],
+                                    for ng in cutlass.range_constexpr(0, 4 if _cb_idx == 0 else (8 if _cb_idx == 1 else n_groups)):
+                                        lane_scale_row = (
+                                            sfb_tile_slot
+                                            * cutlass.Int32(self.mma_tiler[1])
+                                            + cutlass.Int32(ng * MMA_N)
+                                            + lane_idx // cutlass.Int32(4)
                                         )
-                                for ng in cutlass.range_constexpr(0, 8):
-                                    if cutlass.const_expr(self.mma_tiler[1] < 128):
-                                        issue_m64n8k64_nvfp4_packed_sfb(
-                                            tiled_mma,
-                                            accumulators[None, None, ng],
-                                            tCrA,
-                                            tCrB,
-                                            tCrSFA,
-                                            rSFBCompactI32,
-                                            n_group=ng,
-                                            active_n_groups=8,
-                                            sfa_m_group=0,
-                                            k_inner=k_inner_mma,
-                                            a_dtype=self.a_dtype,
-                                            b_dtype=self.b_dtype,
-                                            sf_dtype=self.sf_dtype,
+                                        sfb_lane_byte_base = (
+                                            (lane_scale_row % cutlass.Int32(32))
+                                            * cutlass.Int32(16)
+                                            + (lane_scale_row // cutlass.Int32(32))
+                                            * cutlass.Int32(4)
+                                            + sfb_stage_byte_offset
                                         )
+                                        rSFBCompactI32[ng * 2] = lds_b32_raw(
+                                            sSFB.iterator + sfb_lane_byte_base
+                                        )
+                                        rSFBCompactI32[ng * 2 + 1] = lds_b32_raw(
+                                            sSFB.iterator
+                                            + sfb_lane_byte_base
+                                            + cutlass.Int32(512)
+                                        )
+                                else:
+                                    tCsSFB_p_filtered = cute.filter_zeros(tCsSFB_p)
+                                    tCrSFB_copy_view_filtered = cute.filter_zeros(
+                                        tCrSFB_copy_view
+                                    )
+                                    cute.copy(
+                                        smem_tiled_copy_SFB,
+                                        tCsSFB_p_filtered[None, None, 0],
+                                        tCrSFB_copy_view_filtered[None, 0, None, 0],
+                                    )
+
+                                if trace_k_detail != cutlass.Int32(0):
+                                    if is_phase_linear1:
+                                        iket.range_push("sm120_fc1_k128_compute")
                                     else:
-                                        issue_m64n8k64_nvfp4(
-                                            tiled_mma,
-                                            accumulators[None, None, ng],
-                                            tCrA,
-                                            tCrB,
-                                            tCrSFA,
-                                            tCrSFB,
-                                            n_group=ng,
-                                            active_n_groups=8,
-                                            sfa_m_group=0,
-                                            k_inner=k_inner_mma,
-                                            a_dtype=self.a_dtype,
-                                            b_dtype=self.b_dtype,
-                                            sf_dtype=self.sf_dtype,
+                                        iket.range_push("sm120_fc2_k128_compute")
+                                for k_inner_mma in cutlass.range_constexpr(0, 2):
+                                    if cutlass.const_expr(k_inner_mma + 1 < 2):
+                                        k_inner_next = k_inner_mma + 1
+                                        cute.copy(
+                                            smem_tiled_copy_A,
+                                            tCsA_p[None, None, k_inner_next],
+                                            tCrA_copy_view[None, None, k_inner_next],
                                         )
-                            if trace_k_detail != cutlass.Int32(0):
-                                iket.range_pop()
-                            # Experimental: retain a proxy fence in every reader lane.
-                            # Each warp rendezvous precedes its elected empty arrival;
-                            # producer reuse still waits for all four warp arrivals.
-                            if cutlass.const_expr(self.scheduler_phase_mode == "fc1"):
+                                        for row_ng in cutlass.range_constexpr(0, 1):
+                                            cute.copy(smem_tiled_copy_B, tCsB_p[None, row_ng, k_inner_next], tCrB_copy_view[None, row_ng, k_inner_next])
+                                        if cutlass.const_expr(self.mma_tiler[1] == 128):
+                                            cute.copy(
+                                                smem_tiled_copy_SFB,
+                                                tCsSFB_p_filtered[
+                                                    None, None, k_inner_next
+                                                ],
+                                                tCrSFB_copy_view_filtered[
+                                                    None, 0, None, k_inner_next
+                                                ],
+                                            )
+                                    for ng in cutlass.range_constexpr(0, 4 if _cb_idx == 0 else (8 if _cb_idx == 1 else n_groups)):
+                                        if cutlass.const_expr(self.mma_tiler[1] < 128):
+                                            issue_m64n8k64_nvfp4_packed_sf(
+                                                tiled_mma,
+                                                accumulators[None, None, ng],
+                                                tCrA,
+                                                tCrB,
+                                                sfa_word_k0 if cutlass.const_expr(k_inner_mma == 0) else sfa_word_k1,
+                                                rSFBCompactI32,
+                                                n_group=ng,
+                                                active_n_groups=4 if _cb_idx == 0 else (8 if _cb_idx == 1 else n_groups),
+                                                k_inner=k_inner_mma,
+                                                a_dtype=self.a_dtype,
+                                                b_dtype=self.b_dtype,
+                                                sf_dtype=self.sf_dtype,
+                                            )
+                                        else:
+                                            issue_m64n8k64_nvfp4_packed_sfa(
+                                                tiled_mma,
+                                                accumulators[None, None, ng],
+                                                tCrA,
+                                                tCrB,
+                                                sfa_word_k0 if cutlass.const_expr(k_inner_mma == 0) else sfa_word_k1,
+                                                tCrSFB,
+                                                n_group=ng,
+                                                active_n_groups=4 if _cb_idx == 0 else (8 if _cb_idx == 1 else n_groups),
+                                                k_inner=k_inner_mma,
+                                                a_dtype=self.a_dtype,
+                                                b_dtype=self.b_dtype,
+                                                sf_dtype=self.sf_dtype,
+                                            )
+                                if trace_k_detail != cutlass.Int32(0):
+                                    iket.range_pop()
+                                # Experimental: retain a proxy fence in every reader lane.
+                                # Each warp rendezvous precedes its elected empty arrival;
+                                # producer reuse still waits for all four warp arrivals.
+                                # Unconditional generic->async shared proxy fence across all phases
+                                # (fc1/fc2/fused) before releasing TMA stages (prevents B3 tile_n=32 race).
                                 cute.arch.fence_proxy("async.shared", space="cta")
                                 cute.arch.sync_warp()
-                            handle_a.release()
-                            handle_b.release()
+                                handle_a.release()
+                                handle_b.release()
 
-                        if cutlass.const_expr(green_trace is not None):
-                            if compute_warp == cutlass.Int32(0):
-                                if lane_idx == cutlass.Int32(0):
-                                    k2_trace_mainloop_ns += (
-                                        read_globaltimer()
-                                        - k2_trace_mainloop_start
-                                    )
-                        trace_post_mainloop_start = cutlass.Int64(0)
-                        if cutlass.const_expr(green_trace is not None):
-                            if compute_warp == cutlass.Int32(0):
-                                if lane_idx == cutlass.Int32(0):
-                                    trace_post_mainloop_start = read_globaltimer()
-                        iket.range_pop()
-                        if self.scheduler_phase_mode != "fc2" and is_phase_linear1:
-                            iket.range_push("sm120_fc1_epilogue")
-                            real_fc1_output, _ = ext.get_gmem_tensor(
-                                "c", fc1_output_gemm, work_tile_info,
-                            )
-                            real_fc1_output_sf, _ = ext.get_gmem_tensor(
-                                "sfc", fc1_output_sf_gemm, work_tile_info,
-                            )
-                            if cutlass.const_expr(token_comm_args is not None):
-                                real_topk_scores, _ = ext.get_gmem_tensor(
-                                    "topk", topk_scores, work_tile_info,
+                            if cutlass.const_expr(green_trace is not None):
+                                if compute_warp == cutlass.Int32(0):
+                                    if lane_idx == cutlass.Int32(0):
+                                        k2_trace_mainloop_ns += (
+                                            read_globaltimer()
+                                            - k2_trace_mainloop_start
+                                        )
+                            trace_post_mainloop_start = cutlass.Int64(0)
+                            if cutlass.const_expr(green_trace is not None):
+                                if compute_warp == cutlass.Int32(0):
+                                    if lane_idx == cutlass.Int32(0):
+                                        trace_post_mainloop_start = read_globaltimer()
+                            iket.range_pop()
+                            if self.scheduler_phase_mode != "fc2" and is_phase_linear1:
+                                iket.range_push("sm120_fc1_epilogue")
+                                real_fc1_output, _ = ext.get_gmem_tensor(
+                                    "c", fc1_output_gemm, work_tile_info,
                                 )
-                            fc1_col_base = (
-                                work_tile_info.tile_m_idx * cutlass.Int32(downproj_per_cta)
-                            )
-                            tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(
-                                self.mma_tiler[1]
-                            )
-                            # SF tensor K coordinates are element coordinates.  The
-                            # within-block vec mode is stride-zero, so block starts
-                            # are 0, sf_vec_size, 2*sf_vec_size, ... .
-                            warp_pair = compute_warp // cutlass.Int32(2)
-                            sf_col = fc1_col_base + warp_pair * cutlass.Int32(16)
-                            fc1_alpha_value = cutlass.Float32(1.0)
-                            fc1_norm_value = cutlass.Float32(1.0)
-                            if cutlass.const_expr(fc1_alpha is not None):
-                                fc1_alpha_value = cutlass.Float32(
-                                    fc1_alpha[work_tile_info.expert_idx]
+                                real_fc1_output_sf, _ = ext.get_gmem_tensor(
+                                    "sfc", fc1_output_sf_gemm, work_tile_info,
                                 )
-                            if cutlass.const_expr(fc1_norm_const is not None):
-                                fc1_norm_value = cutlass.Float32(
-                                    fc1_norm_const[work_tile_info.expert_idx]
-                                )
-
-                            for ng_pair in cutlass.range_constexpr(0, 8 // 2):
-                                acc0 = accumulators[None, None, ng_pair * 2]
-                                acc1 = accumulators[None, None, ng_pair * 2 + 1]
-
-                                token0 = lane_t * cutlass.Int32(2)
-                                token1 = token0 + cutlass.Int32(1)
-                                token2 = token0 + cutlass.Int32(MMA_N)
-                                token3 = token1 + cutlass.Int32(MMA_N)
-                                token_pair_base = cutlass.Int32(ng_pair * 2 * MMA_N)
-                                tile_token0 = token_pair_base + token0
-                                tile_token1 = token_pair_base + token1
-                                tile_token2 = token_pair_base + token2
-                                tile_token3 = token_pair_base + token3
-
-                                gate0 = acc0[0] * fc1_alpha_value
-                                gate1 = acc0[1] * fc1_alpha_value
-                                gate2 = acc1[0] * fc1_alpha_value
-                                gate3 = acc1[1] * fc1_alpha_value
-                                up0 = acc0[2] * fc1_alpha_value
-                                up1 = acc0[3] * fc1_alpha_value
-                                up2 = acc1[2] * fc1_alpha_value
-                                up3 = acc1[3] * fc1_alpha_value
-                                if cutlass.const_expr(self.gate_up_clamp is not None):
-                                    limit = cutlass.Float32(self.gate_up_clamp)
-                                    gate0 = clamp_gate_upper_f32(gate0, limit)
-                                    gate1 = clamp_gate_upper_f32(gate1, limit)
-                                    gate2 = clamp_gate_upper_f32(gate2, limit)
-                                    gate3 = clamp_gate_upper_f32(gate3, limit)
-                                    up0 = clamp_symmetric_f32(up0, limit)
-                                    up1 = clamp_symmetric_f32(up1, limit)
-                                    up2 = clamp_symmetric_f32(up2, limit)
-                                    up3 = clamp_symmetric_f32(up3, limit)
-                                val0 = up0 * gate0 * cute.arch.rcp_approx(
-                                    cute.math.exp2(gate0 * (-Log2E))
-                                    + cutlass.Float32(1.0)
-                                )
-                                val1 = up1 * gate1 * cute.arch.rcp_approx(
-                                    cute.math.exp2(gate1 * (-Log2E))
-                                    + cutlass.Float32(1.0)
-                                )
-                                val2 = up2 * gate2 * cute.arch.rcp_approx(
-                                    cute.math.exp2(gate2 * (-Log2E))
-                                    + cutlass.Float32(1.0)
-                                )
-                                val3 = up3 * gate3 * cute.arch.rcp_approx(
-                                    cute.math.exp2(gate3 * (-Log2E))
-                                    + cutlass.Float32(1.0)
-                                )
-
-                                raw_token0 = tile_token_base + tile_token0
-                                raw_token1 = tile_token_base + tile_token1
-                                raw_token2 = tile_token_base + tile_token2
-                                raw_token3 = tile_token_base + tile_token3
                                 if cutlass.const_expr(token_comm_args is not None):
-                                    if tile_token0 < work_tile_info.valid_tokens_in_tile:
-                                        val0 = val0 * cutlass.Float32(
-                                            real_topk_scores[raw_token0]
-                                        )
-                                    if tile_token1 < work_tile_info.valid_tokens_in_tile:
-                                        val1 = val1 * cutlass.Float32(
-                                            real_topk_scores[raw_token1]
-                                        )
-                                    if tile_token2 < work_tile_info.valid_tokens_in_tile:
-                                        val2 = val2 * cutlass.Float32(
-                                            real_topk_scores[raw_token2]
-                                        )
-                                    if tile_token3 < work_tile_info.valid_tokens_in_tile:
-                                        val3 = val3 * cutlass.Float32(
-                                            real_topk_scores[raw_token3]
-                                        )
-
-                                if tile_token0 >= work_tile_info.valid_tokens_in_tile:
-                                    val0 = cutlass.Float32(0.0)
-                                if tile_token1 >= work_tile_info.valid_tokens_in_tile:
-                                    val1 = cutlass.Float32(0.0)
-                                if tile_token2 >= work_tile_info.valid_tokens_in_tile:
-                                    val2 = cutlass.Float32(0.0)
-                                if tile_token3 >= work_tile_info.valid_tokens_in_tile:
-                                    val3 = cutlass.Float32(0.0)
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_push("sm120_fc1_epi_amax_reduce")
-                                amax0 = cute.math.absf(val0)
-                                amax1 = cute.math.absf(val1)
-                                amax2 = cute.math.absf(val2)
-                                amax3 = cute.math.absf(val3)
-                                for xor_mask in (4, 8, 16):
-                                    peer_lane = lane_idx ^ cutlass.Int32(xor_mask)
-                                    amax0 = cute.arch.fmax(
-                                        amax0, cute.arch.shuffle_sync(amax0, peer_lane)
+                                    real_topk_scores, _ = ext.get_gmem_tensor(
+                                        "topk", topk_scores, work_tile_info,
                                     )
-                                    amax1 = cute.arch.fmax(
-                                        amax1, cute.arch.shuffle_sync(amax1, peer_lane)
-                                    )
-                                    amax2 = cute.arch.fmax(
-                                        amax2, cute.arch.shuffle_sync(amax2, peer_lane)
-                                    )
-                                    amax3 = cute.arch.fmax(
-                                        amax3, cute.arch.shuffle_sync(amax3, peer_lane)
-                                    )
-                                if lane_g == cutlass.Int32(0):
-                                    sFc1Swiglu[token0, compute_warp] = amax0
-                                    sFc1Swiglu[token1, compute_warp] = amax1
-                                    sFc1Swiglu[token2, compute_warp] = amax2
-                                    sFc1Swiglu[token3, compute_warp] = amax3
-
-                                cute.arch.barrier(
-                                    barrier_id=self.epilog_sync_bar_id,
-                                    number_of_threads=32 * len(self.compute_warp_id),
+                                fc1_col_base = (
+                                    work_tile_info.tile_m_idx * cutlass.Int32(downproj_per_cta)
                                 )
+                                tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(
+                                    self.mma_tiler[1]
+                                )
+                                # SF tensor K coordinates are element coordinates.  The
+                                # within-block vec mode is stride-zero, so block starts
+                                # are 0, sf_vec_size, 2*sf_vec_size, ... .
+                                warp_pair = compute_warp // cutlass.Int32(2)
+                                sf_col = fc1_col_base + warp_pair * cutlass.Int32(16)
+                                fc1_alpha_value = cutlass.Float32(1.0)
+                                fc1_norm_value = cutlass.Float32(1.0)
+                                if cutlass.const_expr(fc1_alpha is not None):
+                                    fc1_alpha_value = cutlass.Float32(
+                                        fc1_alpha[work_tile_info.expert_idx]
+                                    )
+                                if cutlass.const_expr(fc1_norm_const is not None):
+                                    fc1_norm_value = cutlass.Float32(
+                                        fc1_norm_const[work_tile_info.expert_idx]
+                                    )
 
-                                amax0 = cutlass.Float32(0.0)
-                                amax1 = cutlass.Float32(0.0)
-                                amax2 = cutlass.Float32(0.0)
-                                amax3 = cutlass.Float32(0.0)
-                                if lane_g == cutlass.Int32(0):
-                                    pair_first_warp = warp_pair * cutlass.Int32(2)
-                                    for warp_offset in cutlass.range_constexpr(0, 2):
-                                        warp = pair_first_warp + cutlass.Int32(warp_offset)
+                                for ng_pair in cutlass.range_constexpr(0, (4 if _cb_idx == 0 else (8 if _cb_idx == 1 else n_groups)) // 2):
+                                    acc0 = accumulators[None, None, ng_pair * 2]
+                                    acc1 = accumulators[None, None, ng_pair * 2 + 1]
+
+                                    token0 = lane_t * cutlass.Int32(2)
+                                    token1 = token0 + cutlass.Int32(1)
+                                    token2 = token0 + cutlass.Int32(MMA_N)
+                                    token3 = token1 + cutlass.Int32(MMA_N)
+                                    token_pair_base = cutlass.Int32(ng_pair * 2 * MMA_N)
+                                    tile_token0 = token_pair_base + token0
+                                    tile_token1 = token_pair_base + token1
+                                    tile_token2 = token_pair_base + token2
+                                    tile_token3 = token_pair_base + token3
+
+                                    gate0 = acc0[0] * fc1_alpha_value
+                                    gate1 = acc0[1] * fc1_alpha_value
+                                    gate2 = acc1[0] * fc1_alpha_value
+                                    gate3 = acc1[1] * fc1_alpha_value
+                                    up0 = acc0[2] * fc1_alpha_value
+                                    up1 = acc0[3] * fc1_alpha_value
+                                    up2 = acc1[2] * fc1_alpha_value
+                                    up3 = acc1[3] * fc1_alpha_value
+                                    if cutlass.const_expr(self.gate_up_clamp is not None):
+                                        limit = cutlass.Float32(self.gate_up_clamp)
+                                        gate0 = clamp_gate_upper_f32(gate0, limit)
+                                        gate1 = clamp_gate_upper_f32(gate1, limit)
+                                        gate2 = clamp_gate_upper_f32(gate2, limit)
+                                        gate3 = clamp_gate_upper_f32(gate3, limit)
+                                        up0 = clamp_symmetric_f32(up0, limit)
+                                        up1 = clamp_symmetric_f32(up1, limit)
+                                        up2 = clamp_symmetric_f32(up2, limit)
+                                        up3 = clamp_symmetric_f32(up3, limit)
+                                    val0 = up0 * gate0 * cute.arch.rcp_approx(
+                                        cute.math.exp2(gate0 * (-Log2E))
+                                        + cutlass.Float32(1.0)
+                                    )
+                                    val1 = up1 * gate1 * cute.arch.rcp_approx(
+                                        cute.math.exp2(gate1 * (-Log2E))
+                                        + cutlass.Float32(1.0)
+                                    )
+                                    val2 = up2 * gate2 * cute.arch.rcp_approx(
+                                        cute.math.exp2(gate2 * (-Log2E))
+                                        + cutlass.Float32(1.0)
+                                    )
+                                    val3 = up3 * gate3 * cute.arch.rcp_approx(
+                                        cute.math.exp2(gate3 * (-Log2E))
+                                        + cutlass.Float32(1.0)
+                                    )
+
+                                    raw_token0 = tile_token_base + tile_token0
+                                    raw_token1 = tile_token_base + tile_token1
+                                    raw_token2 = tile_token_base + tile_token2
+                                    raw_token3 = tile_token_base + tile_token3
+                                    if cutlass.const_expr(token_comm_args is not None):
+                                        if tile_token0 < work_tile_info.valid_tokens_in_tile:
+                                            val0 = val0 * cutlass.Float32(
+                                                real_topk_scores[raw_token0]
+                                            )
+                                        if tile_token1 < work_tile_info.valid_tokens_in_tile:
+                                            val1 = val1 * cutlass.Float32(
+                                                real_topk_scores[raw_token1]
+                                            )
+                                        if tile_token2 < work_tile_info.valid_tokens_in_tile:
+                                            val2 = val2 * cutlass.Float32(
+                                                real_topk_scores[raw_token2]
+                                            )
+                                        if tile_token3 < work_tile_info.valid_tokens_in_tile:
+                                            val3 = val3 * cutlass.Float32(
+                                                real_topk_scores[raw_token3]
+                                            )
+
+                                    if tile_token0 >= work_tile_info.valid_tokens_in_tile:
+                                        val0 = cutlass.Float32(0.0)
+                                    if tile_token1 >= work_tile_info.valid_tokens_in_tile:
+                                        val1 = cutlass.Float32(0.0)
+                                    if tile_token2 >= work_tile_info.valid_tokens_in_tile:
+                                        val2 = cutlass.Float32(0.0)
+                                    if tile_token3 >= work_tile_info.valid_tokens_in_tile:
+                                        val3 = cutlass.Float32(0.0)
+                                    if trace_compute_detail != cutlass.Int32(0):
+                                        iket.range_push("sm120_fc1_epi_amax_reduce")
+                                    amax0 = cute.math.absf(val0)
+                                    amax1 = cute.math.absf(val1)
+                                    amax2 = cute.math.absf(val2)
+                                    amax3 = cute.math.absf(val3)
+                                    for xor_mask in (4, 8, 16):
+                                        peer_lane = lane_idx ^ cutlass.Int32(xor_mask)
                                         amax0 = cute.arch.fmax(
-                                            amax0, sFc1Swiglu[token0, warp]
+                                            amax0, cute.arch.shuffle_sync(amax0, peer_lane)
                                         )
                                         amax1 = cute.arch.fmax(
-                                            amax1, sFc1Swiglu[token1, warp]
+                                            amax1, cute.arch.shuffle_sync(amax1, peer_lane)
                                         )
                                         amax2 = cute.arch.fmax(
-                                            amax2, sFc1Swiglu[token2, warp]
+                                            amax2, cute.arch.shuffle_sync(amax2, peer_lane)
                                         )
                                         amax3 = cute.arch.fmax(
-                                            amax3, sFc1Swiglu[token3, warp]
+                                            amax3, cute.arch.shuffle_sync(amax3, peer_lane)
                                         )
-                                amax0 = cute.arch.shuffle_sync(amax0, lane_t)
-                                amax1 = cute.arch.shuffle_sync(amax1, lane_t)
-                                amax2 = cute.arch.shuffle_sync(amax2, lane_t)
-                                amax3 = cute.arch.shuffle_sync(amax3, lane_t)
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_pop()
+                                    if lane_g == cutlass.Int32(0):
+                                        sFc1Swiglu[token0, compute_warp] = amax0
+                                        sFc1Swiglu[token1, compute_warp] = amax1
+                                        sFc1Swiglu[token2, compute_warp] = amax2
+                                        sFc1Swiglu[token3, compute_warp] = amax3
 
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_push("sm120_fc1_epi_quant_pack")
-                                raw_scale0 = cute.arch.fmin(
-                                    cutlass.Float32(Fp8E4M3FNMax),
-                                    amax0 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                    * fc1_norm_value,
-                                )
-                                raw_scale1 = cute.arch.fmin(
-                                    cutlass.Float32(Fp8E4M3FNMax),
-                                    amax1 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                    * fc1_norm_value,
-                                )
-                                raw_scale2 = cute.arch.fmin(
-                                    cutlass.Float32(Fp8E4M3FNMax),
-                                    amax2 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                    * fc1_norm_value,
-                                )
-                                raw_scale3 = cute.arch.fmin(
-                                    cutlass.Float32(Fp8E4M3FNMax),
-                                    amax3 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                    * fc1_norm_value,
-                                )
-                                scale0 = cvt_f32_to_f8_to_f32(raw_scale0, self.sf_dtype)
-                                scale1 = cvt_f32_to_f8_to_f32(raw_scale1, self.sf_dtype)
-                                scale2 = cvt_f32_to_f8_to_f32(raw_scale2, self.sf_dtype)
-                                scale3 = cvt_f32_to_f8_to_f32(raw_scale3, self.sf_dtype)
-                                inv0 = cutlass.Float32(0.0)
-                                inv1 = cutlass.Float32(0.0)
-                                inv2 = cutlass.Float32(0.0)
-                                inv3 = cutlass.Float32(0.0)
-                                if scale0 > cutlass.Float32(0.0):
-                                    inv0 = cute.arch.fmin(
-                                        cute.arch.rcp_approx(scale0) * fc1_norm_value,
-                                        cutlass.Float32(Fp32Max),
-                                    )
-                                if scale1 > cutlass.Float32(0.0):
-                                    inv1 = cute.arch.fmin(
-                                        cute.arch.rcp_approx(scale1) * fc1_norm_value,
-                                        cutlass.Float32(Fp32Max),
-                                    )
-                                if scale2 > cutlass.Float32(0.0):
-                                    inv2 = cute.arch.fmin(
-                                        cute.arch.rcp_approx(scale2) * fc1_norm_value,
-                                        cutlass.Float32(Fp32Max),
-                                    )
-                                if scale3 > cutlass.Float32(0.0):
-                                    inv3 = cute.arch.fmin(
-                                        cute.arch.rcp_approx(scale3) * fc1_norm_value,
-                                        cutlass.Float32(Fp32Max),
+                                    cute.arch.barrier(
+                                        barrier_id=self.epilog_sync_bar_id,
+                                        number_of_threads=32 * len(self.compute_warp_id),
                                     )
 
-                                if (
-                                    lane_g == cutlass.Int32(0)
-                                    and (compute_warp & cutlass.Int32(1)) == cutlass.Int32(0)
-                                ):
+                                    amax0 = cutlass.Float32(0.0)
+                                    amax1 = cutlass.Float32(0.0)
+                                    amax2 = cutlass.Float32(0.0)
+                                    amax3 = cutlass.Float32(0.0)
+                                    if lane_g == cutlass.Int32(0):
+                                        pair_first_warp = warp_pair * cutlass.Int32(2)
+                                        for warp_offset in cutlass.range_constexpr(0, 2):
+                                            warp = pair_first_warp + cutlass.Int32(warp_offset)
+                                            amax0 = cute.arch.fmax(
+                                                amax0, sFc1Swiglu[token0, warp]
+                                            )
+                                            amax1 = cute.arch.fmax(
+                                                amax1, sFc1Swiglu[token1, warp]
+                                            )
+                                            amax2 = cute.arch.fmax(
+                                                amax2, sFc1Swiglu[token2, warp]
+                                            )
+                                            amax3 = cute.arch.fmax(
+                                                amax3, sFc1Swiglu[token3, warp]
+                                            )
+                                    amax0 = cute.arch.shuffle_sync(amax0, lane_t)
+                                    amax1 = cute.arch.shuffle_sync(amax1, lane_t)
+                                    amax2 = cute.arch.shuffle_sync(amax2, lane_t)
+                                    amax3 = cute.arch.shuffle_sync(amax3, lane_t)
+                                    if trace_compute_detail != cutlass.Int32(0):
+                                        iket.range_pop()
+
+                                    if trace_compute_detail != cutlass.Int32(0):
+                                        iket.range_push("sm120_fc1_epi_quant_pack")
+                                    raw_scale0 = cute.arch.fmin(
+                                        cutlass.Float32(Fp8E4M3FNMax),
+                                        amax0 * cutlass.Float32(Nvfp4E2M1RcpLimit)
+                                        * fc1_norm_value,
+                                    )
+                                    raw_scale1 = cute.arch.fmin(
+                                        cutlass.Float32(Fp8E4M3FNMax),
+                                        amax1 * cutlass.Float32(Nvfp4E2M1RcpLimit)
+                                        * fc1_norm_value,
+                                    )
+                                    raw_scale2 = cute.arch.fmin(
+                                        cutlass.Float32(Fp8E4M3FNMax),
+                                        amax2 * cutlass.Float32(Nvfp4E2M1RcpLimit)
+                                        * fc1_norm_value,
+                                    )
+                                    raw_scale3 = cute.arch.fmin(
+                                        cutlass.Float32(Fp8E4M3FNMax),
+                                        amax3 * cutlass.Float32(Nvfp4E2M1RcpLimit)
+                                        * fc1_norm_value,
+                                    )
+                                    scale0 = cvt_f32_to_f8_to_f32(raw_scale0, self.sf_dtype)
+                                    scale1 = cvt_f32_to_f8_to_f32(raw_scale1, self.sf_dtype)
+                                    scale2 = cvt_f32_to_f8_to_f32(raw_scale2, self.sf_dtype)
+                                    scale3 = cvt_f32_to_f8_to_f32(raw_scale3, self.sf_dtype)
+                                    inv0 = cutlass.Float32(0.0)
+                                    inv1 = cutlass.Float32(0.0)
+                                    inv2 = cutlass.Float32(0.0)
+                                    inv3 = cutlass.Float32(0.0)
+                                    if scale0 > cutlass.Float32(0.0):
+                                        inv0 = cute.arch.fmin(
+                                            cute.arch.rcp_approx(scale0) * fc1_norm_value,
+                                            cutlass.Float32(Fp32Max),
+                                        )
+                                    if scale1 > cutlass.Float32(0.0):
+                                        inv1 = cute.arch.fmin(
+                                            cute.arch.rcp_approx(scale1) * fc1_norm_value,
+                                            cutlass.Float32(Fp32Max),
+                                        )
+                                    if scale2 > cutlass.Float32(0.0):
+                                        inv2 = cute.arch.fmin(
+                                            cute.arch.rcp_approx(scale2) * fc1_norm_value,
+                                            cutlass.Float32(Fp32Max),
+                                        )
+                                    if scale3 > cutlass.Float32(0.0):
+                                        inv3 = cute.arch.fmin(
+                                            cute.arch.rcp_approx(scale3) * fc1_norm_value,
+                                            cutlass.Float32(Fp32Max),
+                                        )
+
+                                    if (
+                                        lane_g == cutlass.Int32(0)
+                                        and (compute_warp & cutlass.Int32(1)) == cutlass.Int32(0)
+                                    ):
+                                        if tile_token0 < work_tile_info.valid_tokens_in_tile:
+                                            real_fc1_output_sf[raw_token0, sf_col, 0] = (
+                                                raw_scale0
+                                            ).to(self.sf_dtype)
+                                        if tile_token1 < work_tile_info.valid_tokens_in_tile:
+                                            real_fc1_output_sf[raw_token1, sf_col, 0] = (
+                                                raw_scale1
+                                            ).to(self.sf_dtype)
+                                        if tile_token2 < work_tile_info.valid_tokens_in_tile:
+                                            real_fc1_output_sf[raw_token2, sf_col, 0] = (
+                                                raw_scale2
+                                            ).to(self.sf_dtype)
+                                        if tile_token3 < work_tile_info.valid_tokens_in_tile:
+                                            real_fc1_output_sf[raw_token3, sf_col, 0] = (
+                                                raw_scale3
+                                            ).to(self.sf_dtype)
+
+                                    q0 = cutlass.Float32(0.0)
+                                    q1 = cutlass.Float32(0.0)
+                                    q2 = cutlass.Float32(0.0)
+                                    q3 = cutlass.Float32(0.0)
                                     if tile_token0 < work_tile_info.valid_tokens_in_tile:
-                                        real_fc1_output_sf[raw_token0, sf_col, 0] = (
-                                            raw_scale0
-                                        ).to(self.sf_dtype)
+                                        q0 = val0 * inv0
                                     if tile_token1 < work_tile_info.valid_tokens_in_tile:
-                                        real_fc1_output_sf[raw_token1, sf_col, 0] = (
-                                            raw_scale1
-                                        ).to(self.sf_dtype)
+                                        q1 = val1 * inv1
                                     if tile_token2 < work_tile_info.valid_tokens_in_tile:
-                                        real_fc1_output_sf[raw_token2, sf_col, 0] = (
-                                            raw_scale2
-                                        ).to(self.sf_dtype)
+                                        q2 = val2 * inv2
                                     if tile_token3 < work_tile_info.valid_tokens_in_tile:
-                                        real_fc1_output_sf[raw_token3, sf_col, 0] = (
-                                            raw_scale3
-                                        ).to(self.sf_dtype)
+                                        q3 = val3 * inv3
 
-                                q0 = cutlass.Float32(0.0)
-                                q1 = cutlass.Float32(0.0)
-                                q2 = cutlass.Float32(0.0)
-                                q3 = cutlass.Float32(0.0)
-                                if tile_token0 < work_tile_info.valid_tokens_in_tile:
-                                    q0 = val0 * inv0
-                                if tile_token1 < work_tile_info.valid_tokens_in_tile:
-                                    q1 = val1 * inv1
-                                if tile_token2 < work_tile_info.valid_tokens_in_tile:
-                                    q2 = val2 * inv2
-                                if tile_token3 < work_tile_info.valid_tokens_in_tile:
-                                    q3 = val3 * inv3
+                                    rFc1OutputLocal[0] = q0
+                                    rFc1OutputLocal[1] = q1
+                                    rFc1OutputLocal[2] = q2
+                                    rFc1OutputLocal[3] = q3
+                                    partner_lane = lane_idx ^ cutlass.Int32(4)
+                                    peer_q0 = cute.arch.shuffle_sync(q0, partner_lane)
+                                    peer_q1 = cute.arch.shuffle_sync(q1, partner_lane)
+                                    peer_q2 = cute.arch.shuffle_sync(q2, partner_lane)
+                                    peer_q3 = cute.arch.shuffle_sync(q3, partner_lane)
+                                    if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
+                                        byte_col = (
+                                            compute_warp * cutlass.Int32(4)
+                                            + (lane_g >> cutlass.Int32(1))
+                                        )
+                                        sFc1OutputBytes[tile_token0, byte_col] = pack_e2m1x2(
+                                            q0, peer_q0
+                                        )
+                                        sFc1OutputBytes[tile_token1, byte_col] = pack_e2m1x2(
+                                            q1, peer_q1
+                                        )
+                                        sFc1OutputBytes[tile_token2, byte_col] = pack_e2m1x2(
+                                            q2, peer_q2
+                                        )
+                                        sFc1OutputBytes[tile_token3, byte_col] = pack_e2m1x2(
+                                            q3, peer_q3
+                                        )
+                                    if trace_compute_detail != cutlass.Int32(0):
+                                        iket.range_pop()
 
-                                rFc1OutputLocal[0] = q0
-                                rFc1OutputLocal[1] = q1
-                                rFc1OutputLocal[2] = q2
-                                rFc1OutputLocal[3] = q3
-                                partner_lane = lane_idx ^ cutlass.Int32(4)
-                                peer_q0 = cute.arch.shuffle_sync(q0, partner_lane)
-                                peer_q1 = cute.arch.shuffle_sync(q1, partner_lane)
-                                peer_q2 = cute.arch.shuffle_sync(q2, partner_lane)
-                                peer_q3 = cute.arch.shuffle_sync(q3, partner_lane)
-                                if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
-                                    byte_col = (
-                                        compute_warp * cutlass.Int32(4)
-                                        + (lane_g >> cutlass.Int32(1))
+                                    if trace_compute_detail != cutlass.Int32(0):
+                                        iket.range_push("sm120_fc1_epi_pack_smem")
+                                    cute.arch.barrier(
+                                        barrier_id=self.epilog_sync_bar_id,
+                                        number_of_threads=32 * len(self.compute_warp_id),
                                     )
-                                    sFc1OutputBytes[tile_token0, byte_col] = pack_e2m1x2(
-                                        q0, peer_q0
-                                    )
-                                    sFc1OutputBytes[tile_token1, byte_col] = pack_e2m1x2(
-                                        q1, peer_q1
-                                    )
-                                    sFc1OutputBytes[tile_token2, byte_col] = pack_e2m1x2(
-                                        q2, peer_q2
-                                    )
-                                    sFc1OutputBytes[tile_token3, byte_col] = pack_e2m1x2(
-                                        q3, peer_q3
-                                    )
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_pop()
+                                    if trace_compute_detail != cutlass.Int32(0):
+                                        iket.range_pop()
 
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_push("sm120_fc1_epi_pack_smem")
+                                chunks_per_row = downproj_per_cta // 8
+                                # N16 has fewer chunks than compute threads. Round up;
+                                # the existing valid-token guard protects every GMEM store
+                                # and the corresponding scratch load for inactive threads.
+                                store_iters = (
+                                    self.mma_tiler[1] * chunks_per_row
+                                    + 32 * len(self.compute_warp_id) - 1
+                                ) // (32 * len(self.compute_warp_id))
+                                for store_iter in cutlass.range_constexpr(
+                                    0, store_iters
+                                ):
+                                    linear_chunk = (
+                                        tidx
+                                        + cutlass.Int32(
+                                            store_iter
+                                            * 32
+                                            * len(self.compute_warp_id)
+                                        )
+                                    )
+                                    store_token = linear_chunk // cutlass.Int32(
+                                        chunks_per_row
+                                    )
+                                    store_byte = (
+                                        linear_chunk
+                                        % cutlass.Int32(chunks_per_row)
+                                    ) * cutlass.Int32(4)
+                                    scratch_ptr = (
+                                        sFc1OutputBytes.iterator
+                                        + store_token * cutlass.Int32(downproj_per_cta // 2)
+                                        + store_byte
+                                    ).align(4)
+                                    scratch_i32 = cute.make_tensor(
+                                        cute.recast_ptr(scratch_ptr, dtype=cutlass.Int32),
+                                        cute.make_layout(1),
+                                    )
+                                    if (
+                                        store_token
+                                        < work_tile_info.valid_tokens_in_tile
+                                    ):
+                                        output_row = tile_token_base + store_token
+                                        output_col = fc1_col_base + store_byte * cutlass.Int32(2)
+                                        output_ptr = (
+                                            cute.recast_ptr(
+                                                real_fc1_output.iterator,
+                                                dtype=cutlass.Uint8,
+                                            )
+                                            + output_row
+                                            * (
+                                                real_fc1_output.stride[0]
+                                                // cutlass.Int32(2)
+                                            )
+                                            + output_col // cutlass.Int32(2)
+                                        ).align(4)
+                                        output_i32 = cute.make_tensor(
+                                            cute.recast_ptr(
+                                                output_ptr,
+                                                dtype=cutlass.Int32,
+                                            ),
+                                            cute.make_layout(1),
+                                        )
+                                        output_i32[0] = scratch_i32[0]
+                                # K2 consumes this rank-local expert-pool data from a
+                                # distinct Green Context. GPU scope orders the local HBM
+                                # stores; the K2 TMA warp performs the async-proxy acquire.
+                                cute.arch.fence_acq_rel_gpu()
                                 cute.arch.barrier(
                                     barrier_id=self.epilog_sync_bar_id,
                                     number_of_threads=32 * len(self.compute_warp_id),
                                 )
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_pop()
-
-                            chunks_per_row = downproj_per_cta // 8
-                            # N16 has fewer chunks than compute threads. Round up;
-                            # the existing valid-token guard protects every GMEM store
-                            # and the corresponding scratch load for inactive threads.
-                            store_iters = (
-                                self.mma_tiler[1] * chunks_per_row
-                                + 32 * len(self.compute_warp_id) - 1
-                            ) // (32 * len(self.compute_warp_id))
-                            for store_iter in cutlass.range_constexpr(
-                                0, store_iters
-                            ):
-                                linear_chunk = (
-                                    tidx
-                                    + cutlass.Int32(
-                                        store_iter
-                                        * 32
-                                        * len(self.compute_warp_id)
-                                    )
-                                )
-                                store_token = linear_chunk // cutlass.Int32(
-                                    chunks_per_row
-                                )
-                                store_byte = (
-                                    linear_chunk
-                                    % cutlass.Int32(chunks_per_row)
-                                ) * cutlass.Int32(4)
-                                scratch_ptr = (
-                                    sFc1OutputBytes.iterator
-                                    + store_token * cutlass.Int32(downproj_per_cta // 2)
-                                    + store_byte
-                                ).align(4)
-                                scratch_i32 = cute.make_tensor(
-                                    cute.recast_ptr(scratch_ptr, dtype=cutlass.Int32),
-                                    cute.make_layout(1),
-                                )
-                                if (
-                                    store_token
-                                    < work_tile_info.valid_tokens_in_tile
+                                if cutlass.const_expr(
+                                    self.fc1_producer_tiles_per_ready_block == 1
                                 ):
-                                    output_row = tile_token_base + store_token
-                                    output_col = fc1_col_base + store_byte * cutlass.Int32(2)
-                                    output_ptr = (
-                                        cute.recast_ptr(
-                                            real_fc1_output.iterator,
-                                            dtype=cutlass.Uint8,
-                                        )
-                                        + output_row
-                                        * (
-                                            real_fc1_output.stride[0]
-                                            // cutlass.Int32(2)
-                                        )
-                                        + output_col // cutlass.Int32(2)
-                                    ).align(4)
-                                    output_i32 = cute.make_tensor(
-                                        cute.recast_ptr(
-                                            output_ptr,
-                                            dtype=cutlass.Int32,
-                                        ),
-                                        cute.make_layout(1),
+                                    counter_slot = (
+                                        work_tile_info.cumulative_token_block_count
+                                        + work_tile_info.tile_n_idx
                                     )
-                                    output_i32[0] = scratch_i32[0]
-                            # K2 consumes this rank-local expert-pool data from a
-                            # distinct Green Context. GPU scope orders the local HBM
-                            # stores; the K2 TMA warp performs the async-proxy acquire.
-                            cute.arch.fence_acq_rel_gpu()
-                            cute.arch.barrier(
-                                barrier_id=self.epilog_sync_bar_id,
-                                number_of_threads=32 * len(self.compute_warp_id),
-                            )
-                            if cutlass.const_expr(
-                                self.fc1_producer_tiles_per_ready_block == 1
-                            ):
-                                counter_slot = (
-                                    work_tile_info.cumulative_token_block_count
-                                    + work_tile_info.tile_n_idx
-                                )
-                            else:
-                                counter_slot = (
-                                    work_tile_info.cumulative_token_block_count
-                                    + (
-                                        work_tile_info.tile_n_idx
-                                        // cutlass.Int32(
+                                else:
+                                    counter_slot = (
+                                        work_tile_info.cumulative_token_block_count
+                                        + (
+                                            work_tile_info.tile_n_idx
+                                            // cutlass.Int32(
+                                                self.fc1_producer_tiles_per_ready_block
+                                            )
+                                        )
+                                        * cutlass.Int32(
                                             self.fc1_producer_tiles_per_ready_block
                                         )
                                     )
-                                    * cutlass.Int32(
-                                        self.fc1_producer_tiles_per_ready_block
-                                    )
-                                )
-                            if cutlass.const_expr(token_comm_args is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    ready_bundle_idx = (
-                                        work_tile_info.tile_m_idx
-                                        // cutlass.Int32(
-                                            fc1_tiles_per_fc2_k_tile
-                                            * self.fc2_ready_bundle_k_tiles
-                                        )
-                                    )
-                                    bundle_begin = (
-                                        ready_bundle_idx
-                                        * cutlass.Int32(self.fc2_ready_bundle_k_tiles)
-                                    )
-                                    bundle_k_tiles = cutlass.min(
-                                        cutlass.Int32(self.fc2_ready_bundle_k_tiles),
-                                        k_tile_cnt_fc2 - bundle_begin,
-                                    )
-                                    ready_old = cutlass.Int32(0)
-                                    if lane_idx == cutlass.Int32(0):
-                                        ready_old = cute.arch.atomic_add(
-                                            fc1_done_counter.iterator
-                                            + counter_slot * fc2_ready_bundle_cnt
-                                            + ready_bundle_idx,
-                                            cutlass.Int32(1),
-                                            # The last completer publishes the K2
-                                            # descriptor.  Acquire the preceding
-                                            # release sequence so that publication
-                                            # transitively exposes every producer
-                                            # CTA's rank-local FC1 data and scale stores.
-                                            sem="acq_rel",
-                                            scope="gpu",
-                                        )
-                                    if cutlass.const_expr(
-                                        k2_ready_queue_state is not None
-                                    ):
-                                        ready_old = cute.arch.shuffle_sync(
-                                            ready_old,
-                                            offset=0,
-                                            mask=0xFFFFFFFF,
-                                            mask_and_clamp=31,
-                                        )
-                                        if cutlass.const_expr(
-                                            self.fc1_producer_tiles_per_ready_block == 1
-                                        ):
-                                            ready_tile_n_idx = (
-                                                work_tile_info.tile_n_idx
-                                            )
-                                            ready_tile_valid_tokens = (
-                                                work_tile_info.valid_tokens_in_tile
-                                            )
-                                            producer_tiles_in_ready_block = (
-                                                cutlass.Int32(1)
-                                            )
-                                        else:
-                                            ready_tile_n_idx = (
-                                                work_tile_info.tile_n_idx
-                                                * cutlass.Int32(self.mma_tiler[1])
-                                                // cutlass.Int32(
-                                                    self.k2_ready_tile_tokens
-                                                )
-                                            )
-                                            packed_expert_count = (
-                                                token_comm_args.expert_recv_count_sum[
-                                                    work_tile_info.expert_idx
-                                                ]
-                                            )
-                                            expert_token_count = cutlass.Int32(
-                                                cutlass.Int64(packed_expert_count)
-                                                & cutlass.Int64(0xFFFFFFFF)
-                                            )
-                                            ready_tile_valid_tokens = cutlass.min(
-                                                cutlass.Int32(
-                                                    self.k2_ready_tile_tokens
-                                                ),
-                                                expert_token_count
-                                                - ready_tile_n_idx
-                                                * cutlass.Int32(
-                                                    self.k2_ready_tile_tokens
-                                                ),
-                                            )
-                                            producer_tiles_in_ready_block = (
-                                                ready_tile_valid_tokens
-                                                + cutlass.Int32(
-                                                    self.fc1_ready_tile_tokens - 1
-                                                )
-                                            ) // cutlass.Int32(
-                                                self.fc1_ready_tile_tokens
-                                            )
-                                        bundle_expected = (
-                                            bundle_k_tiles
-                                            * cutlass.Int32(
+                                if cutlass.const_expr(token_comm_args is not None):
+                                    if compute_warp == cutlass.Int32(0):
+                                        ready_bundle_idx = (
+                                            work_tile_info.tile_m_idx
+                                            // cutlass.Int32(
                                                 fc1_tiles_per_fc2_k_tile
+                                                * self.fc2_ready_bundle_k_tiles
                                             )
-                                            * producer_tiles_in_ready_block
                                         )
-                                        bundle_complete = (
-                                            (ready_old & cutlass.Int32(0xFFFF))
-                                            + cutlass.Int32(1)
-                                            == bundle_expected
+                                        bundle_begin = (
+                                            ready_bundle_idx
+                                            * cutlass.Int32(self.fc2_ready_bundle_k_tiles)
                                         )
-                                        all_bundles_complete = cutlass.Int32(0)
-                                        if bundle_complete:
-                                            completed_bundle_old = cutlass.Int32(0)
-                                            if lane_idx == cutlass.Int32(0):
-                                                # Pack the ready-block bundle count in
-                                                # the high 16 bits of its first
-                                                # contribution counter.  Queue
-                                                # publication must not depend on the
-                                                # final K bundle happening to finish
-                                                # after every earlier bundle.
-                                                completed_bundle_old = cute.arch.atomic_add(
-                                                    fc1_done_counter.iterator
-                                                    + counter_slot * fc2_ready_bundle_cnt,
-                                                    cutlass.Int32(1 << 16),
-                                                    sem="acq_rel",
-                                                    scope="gpu",
-                                                )
-                                            completed_bundle_old = cute.arch.shuffle_sync(
-                                                completed_bundle_old,
+                                        bundle_k_tiles = cutlass.min(
+                                            cutlass.Int32(self.fc2_ready_bundle_k_tiles),
+                                            k_tile_cnt_fc2 - bundle_begin,
+                                        )
+                                        ready_old = cutlass.Int32(0)
+                                        if lane_idx == cutlass.Int32(0):
+                                            ready_old = cute.arch.atomic_add(
+                                                fc1_done_counter.iterator
+                                                + counter_slot * fc2_ready_bundle_cnt
+                                                + ready_bundle_idx,
+                                                cutlass.Int32(1),
+                                                # The last completer publishes the K2
+                                                # descriptor.  Acquire the preceding
+                                                # release sequence so that publication
+                                                # transitively exposes every producer
+                                                # CTA's rank-local FC1 data and scale stores.
+                                                sem="acq_rel",
+                                                scope="gpu",
+                                            )
+                                        if cutlass.const_expr(
+                                            k2_ready_queue_state is not None
+                                            and self.scheduler_phase_mode != "fused"
+                                        ):
+                                            ready_old = cute.arch.shuffle_sync(
+                                                ready_old,
                                                 offset=0,
                                                 mask=0xFFFFFFFF,
                                                 mask_and_clamp=31,
                                             )
-                                            completed_bundle_count = (
-                                                completed_bundle_old
-                                                >> cutlass.Int32(16)
-                                            ) + cutlass.Int32(1)
-                                            if (
-                                                completed_bundle_count
-                                                == cutlass.Int32(fc2_ready_bundle_cnt)
+                                            if cutlass.const_expr(
+                                                self.fc1_producer_tiles_per_ready_block == 1
                                             ):
-                                                all_bundles_complete = cutlass.Int32(1)
-                                        if all_bundles_complete != cutlass.Int32(0):
-                                            # Acquire every FC1 producer's release
-                                            # before this last producer publishes the
-                                            # descriptor and its ready flag.
-                                            cute.arch.fence_acq_rel_gpu()
-                                            hidden_tiles = (
-                                                self.hidden
-                                                + self.fc2_channel_tile
-                                                - 1
-                                            ) // self.fc2_channel_tile
-                                            queue_bundle_count = (
-                                                hidden_tiles
-                                                + self.k2_ready_queue_bundle
-                                                - 1
-                                            ) // self.k2_ready_queue_bundle
-                                            k2_token_tiles_per_ready_block = (
-                                                self.k2_ready_tile_tokens
-                                                // self.k2_token_tile_tokens
-                                            )
-                                            valid_k2_token_tiles = (
-                                                ready_tile_valid_tokens
-                                                + cutlass.Int32(
-                                                    self.k2_token_tile_tokens - 1
+                                                ready_tile_n_idx = (
+                                                    work_tile_info.tile_n_idx
                                                 )
-                                            ) // cutlass.Int32(
-                                                self.k2_token_tile_tokens
-                                            )
-                                            queue_entry_count = (
-                                                cutlass.Int32(queue_bundle_count)
-                                                * valid_k2_token_tiles
-                                            )
-                                            queue_base = cutlass.Int32(0)
-                                            if lane_idx == cutlass.Int32(0):
-                                                queue_base = cute.arch.atomic_add(
-                                                    k2_ready_queue_state.iterator
-                                                    + cutlass.Int32(1),
-                                                    queue_entry_count,
-                                                    scope="gpu",
+                                                ready_tile_valid_tokens = (
+                                                    work_tile_info.valid_tokens_in_tile
                                                 )
-                                            queue_base = cute.arch.shuffle_sync(
-                                                queue_base,
-                                                offset=0,
-                                                mask=0xFFFFFFFF,
-                                                mask_and_clamp=31,
-                                            )
-                                            queue_store_iters = (
-                                                queue_bundle_count
-                                                * k2_token_tiles_per_ready_block
-                                                + 31
-                                            ) // 32
-                                            for queue_store_iter in cutlass.range_constexpr(
-                                                0, queue_store_iters
-                                            ):
-                                                queue_entry_idx = (
-                                                    lane_idx
+                                                producer_tiles_in_ready_block = (
+                                                    cutlass.Int32(1)
+                                                )
+                                            else:
+                                                ready_tile_n_idx = (
+                                                    work_tile_info.tile_n_idx
+                                                    * cutlass.Int32(self.mma_tiler[1])
+                                                    // cutlass.Int32(
+                                                        self.k2_ready_tile_tokens
+                                                    )
+                                                )
+                                                packed_expert_count = (
+                                                    token_comm_args.expert_recv_count_sum[
+                                                        work_tile_info.expert_idx
+                                                    ]
+                                                )
+                                                expert_token_count = cutlass.Int32(
+                                                    cutlass.Int64(packed_expert_count)
+                                                    & cutlass.Int64(0xFFFFFFFF)
+                                                )
+                                                ready_tile_valid_tokens = cutlass.min(
+                                                    cutlass.Int32(
+                                                        self.k2_ready_tile_tokens
+                                                    ),
+                                                    expert_token_count
+                                                    - ready_tile_n_idx
+                                                    * cutlass.Int32(
+                                                        self.k2_ready_tile_tokens
+                                                    ),
+                                                )
+                                                producer_tiles_in_ready_block = (
+                                                    ready_tile_valid_tokens
                                                     + cutlass.Int32(
-                                                        queue_store_iter * 32
+                                                        self.fc1_ready_tile_tokens - 1
                                                     )
+                                                ) // cutlass.Int32(
+                                                    self.fc1_ready_tile_tokens
                                                 )
-                                                if queue_entry_idx < queue_entry_count:
-                                                    k2_token_tile = (
-                                                        queue_entry_idx
-                                                        // cutlass.Int32(
-                                                            queue_bundle_count
-                                                        )
-                                                    )
-                                                    queue_bundle_idx = (
-                                                        queue_entry_idx
-                                                        % cutlass.Int32(
-                                                            queue_bundle_count
-                                                        )
-                                                    )
-                                                    queue_pos = (
-                                                        queue_base + queue_entry_idx
-                                                    )
-                                                    desc_base = (
-                                                        queue_pos * cutlass.Int32(7)
-                                                    )
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(0)
-                                                    ] = work_tile_info.expert_idx
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(1)
-                                                    ] = (
-                                                        ready_tile_n_idx
-                                                        * cutlass.Int32(
-                                                            k2_token_tiles_per_ready_block
-                                                        )
-                                                        + k2_token_tile
-                                                    )
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(2)
-                                                    ] = work_tile_info.cumulative_data_physical_row
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(3)
-                                                    ] = work_tile_info.cumulative_sf_physical_row
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(4)
-                                                    ] = work_tile_info.cumulative_token_block_count
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(5)
-                                                    ] = cutlass.min(
-                                                        cutlass.Int32(
-                                                            self.k2_token_tile_tokens
-                                                        ),
-                                                        ready_tile_valid_tokens
-                                                        - k2_token_tile
-                                                        * cutlass.Int32(
-                                                            self.k2_token_tile_tokens
-                                                        ),
-                                                    )
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(6)
-                                                    ] = (
-                                                        queue_bundle_idx
-                                                        * cutlass.Int32(
-                                                            self.k2_ready_queue_bundle
-                                                        )
-                                                    )
-                                            cute.arch.sync_warp()
-                                            for queue_store_iter in cutlass.range_constexpr(
-                                                0, queue_store_iters
-                                            ):
-                                                queue_entry_idx = (
-                                                    lane_idx
-                                                    + cutlass.Int32(
-                                                        queue_store_iter * 32
-                                                    )
+                                            bundle_expected = (
+                                                bundle_k_tiles
+                                                * cutlass.Int32(
+                                                    fc1_tiles_per_fc2_k_tile
                                                 )
-                                                if queue_entry_idx < queue_entry_count:
-                                                    queue_pos = (
-                                                        queue_base + queue_entry_idx
-                                                    )
-                                                    # The release store orders this
-                                                    # lane's descriptor writes; no
-                                                    # second explicit GPU fence is
-                                                    # required.
-                                                    cute.arch.store(
-                                                        k2_ready_queue_ready.iterator
-                                                        + queue_pos,
-                                                        cutlass.Int32(1),
-                                                        sem="release",
+                                                * producer_tiles_in_ready_block
+                                            )
+                                            bundle_complete = (
+                                                (ready_old & cutlass.Int32(0xFFFF))
+                                                + cutlass.Int32(1)
+                                                == bundle_expected
+                                            )
+                                            all_bundles_complete = cutlass.Int32(0)
+                                            if bundle_complete:
+                                                completed_bundle_old = cutlass.Int32(0)
+                                                if lane_idx == cutlass.Int32(0):
+                                                    # Pack the ready-block bundle count in
+                                                    # the high 16 bits of its first
+                                                    # contribution counter.  Queue
+                                                    # publication must not depend on the
+                                                    # final K bundle happening to finish
+                                                    # after every earlier bundle.
+                                                    completed_bundle_old = cute.arch.atomic_add(
+                                                        fc1_done_counter.iterator
+                                                        + counter_slot * fc2_ready_bundle_cnt,
+                                                        cutlass.Int32(1 << 16),
+                                                        sem="acq_rel",
                                                         scope="gpu",
                                                     )
+                                                completed_bundle_old = cute.arch.shuffle_sync(
+                                                    completed_bundle_old,
+                                                    offset=0,
+                                                    mask=0xFFFFFFFF,
+                                                    mask_and_clamp=31,
+                                                )
+                                                completed_bundle_count = (
+                                                    completed_bundle_old
+                                                    >> cutlass.Int32(16)
+                                                ) + cutlass.Int32(1)
+                                                if (
+                                                    completed_bundle_count
+                                                    == cutlass.Int32(fc2_ready_bundle_cnt)
+                                                ):
+                                                    all_bundles_complete = cutlass.Int32(1)
+                                            if all_bundles_complete != cutlass.Int32(0):
+                                                # Acquire every FC1 producer's release
+                                                # before this last producer publishes the
+                                                # descriptor and its ready flag.
+                                                cute.arch.fence_acq_rel_gpu()
+                                                hidden_tiles = (
+                                                    self.hidden
+                                                    + self.fc2_channel_tile
+                                                    - 1
+                                                ) // self.fc2_channel_tile
+                                                queue_bundle_count = (
+                                                    hidden_tiles
+                                                    + self.k2_ready_queue_bundle
+                                                    - 1
+                                                ) // self.k2_ready_queue_bundle
+                                                k2_token_tiles_per_ready_block = (
+                                                    self.k2_ready_tile_tokens
+                                                    // self.k2_token_tile_tokens
+                                                )
+                                                valid_k2_token_tiles = (
+                                                    ready_tile_valid_tokens
+                                                    + cutlass.Int32(
+                                                        self.k2_token_tile_tokens - 1
+                                                    )
+                                                ) // cutlass.Int32(
+                                                    self.k2_token_tile_tokens
+                                                )
+                                                queue_entry_count = (
+                                                    cutlass.Int32(queue_bundle_count)
+                                                    * valid_k2_token_tiles
+                                                )
+                                                queue_base = cutlass.Int32(0)
+                                                if lane_idx == cutlass.Int32(0):
+                                                    queue_base = cute.arch.atomic_add(
+                                                        k2_ready_queue_state.iterator
+                                                        + cutlass.Int32(1),
+                                                        queue_entry_count,
+                                                        scope="gpu",
+                                                    )
+                                                queue_base = cute.arch.shuffle_sync(
+                                                    queue_base,
+                                                    offset=0,
+                                                    mask=0xFFFFFFFF,
+                                                    mask_and_clamp=31,
+                                                )
+                                                queue_store_iters = (
+                                                    queue_bundle_count
+                                                    * k2_token_tiles_per_ready_block
+                                                    + 31
+                                                ) // 32
+                                                for queue_store_iter in cutlass.range_constexpr(
+                                                    0, queue_store_iters
+                                                ):
+                                                    queue_entry_idx = (
+                                                        lane_idx
+                                                        + cutlass.Int32(
+                                                            queue_store_iter * 32
+                                                        )
+                                                    )
+                                                    if queue_entry_idx < queue_entry_count:
+                                                        k2_token_tile = (
+                                                            queue_entry_idx
+                                                            // cutlass.Int32(
+                                                                queue_bundle_count
+                                                            )
+                                                        )
+                                                        queue_bundle_idx = (
+                                                            queue_entry_idx
+                                                            % cutlass.Int32(
+                                                                queue_bundle_count
+                                                            )
+                                                        )
+                                                        queue_pos = (
+                                                            queue_base + queue_entry_idx
+                                                        )
+                                                        desc_base = (
+                                                            queue_pos * cutlass.Int32(7)
+                                                        )
+                                                        k2_ready_queue_desc[
+                                                            desc_base + cutlass.Int32(0)
+                                                        ] = work_tile_info.expert_idx
+                                                        k2_ready_queue_desc[
+                                                            desc_base + cutlass.Int32(1)
+                                                        ] = (
+                                                            ready_tile_n_idx
+                                                            * cutlass.Int32(
+                                                                k2_token_tiles_per_ready_block
+                                                            )
+                                                            + k2_token_tile
+                                                        )
+                                                        k2_ready_queue_desc[
+                                                            desc_base + cutlass.Int32(2)
+                                                        ] = work_tile_info.cumulative_data_physical_row
+                                                        k2_ready_queue_desc[
+                                                            desc_base + cutlass.Int32(3)
+                                                        ] = work_tile_info.cumulative_sf_physical_row
+                                                        k2_ready_queue_desc[
+                                                            desc_base + cutlass.Int32(4)
+                                                        ] = work_tile_info.cumulative_token_block_count
+                                                        k2_ready_queue_desc[
+                                                            desc_base + cutlass.Int32(5)
+                                                        ] = cutlass.min(
+                                                            cutlass.Int32(
+                                                                self.k2_token_tile_tokens
+                                                            ),
+                                                            ready_tile_valid_tokens
+                                                            - k2_token_tile
+                                                            * cutlass.Int32(
+                                                                self.k2_token_tile_tokens
+                                                            ),
+                                                        )
+                                                        k2_ready_queue_desc[
+                                                            desc_base + cutlass.Int32(6)
+                                                        ] = (
+                                                            queue_bundle_idx
+                                                            * cutlass.Int32(
+                                                                self.k2_ready_queue_bundle
+                                                            )
+                                                        )
+                                                cute.arch.sync_warp()
+                                                for queue_store_iter in cutlass.range_constexpr(
+                                                    0, queue_store_iters
+                                                ):
+                                                    queue_entry_idx = (
+                                                        lane_idx
+                                                        + cutlass.Int32(
+                                                            queue_store_iter * 32
+                                                        )
+                                                    )
+                                                    if queue_entry_idx < queue_entry_count:
+                                                        queue_pos = (
+                                                            queue_base + queue_entry_idx
+                                                        )
+                                                        # The release store orders this
+                                                        # lane's descriptor writes; no
+                                                        # second explicit GPU fence is
+                                                        # required.
+                                                        cute.arch.store(
+                                                            k2_ready_queue_ready.iterator
+                                                            + queue_pos,
+                                                            cutlass.Int32(1),
+                                                            sem="release",
+                                                            scope="gpu",
+                                                        )
+                                else:
+                                    if lane_idx == cutlass.Int32(0):
+                                        cute.arch.atomic_add(
+                                            fc1_done_counter.iterator + counter_slot,
+                                            cutlass.Int32(1),
+                                            sem="release",
+                                            scope="gpu",
+                                        )
                             else:
-                                if lane_idx == cutlass.Int32(0):
-                                    cute.arch.atomic_add(
-                                        fc1_done_counter.iterator + counter_slot,
-                                        cutlass.Int32(1),
-                                        sem="release",
-                                        scope="gpu",
+                                iket.range_push("sm120_fc2_store")
+                                hidden_base = (
+                                    work_tile_info.tile_m_idx * cutlass.Int32(self.mma_tiler[0])
+                                )
+                                tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(
+                                    self.mma_tiler[1]
+                                )
+                                fc2_alpha_value = cutlass.Float32(1.0)
+                                if cutlass.const_expr(fc2_alpha is not None):
+                                    fc2_alpha_value = cutlass.Float32(
+                                        fc2_alpha[work_tile_info.expert_idx]
                                     )
-                        else:
-                            iket.range_push("sm120_fc2_store")
-                            hidden_base = (
-                                work_tile_info.tile_m_idx * cutlass.Int32(self.mma_tiler[0])
-                            )
-                            tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(
-                                self.mma_tiler[1]
-                            )
-                            fc2_alpha_value = cutlass.Float32(1.0)
-                            if cutlass.const_expr(fc2_alpha is not None):
-                                fc2_alpha_value = cutlass.Float32(
-                                    fc2_alpha[work_tile_info.expert_idx]
-                                )
-                            for ng in cutlass.range_constexpr(0, 8):
-                                acc = accumulators[None, None, ng]
+                                for ng in cutlass.range_constexpr(0, 4 if _cb_idx == 0 else (8 if _cb_idx == 1 else n_groups)):
+                                    acc = accumulators[None, None, ng]
 
-                                token0 = cutlass.Int32(ng * MMA_N) + lane_t * cutlass.Int32(2)
-                                token1 = token0 + cutlass.Int32(1)
-                                hidden0 = hidden_base + compute_warp * cutlass.Int32(16) + lane_g
-                                hidden1 = hidden0 + cutlass.Int32(8)
-                                pool_token0 = (
-                                    work_tile_info.cumulative_data_physical_row
-                                    + tile_token_base
-                                    + token0
-                                )
-                                pool_token1 = (
-                                    work_tile_info.cumulative_data_physical_row
-                                    + tile_token_base
-                                    + token1
-                                )
-                                if cutlass.const_expr(self.fc2_packed_store):
-                                    partner_lane = lane_idx ^ cutlass.Int32(4)
-                                    rFc2Store[0] = (acc[0] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                    rFc2Store[1] = cute.arch.shuffle_sync(
-                                        acc[0] * fc2_alpha_value, partner_lane
-                                    ).to(self.fc2_output_dtype)
-                                    rFc2Store[2] = (acc[2] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                    rFc2Store[3] = cute.arch.shuffle_sync(
-                                        acc[2] * fc2_alpha_value, partner_lane
-                                    ).to(self.fc2_output_dtype)
-                                    rFc2Store[4] = (acc[1] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                    rFc2Store[5] = cute.arch.shuffle_sync(
-                                        acc[1] * fc2_alpha_value, partner_lane
-                                    ).to(self.fc2_output_dtype)
-                                    rFc2Store[6] = (acc[3] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                    rFc2Store[7] = cute.arch.shuffle_sync(
-                                        acc[3] * fc2_alpha_value, partner_lane
-                                    ).to(self.fc2_output_dtype)
-                                if token0 < work_tile_info.valid_tokens_in_tile:
+                                    token0 = cutlass.Int32(ng * MMA_N) + lane_t * cutlass.Int32(2)
+                                    token1 = token0 + cutlass.Int32(1)
+                                    hidden0 = hidden_base + compute_warp * cutlass.Int32(16) + lane_g
+                                    hidden1 = hidden0 + cutlass.Int32(8)
+                                    pool_token0 = (
+                                        work_tile_info.cumulative_data_physical_row
+                                        + tile_token_base
+                                        + token0
+                                    )
+                                    pool_token1 = (
+                                        work_tile_info.cumulative_data_physical_row
+                                        + tile_token_base
+                                        + token1
+                                    )
                                     if cutlass.const_expr(self.fc2_packed_store):
-                                        if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
+                                        partner_lane = lane_idx ^ cutlass.Int32(4)
+                                        rFc2Store[0] = (acc[0] * fc2_alpha_value).to(self.fc2_output_dtype)
+                                        rFc2Store[1] = cute.arch.shuffle_sync(
+                                            acc[0] * fc2_alpha_value, partner_lane
+                                        ).to(self.fc2_output_dtype)
+                                        rFc2Store[2] = (acc[2] * fc2_alpha_value).to(self.fc2_output_dtype)
+                                        rFc2Store[3] = cute.arch.shuffle_sync(
+                                            acc[2] * fc2_alpha_value, partner_lane
+                                        ).to(self.fc2_output_dtype)
+                                        rFc2Store[4] = (acc[1] * fc2_alpha_value).to(self.fc2_output_dtype)
+                                        rFc2Store[5] = cute.arch.shuffle_sync(
+                                            acc[1] * fc2_alpha_value, partner_lane
+                                        ).to(self.fc2_output_dtype)
+                                        rFc2Store[6] = (acc[3] * fc2_alpha_value).to(self.fc2_output_dtype)
+                                        rFc2Store[7] = cute.arch.shuffle_sync(
+                                            acc[3] * fc2_alpha_value, partner_lane
+                                        ).to(self.fc2_output_dtype)
+                                    if token0 < work_tile_info.valid_tokens_in_tile:
+                                        if cutlass.const_expr(self.fc2_packed_store):
+                                            if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
+                                                if cutlass.const_expr(
+                                                    token_comm_args is not None
+                                                    and not self.token_back_by_dispatch
+                                                ):
+                                                    md0 = TokenSrcMetadata.load(
+                                                        token_comm_args.token_src_metadata.iterator.toint()
+                                                        + cutlass.Int64(pool_token0)
+                                                        * cutlass.Int64(TokenSrcMetadata.nbytes)
+                                                    )
+                                                    local_row0 = cute.slice_(
+                                                        fc2_output,
+                                                        (md0.src_token, md0.src_topk, None),
+                                                    )
+                                                    row0 = cute.make_tensor(
+                                                        token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
+                                                            local_row0.iterator, md0.src_rank
+                                                        ),
+                                                        local_row0.layout,
+                                                    )
+                                                else:
+                                                    row0 = cute.slice_(
+                                                        fc2_output, (pool_token0, 0, None)
+                                                    )
+                                                row0_hidden0 = (
+                                                    row0.iterator + hidden0
+                                                ).align(4)
+                                                row0_hidden1 = (
+                                                    row0.iterator + hidden1
+                                                ).align(4)
+                                                row0_i32_0 = cute.make_tensor(
+                                                    cute.recast_ptr(
+                                                        row0_hidden0, dtype=cutlass.Int32
+                                                    ),
+                                                    cute.make_layout(1),
+                                                )
+                                                row0_i32_1 = cute.make_tensor(
+                                                    cute.recast_ptr(
+                                                        row0_hidden1, dtype=cutlass.Int32
+                                                    ),
+                                                    cute.make_layout(1),
+                                                )
+                                                row0_i32_0[0] = rFc2StoreI32[0]
+                                                row0_i32_1[0] = rFc2StoreI32[1]
+                                        else:
                                             if cutlass.const_expr(
                                                 token_comm_args is not None
                                                 and not self.token_back_by_dispatch
@@ -5736,68 +4658,68 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                                                     fc2_output,
                                                     (md0.src_token, md0.src_topk, None),
                                                 )
-                                                row0 = cute.make_tensor(
+                                                peer_row0 = cute.make_tensor(
                                                     token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
                                                         local_row0.iterator, md0.src_rank
                                                     ),
                                                     local_row0.layout,
                                                 )
+                                                peer_row0[hidden0] = (acc[0] * fc2_alpha_value).to(self.fc2_output_dtype)
+                                                peer_row0[hidden1] = (acc[2] * fc2_alpha_value).to(self.fc2_output_dtype)
                                             else:
-                                                row0 = cute.slice_(
-                                                    fc2_output, (pool_token0, 0, None)
+                                                fc2_output[pool_token0, 0, hidden0] = (acc[0] * fc2_alpha_value).to(
+                                                    self.fc2_output_dtype
                                                 )
-                                            row0_hidden0 = (
-                                                row0.iterator + hidden0
-                                            ).align(4)
-                                            row0_hidden1 = (
-                                                row0.iterator + hidden1
-                                            ).align(4)
-                                            row0_i32_0 = cute.make_tensor(
-                                                cute.recast_ptr(
-                                                    row0_hidden0, dtype=cutlass.Int32
-                                                ),
-                                                cute.make_layout(1),
-                                            )
-                                            row0_i32_1 = cute.make_tensor(
-                                                cute.recast_ptr(
-                                                    row0_hidden1, dtype=cutlass.Int32
-                                                ),
-                                                cute.make_layout(1),
-                                            )
-                                            row0_i32_0[0] = rFc2StoreI32[0]
-                                            row0_i32_1[0] = rFc2StoreI32[1]
-                                    else:
-                                        if cutlass.const_expr(
-                                            token_comm_args is not None
-                                            and not self.token_back_by_dispatch
-                                        ):
-                                            md0 = TokenSrcMetadata.load(
-                                                token_comm_args.token_src_metadata.iterator.toint()
-                                                + cutlass.Int64(pool_token0)
-                                                * cutlass.Int64(TokenSrcMetadata.nbytes)
-                                            )
-                                            local_row0 = cute.slice_(
-                                                fc2_output,
-                                                (md0.src_token, md0.src_topk, None),
-                                            )
-                                            peer_row0 = cute.make_tensor(
-                                                token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
-                                                    local_row0.iterator, md0.src_rank
-                                                ),
-                                                local_row0.layout,
-                                            )
-                                            peer_row0[hidden0] = (acc[0] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                            peer_row0[hidden1] = (acc[2] * fc2_alpha_value).to(self.fc2_output_dtype)
+                                                fc2_output[pool_token0, 0, hidden1] = (acc[2] * fc2_alpha_value).to(
+                                                    self.fc2_output_dtype
+                                                )
+                                    if token1 < work_tile_info.valid_tokens_in_tile:
+                                        if cutlass.const_expr(self.fc2_packed_store):
+                                            if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
+                                                if cutlass.const_expr(
+                                                    token_comm_args is not None
+                                                    and not self.token_back_by_dispatch
+                                                ):
+                                                    md1 = TokenSrcMetadata.load(
+                                                        token_comm_args.token_src_metadata.iterator.toint()
+                                                        + cutlass.Int64(pool_token1)
+                                                        * cutlass.Int64(TokenSrcMetadata.nbytes)
+                                                    )
+                                                    local_row1 = cute.slice_(
+                                                        fc2_output,
+                                                        (md1.src_token, md1.src_topk, None),
+                                                    )
+                                                    row1 = cute.make_tensor(
+                                                        token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
+                                                            local_row1.iterator, md1.src_rank
+                                                        ),
+                                                        local_row1.layout,
+                                                    )
+                                                else:
+                                                    row1 = cute.slice_(
+                                                        fc2_output, (pool_token1, 0, None)
+                                                    )
+                                                row1_hidden0 = (
+                                                    row1.iterator + hidden0
+                                                ).align(4)
+                                                row1_hidden1 = (
+                                                    row1.iterator + hidden1
+                                                ).align(4)
+                                                row1_i32_0 = cute.make_tensor(
+                                                    cute.recast_ptr(
+                                                        row1_hidden0, dtype=cutlass.Int32
+                                                    ),
+                                                    cute.make_layout(1),
+                                                )
+                                                row1_i32_1 = cute.make_tensor(
+                                                    cute.recast_ptr(
+                                                        row1_hidden1, dtype=cutlass.Int32
+                                                    ),
+                                                    cute.make_layout(1),
+                                                )
+                                                row1_i32_0[0] = rFc2StoreI32[2]
+                                                row1_i32_1[0] = rFc2StoreI32[3]
                                         else:
-                                            fc2_output[pool_token0, 0, hidden0] = (acc[0] * fc2_alpha_value).to(
-                                                self.fc2_output_dtype
-                                            )
-                                            fc2_output[pool_token0, 0, hidden1] = (acc[2] * fc2_alpha_value).to(
-                                                self.fc2_output_dtype
-                                            )
-                                if token1 < work_tile_info.valid_tokens_in_tile:
-                                    if cutlass.const_expr(self.fc2_packed_store):
-                                        if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
                                             if cutlass.const_expr(
                                                 token_comm_args is not None
                                                 and not self.token_back_by_dispatch
@@ -5811,1307 +4733,69 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                                                     fc2_output,
                                                     (md1.src_token, md1.src_topk, None),
                                                 )
-                                                row1 = cute.make_tensor(
+                                                peer_row1 = cute.make_tensor(
                                                     token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
                                                         local_row1.iterator, md1.src_rank
                                                     ),
                                                     local_row1.layout,
                                                 )
+                                                peer_row1[hidden0] = (acc[1] * fc2_alpha_value).to(self.fc2_output_dtype)
+                                                peer_row1[hidden1] = (acc[3] * fc2_alpha_value).to(self.fc2_output_dtype)
                                             else:
-                                                row1 = cute.slice_(
-                                                    fc2_output, (pool_token1, 0, None)
+                                                fc2_output[pool_token1, 0, hidden0] = (acc[1] * fc2_alpha_value).to(
+                                                    self.fc2_output_dtype
                                                 )
-                                            row1_hidden0 = (
-                                                row1.iterator + hidden0
-                                            ).align(4)
-                                            row1_hidden1 = (
-                                                row1.iterator + hidden1
-                                            ).align(4)
-                                            row1_i32_0 = cute.make_tensor(
-                                                cute.recast_ptr(
-                                                    row1_hidden0, dtype=cutlass.Int32
-                                                ),
-                                                cute.make_layout(1),
-                                            )
-                                            row1_i32_1 = cute.make_tensor(
-                                                cute.recast_ptr(
-                                                    row1_hidden1, dtype=cutlass.Int32
-                                                ),
-                                                cute.make_layout(1),
-                                            )
-                                            row1_i32_0[0] = rFc2StoreI32[2]
-                                            row1_i32_1[0] = rFc2StoreI32[3]
-                                    else:
-                                        if cutlass.const_expr(
-                                            token_comm_args is not None
-                                            and not self.token_back_by_dispatch
-                                        ):
-                                            md1 = TokenSrcMetadata.load(
-                                                token_comm_args.token_src_metadata.iterator.toint()
-                                                + cutlass.Int64(pool_token1)
-                                                * cutlass.Int64(TokenSrcMetadata.nbytes)
-                                            )
-                                            local_row1 = cute.slice_(
-                                                fc2_output,
-                                                (md1.src_token, md1.src_topk, None),
-                                            )
-                                            peer_row1 = cute.make_tensor(
-                                                token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
-                                                    local_row1.iterator, md1.src_rank
-                                                ),
-                                                local_row1.layout,
-                                            )
-                                            peer_row1[hidden0] = (acc[1] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                            peer_row1[hidden1] = (acc[3] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                        else:
-                                            fc2_output[pool_token1, 0, hidden0] = (acc[1] * fc2_alpha_value).to(
-                                                self.fc2_output_dtype
-                                            )
-                                            fc2_output[pool_token1, 0, hidden1] = (acc[3] * fc2_alpha_value).to(
-                                                self.fc2_output_dtype
-                                            )
-
-                            if cutlass.const_expr(
-                                combine_ready_flags is not None
-                                and fc2_block_done_counter is not None
-                            ):
-                                # The last hidden tile for this token block publishes
-                                # one ready flag per source (token, top-k) row.
-                                cute.arch.fence_acq_rel_sys()
-                                cute.arch.barrier(
-                                    barrier_id=self.epilog_sync_bar_id,
-                                    number_of_threads=32 * len(self.compute_warp_id),
-                                )
-                                self.token_comm_hook_fc2_tile_complete(
-                                    token_comm_args,
-                                    combine_ready_flags,
-                                    fc2_block_done_counter,
-                                    work_tile_info,
-                                    compute_warp=compute_warp,
-                                    lane_idx=lane_idx,
-                                )
-
-                            if cutlass.const_expr(self.token_back_by_dispatch):
-                                # token-back consumes this tile from the local FC2
-                                # workspace only after all four compute warps have
-                                # made their disjoint hidden slices system-visible.
-                                # Publish exactly once per scheduler FC2 work tile.
-                                # Grouped token-back aggregates completion per expert.
-                                cute.arch.fence_acq_rel_sys()
-                                cute.arch.barrier(
-                                    barrier_id=self.epilog_sync_bar_id,
-                                    number_of_threads=32 * len(self.compute_warp_id),
-                                )
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        counter_slot = work_tile_info.expert_idx
-                                        cute.arch.atomic_add(
-                                            token_comm_args.fc2_done_counter.iterator
-                                            + counter_slot,
-                                            cutlass.Int32(1),
-                                            sem="release",
-                                            scope="sys",
-                                        )
-                        if cutlass.const_expr(green_trace is not None):
-                            if compute_warp == cutlass.Int32(0):
-                                if lane_idx == cutlass.Int32(0):
-                                    k2_trace_store_ns += (
-                                        read_globaltimer() - trace_post_mainloop_start
-                                    )
-
-                    else:
-                        accumulators = cute.make_rmem_tensor(acc_shape, self.acc_dtype)
-                        accumulators.fill(0.0)
-
-                        a_consumer.reset()
-                        b_consumer.reset()
-                        peek_a_full_status = cutlass.Boolean(1)
-                        peek_b_full_status = cutlass.Boolean(1)
-                        if k_tile_cnt > 0:
-                            peek_a_full_status = a_consumer.try_wait()
-                            peek_b_full_status = b_consumer.try_wait()
-
-                        for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                            trace_k_detail = cutlass.Int32(0)
-                            if trace_compute_detail != cutlass.Int32(0):
-                                if trace_all_k_detail != cutlass.Int32(0):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile < cutlass.Int32(2):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile == cutlass.Int32(11):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile == cutlass.Int32(12):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile == cutlass.Int32(23):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile == cutlass.Int32(24):
-                                    trace_k_detail = cutlass.Int32(1)
-                                if k_tile + cutlass.Int32(2) >= k_tile_cnt:
-                                    trace_k_detail = cutlass.Int32(1)
-
-                            if trace_k_detail != cutlass.Int32(0):
-                                if is_phase_linear1:
-                                    iket.range_push("sm120_fc1_wait_a")
-                                else:
-                                    iket.range_push("sm120_fc2_wait_a")
-                            k2_trace_a_wait_start = cutlass.Int64(0)
-                            k2_trace_a_wait_active = cutlass.Boolean(0)
-                            if cutlass.const_expr(green_trace is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        if peek_a_full_status == cutlass.Boolean(0):
-                                            k2_trace_tma_a_wait_calls += cutlass.Int64(1)
-                                            if (
-                                                (
-                                                    k_tile
-                                                    + fc2_detail_tiles_seen
-                                                    + cta_linear_id
+                                                fc2_output[pool_token1, 0, hidden1] = (acc[3] * fc2_alpha_value).to(
+                                                    self.fc2_output_dtype
                                                 )
-                                                % cutlass.Int32(
-                                                    TRACE_TMA_WAIT_SAMPLE_STRIDE
-                                                )
-                                                == cutlass.Int32(0)
-                                            ):
-                                                k2_trace_a_wait_start = read_globaltimer()
-                                                k2_trace_a_wait_active = cutlass.Boolean(1)
-                                                k2_trace_tma_a_timed_calls += (
-                                                    cutlass.Int64(1)
-                                                )
-                            handle_a = a_consumer.wait_and_advance(peek_a_full_status)
-                            if cutlass.const_expr(green_trace is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        if k2_trace_a_wait_active:
-                                            k2_trace_tma_a_wait_ns += (
-                                                read_globaltimer()
-                                                - k2_trace_a_wait_start
-                                            )
-                            if trace_k_detail != cutlass.Int32(0):
-                                iket.range_pop()
-                                if is_phase_linear1:
-                                    iket.range_push("sm120_fc1_wait_b")
-                                else:
-                                    iket.range_push("sm120_fc2_wait_b")
-                            k2_trace_b_wait_start = cutlass.Int64(0)
-                            k2_trace_b_wait_active = cutlass.Boolean(0)
-                            if cutlass.const_expr(green_trace is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        if peek_b_full_status == cutlass.Boolean(0):
-                                            k2_trace_tma_b_wait_calls += cutlass.Int64(1)
-                                            if (
-                                                (
-                                                    k_tile
-                                                    + fc2_detail_tiles_seen
-                                                    + cta_linear_id
-                                                )
-                                                % cutlass.Int32(
-                                                    TRACE_TMA_WAIT_SAMPLE_STRIDE
-                                                )
-                                                == cutlass.Int32(0)
-                                            ):
-                                                k2_trace_b_wait_start = read_globaltimer()
-                                                k2_trace_b_wait_active = cutlass.Boolean(1)
-                                                k2_trace_tma_b_timed_calls += (
-                                                    cutlass.Int64(1)
-                                                )
-                            handle_b = b_consumer.wait_and_advance(peek_b_full_status)
-                            if cutlass.const_expr(green_trace is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    if lane_idx == cutlass.Int32(0):
-                                        if k2_trace_b_wait_active:
-                                            k2_trace_tma_b_wait_ns += (
-                                                read_globaltimer()
-                                                - k2_trace_b_wait_start
-                                            )
-                            if trace_k_detail != cutlass.Int32(0):
-                                iket.range_pop()
-                            peek_a_full_status = cutlass.Boolean(1)
-                            peek_b_full_status = cutlass.Boolean(1)
-                            if handle_a.count + 1 < k_tile_cnt:
-                                peek_a_full_status = a_consumer.try_wait()
-                            if handle_b.count + 1 < k_tile_cnt:
-                                peek_b_full_status = b_consumer.try_wait()
 
-                            tCsA_p = tCsA_copy_view[None, None, None, handle_a.index]
-                            tCsB_p = tCsB_copy_view[None, None, None, handle_b.index]
-                            tCsSFA_p = tCsSFA_copy_view[None, None, None, handle_a.index]
-                            tCsSFB_p = tCsSFB_copy_view[None, None, None, handle_b.index]
-                            sfa_m_group = work_tile_info.tile_m_idx % cutlass.Int32(
-                                self.mma_tiler_sfa[0] // self.mma_tiler[0]
-                            )
-                            # partition_fragment_SFA packs the two M64 groups of the
-                            # staged M128 scale tile eight bytes apart. Select the
-                            # group in SMEM so the RMEM fragment is statically indexed.
-                            tCsSFA_selected = cute.make_tensor(
-                                tCsSFA_p.iterator + sfa_m_group * cutlass.Int32(8),
-                                tCsSFA_p.layout,
-                            )
-                            tCsSFA_p_filtered = cute.filter_zeros(tCsSFA_selected)
-                            tCrSFA_copy_view_filtered = cute.filter_zeros(tCrSFA_copy_view)
-                            cute.copy(
-                                smem_tiled_copy_A,
-                                tCsA_p[None, None, 0],
-                                tCrA_copy_view[None, None, 0],
-                            )
-                            cute.copy(
-                                smem_tiled_copy_B,
-                                tCsB_p[None, None, 0],
-                                tCrB_copy_view[None, None, 0],
-                            )
-                            cute.copy(
-                                smem_tiled_copy_SFA,
-                                tCsSFA_p_filtered[None, None, 0],
-                                tCrSFA_copy_view_filtered[None, None, 0],
-                            )
-                            if cutlass.const_expr(self.mma_tiler[1] < 128):
-                                sfb_tiles_per_tma = 128 // self.mma_tiler[1]
-                                sfb_tile_slot = (
-                                    work_tile_info.tile_n_idx
-                                    % cutlass.Int32(sfb_tiles_per_tma)
-                                )
-                                sfb_stage_byte_offset = (
-                                    handle_b.index
-                                    * cutlass.Int32(cute.cosize(sfb_smem_layout))
-                                )
-                                for ng in cutlass.range_constexpr(0, n_groups):
-                                    lane_scale_row = (
-                                        sfb_tile_slot
-                                        * cutlass.Int32(self.mma_tiler[1])
-                                        + cutlass.Int32(ng * MMA_N)
-                                        + lane_idx // cutlass.Int32(4)
-                                    )
-                                    sfb_lane_byte_base = (
-                                        (lane_scale_row % cutlass.Int32(32))
-                                        * cutlass.Int32(16)
-                                        + (lane_scale_row // cutlass.Int32(32))
-                                        * cutlass.Int32(4)
-                                        + sfb_stage_byte_offset
-                                    )
-                                    rSFBCompactI32[ng * 2] = lds_b32_raw(
-                                        sSFB.iterator + sfb_lane_byte_base
-                                    )
-                                    rSFBCompactI32[ng * 2 + 1] = lds_b32_raw(
-                                        sSFB.iterator
-                                        + sfb_lane_byte_base
-                                        + cutlass.Int32(512)
-                                    )
-                            else:
-                                tCsSFB_p_filtered = cute.filter_zeros(tCsSFB_p)
-                                tCrSFB_copy_view_filtered = cute.filter_zeros(
-                                    tCrSFB_copy_view
-                                )
-                                cute.copy(
-                                    smem_tiled_copy_SFB,
-                                    tCsSFB_p_filtered[None, None, 0],
-                                    tCrSFB_copy_view_filtered[None, 0, None, 0],
-                                )
-
-                            if trace_k_detail != cutlass.Int32(0):
-                                if is_phase_linear1:
-                                    iket.range_push("sm120_fc1_k128_compute")
-                                else:
-                                    iket.range_push("sm120_fc2_k128_compute")
-                            for k_inner_mma in cutlass.range_constexpr(0, 2):
-                                if cutlass.const_expr(k_inner_mma + 1 < 2):
-                                    k_inner_next = k_inner_mma + 1
-                                    cute.copy(
-                                        smem_tiled_copy_A,
-                                        tCsA_p[None, None, k_inner_next],
-                                        tCrA_copy_view[None, None, k_inner_next],
-                                    )
-                                    cute.copy(
-                                        smem_tiled_copy_B,
-                                        tCsB_p[None, None, k_inner_next],
-                                        tCrB_copy_view[None, None, k_inner_next],
-                                    )
-                                    cute.copy(
-                                        smem_tiled_copy_SFA,
-                                        tCsSFA_p_filtered[None, None, k_inner_next],
-                                        tCrSFA_copy_view_filtered[
-                                            None, None, k_inner_next
-                                        ],
-                                    )
-                                    if cutlass.const_expr(self.mma_tiler[1] == 128):
-                                        cute.copy(
-                                            smem_tiled_copy_SFB,
-                                            tCsSFB_p_filtered[
-                                                None, None, k_inner_next
-                                            ],
-                                            tCrSFB_copy_view_filtered[
-                                                None, 0, None, k_inner_next
-                                            ],
-                                        )
-                                for ng in cutlass.range_constexpr(0, n_groups):
-                                    if cutlass.const_expr(self.mma_tiler[1] < 128):
-                                        issue_m64n8k64_nvfp4_packed_sfb(
-                                            tiled_mma,
-                                            accumulators[None, None, ng],
-                                            tCrA,
-                                            tCrB,
-                                            tCrSFA,
-                                            rSFBCompactI32,
-                                            n_group=ng,
-                                            active_n_groups=n_groups,
-                                            sfa_m_group=0,
-                                            k_inner=k_inner_mma,
-                                            a_dtype=self.a_dtype,
-                                            b_dtype=self.b_dtype,
-                                            sf_dtype=self.sf_dtype,
-                                        )
-                                    else:
-                                        issue_m64n8k64_nvfp4(
-                                            tiled_mma,
-                                            accumulators[None, None, ng],
-                                            tCrA,
-                                            tCrB,
-                                            tCrSFA,
-                                            tCrSFB,
-                                            n_group=ng,
-                                            active_n_groups=n_groups,
-                                            sfa_m_group=0,
-                                            k_inner=k_inner_mma,
-                                            a_dtype=self.a_dtype,
-                                            b_dtype=self.b_dtype,
-                                            sf_dtype=self.sf_dtype,
-                                        )
-                            if trace_k_detail != cutlass.Int32(0):
-                                iket.range_pop()
-                            # Experimental: retain a proxy fence in every reader lane.
-                            # Each warp rendezvous precedes its elected empty arrival;
-                            # producer reuse still waits for all four warp arrivals.
-                            if cutlass.const_expr(self.scheduler_phase_mode == "fc1"):
-                                cute.arch.fence_proxy("async.shared", space="cta")
-                                cute.arch.sync_warp()
-                            handle_a.release()
-                            handle_b.release()
-
-                        if cutlass.const_expr(green_trace is not None):
-                            if compute_warp == cutlass.Int32(0):
-                                if lane_idx == cutlass.Int32(0):
-                                    k2_trace_mainloop_ns += (
-                                        read_globaltimer()
-                                        - k2_trace_mainloop_start
-                                    )
-                        trace_post_mainloop_start = cutlass.Int64(0)
-                        if cutlass.const_expr(green_trace is not None):
-                            if compute_warp == cutlass.Int32(0):
-                                if lane_idx == cutlass.Int32(0):
-                                    trace_post_mainloop_start = read_globaltimer()
-                        iket.range_pop()
-                        if self.scheduler_phase_mode != "fc2" and is_phase_linear1:
-                            iket.range_push("sm120_fc1_epilogue")
-                            real_fc1_output, _ = ext.get_gmem_tensor(
-                                "c", fc1_output_gemm, work_tile_info,
-                            )
-                            real_fc1_output_sf, _ = ext.get_gmem_tensor(
-                                "sfc", fc1_output_sf_gemm, work_tile_info,
-                            )
-                            if cutlass.const_expr(token_comm_args is not None):
-                                real_topk_scores, _ = ext.get_gmem_tensor(
-                                    "topk", topk_scores, work_tile_info,
-                                )
-                            fc1_col_base = (
-                                work_tile_info.tile_m_idx * cutlass.Int32(downproj_per_cta)
-                            )
-                            tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(
-                                self.mma_tiler[1]
-                            )
-                            # SF tensor K coordinates are element coordinates.  The
-                            # within-block vec mode is stride-zero, so block starts
-                            # are 0, sf_vec_size, 2*sf_vec_size, ... .
-                            warp_pair = compute_warp // cutlass.Int32(2)
-                            sf_col = fc1_col_base + warp_pair * cutlass.Int32(16)
-                            fc1_alpha_value = cutlass.Float32(1.0)
-                            fc1_norm_value = cutlass.Float32(1.0)
-                            if cutlass.const_expr(fc1_alpha is not None):
-                                fc1_alpha_value = cutlass.Float32(
-                                    fc1_alpha[work_tile_info.expert_idx]
-                                )
-                            if cutlass.const_expr(fc1_norm_const is not None):
-                                fc1_norm_value = cutlass.Float32(
-                                    fc1_norm_const[work_tile_info.expert_idx]
-                                )
-
-                            for ng_pair in cutlass.range_constexpr(0, n_groups // 2):
-                                acc0 = accumulators[None, None, ng_pair * 2]
-                                acc1 = accumulators[None, None, ng_pair * 2 + 1]
-
-                                token0 = lane_t * cutlass.Int32(2)
-                                token1 = token0 + cutlass.Int32(1)
-                                token2 = token0 + cutlass.Int32(MMA_N)
-                                token3 = token1 + cutlass.Int32(MMA_N)
-                                token_pair_base = cutlass.Int32(ng_pair * 2 * MMA_N)
-                                tile_token0 = token_pair_base + token0
-                                tile_token1 = token_pair_base + token1
-                                tile_token2 = token_pair_base + token2
-                                tile_token3 = token_pair_base + token3
-
-                                gate0 = acc0[0] * fc1_alpha_value
-                                gate1 = acc0[1] * fc1_alpha_value
-                                gate2 = acc1[0] * fc1_alpha_value
-                                gate3 = acc1[1] * fc1_alpha_value
-                                up0 = acc0[2] * fc1_alpha_value
-                                up1 = acc0[3] * fc1_alpha_value
-                                up2 = acc1[2] * fc1_alpha_value
-                                up3 = acc1[3] * fc1_alpha_value
-                                if cutlass.const_expr(self.gate_up_clamp is not None):
-                                    limit = cutlass.Float32(self.gate_up_clamp)
-                                    gate0 = clamp_gate_upper_f32(gate0, limit)
-                                    gate1 = clamp_gate_upper_f32(gate1, limit)
-                                    gate2 = clamp_gate_upper_f32(gate2, limit)
-                                    gate3 = clamp_gate_upper_f32(gate3, limit)
-                                    up0 = clamp_symmetric_f32(up0, limit)
-                                    up1 = clamp_symmetric_f32(up1, limit)
-                                    up2 = clamp_symmetric_f32(up2, limit)
-                                    up3 = clamp_symmetric_f32(up3, limit)
-                                val0 = up0 * gate0 * cute.arch.rcp_approx(
-                                    cute.math.exp2(gate0 * (-Log2E))
-                                    + cutlass.Float32(1.0)
-                                )
-                                val1 = up1 * gate1 * cute.arch.rcp_approx(
-                                    cute.math.exp2(gate1 * (-Log2E))
-                                    + cutlass.Float32(1.0)
-                                )
-                                val2 = up2 * gate2 * cute.arch.rcp_approx(
-                                    cute.math.exp2(gate2 * (-Log2E))
-                                    + cutlass.Float32(1.0)
-                                )
-                                val3 = up3 * gate3 * cute.arch.rcp_approx(
-                                    cute.math.exp2(gate3 * (-Log2E))
-                                    + cutlass.Float32(1.0)
-                                )
-
-                                raw_token0 = tile_token_base + tile_token0
-                                raw_token1 = tile_token_base + tile_token1
-                                raw_token2 = tile_token_base + tile_token2
-                                raw_token3 = tile_token_base + tile_token3
-                                if cutlass.const_expr(token_comm_args is not None):
-                                    if tile_token0 < work_tile_info.valid_tokens_in_tile:
-                                        val0 = val0 * cutlass.Float32(
-                                            real_topk_scores[raw_token0]
-                                        )
-                                    if tile_token1 < work_tile_info.valid_tokens_in_tile:
-                                        val1 = val1 * cutlass.Float32(
-                                            real_topk_scores[raw_token1]
-                                        )
-                                    if tile_token2 < work_tile_info.valid_tokens_in_tile:
-                                        val2 = val2 * cutlass.Float32(
-                                            real_topk_scores[raw_token2]
-                                        )
-                                    if tile_token3 < work_tile_info.valid_tokens_in_tile:
-                                        val3 = val3 * cutlass.Float32(
-                                            real_topk_scores[raw_token3]
-                                        )
-
-                                if tile_token0 >= work_tile_info.valid_tokens_in_tile:
-                                    val0 = cutlass.Float32(0.0)
-                                if tile_token1 >= work_tile_info.valid_tokens_in_tile:
-                                    val1 = cutlass.Float32(0.0)
-                                if tile_token2 >= work_tile_info.valid_tokens_in_tile:
-                                    val2 = cutlass.Float32(0.0)
-                                if tile_token3 >= work_tile_info.valid_tokens_in_tile:
-                                    val3 = cutlass.Float32(0.0)
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_push("sm120_fc1_epi_amax_reduce")
-                                amax0 = cute.math.absf(val0)
-                                amax1 = cute.math.absf(val1)
-                                amax2 = cute.math.absf(val2)
-                                amax3 = cute.math.absf(val3)
-                                for xor_mask in (4, 8, 16):
-                                    peer_lane = lane_idx ^ cutlass.Int32(xor_mask)
-                                    amax0 = cute.arch.fmax(
-                                        amax0, cute.arch.shuffle_sync(amax0, peer_lane)
-                                    )
-                                    amax1 = cute.arch.fmax(
-                                        amax1, cute.arch.shuffle_sync(amax1, peer_lane)
-                                    )
-                                    amax2 = cute.arch.fmax(
-                                        amax2, cute.arch.shuffle_sync(amax2, peer_lane)
-                                    )
-                                    amax3 = cute.arch.fmax(
-                                        amax3, cute.arch.shuffle_sync(amax3, peer_lane)
-                                    )
-                                if lane_g == cutlass.Int32(0):
-                                    sFc1Swiglu[token0, compute_warp] = amax0
-                                    sFc1Swiglu[token1, compute_warp] = amax1
-                                    sFc1Swiglu[token2, compute_warp] = amax2
-                                    sFc1Swiglu[token3, compute_warp] = amax3
-
-                                cute.arch.barrier(
-                                    barrier_id=self.epilog_sync_bar_id,
-                                    number_of_threads=32 * len(self.compute_warp_id),
-                                )
-
-                                amax0 = cutlass.Float32(0.0)
-                                amax1 = cutlass.Float32(0.0)
-                                amax2 = cutlass.Float32(0.0)
-                                amax3 = cutlass.Float32(0.0)
-                                if lane_g == cutlass.Int32(0):
-                                    pair_first_warp = warp_pair * cutlass.Int32(2)
-                                    for warp_offset in cutlass.range_constexpr(0, 2):
-                                        warp = pair_first_warp + cutlass.Int32(warp_offset)
-                                        amax0 = cute.arch.fmax(
-                                            amax0, sFc1Swiglu[token0, warp]
-                                        )
-                                        amax1 = cute.arch.fmax(
-                                            amax1, sFc1Swiglu[token1, warp]
-                                        )
-                                        amax2 = cute.arch.fmax(
-                                            amax2, sFc1Swiglu[token2, warp]
-                                        )
-                                        amax3 = cute.arch.fmax(
-                                            amax3, sFc1Swiglu[token3, warp]
-                                        )
-                                amax0 = cute.arch.shuffle_sync(amax0, lane_t)
-                                amax1 = cute.arch.shuffle_sync(amax1, lane_t)
-                                amax2 = cute.arch.shuffle_sync(amax2, lane_t)
-                                amax3 = cute.arch.shuffle_sync(amax3, lane_t)
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_pop()
-
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_push("sm120_fc1_epi_quant_pack")
-                                raw_scale0 = cute.arch.fmin(
-                                    cutlass.Float32(Fp8E4M3FNMax),
-                                    amax0 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                    * fc1_norm_value,
-                                )
-                                raw_scale1 = cute.arch.fmin(
-                                    cutlass.Float32(Fp8E4M3FNMax),
-                                    amax1 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                    * fc1_norm_value,
-                                )
-                                raw_scale2 = cute.arch.fmin(
-                                    cutlass.Float32(Fp8E4M3FNMax),
-                                    amax2 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                    * fc1_norm_value,
-                                )
-                                raw_scale3 = cute.arch.fmin(
-                                    cutlass.Float32(Fp8E4M3FNMax),
-                                    amax3 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                    * fc1_norm_value,
-                                )
-                                scale0 = cvt_f32_to_f8_to_f32(raw_scale0, self.sf_dtype)
-                                scale1 = cvt_f32_to_f8_to_f32(raw_scale1, self.sf_dtype)
-                                scale2 = cvt_f32_to_f8_to_f32(raw_scale2, self.sf_dtype)
-                                scale3 = cvt_f32_to_f8_to_f32(raw_scale3, self.sf_dtype)
-                                inv0 = cutlass.Float32(0.0)
-                                inv1 = cutlass.Float32(0.0)
-                                inv2 = cutlass.Float32(0.0)
-                                inv3 = cutlass.Float32(0.0)
-                                if scale0 > cutlass.Float32(0.0):
-                                    inv0 = cute.arch.fmin(
-                                        cute.arch.rcp_approx(scale0) * fc1_norm_value,
-                                        cutlass.Float32(Fp32Max),
-                                    )
-                                if scale1 > cutlass.Float32(0.0):
-                                    inv1 = cute.arch.fmin(
-                                        cute.arch.rcp_approx(scale1) * fc1_norm_value,
-                                        cutlass.Float32(Fp32Max),
-                                    )
-                                if scale2 > cutlass.Float32(0.0):
-                                    inv2 = cute.arch.fmin(
-                                        cute.arch.rcp_approx(scale2) * fc1_norm_value,
-                                        cutlass.Float32(Fp32Max),
-                                    )
-                                if scale3 > cutlass.Float32(0.0):
-                                    inv3 = cute.arch.fmin(
-                                        cute.arch.rcp_approx(scale3) * fc1_norm_value,
-                                        cutlass.Float32(Fp32Max),
-                                    )
-
-                                if (
-                                    lane_g == cutlass.Int32(0)
-                                    and (compute_warp & cutlass.Int32(1)) == cutlass.Int32(0)
+                                if cutlass.const_expr(
+                                    combine_ready_flags is not None
+                                    and fc2_block_done_counter is not None
                                 ):
-                                    if tile_token0 < work_tile_info.valid_tokens_in_tile:
-                                        real_fc1_output_sf[raw_token0, sf_col, 0] = (
-                                            raw_scale0
-                                        ).to(self.sf_dtype)
-                                    if tile_token1 < work_tile_info.valid_tokens_in_tile:
-                                        real_fc1_output_sf[raw_token1, sf_col, 0] = (
-                                            raw_scale1
-                                        ).to(self.sf_dtype)
-                                    if tile_token2 < work_tile_info.valid_tokens_in_tile:
-                                        real_fc1_output_sf[raw_token2, sf_col, 0] = (
-                                            raw_scale2
-                                        ).to(self.sf_dtype)
-                                    if tile_token3 < work_tile_info.valid_tokens_in_tile:
-                                        real_fc1_output_sf[raw_token3, sf_col, 0] = (
-                                            raw_scale3
-                                        ).to(self.sf_dtype)
+                                    # The last hidden tile for this token block publishes
+                                    # one ready flag per source (token, top-k) row.
+                                    cute.arch.fence_acq_rel_sys()
+                                    cute.arch.barrier(
+                                        barrier_id=self.epilog_sync_bar_id,
+                                        number_of_threads=32 * len(self.compute_warp_id),
+                                    )
+                                    self.token_comm_hook_fc2_tile_complete(
+                                        token_comm_args,
+                                        combine_ready_flags,
+                                        fc2_block_done_counter,
+                                        work_tile_info,
+                                        compute_warp=compute_warp,
+                                        lane_idx=lane_idx,
+                                    )
 
-                                q0 = cutlass.Float32(0.0)
-                                q1 = cutlass.Float32(0.0)
-                                q2 = cutlass.Float32(0.0)
-                                q3 = cutlass.Float32(0.0)
-                                if tile_token0 < work_tile_info.valid_tokens_in_tile:
-                                    q0 = val0 * inv0
-                                if tile_token1 < work_tile_info.valid_tokens_in_tile:
-                                    q1 = val1 * inv1
-                                if tile_token2 < work_tile_info.valid_tokens_in_tile:
-                                    q2 = val2 * inv2
-                                if tile_token3 < work_tile_info.valid_tokens_in_tile:
-                                    q3 = val3 * inv3
-
-                                rFc1OutputLocal[0] = q0
-                                rFc1OutputLocal[1] = q1
-                                rFc1OutputLocal[2] = q2
-                                rFc1OutputLocal[3] = q3
-                                partner_lane = lane_idx ^ cutlass.Int32(4)
-                                peer_q0 = cute.arch.shuffle_sync(q0, partner_lane)
-                                peer_q1 = cute.arch.shuffle_sync(q1, partner_lane)
-                                peer_q2 = cute.arch.shuffle_sync(q2, partner_lane)
-                                peer_q3 = cute.arch.shuffle_sync(q3, partner_lane)
-                                if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
-                                    byte_col = (
-                                        compute_warp * cutlass.Int32(4)
-                                        + (lane_g >> cutlass.Int32(1))
+                                if cutlass.const_expr(self.token_back_by_dispatch):
+                                    # token-back consumes this tile from the local FC2
+                                    # workspace only after all four compute warps have
+                                    # made their disjoint hidden slices system-visible.
+                                    # Publish exactly once per scheduler FC2 work tile.
+                                    # Grouped token-back aggregates completion per expert.
+                                    cute.arch.fence_acq_rel_sys()
+                                    cute.arch.barrier(
+                                        barrier_id=self.epilog_sync_bar_id,
+                                        number_of_threads=32 * len(self.compute_warp_id),
                                     )
-                                    sFc1OutputBytes[tile_token0, byte_col] = pack_e2m1x2(
-                                        q0, peer_q0
-                                    )
-                                    sFc1OutputBytes[tile_token1, byte_col] = pack_e2m1x2(
-                                        q1, peer_q1
-                                    )
-                                    sFc1OutputBytes[tile_token2, byte_col] = pack_e2m1x2(
-                                        q2, peer_q2
-                                    )
-                                    sFc1OutputBytes[tile_token3, byte_col] = pack_e2m1x2(
-                                        q3, peer_q3
-                                    )
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_pop()
-
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_push("sm120_fc1_epi_pack_smem")
-                                cute.arch.barrier(
-                                    barrier_id=self.epilog_sync_bar_id,
-                                    number_of_threads=32 * len(self.compute_warp_id),
-                                )
-                                if trace_compute_detail != cutlass.Int32(0):
-                                    iket.range_pop()
-
-                            chunks_per_row = downproj_per_cta // 8
-                            # N16 has fewer chunks than compute threads. Round up;
-                            # the existing valid-token guard protects every GMEM store
-                            # and the corresponding scratch load for inactive threads.
-                            store_iters = (
-                                self.mma_tiler[1] * chunks_per_row
-                                + 32 * len(self.compute_warp_id) - 1
-                            ) // (32 * len(self.compute_warp_id))
-                            for store_iter in cutlass.range_constexpr(
-                                0, store_iters
-                            ):
-                                linear_chunk = (
-                                    tidx
-                                    + cutlass.Int32(
-                                        store_iter
-                                        * 32
-                                        * len(self.compute_warp_id)
-                                    )
-                                )
-                                store_token = linear_chunk // cutlass.Int32(
-                                    chunks_per_row
-                                )
-                                store_byte = (
-                                    linear_chunk
-                                    % cutlass.Int32(chunks_per_row)
-                                ) * cutlass.Int32(4)
-                                scratch_ptr = (
-                                    sFc1OutputBytes.iterator
-                                    + store_token * cutlass.Int32(downproj_per_cta // 2)
-                                    + store_byte
-                                ).align(4)
-                                scratch_i32 = cute.make_tensor(
-                                    cute.recast_ptr(scratch_ptr, dtype=cutlass.Int32),
-                                    cute.make_layout(1),
-                                )
-                                if (
-                                    store_token
-                                    < work_tile_info.valid_tokens_in_tile
-                                ):
-                                    output_row = tile_token_base + store_token
-                                    output_col = fc1_col_base + store_byte * cutlass.Int32(2)
-                                    output_ptr = (
-                                        cute.recast_ptr(
-                                            real_fc1_output.iterator,
-                                            dtype=cutlass.Uint8,
-                                        )
-                                        + output_row
-                                        * (
-                                            real_fc1_output.stride[0]
-                                            // cutlass.Int32(2)
-                                        )
-                                        + output_col // cutlass.Int32(2)
-                                    ).align(4)
-                                    output_i32 = cute.make_tensor(
-                                        cute.recast_ptr(
-                                            output_ptr,
-                                            dtype=cutlass.Int32,
-                                        ),
-                                        cute.make_layout(1),
-                                    )
-                                    output_i32[0] = scratch_i32[0]
-                            # K2 consumes this rank-local expert-pool data from a
-                            # distinct Green Context. GPU scope orders the local HBM
-                            # stores; the K2 TMA warp performs the async-proxy acquire.
-                            cute.arch.fence_acq_rel_gpu()
-                            cute.arch.barrier(
-                                barrier_id=self.epilog_sync_bar_id,
-                                number_of_threads=32 * len(self.compute_warp_id),
-                            )
-                            if cutlass.const_expr(
-                                self.fc1_producer_tiles_per_ready_block == 1
-                            ):
-                                counter_slot = (
-                                    work_tile_info.cumulative_token_block_count
-                                    + work_tile_info.tile_n_idx
-                                )
-                            else:
-                                counter_slot = (
-                                    work_tile_info.cumulative_token_block_count
-                                    + (
-                                        work_tile_info.tile_n_idx
-                                        // cutlass.Int32(
-                                            self.fc1_producer_tiles_per_ready_block
-                                        )
-                                    )
-                                    * cutlass.Int32(
-                                        self.fc1_producer_tiles_per_ready_block
-                                    )
-                                )
-                            if cutlass.const_expr(token_comm_args is not None):
-                                if compute_warp == cutlass.Int32(0):
-                                    ready_bundle_idx = (
-                                        work_tile_info.tile_m_idx
-                                        // cutlass.Int32(
-                                            fc1_tiles_per_fc2_k_tile
-                                            * self.fc2_ready_bundle_k_tiles
-                                        )
-                                    )
-                                    bundle_begin = (
-                                        ready_bundle_idx
-                                        * cutlass.Int32(self.fc2_ready_bundle_k_tiles)
-                                    )
-                                    bundle_k_tiles = cutlass.min(
-                                        cutlass.Int32(self.fc2_ready_bundle_k_tiles),
-                                        k_tile_cnt_fc2 - bundle_begin,
-                                    )
-                                    ready_old = cutlass.Int32(0)
-                                    if lane_idx == cutlass.Int32(0):
-                                        ready_old = cute.arch.atomic_add(
-                                            fc1_done_counter.iterator
-                                            + counter_slot * fc2_ready_bundle_cnt
-                                            + ready_bundle_idx,
-                                            cutlass.Int32(1),
-                                            # The last completer publishes the K2
-                                            # descriptor.  Acquire the preceding
-                                            # release sequence so that publication
-                                            # transitively exposes every producer
-                                            # CTA's rank-local FC1 data and scale stores.
-                                            sem="acq_rel",
-                                            scope="gpu",
-                                        )
-                                    if cutlass.const_expr(
-                                        k2_ready_queue_state is not None
-                                    ):
-                                        ready_old = cute.arch.shuffle_sync(
-                                            ready_old,
-                                            offset=0,
-                                            mask=0xFFFFFFFF,
-                                            mask_and_clamp=31,
-                                        )
-                                        if cutlass.const_expr(
-                                            self.fc1_producer_tiles_per_ready_block == 1
-                                        ):
-                                            ready_tile_n_idx = (
-                                                work_tile_info.tile_n_idx
+                                    if compute_warp == cutlass.Int32(0):
+                                        if lane_idx == cutlass.Int32(0):
+                                            counter_slot = work_tile_info.expert_idx
+                                            cute.arch.atomic_add(
+                                                token_comm_args.fc2_done_counter.iterator
+                                                + counter_slot,
+                                                cutlass.Int32(1),
+                                                sem="release",
+                                                scope="sys",
                                             )
-                                            ready_tile_valid_tokens = (
-                                                work_tile_info.valid_tokens_in_tile
-                                            )
-                                            producer_tiles_in_ready_block = (
-                                                cutlass.Int32(1)
-                                            )
-                                        else:
-                                            ready_tile_n_idx = (
-                                                work_tile_info.tile_n_idx
-                                                * cutlass.Int32(self.mma_tiler[1])
-                                                // cutlass.Int32(
-                                                    self.k2_ready_tile_tokens
-                                                )
-                                            )
-                                            packed_expert_count = (
-                                                token_comm_args.expert_recv_count_sum[
-                                                    work_tile_info.expert_idx
-                                                ]
-                                            )
-                                            expert_token_count = cutlass.Int32(
-                                                cutlass.Int64(packed_expert_count)
-                                                & cutlass.Int64(0xFFFFFFFF)
-                                            )
-                                            ready_tile_valid_tokens = cutlass.min(
-                                                cutlass.Int32(
-                                                    self.k2_ready_tile_tokens
-                                                ),
-                                                expert_token_count
-                                                - ready_tile_n_idx
-                                                * cutlass.Int32(
-                                                    self.k2_ready_tile_tokens
-                                                ),
-                                            )
-                                            producer_tiles_in_ready_block = (
-                                                ready_tile_valid_tokens
-                                                + cutlass.Int32(
-                                                    self.fc1_ready_tile_tokens - 1
-                                                )
-                                            ) // cutlass.Int32(
-                                                self.fc1_ready_tile_tokens
-                                            )
-                                        bundle_expected = (
-                                            bundle_k_tiles
-                                            * cutlass.Int32(
-                                                fc1_tiles_per_fc2_k_tile
-                                            )
-                                            * producer_tiles_in_ready_block
-                                        )
-                                        bundle_complete = (
-                                            (ready_old & cutlass.Int32(0xFFFF))
-                                            + cutlass.Int32(1)
-                                            == bundle_expected
-                                        )
-                                        all_bundles_complete = cutlass.Int32(0)
-                                        if bundle_complete:
-                                            completed_bundle_old = cutlass.Int32(0)
-                                            if lane_idx == cutlass.Int32(0):
-                                                # Pack the ready-block bundle count in
-                                                # the high 16 bits of its first
-                                                # contribution counter.  Queue
-                                                # publication must not depend on the
-                                                # final K bundle happening to finish
-                                                # after every earlier bundle.
-                                                completed_bundle_old = cute.arch.atomic_add(
-                                                    fc1_done_counter.iterator
-                                                    + counter_slot * fc2_ready_bundle_cnt,
-                                                    cutlass.Int32(1 << 16),
-                                                    sem="acq_rel",
-                                                    scope="gpu",
-                                                )
-                                            completed_bundle_old = cute.arch.shuffle_sync(
-                                                completed_bundle_old,
-                                                offset=0,
-                                                mask=0xFFFFFFFF,
-                                                mask_and_clamp=31,
-                                            )
-                                            completed_bundle_count = (
-                                                completed_bundle_old
-                                                >> cutlass.Int32(16)
-                                            ) + cutlass.Int32(1)
-                                            if (
-                                                completed_bundle_count
-                                                == cutlass.Int32(fc2_ready_bundle_cnt)
-                                            ):
-                                                all_bundles_complete = cutlass.Int32(1)
-                                        if all_bundles_complete != cutlass.Int32(0):
-                                            # Acquire every FC1 producer's release
-                                            # before this last producer publishes the
-                                            # descriptor and its ready flag.
-                                            cute.arch.fence_acq_rel_gpu()
-                                            hidden_tiles = (
-                                                self.hidden
-                                                + self.fc2_channel_tile
-                                                - 1
-                                            ) // self.fc2_channel_tile
-                                            queue_bundle_count = (
-                                                hidden_tiles
-                                                + self.k2_ready_queue_bundle
-                                                - 1
-                                            ) // self.k2_ready_queue_bundle
-                                            k2_token_tiles_per_ready_block = (
-                                                self.k2_ready_tile_tokens
-                                                // self.k2_token_tile_tokens
-                                            )
-                                            valid_k2_token_tiles = (
-                                                ready_tile_valid_tokens
-                                                + cutlass.Int32(
-                                                    self.k2_token_tile_tokens - 1
-                                                )
-                                            ) // cutlass.Int32(
-                                                self.k2_token_tile_tokens
-                                            )
-                                            queue_entry_count = (
-                                                cutlass.Int32(queue_bundle_count)
-                                                * valid_k2_token_tiles
-                                            )
-                                            queue_base = cutlass.Int32(0)
-                                            if lane_idx == cutlass.Int32(0):
-                                                queue_base = cute.arch.atomic_add(
-                                                    k2_ready_queue_state.iterator
-                                                    + cutlass.Int32(1),
-                                                    queue_entry_count,
-                                                    scope="gpu",
-                                                )
-                                            queue_base = cute.arch.shuffle_sync(
-                                                queue_base,
-                                                offset=0,
-                                                mask=0xFFFFFFFF,
-                                                mask_and_clamp=31,
-                                            )
-                                            queue_store_iters = (
-                                                queue_bundle_count
-                                                * k2_token_tiles_per_ready_block
-                                                + 31
-                                            ) // 32
-                                            for queue_store_iter in cutlass.range_constexpr(
-                                                0, queue_store_iters
-                                            ):
-                                                queue_entry_idx = (
-                                                    lane_idx
-                                                    + cutlass.Int32(
-                                                        queue_store_iter * 32
-                                                    )
-                                                )
-                                                if queue_entry_idx < queue_entry_count:
-                                                    k2_token_tile = (
-                                                        queue_entry_idx
-                                                        // cutlass.Int32(
-                                                            queue_bundle_count
-                                                        )
-                                                    )
-                                                    queue_bundle_idx = (
-                                                        queue_entry_idx
-                                                        % cutlass.Int32(
-                                                            queue_bundle_count
-                                                        )
-                                                    )
-                                                    queue_pos = (
-                                                        queue_base + queue_entry_idx
-                                                    )
-                                                    desc_base = (
-                                                        queue_pos * cutlass.Int32(7)
-                                                    )
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(0)
-                                                    ] = work_tile_info.expert_idx
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(1)
-                                                    ] = (
-                                                        ready_tile_n_idx
-                                                        * cutlass.Int32(
-                                                            k2_token_tiles_per_ready_block
-                                                        )
-                                                        + k2_token_tile
-                                                    )
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(2)
-                                                    ] = work_tile_info.cumulative_data_physical_row
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(3)
-                                                    ] = work_tile_info.cumulative_sf_physical_row
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(4)
-                                                    ] = work_tile_info.cumulative_token_block_count
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(5)
-                                                    ] = cutlass.min(
-                                                        cutlass.Int32(
-                                                            self.k2_token_tile_tokens
-                                                        ),
-                                                        ready_tile_valid_tokens
-                                                        - k2_token_tile
-                                                        * cutlass.Int32(
-                                                            self.k2_token_tile_tokens
-                                                        ),
-                                                    )
-                                                    k2_ready_queue_desc[
-                                                        desc_base + cutlass.Int32(6)
-                                                    ] = (
-                                                        queue_bundle_idx
-                                                        * cutlass.Int32(
-                                                            self.k2_ready_queue_bundle
-                                                        )
-                                                    )
-                                            cute.arch.sync_warp()
-                                            for queue_store_iter in cutlass.range_constexpr(
-                                                0, queue_store_iters
-                                            ):
-                                                queue_entry_idx = (
-                                                    lane_idx
-                                                    + cutlass.Int32(
-                                                        queue_store_iter * 32
-                                                    )
-                                                )
-                                                if queue_entry_idx < queue_entry_count:
-                                                    queue_pos = (
-                                                        queue_base + queue_entry_idx
-                                                    )
-                                                    # The release store orders this
-                                                    # lane's descriptor writes; no
-                                                    # second explicit GPU fence is
-                                                    # required.
-                                                    cute.arch.store(
-                                                        k2_ready_queue_ready.iterator
-                                                        + queue_pos,
-                                                        cutlass.Int32(1),
-                                                        sem="release",
-                                                        scope="gpu",
-                                                    )
-                            else:
-                                if lane_idx == cutlass.Int32(0):
-                                    cute.arch.atomic_add(
-                                        fc1_done_counter.iterator + counter_slot,
-                                        cutlass.Int32(1),
-                                        sem="release",
-                                        scope="gpu",
-                                    )
-                        else:
-                            iket.range_push("sm120_fc2_store")
-                            hidden_base = (
-                                work_tile_info.tile_m_idx * cutlass.Int32(self.mma_tiler[0])
-                            )
-                            tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(
-                                self.mma_tiler[1]
-                            )
-                            fc2_alpha_value = cutlass.Float32(1.0)
-                            if cutlass.const_expr(fc2_alpha is not None):
-                                fc2_alpha_value = cutlass.Float32(
-                                    fc2_alpha[work_tile_info.expert_idx]
-                                )
-                            for ng in cutlass.range_constexpr(0, n_groups):
-                                acc = accumulators[None, None, ng]
-
-                                token0 = cutlass.Int32(ng * MMA_N) + lane_t * cutlass.Int32(2)
-                                token1 = token0 + cutlass.Int32(1)
-                                hidden0 = hidden_base + compute_warp * cutlass.Int32(16) + lane_g
-                                hidden1 = hidden0 + cutlass.Int32(8)
-                                pool_token0 = (
-                                    work_tile_info.cumulative_data_physical_row
-                                    + tile_token_base
-                                    + token0
-                                )
-                                pool_token1 = (
-                                    work_tile_info.cumulative_data_physical_row
-                                    + tile_token_base
-                                    + token1
-                                )
-                                if cutlass.const_expr(self.fc2_packed_store):
-                                    partner_lane = lane_idx ^ cutlass.Int32(4)
-                                    rFc2Store[0] = (acc[0] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                    rFc2Store[1] = cute.arch.shuffle_sync(
-                                        acc[0] * fc2_alpha_value, partner_lane
-                                    ).to(self.fc2_output_dtype)
-                                    rFc2Store[2] = (acc[2] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                    rFc2Store[3] = cute.arch.shuffle_sync(
-                                        acc[2] * fc2_alpha_value, partner_lane
-                                    ).to(self.fc2_output_dtype)
-                                    rFc2Store[4] = (acc[1] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                    rFc2Store[5] = cute.arch.shuffle_sync(
-                                        acc[1] * fc2_alpha_value, partner_lane
-                                    ).to(self.fc2_output_dtype)
-                                    rFc2Store[6] = (acc[3] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                    rFc2Store[7] = cute.arch.shuffle_sync(
-                                        acc[3] * fc2_alpha_value, partner_lane
-                                    ).to(self.fc2_output_dtype)
-                                if token0 < work_tile_info.valid_tokens_in_tile:
-                                    if cutlass.const_expr(self.fc2_packed_store):
-                                        if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
-                                            if cutlass.const_expr(
-                                                token_comm_args is not None
-                                                and not self.token_back_by_dispatch
-                                            ):
-                                                md0 = TokenSrcMetadata.load(
-                                                    token_comm_args.token_src_metadata.iterator.toint()
-                                                    + cutlass.Int64(pool_token0)
-                                                    * cutlass.Int64(TokenSrcMetadata.nbytes)
-                                                )
-                                                local_row0 = cute.slice_(
-                                                    fc2_output,
-                                                    (md0.src_token, md0.src_topk, None),
-                                                )
-                                                row0 = cute.make_tensor(
-                                                    token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
-                                                        local_row0.iterator, md0.src_rank
-                                                    ),
-                                                    local_row0.layout,
-                                                )
-                                            else:
-                                                row0 = cute.slice_(
-                                                    fc2_output, (pool_token0, 0, None)
-                                                )
-                                            row0_hidden0 = (
-                                                row0.iterator + hidden0
-                                            ).align(4)
-                                            row0_hidden1 = (
-                                                row0.iterator + hidden1
-                                            ).align(4)
-                                            row0_i32_0 = cute.make_tensor(
-                                                cute.recast_ptr(
-                                                    row0_hidden0, dtype=cutlass.Int32
-                                                ),
-                                                cute.make_layout(1),
-                                            )
-                                            row0_i32_1 = cute.make_tensor(
-                                                cute.recast_ptr(
-                                                    row0_hidden1, dtype=cutlass.Int32
-                                                ),
-                                                cute.make_layout(1),
-                                            )
-                                            row0_i32_0[0] = rFc2StoreI32[0]
-                                            row0_i32_1[0] = rFc2StoreI32[1]
-                                    else:
-                                        if cutlass.const_expr(
-                                            token_comm_args is not None
-                                            and not self.token_back_by_dispatch
-                                        ):
-                                            md0 = TokenSrcMetadata.load(
-                                                token_comm_args.token_src_metadata.iterator.toint()
-                                                + cutlass.Int64(pool_token0)
-                                                * cutlass.Int64(TokenSrcMetadata.nbytes)
-                                            )
-                                            local_row0 = cute.slice_(
-                                                fc2_output,
-                                                (md0.src_token, md0.src_topk, None),
-                                            )
-                                            peer_row0 = cute.make_tensor(
-                                                token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
-                                                    local_row0.iterator, md0.src_rank
-                                                ),
-                                                local_row0.layout,
-                                            )
-                                            peer_row0[hidden0] = (acc[0] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                            peer_row0[hidden1] = (acc[2] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                        else:
-                                            fc2_output[pool_token0, 0, hidden0] = (acc[0] * fc2_alpha_value).to(
-                                                self.fc2_output_dtype
-                                            )
-                                            fc2_output[pool_token0, 0, hidden1] = (acc[2] * fc2_alpha_value).to(
-                                                self.fc2_output_dtype
-                                            )
-                                if token1 < work_tile_info.valid_tokens_in_tile:
-                                    if cutlass.const_expr(self.fc2_packed_store):
-                                        if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
-                                            if cutlass.const_expr(
-                                                token_comm_args is not None
-                                                and not self.token_back_by_dispatch
-                                            ):
-                                                md1 = TokenSrcMetadata.load(
-                                                    token_comm_args.token_src_metadata.iterator.toint()
-                                                    + cutlass.Int64(pool_token1)
-                                                    * cutlass.Int64(TokenSrcMetadata.nbytes)
-                                                )
-                                                local_row1 = cute.slice_(
-                                                    fc2_output,
-                                                    (md1.src_token, md1.src_topk, None),
-                                                )
-                                                row1 = cute.make_tensor(
-                                                    token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
-                                                        local_row1.iterator, md1.src_rank
-                                                    ),
-                                                    local_row1.layout,
-                                                )
-                                            else:
-                                                row1 = cute.slice_(
-                                                    fc2_output, (pool_token1, 0, None)
-                                                )
-                                            row1_hidden0 = (
-                                                row1.iterator + hidden0
-                                            ).align(4)
-                                            row1_hidden1 = (
-                                                row1.iterator + hidden1
-                                            ).align(4)
-                                            row1_i32_0 = cute.make_tensor(
-                                                cute.recast_ptr(
-                                                    row1_hidden0, dtype=cutlass.Int32
-                                                ),
-                                                cute.make_layout(1),
-                                            )
-                                            row1_i32_1 = cute.make_tensor(
-                                                cute.recast_ptr(
-                                                    row1_hidden1, dtype=cutlass.Int32
-                                                ),
-                                                cute.make_layout(1),
-                                            )
-                                            row1_i32_0[0] = rFc2StoreI32[2]
-                                            row1_i32_1[0] = rFc2StoreI32[3]
-                                    else:
-                                        if cutlass.const_expr(
-                                            token_comm_args is not None
-                                            and not self.token_back_by_dispatch
-                                        ):
-                                            md1 = TokenSrcMetadata.load(
-                                                token_comm_args.token_src_metadata.iterator.toint()
-                                                + cutlass.Int64(pool_token1)
-                                                * cutlass.Int64(TokenSrcMetadata.nbytes)
-                                            )
-                                            local_row1 = cute.slice_(
-                                                fc2_output,
-                                                (md1.src_token, md1.src_topk, None),
-                                            )
-                                            peer_row1 = cute.make_tensor(
-                                                token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
-                                                    local_row1.iterator, md1.src_rank
-                                                ),
-                                                local_row1.layout,
-                                            )
-                                            peer_row1[hidden0] = (acc[1] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                            peer_row1[hidden1] = (acc[3] * fc2_alpha_value).to(self.fc2_output_dtype)
-                                        else:
-                                            fc2_output[pool_token1, 0, hidden0] = (acc[1] * fc2_alpha_value).to(
-                                                self.fc2_output_dtype
-                                            )
-                                            fc2_output[pool_token1, 0, hidden1] = (acc[3] * fc2_alpha_value).to(
-                                                self.fc2_output_dtype
-                                            )
-
-                            if cutlass.const_expr(
-                                combine_ready_flags is not None
-                                and fc2_block_done_counter is not None
-                            ):
-                                # The last hidden tile for this token block publishes
-                                # one ready flag per source (token, top-k) row.
-                                cute.arch.fence_acq_rel_sys()
-                                cute.arch.barrier(
-                                    barrier_id=self.epilog_sync_bar_id,
-                                    number_of_threads=32 * len(self.compute_warp_id),
-                                )
-                                self.token_comm_hook_fc2_tile_complete(
-                                    token_comm_args,
-                                    combine_ready_flags,
-                                    fc2_block_done_counter,
-                                    work_tile_info,
-                                    compute_warp=compute_warp,
-                                    lane_idx=lane_idx,
-                                )
-
-                            if cutlass.const_expr(self.token_back_by_dispatch):
-                                # token-back consumes this tile from the local FC2
-                                # workspace only after all four compute warps have
-                                # made their disjoint hidden slices system-visible.
-                                # Publish exactly once per scheduler FC2 work tile.
-                                # Grouped token-back aggregates completion per expert.
-                                cute.arch.fence_acq_rel_sys()
-                                cute.arch.barrier(
-                                    barrier_id=self.epilog_sync_bar_id,
-                                    number_of_threads=32 * len(self.compute_warp_id),
-                                )
+                            if cutlass.const_expr(green_trace is not None):
                                 if compute_warp == cutlass.Int32(0):
                                     if lane_idx == cutlass.Int32(0):
-                                        counter_slot = work_tile_info.expert_idx
-                                        cute.arch.atomic_add(
-                                            token_comm_args.fc2_done_counter.iterator
-                                            + counter_slot,
-                                            cutlass.Int32(1),
-                                            sem="release",
-                                            scope="sys",
+                                        k2_trace_store_ns += (
+                                            read_globaltimer() - trace_post_mainloop_start
                                         )
-                        if cutlass.const_expr(green_trace is not None):
-                            if compute_warp == cutlass.Int32(0):
-                                if lane_idx == cutlass.Int32(0):
-                                    k2_trace_store_ns += (
-                                        read_globaltimer() - trace_post_mainloop_start
-                                    )
 
                 else:
                     accumulators = cute.make_rmem_tensor(acc_shape, self.acc_dtype)
@@ -7235,20 +4919,19 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
 
                         tCsA_p = tCsA_copy_view[None, None, None, handle_a.index]
                         tCsB_p = tCsB_copy_view[None, None, None, handle_b.index]
-                        tCsSFA_p = tCsSFA_copy_view[None, None, None, handle_a.index]
                         tCsSFB_p = tCsSFB_copy_view[None, None, None, handle_b.index]
                         sfa_m_group = work_tile_info.tile_m_idx % cutlass.Int32(
                             self.mma_tiler_sfa[0] // self.mma_tiler[0]
                         )
-                        # partition_fragment_SFA packs the two M64 groups of the
-                        # staged M128 scale tile eight bytes apart. Select the
-                        # group in SMEM so the RMEM fragment is statically indexed.
-                        tCsSFA_selected = cute.make_tensor(
-                            tCsSFA_p.iterator + sfa_m_group * cutlass.Int32(8),
-                            tCsSFA_p.layout,
+                        sfa_stage_byte_offset = (
+                            sfa_lane_byte_base
+                            + sfa_m_group * cutlass.Int32(8)
+                            + handle_a.index * cutlass.Int32(cute.cosize(sfa_smem_layout))
                         )
-                        tCsSFA_p_filtered = cute.filter_zeros(tCsSFA_selected)
-                        tCrSFA_copy_view_filtered = cute.filter_zeros(tCrSFA_copy_view)
+                        sfa_word_k0 = lds_b32_raw(sSFA.iterator + sfa_stage_byte_offset)
+                        sfa_word_k1 = lds_b32_raw(
+                            sSFA.iterator + sfa_stage_byte_offset + cutlass.Int32(512)
+                        )
                         cute.copy(
                             smem_tiled_copy_A,
                             tCsA_p[None, None, 0],
@@ -7258,11 +4941,6 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                             smem_tiled_copy_B,
                             tCsB_p[None, None, 0],
                             tCrB_copy_view[None, None, 0],
-                        )
-                        cute.copy(
-                            smem_tiled_copy_SFA,
-                            tCsSFA_p_filtered[None, None, 0],
-                            tCrSFA_copy_view_filtered[None, None, 0],
                         )
                         if cutlass.const_expr(compute_n < 128):
                             sfb_tiles_per_tma = 128 // compute_n
@@ -7327,13 +5005,6 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                                     tCsB_p[None, None, k_inner_next],
                                     tCrB_copy_view[None, None, k_inner_next],
                                 )
-                                cute.copy(
-                                    smem_tiled_copy_SFA,
-                                    tCsSFA_p_filtered[None, None, k_inner_next],
-                                    tCrSFA_copy_view_filtered[
-                                        None, None, k_inner_next
-                                    ],
-                                )
                                 if cutlass.const_expr(compute_n == 128):
                                     cute.copy(
                                         smem_tiled_copy_SFB,
@@ -7346,32 +5017,30 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                                     )
                             for ng in cutlass.range_constexpr(0, n_groups):
                                 if cutlass.const_expr(compute_n < 128):
-                                    issue_m64n8k64_nvfp4_packed_sfb(
+                                    issue_m64n8k64_nvfp4_packed_sf(
                                         tiled_mma,
                                         accumulators[None, None, ng],
                                         tCrA,
                                         tCrB,
-                                        tCrSFA,
+                                        sfa_word_k0 if cutlass.const_expr(k_inner_mma == 0) else sfa_word_k1,
                                         rSFBCompactI32,
                                         n_group=ng,
                                         active_n_groups=n_groups,
-                                        sfa_m_group=0,
                                         k_inner=k_inner_mma,
                                         a_dtype=self.a_dtype,
                                         b_dtype=self.b_dtype,
                                         sf_dtype=self.sf_dtype,
                                     )
                                 else:
-                                    issue_m64n8k64_nvfp4(
+                                    issue_m64n8k64_nvfp4_packed_sfa(
                                         tiled_mma,
                                         accumulators[None, None, ng],
                                         tCrA,
                                         tCrB,
-                                        tCrSFA,
+                                        sfa_word_k0 if cutlass.const_expr(k_inner_mma == 0) else sfa_word_k1,
                                         tCrSFB,
                                         n_group=ng,
                                         active_n_groups=n_groups,
-                                        sfa_m_group=0,
                                         k_inner=k_inner_mma,
                                         a_dtype=self.a_dtype,
                                         b_dtype=self.b_dtype,
@@ -7382,9 +5051,9 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                         # Experimental: retain a proxy fence in every reader lane.
                         # Each warp rendezvous precedes its elected empty arrival;
                         # producer reuse still waits for all four warp arrivals.
-                        if cutlass.const_expr(self.scheduler_phase_mode == "fc1"):
-                            cute.arch.fence_proxy("async.shared", space="cta")
-                            cute.arch.sync_warp()
+                        # Unconditional generic->async shared proxy fence across all phases.
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                         handle_a.release()
                         handle_b.release()
 
@@ -7407,789 +5076,791 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                             if lane_idx == cutlass.Int32(0):
                                 trace_post_mainloop_start = read_globaltimer()
                     iket.range_pop()
-                    if cutlass.const_expr(utility_enabled):
-                        iket.range_push("sm120_fc1_utility_producer")
-                        cute.arch.mbarrier_wait(handoff_bar + 1, utility_seq_compute & 1)
-                        if cutlass.const_expr(token_comm_args is not None):
-                            real_topk_scores, _ = ext.get_gmem_tensor(
-                                "topk", topk_scores, work_tile_info,
-                            )
-                        fc1_col_base = (
-                            work_tile_info.tile_m_idx * cutlass.Int32(downproj_per_cta)
-                        )
-                        tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(
-                            self.mma_tiler[1]
-                        )
-                        # SF tensor K coordinates are element coordinates.  The
-                        # within-block vec mode is stride-zero, so block starts
-                        # are 0, sf_vec_size, 2*sf_vec_size, ... .
-                        warp_pair = compute_warp // cutlass.Int32(2)
-                        sf_col = fc1_col_base + warp_pair * cutlass.Int32(16)
-                        fc1_alpha_value = cutlass.Float32(1.0)
-                        fc1_norm_value = cutlass.Float32(1.0)
-                        if cutlass.const_expr(fc1_alpha is not None):
-                            fc1_alpha_value = cutlass.Float32(
-                                fc1_alpha[work_tile_info.expert_idx]
-                            )
-                        if cutlass.const_expr(fc1_norm_const is not None):
-                            fc1_norm_value = cutlass.Float32(
-                                fc1_norm_const[work_tile_info.expert_idx]
-                            )
-
-                        for ng_pair in cutlass.range_constexpr(0, n_groups // 2):
-                            acc0 = accumulators[None, None, ng_pair * 2]
-                            acc1 = accumulators[None, None, ng_pair * 2 + 1]
-
-                            token0 = lane_t * cutlass.Int32(2)
-                            token1 = token0 + cutlass.Int32(1)
-                            token2 = token0 + cutlass.Int32(MMA_N)
-                            token3 = token1 + cutlass.Int32(MMA_N)
-                            token_pair_base = cutlass.Int32(ng_pair * 2 * MMA_N)
-                            tile_token0 = token_pair_base + token0
-                            tile_token1 = token_pair_base + token1
-                            tile_token2 = token_pair_base + token2
-                            tile_token3 = token_pair_base + token3
-
-                            gate0 = acc0[0] * fc1_alpha_value
-                            gate1 = acc0[1] * fc1_alpha_value
-                            gate2 = acc1[0] * fc1_alpha_value
-                            gate3 = acc1[1] * fc1_alpha_value
-                            up0 = acc0[2] * fc1_alpha_value
-                            up1 = acc0[3] * fc1_alpha_value
-                            up2 = acc1[2] * fc1_alpha_value
-                            up3 = acc1[3] * fc1_alpha_value
-                            if cutlass.const_expr(self.gate_up_clamp is not None):
-                                limit = cutlass.Float32(self.gate_up_clamp)
-                                gate0 = clamp_gate_upper_f32(gate0, limit)
-                                gate1 = clamp_gate_upper_f32(gate1, limit)
-                                gate2 = clamp_gate_upper_f32(gate2, limit)
-                                gate3 = clamp_gate_upper_f32(gate3, limit)
-                                up0 = clamp_symmetric_f32(up0, limit)
-                                up1 = clamp_symmetric_f32(up1, limit)
-                                up2 = clamp_symmetric_f32(up2, limit)
-                                up3 = clamp_symmetric_f32(up3, limit)
-                            val0 = up0 * gate0 * cute.arch.rcp_approx(
-                                cute.math.exp2(gate0 * (-Log2E))
-                                + cutlass.Float32(1.0)
-                            )
-                            val1 = up1 * gate1 * cute.arch.rcp_approx(
-                                cute.math.exp2(gate1 * (-Log2E))
-                                + cutlass.Float32(1.0)
-                            )
-                            val2 = up2 * gate2 * cute.arch.rcp_approx(
-                                cute.math.exp2(gate2 * (-Log2E))
-                                + cutlass.Float32(1.0)
-                            )
-                            val3 = up3 * gate3 * cute.arch.rcp_approx(
-                                cute.math.exp2(gate3 * (-Log2E))
-                                + cutlass.Float32(1.0)
-                            )
-
-                            raw_token0 = tile_token_base + tile_token0
-                            raw_token1 = tile_token_base + tile_token1
-                            raw_token2 = tile_token_base + tile_token2
-                            raw_token3 = tile_token_base + tile_token3
+                    if self.scheduler_phase_mode != "fc2" and is_phase_linear1:
+                        if cutlass.const_expr(utility_enabled):
+                            iket.range_push("sm120_fc1_utility_producer")
+                            cute.arch.mbarrier_wait(handoff_bar + 1, utility_seq_compute & 1)
                             if cutlass.const_expr(token_comm_args is not None):
-                                if tile_token0 < work_tile_info.valid_tokens_in_tile:
-                                    val0 = val0 * cutlass.Float32(
-                                        real_topk_scores[raw_token0]
-                                    )
-                                if tile_token1 < work_tile_info.valid_tokens_in_tile:
-                                    val1 = val1 * cutlass.Float32(
-                                        real_topk_scores[raw_token1]
-                                    )
-                                if tile_token2 < work_tile_info.valid_tokens_in_tile:
-                                    val2 = val2 * cutlass.Float32(
-                                        real_topk_scores[raw_token2]
-                                    )
-                                if tile_token3 < work_tile_info.valid_tokens_in_tile:
-                                    val3 = val3 * cutlass.Float32(
-                                        real_topk_scores[raw_token3]
-                                    )
+                                real_topk_scores, _ = ext.get_gmem_tensor(
+                                    "topk", topk_scores, work_tile_info,
+                                )
+                            fc1_col_base = (
+                                work_tile_info.tile_m_idx * cutlass.Int32(downproj_per_cta)
+                            )
+                            tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(
+                                self.mma_tiler[1]
+                            )
+                            # SF tensor K coordinates are element coordinates.  The
+                            # within-block vec mode is stride-zero, so block starts
+                            # are 0, sf_vec_size, 2*sf_vec_size, ... .
+                            warp_pair = compute_warp // cutlass.Int32(2)
+                            sf_col = fc1_col_base + warp_pair * cutlass.Int32(16)
+                            fc1_alpha_value = cutlass.Float32(1.0)
+                            fc1_norm_value = cutlass.Float32(1.0)
+                            if cutlass.const_expr(fc1_alpha is not None):
+                                fc1_alpha_value = cutlass.Float32(
+                                    fc1_alpha[work_tile_info.expert_idx]
+                                )
+                            if cutlass.const_expr(fc1_norm_const is not None):
+                                fc1_norm_value = cutlass.Float32(
+                                    fc1_norm_const[work_tile_info.expert_idx]
+                                )
 
-                            if tile_token0 >= work_tile_info.valid_tokens_in_tile:
-                                val0 = cutlass.Float32(0.0)
-                            if tile_token1 >= work_tile_info.valid_tokens_in_tile:
-                                val1 = cutlass.Float32(0.0)
-                            if tile_token2 >= work_tile_info.valid_tokens_in_tile:
-                                val2 = cutlass.Float32(0.0)
-                            if tile_token3 >= work_tile_info.valid_tokens_in_tile:
-                                val3 = cutlass.Float32(0.0)
-                            handoff[tile_token0, dp_in_cta] = val0
-                            handoff[tile_token1, dp_in_cta] = val1
-                            handoff[tile_token2, dp_in_cta] = val2
-                            handoff[tile_token3, dp_in_cta] = val3
-                        cute.arch.sync_warp()
-                        if lane_idx == 0:
-                            cute.arch.mbarrier_arrive(handoff_bar)
-                        utility_seq_compute += 1
-                    elif self.scheduler_phase_mode != "fc2" and is_phase_linear1:
-                        iket.range_push("sm120_fc1_epilogue")
-                        real_fc1_output, _ = ext.get_gmem_tensor(
-                            "c", fc1_output_gemm, work_tile_info,
-                        )
-                        real_fc1_output_sf, _ = ext.get_gmem_tensor(
-                            "sfc", fc1_output_sf_gemm, work_tile_info,
-                        )
-                        if cutlass.const_expr(token_comm_args is not None):
-                            real_topk_scores, _ = ext.get_gmem_tensor(
-                                "topk", topk_scores, work_tile_info,
-                            )
-                        fc1_col_base = (
-                            work_tile_info.tile_m_idx * cutlass.Int32(downproj_per_cta)
-                        )
-                        tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(
-                            self.mma_tiler[1]
-                        )
-                        # SF tensor K coordinates are element coordinates.  The
-                        # within-block vec mode is stride-zero, so block starts
-                        # are 0, sf_vec_size, 2*sf_vec_size, ... .
-                        warp_pair = m_warp // cutlass.Int32(2)
-                        sf_col = fc1_col_base + warp_pair * cutlass.Int32(16)
-                        fc1_alpha_value = cutlass.Float32(1.0)
-                        fc1_norm_value = cutlass.Float32(1.0)
-                        if cutlass.const_expr(fc1_alpha is not None):
-                            fc1_alpha_value = cutlass.Float32(
-                                fc1_alpha[work_tile_info.expert_idx]
-                            )
-                        if cutlass.const_expr(fc1_norm_const is not None):
-                            fc1_norm_value = cutlass.Float32(
-                                fc1_norm_const[work_tile_info.expert_idx]
-                            )
+                            for ng_pair in cutlass.range_constexpr(0, n_groups // 2):
+                                acc0 = accumulators[None, None, ng_pair * 2]
+                                acc1 = accumulators[None, None, ng_pair * 2 + 1]
 
-                        for ng_pair in cutlass.range_constexpr(0, n_groups // 2):
-                            acc0 = accumulators[None, None, ng_pair * 2]
-                            acc1 = accumulators[None, None, ng_pair * 2 + 1]
+                                token0 = lane_t * cutlass.Int32(2)
+                                token1 = token0 + cutlass.Int32(1)
+                                token2 = token0 + cutlass.Int32(MMA_N)
+                                token3 = token1 + cutlass.Int32(MMA_N)
+                                token_pair_base = cutlass.Int32(ng_pair * 2 * MMA_N)
+                                tile_token0 = token_pair_base + token0
+                                tile_token1 = token_pair_base + token1
+                                tile_token2 = token_pair_base + token2
+                                tile_token3 = token_pair_base + token3
 
-                            token0 = lane_t * cutlass.Int32(2)
-                            token1 = token0 + cutlass.Int32(1)
-                            token2 = token0 + cutlass.Int32(MMA_N)
-                            token3 = token1 + cutlass.Int32(MMA_N)
-                            token_pair_base = cutlass.Int32(ng_pair * 2 * MMA_N) + half_token_base
-                            tile_token0 = token_pair_base + token0
-                            tile_token1 = token_pair_base + token1
-                            tile_token2 = token_pair_base + token2
-                            tile_token3 = token_pair_base + token3
+                                gate0 = acc0[0] * fc1_alpha_value
+                                gate1 = acc0[1] * fc1_alpha_value
+                                gate2 = acc1[0] * fc1_alpha_value
+                                gate3 = acc1[1] * fc1_alpha_value
+                                up0 = acc0[2] * fc1_alpha_value
+                                up1 = acc0[3] * fc1_alpha_value
+                                up2 = acc1[2] * fc1_alpha_value
+                                up3 = acc1[3] * fc1_alpha_value
+                                if cutlass.const_expr(self.gate_up_clamp is not None):
+                                    limit = cutlass.Float32(self.gate_up_clamp)
+                                    gate0 = clamp_gate_upper_f32(gate0, limit)
+                                    gate1 = clamp_gate_upper_f32(gate1, limit)
+                                    gate2 = clamp_gate_upper_f32(gate2, limit)
+                                    gate3 = clamp_gate_upper_f32(gate3, limit)
+                                    up0 = clamp_symmetric_f32(up0, limit)
+                                    up1 = clamp_symmetric_f32(up1, limit)
+                                    up2 = clamp_symmetric_f32(up2, limit)
+                                    up3 = clamp_symmetric_f32(up3, limit)
+                                val0 = up0 * gate0 * cute.arch.rcp_approx(
+                                    cute.math.exp2(gate0 * (-Log2E))
+                                    + cutlass.Float32(1.0)
+                                )
+                                val1 = up1 * gate1 * cute.arch.rcp_approx(
+                                    cute.math.exp2(gate1 * (-Log2E))
+                                    + cutlass.Float32(1.0)
+                                )
+                                val2 = up2 * gate2 * cute.arch.rcp_approx(
+                                    cute.math.exp2(gate2 * (-Log2E))
+                                    + cutlass.Float32(1.0)
+                                )
+                                val3 = up3 * gate3 * cute.arch.rcp_approx(
+                                    cute.math.exp2(gate3 * (-Log2E))
+                                    + cutlass.Float32(1.0)
+                                )
 
-                            gate0 = acc0[0] * fc1_alpha_value
-                            gate1 = acc0[1] * fc1_alpha_value
-                            gate2 = acc1[0] * fc1_alpha_value
-                            gate3 = acc1[1] * fc1_alpha_value
-                            up0 = acc0[2] * fc1_alpha_value
-                            up1 = acc0[3] * fc1_alpha_value
-                            up2 = acc1[2] * fc1_alpha_value
-                            up3 = acc1[3] * fc1_alpha_value
-                            if cutlass.const_expr(self.gate_up_clamp is not None):
-                                limit = cutlass.Float32(self.gate_up_clamp)
-                                gate0 = clamp_gate_upper_f32(gate0, limit)
-                                gate1 = clamp_gate_upper_f32(gate1, limit)
-                                gate2 = clamp_gate_upper_f32(gate2, limit)
-                                gate3 = clamp_gate_upper_f32(gate3, limit)
-                                up0 = clamp_symmetric_f32(up0, limit)
-                                up1 = clamp_symmetric_f32(up1, limit)
-                                up2 = clamp_symmetric_f32(up2, limit)
-                                up3 = clamp_symmetric_f32(up3, limit)
-                            val0 = up0 * gate0 * cute.arch.rcp_approx(
-                                cute.math.exp2(gate0 * (-Log2E))
-                                + cutlass.Float32(1.0)
-                            )
-                            val1 = up1 * gate1 * cute.arch.rcp_approx(
-                                cute.math.exp2(gate1 * (-Log2E))
-                                + cutlass.Float32(1.0)
-                            )
-                            val2 = up2 * gate2 * cute.arch.rcp_approx(
-                                cute.math.exp2(gate2 * (-Log2E))
-                                + cutlass.Float32(1.0)
-                            )
-                            val3 = up3 * gate3 * cute.arch.rcp_approx(
-                                cute.math.exp2(gate3 * (-Log2E))
-                                + cutlass.Float32(1.0)
-                            )
+                                raw_token0 = tile_token_base + tile_token0
+                                raw_token1 = tile_token_base + tile_token1
+                                raw_token2 = tile_token_base + tile_token2
+                                raw_token3 = tile_token_base + tile_token3
+                                if cutlass.const_expr(token_comm_args is not None):
+                                    if tile_token0 < work_tile_info.valid_tokens_in_tile:
+                                        val0 = val0 * cutlass.Float32(
+                                            real_topk_scores[raw_token0]
+                                        )
+                                    if tile_token1 < work_tile_info.valid_tokens_in_tile:
+                                        val1 = val1 * cutlass.Float32(
+                                            real_topk_scores[raw_token1]
+                                        )
+                                    if tile_token2 < work_tile_info.valid_tokens_in_tile:
+                                        val2 = val2 * cutlass.Float32(
+                                            real_topk_scores[raw_token2]
+                                        )
+                                    if tile_token3 < work_tile_info.valid_tokens_in_tile:
+                                        val3 = val3 * cutlass.Float32(
+                                            real_topk_scores[raw_token3]
+                                        )
 
-                            raw_token0 = tile_token_base + tile_token0
-                            raw_token1 = tile_token_base + tile_token1
-                            raw_token2 = tile_token_base + tile_token2
-                            raw_token3 = tile_token_base + tile_token3
+                                if tile_token0 >= work_tile_info.valid_tokens_in_tile:
+                                    val0 = cutlass.Float32(0.0)
+                                if tile_token1 >= work_tile_info.valid_tokens_in_tile:
+                                    val1 = cutlass.Float32(0.0)
+                                if tile_token2 >= work_tile_info.valid_tokens_in_tile:
+                                    val2 = cutlass.Float32(0.0)
+                                if tile_token3 >= work_tile_info.valid_tokens_in_tile:
+                                    val3 = cutlass.Float32(0.0)
+                                handoff[tile_token0, dp_in_cta] = val0
+                                handoff[tile_token1, dp_in_cta] = val1
+                                handoff[tile_token2, dp_in_cta] = val2
+                                handoff[tile_token3, dp_in_cta] = val3
+                            cute.arch.sync_warp()
+                            if lane_idx == 0:
+                                cute.arch.mbarrier_arrive(handoff_bar)
+                            utility_seq_compute += 1
+                        else:
+                            iket.range_push("sm120_fc1_epilogue")
+                            real_fc1_output, _ = ext.get_gmem_tensor(
+                                "c", fc1_output_gemm, work_tile_info,
+                            )
+                            real_fc1_output_sf, _ = ext.get_gmem_tensor(
+                                "sfc", fc1_output_sf_gemm, work_tile_info,
+                            )
                             if cutlass.const_expr(token_comm_args is not None):
-                                if tile_token0 < work_tile_info.valid_tokens_in_tile:
-                                    val0 = val0 * cutlass.Float32(
-                                        real_topk_scores[raw_token0]
-                                    )
-                                if tile_token1 < work_tile_info.valid_tokens_in_tile:
-                                    val1 = val1 * cutlass.Float32(
-                                        real_topk_scores[raw_token1]
-                                    )
-                                if tile_token2 < work_tile_info.valid_tokens_in_tile:
-                                    val2 = val2 * cutlass.Float32(
-                                        real_topk_scores[raw_token2]
-                                    )
-                                if tile_token3 < work_tile_info.valid_tokens_in_tile:
-                                    val3 = val3 * cutlass.Float32(
-                                        real_topk_scores[raw_token3]
-                                    )
-
-                            if tile_token0 >= work_tile_info.valid_tokens_in_tile:
-                                val0 = cutlass.Float32(0.0)
-                            if tile_token1 >= work_tile_info.valid_tokens_in_tile:
-                                val1 = cutlass.Float32(0.0)
-                            if tile_token2 >= work_tile_info.valid_tokens_in_tile:
-                                val2 = cutlass.Float32(0.0)
-                            if tile_token3 >= work_tile_info.valid_tokens_in_tile:
-                                val3 = cutlass.Float32(0.0)
-                            if trace_compute_detail != cutlass.Int32(0):
-                                iket.range_push("sm120_fc1_epi_amax_reduce")
-                            amax0 = cute.math.absf(val0)
-                            amax1 = cute.math.absf(val1)
-                            amax2 = cute.math.absf(val2)
-                            amax3 = cute.math.absf(val3)
-                            for xor_mask in (4, 8, 16):
-                                peer_lane = lane_idx ^ cutlass.Int32(xor_mask)
-                                amax0 = cute.arch.fmax(
-                                    amax0, cute.arch.shuffle_sync(amax0, peer_lane)
+                                real_topk_scores, _ = ext.get_gmem_tensor(
+                                    "topk", topk_scores, work_tile_info,
                                 )
-                                amax1 = cute.arch.fmax(
-                                    amax1, cute.arch.shuffle_sync(amax1, peer_lane)
-                                )
-                                amax2 = cute.arch.fmax(
-                                    amax2, cute.arch.shuffle_sync(amax2, peer_lane)
-                                )
-                                amax3 = cute.arch.fmax(
-                                    amax3, cute.arch.shuffle_sync(amax3, peer_lane)
-                                )
-                            if lane_g == cutlass.Int32(0):
-                                sFc1Swiglu[token0, m_warp + n_half * cutlass.Int32(4)] = amax0
-                                sFc1Swiglu[token1, m_warp + n_half * cutlass.Int32(4)] = amax1
-                                sFc1Swiglu[token2, m_warp + n_half * cutlass.Int32(4)] = amax2
-                                sFc1Swiglu[token3, m_warp + n_half * cutlass.Int32(4)] = amax3
-
-                            cute.arch.barrier(
-                                barrier_id=self.epilog_sync_bar_id,
-                                number_of_threads=32 * len(self.compute_warp_id),
+                            fc1_col_base = (
+                                work_tile_info.tile_m_idx * cutlass.Int32(downproj_per_cta)
                             )
+                            tile_token_base = work_tile_info.tile_n_idx * cutlass.Int32(
+                                self.mma_tiler[1]
+                            )
+                            # SF tensor K coordinates are element coordinates.  The
+                            # within-block vec mode is stride-zero, so block starts
+                            # are 0, sf_vec_size, 2*sf_vec_size, ... .
+                            warp_pair = m_warp // cutlass.Int32(2)
+                            sf_col = fc1_col_base + warp_pair * cutlass.Int32(16)
+                            fc1_alpha_value = cutlass.Float32(1.0)
+                            fc1_norm_value = cutlass.Float32(1.0)
+                            if cutlass.const_expr(fc1_alpha is not None):
+                                fc1_alpha_value = cutlass.Float32(
+                                    fc1_alpha[work_tile_info.expert_idx]
+                                )
+                            if cutlass.const_expr(fc1_norm_const is not None):
+                                fc1_norm_value = cutlass.Float32(
+                                    fc1_norm_const[work_tile_info.expert_idx]
+                                )
 
-                            amax0 = cutlass.Float32(0.0)
-                            amax1 = cutlass.Float32(0.0)
-                            amax2 = cutlass.Float32(0.0)
-                            amax3 = cutlass.Float32(0.0)
-                            if lane_g == cutlass.Int32(0):
-                                pair_first_warp = warp_pair * cutlass.Int32(2) + n_half * cutlass.Int32(4)
-                                for warp_offset in cutlass.range_constexpr(0, 2):
-                                    warp = pair_first_warp + cutlass.Int32(warp_offset)
+                            for ng_pair in cutlass.range_constexpr(0, n_groups // 2):
+                                acc0 = accumulators[None, None, ng_pair * 2]
+                                acc1 = accumulators[None, None, ng_pair * 2 + 1]
+
+                                token0 = lane_t * cutlass.Int32(2)
+                                token1 = token0 + cutlass.Int32(1)
+                                token2 = token0 + cutlass.Int32(MMA_N)
+                                token3 = token1 + cutlass.Int32(MMA_N)
+                                token_pair_base = cutlass.Int32(ng_pair * 2 * MMA_N) + half_token_base
+                                tile_token0 = token_pair_base + token0
+                                tile_token1 = token_pair_base + token1
+                                tile_token2 = token_pair_base + token2
+                                tile_token3 = token_pair_base + token3
+
+                                gate0 = acc0[0] * fc1_alpha_value
+                                gate1 = acc0[1] * fc1_alpha_value
+                                gate2 = acc1[0] * fc1_alpha_value
+                                gate3 = acc1[1] * fc1_alpha_value
+                                up0 = acc0[2] * fc1_alpha_value
+                                up1 = acc0[3] * fc1_alpha_value
+                                up2 = acc1[2] * fc1_alpha_value
+                                up3 = acc1[3] * fc1_alpha_value
+                                if cutlass.const_expr(self.gate_up_clamp is not None):
+                                    limit = cutlass.Float32(self.gate_up_clamp)
+                                    gate0 = clamp_gate_upper_f32(gate0, limit)
+                                    gate1 = clamp_gate_upper_f32(gate1, limit)
+                                    gate2 = clamp_gate_upper_f32(gate2, limit)
+                                    gate3 = clamp_gate_upper_f32(gate3, limit)
+                                    up0 = clamp_symmetric_f32(up0, limit)
+                                    up1 = clamp_symmetric_f32(up1, limit)
+                                    up2 = clamp_symmetric_f32(up2, limit)
+                                    up3 = clamp_symmetric_f32(up3, limit)
+                                val0 = up0 * gate0 * cute.arch.rcp_approx(
+                                    cute.math.exp2(gate0 * (-Log2E))
+                                    + cutlass.Float32(1.0)
+                                )
+                                val1 = up1 * gate1 * cute.arch.rcp_approx(
+                                    cute.math.exp2(gate1 * (-Log2E))
+                                    + cutlass.Float32(1.0)
+                                )
+                                val2 = up2 * gate2 * cute.arch.rcp_approx(
+                                    cute.math.exp2(gate2 * (-Log2E))
+                                    + cutlass.Float32(1.0)
+                                )
+                                val3 = up3 * gate3 * cute.arch.rcp_approx(
+                                    cute.math.exp2(gate3 * (-Log2E))
+                                    + cutlass.Float32(1.0)
+                                )
+
+                                raw_token0 = tile_token_base + tile_token0
+                                raw_token1 = tile_token_base + tile_token1
+                                raw_token2 = tile_token_base + tile_token2
+                                raw_token3 = tile_token_base + tile_token3
+                                if cutlass.const_expr(token_comm_args is not None):
+                                    if tile_token0 < work_tile_info.valid_tokens_in_tile:
+                                        val0 = val0 * cutlass.Float32(
+                                            real_topk_scores[raw_token0]
+                                        )
+                                    if tile_token1 < work_tile_info.valid_tokens_in_tile:
+                                        val1 = val1 * cutlass.Float32(
+                                            real_topk_scores[raw_token1]
+                                        )
+                                    if tile_token2 < work_tile_info.valid_tokens_in_tile:
+                                        val2 = val2 * cutlass.Float32(
+                                            real_topk_scores[raw_token2]
+                                        )
+                                    if tile_token3 < work_tile_info.valid_tokens_in_tile:
+                                        val3 = val3 * cutlass.Float32(
+                                            real_topk_scores[raw_token3]
+                                        )
+
+                                if tile_token0 >= work_tile_info.valid_tokens_in_tile:
+                                    val0 = cutlass.Float32(0.0)
+                                if tile_token1 >= work_tile_info.valid_tokens_in_tile:
+                                    val1 = cutlass.Float32(0.0)
+                                if tile_token2 >= work_tile_info.valid_tokens_in_tile:
+                                    val2 = cutlass.Float32(0.0)
+                                if tile_token3 >= work_tile_info.valid_tokens_in_tile:
+                                    val3 = cutlass.Float32(0.0)
+                                if trace_compute_detail != cutlass.Int32(0):
+                                    iket.range_push("sm120_fc1_epi_amax_reduce")
+                                amax0 = cute.math.absf(val0)
+                                amax1 = cute.math.absf(val1)
+                                amax2 = cute.math.absf(val2)
+                                amax3 = cute.math.absf(val3)
+                                for xor_mask in (4, 8, 16):
+                                    peer_lane = lane_idx ^ cutlass.Int32(xor_mask)
                                     amax0 = cute.arch.fmax(
-                                        amax0, sFc1Swiglu[token0, warp]
+                                        amax0, cute.arch.shuffle_sync(amax0, peer_lane)
                                     )
                                     amax1 = cute.arch.fmax(
-                                        amax1, sFc1Swiglu[token1, warp]
+                                        amax1, cute.arch.shuffle_sync(amax1, peer_lane)
                                     )
                                     amax2 = cute.arch.fmax(
-                                        amax2, sFc1Swiglu[token2, warp]
+                                        amax2, cute.arch.shuffle_sync(amax2, peer_lane)
                                     )
                                     amax3 = cute.arch.fmax(
-                                        amax3, sFc1Swiglu[token3, warp]
+                                        amax3, cute.arch.shuffle_sync(amax3, peer_lane)
                                     )
-                            amax0 = cute.arch.shuffle_sync(amax0, lane_t)
-                            amax1 = cute.arch.shuffle_sync(amax1, lane_t)
-                            amax2 = cute.arch.shuffle_sync(amax2, lane_t)
-                            amax3 = cute.arch.shuffle_sync(amax3, lane_t)
-                            if trace_compute_detail != cutlass.Int32(0):
-                                iket.range_pop()
+                                if lane_g == cutlass.Int32(0):
+                                    sFc1Swiglu[token0, m_warp + n_half * cutlass.Int32(4)] = amax0
+                                    sFc1Swiglu[token1, m_warp + n_half * cutlass.Int32(4)] = amax1
+                                    sFc1Swiglu[token2, m_warp + n_half * cutlass.Int32(4)] = amax2
+                                    sFc1Swiglu[token3, m_warp + n_half * cutlass.Int32(4)] = amax3
 
-                            if trace_compute_detail != cutlass.Int32(0):
-                                iket.range_push("sm120_fc1_epi_quant_pack")
-                            raw_scale0 = cute.arch.fmin(
-                                cutlass.Float32(Fp8E4M3FNMax),
-                                amax0 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                * fc1_norm_value,
-                            )
-                            raw_scale1 = cute.arch.fmin(
-                                cutlass.Float32(Fp8E4M3FNMax),
-                                amax1 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                * fc1_norm_value,
-                            )
-                            raw_scale2 = cute.arch.fmin(
-                                cutlass.Float32(Fp8E4M3FNMax),
-                                amax2 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                * fc1_norm_value,
-                            )
-                            raw_scale3 = cute.arch.fmin(
-                                cutlass.Float32(Fp8E4M3FNMax),
-                                amax3 * cutlass.Float32(Nvfp4E2M1RcpLimit)
-                                * fc1_norm_value,
-                            )
-                            scale0 = cvt_f32_to_f8_to_f32(raw_scale0, self.sf_dtype)
-                            scale1 = cvt_f32_to_f8_to_f32(raw_scale1, self.sf_dtype)
-                            scale2 = cvt_f32_to_f8_to_f32(raw_scale2, self.sf_dtype)
-                            scale3 = cvt_f32_to_f8_to_f32(raw_scale3, self.sf_dtype)
-                            inv0 = cutlass.Float32(0.0)
-                            inv1 = cutlass.Float32(0.0)
-                            inv2 = cutlass.Float32(0.0)
-                            inv3 = cutlass.Float32(0.0)
-                            if scale0 > cutlass.Float32(0.0):
-                                inv0 = cute.arch.fmin(
-                                    cute.arch.rcp_approx(scale0) * fc1_norm_value,
-                                    cutlass.Float32(Fp32Max),
-                                )
-                            if scale1 > cutlass.Float32(0.0):
-                                inv1 = cute.arch.fmin(
-                                    cute.arch.rcp_approx(scale1) * fc1_norm_value,
-                                    cutlass.Float32(Fp32Max),
-                                )
-                            if scale2 > cutlass.Float32(0.0):
-                                inv2 = cute.arch.fmin(
-                                    cute.arch.rcp_approx(scale2) * fc1_norm_value,
-                                    cutlass.Float32(Fp32Max),
-                                )
-                            if scale3 > cutlass.Float32(0.0):
-                                inv3 = cute.arch.fmin(
-                                    cute.arch.rcp_approx(scale3) * fc1_norm_value,
-                                    cutlass.Float32(Fp32Max),
+                                cute.arch.barrier(
+                                    barrier_id=self.epilog_sync_bar_id,
+                                    number_of_threads=32 * len(self.compute_warp_id),
                                 )
 
-                            if (
-                                lane_g == cutlass.Int32(0)
-                                and (m_warp & cutlass.Int32(1)) == cutlass.Int32(0)
-                            ):
+                                amax0 = cutlass.Float32(0.0)
+                                amax1 = cutlass.Float32(0.0)
+                                amax2 = cutlass.Float32(0.0)
+                                amax3 = cutlass.Float32(0.0)
+                                if lane_g == cutlass.Int32(0):
+                                    pair_first_warp = warp_pair * cutlass.Int32(2) + n_half * cutlass.Int32(4)
+                                    for warp_offset in cutlass.range_constexpr(0, 2):
+                                        warp = pair_first_warp + cutlass.Int32(warp_offset)
+                                        amax0 = cute.arch.fmax(
+                                            amax0, sFc1Swiglu[token0, warp]
+                                        )
+                                        amax1 = cute.arch.fmax(
+                                            amax1, sFc1Swiglu[token1, warp]
+                                        )
+                                        amax2 = cute.arch.fmax(
+                                            amax2, sFc1Swiglu[token2, warp]
+                                        )
+                                        amax3 = cute.arch.fmax(
+                                            amax3, sFc1Swiglu[token3, warp]
+                                        )
+                                amax0 = cute.arch.shuffle_sync(amax0, lane_t)
+                                amax1 = cute.arch.shuffle_sync(amax1, lane_t)
+                                amax2 = cute.arch.shuffle_sync(amax2, lane_t)
+                                amax3 = cute.arch.shuffle_sync(amax3, lane_t)
+                                if trace_compute_detail != cutlass.Int32(0):
+                                    iket.range_pop()
+
+                                if trace_compute_detail != cutlass.Int32(0):
+                                    iket.range_push("sm120_fc1_epi_quant_pack")
+                                raw_scale0 = cute.arch.fmin(
+                                    cutlass.Float32(Fp8E4M3FNMax),
+                                    amax0 * cutlass.Float32(Nvfp4E2M1RcpLimit)
+                                    * fc1_norm_value,
+                                )
+                                raw_scale1 = cute.arch.fmin(
+                                    cutlass.Float32(Fp8E4M3FNMax),
+                                    amax1 * cutlass.Float32(Nvfp4E2M1RcpLimit)
+                                    * fc1_norm_value,
+                                )
+                                raw_scale2 = cute.arch.fmin(
+                                    cutlass.Float32(Fp8E4M3FNMax),
+                                    amax2 * cutlass.Float32(Nvfp4E2M1RcpLimit)
+                                    * fc1_norm_value,
+                                )
+                                raw_scale3 = cute.arch.fmin(
+                                    cutlass.Float32(Fp8E4M3FNMax),
+                                    amax3 * cutlass.Float32(Nvfp4E2M1RcpLimit)
+                                    * fc1_norm_value,
+                                )
+                                scale0 = cvt_f32_to_f8_to_f32(raw_scale0, self.sf_dtype)
+                                scale1 = cvt_f32_to_f8_to_f32(raw_scale1, self.sf_dtype)
+                                scale2 = cvt_f32_to_f8_to_f32(raw_scale2, self.sf_dtype)
+                                scale3 = cvt_f32_to_f8_to_f32(raw_scale3, self.sf_dtype)
+                                inv0 = cutlass.Float32(0.0)
+                                inv1 = cutlass.Float32(0.0)
+                                inv2 = cutlass.Float32(0.0)
+                                inv3 = cutlass.Float32(0.0)
+                                if scale0 > cutlass.Float32(0.0):
+                                    inv0 = cute.arch.fmin(
+                                        cute.arch.rcp_approx(scale0) * fc1_norm_value,
+                                        cutlass.Float32(Fp32Max),
+                                    )
+                                if scale1 > cutlass.Float32(0.0):
+                                    inv1 = cute.arch.fmin(
+                                        cute.arch.rcp_approx(scale1) * fc1_norm_value,
+                                        cutlass.Float32(Fp32Max),
+                                    )
+                                if scale2 > cutlass.Float32(0.0):
+                                    inv2 = cute.arch.fmin(
+                                        cute.arch.rcp_approx(scale2) * fc1_norm_value,
+                                        cutlass.Float32(Fp32Max),
+                                    )
+                                if scale3 > cutlass.Float32(0.0):
+                                    inv3 = cute.arch.fmin(
+                                        cute.arch.rcp_approx(scale3) * fc1_norm_value,
+                                        cutlass.Float32(Fp32Max),
+                                    )
+
+                                if (
+                                    lane_g == cutlass.Int32(0)
+                                    and (m_warp & cutlass.Int32(1)) == cutlass.Int32(0)
+                                ):
+                                    if tile_token0 < work_tile_info.valid_tokens_in_tile:
+                                        real_fc1_output_sf[raw_token0, sf_col, 0] = (
+                                            raw_scale0
+                                        ).to(self.sf_dtype)
+                                    if tile_token1 < work_tile_info.valid_tokens_in_tile:
+                                        real_fc1_output_sf[raw_token1, sf_col, 0] = (
+                                            raw_scale1
+                                        ).to(self.sf_dtype)
+                                    if tile_token2 < work_tile_info.valid_tokens_in_tile:
+                                        real_fc1_output_sf[raw_token2, sf_col, 0] = (
+                                            raw_scale2
+                                        ).to(self.sf_dtype)
+                                    if tile_token3 < work_tile_info.valid_tokens_in_tile:
+                                        real_fc1_output_sf[raw_token3, sf_col, 0] = (
+                                            raw_scale3
+                                        ).to(self.sf_dtype)
+
+                                q0 = cutlass.Float32(0.0)
+                                q1 = cutlass.Float32(0.0)
+                                q2 = cutlass.Float32(0.0)
+                                q3 = cutlass.Float32(0.0)
                                 if tile_token0 < work_tile_info.valid_tokens_in_tile:
-                                    real_fc1_output_sf[raw_token0, sf_col, 0] = (
-                                        raw_scale0
-                                    ).to(self.sf_dtype)
+                                    q0 = val0 * inv0
                                 if tile_token1 < work_tile_info.valid_tokens_in_tile:
-                                    real_fc1_output_sf[raw_token1, sf_col, 0] = (
-                                        raw_scale1
-                                    ).to(self.sf_dtype)
+                                    q1 = val1 * inv1
                                 if tile_token2 < work_tile_info.valid_tokens_in_tile:
-                                    real_fc1_output_sf[raw_token2, sf_col, 0] = (
-                                        raw_scale2
-                                    ).to(self.sf_dtype)
+                                    q2 = val2 * inv2
                                 if tile_token3 < work_tile_info.valid_tokens_in_tile:
-                                    real_fc1_output_sf[raw_token3, sf_col, 0] = (
-                                        raw_scale3
-                                    ).to(self.sf_dtype)
+                                    q3 = val3 * inv3
 
-                            q0 = cutlass.Float32(0.0)
-                            q1 = cutlass.Float32(0.0)
-                            q2 = cutlass.Float32(0.0)
-                            q3 = cutlass.Float32(0.0)
-                            if tile_token0 < work_tile_info.valid_tokens_in_tile:
-                                q0 = val0 * inv0
-                            if tile_token1 < work_tile_info.valid_tokens_in_tile:
-                                q1 = val1 * inv1
-                            if tile_token2 < work_tile_info.valid_tokens_in_tile:
-                                q2 = val2 * inv2
-                            if tile_token3 < work_tile_info.valid_tokens_in_tile:
-                                q3 = val3 * inv3
+                                rFc1OutputLocal[0] = q0
+                                rFc1OutputLocal[1] = q1
+                                rFc1OutputLocal[2] = q2
+                                rFc1OutputLocal[3] = q3
+                                partner_lane = lane_idx ^ cutlass.Int32(4)
+                                peer_q0 = cute.arch.shuffle_sync(q0, partner_lane)
+                                peer_q1 = cute.arch.shuffle_sync(q1, partner_lane)
+                                peer_q2 = cute.arch.shuffle_sync(q2, partner_lane)
+                                peer_q3 = cute.arch.shuffle_sync(q3, partner_lane)
+                                if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
+                                    byte_col = (
+                                        m_warp * cutlass.Int32(4)
+                                        + (lane_g >> cutlass.Int32(1))
+                                    )
+                                    sFc1OutputBytes[tile_token0, byte_col] = pack_e2m1x2(
+                                        q0, peer_q0
+                                    )
+                                    sFc1OutputBytes[tile_token1, byte_col] = pack_e2m1x2(
+                                        q1, peer_q1
+                                    )
+                                    sFc1OutputBytes[tile_token2, byte_col] = pack_e2m1x2(
+                                        q2, peer_q2
+                                    )
+                                    sFc1OutputBytes[tile_token3, byte_col] = pack_e2m1x2(
+                                        q3, peer_q3
+                                    )
+                                if trace_compute_detail != cutlass.Int32(0):
+                                    iket.range_pop()
 
-                            rFc1OutputLocal[0] = q0
-                            rFc1OutputLocal[1] = q1
-                            rFc1OutputLocal[2] = q2
-                            rFc1OutputLocal[3] = q3
-                            partner_lane = lane_idx ^ cutlass.Int32(4)
-                            peer_q0 = cute.arch.shuffle_sync(q0, partner_lane)
-                            peer_q1 = cute.arch.shuffle_sync(q1, partner_lane)
-                            peer_q2 = cute.arch.shuffle_sync(q2, partner_lane)
-                            peer_q3 = cute.arch.shuffle_sync(q3, partner_lane)
-                            if (lane_g & cutlass.Int32(1)) == cutlass.Int32(0):
-                                byte_col = (
-                                    m_warp * cutlass.Int32(4)
-                                    + (lane_g >> cutlass.Int32(1))
+                                if trace_compute_detail != cutlass.Int32(0):
+                                    iket.range_push("sm120_fc1_epi_pack_smem")
+                                cute.arch.barrier(
+                                    barrier_id=self.epilog_sync_bar_id,
+                                    number_of_threads=32 * len(self.compute_warp_id),
                                 )
-                                sFc1OutputBytes[tile_token0, byte_col] = pack_e2m1x2(
-                                    q0, peer_q0
-                                )
-                                sFc1OutputBytes[tile_token1, byte_col] = pack_e2m1x2(
-                                    q1, peer_q1
-                                )
-                                sFc1OutputBytes[tile_token2, byte_col] = pack_e2m1x2(
-                                    q2, peer_q2
-                                )
-                                sFc1OutputBytes[tile_token3, byte_col] = pack_e2m1x2(
-                                    q3, peer_q3
-                                )
-                            if trace_compute_detail != cutlass.Int32(0):
-                                iket.range_pop()
+                                if trace_compute_detail != cutlass.Int32(0):
+                                    iket.range_pop()
 
-                            if trace_compute_detail != cutlass.Int32(0):
-                                iket.range_push("sm120_fc1_epi_pack_smem")
+                            chunks_per_row = downproj_per_cta // 8
+                            # N16 has fewer chunks than compute threads. Round up;
+                            # the existing valid-token guard protects every GMEM store
+                            # and the corresponding scratch load for inactive threads.
+                            store_iters = (
+                                self.mma_tiler[1] * chunks_per_row
+                                + 32 * len(self.compute_warp_id) - 1
+                            ) // (32 * len(self.compute_warp_id))
+                            for store_iter in cutlass.range_constexpr(
+                                0, store_iters
+                            ):
+                                linear_chunk = (
+                                    tidx
+                                    + cutlass.Int32(
+                                        store_iter
+                                        * 32
+                                        * len(self.compute_warp_id)
+                                    )
+                                )
+                                store_token = linear_chunk // cutlass.Int32(
+                                    chunks_per_row
+                                )
+                                store_byte = (
+                                    linear_chunk
+                                    % cutlass.Int32(chunks_per_row)
+                                ) * cutlass.Int32(4)
+                                scratch_ptr = (
+                                    sFc1OutputBytes.iterator
+                                    + store_token * cutlass.Int32(downproj_per_cta // 2)
+                                    + store_byte
+                                ).align(4)
+                                scratch_i32 = cute.make_tensor(
+                                    cute.recast_ptr(scratch_ptr, dtype=cutlass.Int32),
+                                    cute.make_layout(1),
+                                )
+                                if (
+                                    store_token
+                                    < work_tile_info.valid_tokens_in_tile
+                                ):
+                                    output_row = tile_token_base + store_token
+                                    output_col = fc1_col_base + store_byte * cutlass.Int32(2)
+                                    output_ptr = (
+                                        cute.recast_ptr(
+                                            real_fc1_output.iterator,
+                                            dtype=cutlass.Uint8,
+                                        )
+                                        + output_row
+                                        * (
+                                            real_fc1_output.stride[0]
+                                            // cutlass.Int32(2)
+                                        )
+                                        + output_col // cutlass.Int32(2)
+                                    ).align(4)
+                                    output_i32 = cute.make_tensor(
+                                        cute.recast_ptr(
+                                            output_ptr,
+                                            dtype=cutlass.Int32,
+                                        ),
+                                        cute.make_layout(1),
+                                    )
+                                    output_i32[0] = scratch_i32[0]
+                            # K2 consumes this rank-local expert-pool data from a
+                            # distinct Green Context. GPU scope orders the local HBM
+                            # stores; the K2 TMA warp performs the async-proxy acquire.
+                            cute.arch.fence_acq_rel_gpu()
                             cute.arch.barrier(
                                 barrier_id=self.epilog_sync_bar_id,
                                 number_of_threads=32 * len(self.compute_warp_id),
                             )
-                            if trace_compute_detail != cutlass.Int32(0):
-                                iket.range_pop()
-
-                        chunks_per_row = downproj_per_cta // 8
-                        # N16 has fewer chunks than compute threads. Round up;
-                        # the existing valid-token guard protects every GMEM store
-                        # and the corresponding scratch load for inactive threads.
-                        store_iters = (
-                            self.mma_tiler[1] * chunks_per_row
-                            + 32 * len(self.compute_warp_id) - 1
-                        ) // (32 * len(self.compute_warp_id))
-                        for store_iter in cutlass.range_constexpr(
-                            0, store_iters
-                        ):
-                            linear_chunk = (
-                                tidx
-                                + cutlass.Int32(
-                                    store_iter
-                                    * 32
-                                    * len(self.compute_warp_id)
-                                )
-                            )
-                            store_token = linear_chunk // cutlass.Int32(
-                                chunks_per_row
-                            )
-                            store_byte = (
-                                linear_chunk
-                                % cutlass.Int32(chunks_per_row)
-                            ) * cutlass.Int32(4)
-                            scratch_ptr = (
-                                sFc1OutputBytes.iterator
-                                + store_token * cutlass.Int32(downproj_per_cta // 2)
-                                + store_byte
-                            ).align(4)
-                            scratch_i32 = cute.make_tensor(
-                                cute.recast_ptr(scratch_ptr, dtype=cutlass.Int32),
-                                cute.make_layout(1),
-                            )
-                            if (
-                                store_token
-                                < work_tile_info.valid_tokens_in_tile
+                            if cutlass.const_expr(
+                                self.fc1_producer_tiles_per_ready_block == 1
                             ):
-                                output_row = tile_token_base + store_token
-                                output_col = fc1_col_base + store_byte * cutlass.Int32(2)
-                                output_ptr = (
-                                    cute.recast_ptr(
-                                        real_fc1_output.iterator,
-                                        dtype=cutlass.Uint8,
-                                    )
-                                    + output_row
-                                    * (
-                                        real_fc1_output.stride[0]
-                                        // cutlass.Int32(2)
-                                    )
-                                    + output_col // cutlass.Int32(2)
-                                ).align(4)
-                                output_i32 = cute.make_tensor(
-                                    cute.recast_ptr(
-                                        output_ptr,
-                                        dtype=cutlass.Int32,
-                                    ),
-                                    cute.make_layout(1),
+                                counter_slot = (
+                                    work_tile_info.cumulative_token_block_count
+                                    + work_tile_info.tile_n_idx
                                 )
-                                output_i32[0] = scratch_i32[0]
-                        # K2 consumes this rank-local expert-pool data from a
-                        # distinct Green Context. GPU scope orders the local HBM
-                        # stores; the K2 TMA warp performs the async-proxy acquire.
-                        cute.arch.fence_acq_rel_gpu()
-                        cute.arch.barrier(
-                            barrier_id=self.epilog_sync_bar_id,
-                            number_of_threads=32 * len(self.compute_warp_id),
-                        )
-                        if cutlass.const_expr(
-                            self.fc1_producer_tiles_per_ready_block == 1
-                        ):
-                            counter_slot = (
-                                work_tile_info.cumulative_token_block_count
-                                + work_tile_info.tile_n_idx
-                            )
-                        else:
-                            counter_slot = (
-                                work_tile_info.cumulative_token_block_count
-                                + (
-                                    work_tile_info.tile_n_idx
-                                    // cutlass.Int32(
+                            else:
+                                counter_slot = (
+                                    work_tile_info.cumulative_token_block_count
+                                    + (
+                                        work_tile_info.tile_n_idx
+                                        // cutlass.Int32(
+                                            self.fc1_producer_tiles_per_ready_block
+                                        )
+                                    )
+                                    * cutlass.Int32(
                                         self.fc1_producer_tiles_per_ready_block
                                     )
                                 )
-                                * cutlass.Int32(
-                                    self.fc1_producer_tiles_per_ready_block
-                                )
-                            )
-                        if cutlass.const_expr(token_comm_args is not None):
-                            if compute_warp == cutlass.Int32(0):
-                                ready_bundle_idx = (
-                                    work_tile_info.tile_m_idx
-                                    // cutlass.Int32(
-                                        fc1_tiles_per_fc2_k_tile
-                                        * self.fc2_ready_bundle_k_tiles
-                                    )
-                                )
-                                bundle_begin = (
-                                    ready_bundle_idx
-                                    * cutlass.Int32(self.fc2_ready_bundle_k_tiles)
-                                )
-                                bundle_k_tiles = cutlass.min(
-                                    cutlass.Int32(self.fc2_ready_bundle_k_tiles),
-                                    k_tile_cnt_fc2 - bundle_begin,
-                                )
-                                ready_old = cutlass.Int32(0)
-                                if lane_idx == cutlass.Int32(0):
-                                    ready_old = cute.arch.atomic_add(
-                                        fc1_done_counter.iterator
-                                        + counter_slot * fc2_ready_bundle_cnt
-                                        + ready_bundle_idx,
-                                        cutlass.Int32(1),
-                                        # The last completer publishes the K2
-                                        # descriptor.  Acquire the preceding
-                                        # release sequence so that publication
-                                        # transitively exposes every producer
-                                        # CTA's rank-local FC1 data and scale stores.
-                                        sem="acq_rel",
-                                        scope="gpu",
-                                    )
-                                if cutlass.const_expr(
-                                    k2_ready_queue_state is not None
-                                ):
-                                    ready_old = cute.arch.shuffle_sync(
-                                        ready_old,
-                                        offset=0,
-                                        mask=0xFFFFFFFF,
-                                        mask_and_clamp=31,
-                                    )
-                                    if cutlass.const_expr(
-                                        self.fc1_producer_tiles_per_ready_block == 1
-                                    ):
-                                        ready_tile_n_idx = (
-                                            work_tile_info.tile_n_idx
-                                        )
-                                        ready_tile_valid_tokens = (
-                                            work_tile_info.valid_tokens_in_tile
-                                        )
-                                        producer_tiles_in_ready_block = (
-                                            cutlass.Int32(1)
-                                        )
-                                    else:
-                                        ready_tile_n_idx = (
-                                            work_tile_info.tile_n_idx
-                                            * cutlass.Int32(self.mma_tiler[1])
-                                            // cutlass.Int32(
-                                                self.k2_ready_tile_tokens
-                                            )
-                                        )
-                                        packed_expert_count = (
-                                            token_comm_args.expert_recv_count_sum[
-                                                work_tile_info.expert_idx
-                                            ]
-                                        )
-                                        expert_token_count = cutlass.Int32(
-                                            cutlass.Int64(packed_expert_count)
-                                            & cutlass.Int64(0xFFFFFFFF)
-                                        )
-                                        ready_tile_valid_tokens = cutlass.min(
-                                            cutlass.Int32(
-                                                self.k2_ready_tile_tokens
-                                            ),
-                                            expert_token_count
-                                            - ready_tile_n_idx
-                                            * cutlass.Int32(
-                                                self.k2_ready_tile_tokens
-                                            ),
-                                        )
-                                        producer_tiles_in_ready_block = (
-                                            ready_tile_valid_tokens
-                                            + cutlass.Int32(
-                                                self.fc1_ready_tile_tokens - 1
-                                            )
-                                        ) // cutlass.Int32(
-                                            self.fc1_ready_tile_tokens
-                                        )
-                                    bundle_expected = (
-                                        bundle_k_tiles
-                                        * cutlass.Int32(
+                            if cutlass.const_expr(token_comm_args is not None):
+                                if compute_warp == cutlass.Int32(0):
+                                    ready_bundle_idx = (
+                                        work_tile_info.tile_m_idx
+                                        // cutlass.Int32(
                                             fc1_tiles_per_fc2_k_tile
+                                            * self.fc2_ready_bundle_k_tiles
                                         )
-                                        * producer_tiles_in_ready_block
                                     )
-                                    bundle_complete = (
-                                        (ready_old & cutlass.Int32(0xFFFF))
-                                        + cutlass.Int32(1)
-                                        == bundle_expected
+                                    bundle_begin = (
+                                        ready_bundle_idx
+                                        * cutlass.Int32(self.fc2_ready_bundle_k_tiles)
                                     )
-                                    all_bundles_complete = cutlass.Int32(0)
-                                    if bundle_complete:
-                                        completed_bundle_old = cutlass.Int32(0)
-                                        if lane_idx == cutlass.Int32(0):
-                                            # Pack the ready-block bundle count in
-                                            # the high 16 bits of its first
-                                            # contribution counter.  Queue
-                                            # publication must not depend on the
-                                            # final K bundle happening to finish
-                                            # after every earlier bundle.
-                                            completed_bundle_old = cute.arch.atomic_add(
-                                                fc1_done_counter.iterator
-                                                + counter_slot * fc2_ready_bundle_cnt,
-                                                cutlass.Int32(1 << 16),
-                                                sem="acq_rel",
-                                                scope="gpu",
-                                            )
-                                        completed_bundle_old = cute.arch.shuffle_sync(
-                                            completed_bundle_old,
+                                    bundle_k_tiles = cutlass.min(
+                                        cutlass.Int32(self.fc2_ready_bundle_k_tiles),
+                                        k_tile_cnt_fc2 - bundle_begin,
+                                    )
+                                    ready_old = cutlass.Int32(0)
+                                    if lane_idx == cutlass.Int32(0):
+                                        ready_old = cute.arch.atomic_add(
+                                            fc1_done_counter.iterator
+                                            + counter_slot * fc2_ready_bundle_cnt
+                                            + ready_bundle_idx,
+                                            cutlass.Int32(1),
+                                            # The last completer publishes the K2
+                                            # descriptor.  Acquire the preceding
+                                            # release sequence so that publication
+                                            # transitively exposes every producer
+                                            # CTA's rank-local FC1 data and scale stores.
+                                            sem="acq_rel",
+                                            scope="gpu",
+                                        )
+                                    if cutlass.const_expr(
+                                        k2_ready_queue_state is not None
+                                        and self.scheduler_phase_mode != "fused"
+                                    ):
+                                        ready_old = cute.arch.shuffle_sync(
+                                            ready_old,
                                             offset=0,
                                             mask=0xFFFFFFFF,
                                             mask_and_clamp=31,
                                         )
-                                        completed_bundle_count = (
-                                            completed_bundle_old
-                                            >> cutlass.Int32(16)
-                                        ) + cutlass.Int32(1)
-                                        if (
-                                            completed_bundle_count
-                                            == cutlass.Int32(fc2_ready_bundle_cnt)
+                                        if cutlass.const_expr(
+                                            self.fc1_producer_tiles_per_ready_block == 1
                                         ):
-                                            all_bundles_complete = cutlass.Int32(1)
-                                    if all_bundles_complete != cutlass.Int32(0):
-                                        # Acquire every FC1 producer's release
-                                        # before this last producer publishes the
-                                        # descriptor and its ready flag.
-                                        cute.arch.fence_acq_rel_gpu()
-                                        hidden_tiles = (
-                                            self.hidden
-                                            + self.fc2_channel_tile
-                                            - 1
-                                        ) // self.fc2_channel_tile
-                                        queue_bundle_count = (
-                                            hidden_tiles
-                                            + self.k2_ready_queue_bundle
-                                            - 1
-                                        ) // self.k2_ready_queue_bundle
-                                        k2_token_tiles_per_ready_block = (
-                                            self.k2_ready_tile_tokens
-                                            // self.k2_token_tile_tokens
-                                        )
-                                        valid_k2_token_tiles = (
-                                            ready_tile_valid_tokens
-                                            + cutlass.Int32(
-                                                self.k2_token_tile_tokens - 1
+                                            ready_tile_n_idx = (
+                                                work_tile_info.tile_n_idx
                                             )
-                                        ) // cutlass.Int32(
-                                            self.k2_token_tile_tokens
-                                        )
-                                        queue_entry_count = (
-                                            cutlass.Int32(queue_bundle_count)
-                                            * valid_k2_token_tiles
-                                        )
-                                        queue_base = cutlass.Int32(0)
-                                        if lane_idx == cutlass.Int32(0):
-                                            queue_base = cute.arch.atomic_add(
-                                                k2_ready_queue_state.iterator
-                                                + cutlass.Int32(1),
-                                                queue_entry_count,
-                                                scope="gpu",
+                                            ready_tile_valid_tokens = (
+                                                work_tile_info.valid_tokens_in_tile
                                             )
-                                        queue_base = cute.arch.shuffle_sync(
-                                            queue_base,
-                                            offset=0,
-                                            mask=0xFFFFFFFF,
-                                            mask_and_clamp=31,
-                                        )
-                                        queue_store_iters = (
-                                            queue_bundle_count
-                                            * k2_token_tiles_per_ready_block
-                                            + 31
-                                        ) // 32
-                                        for queue_store_iter in cutlass.range_constexpr(
-                                            0, queue_store_iters
-                                        ):
-                                            queue_entry_idx = (
-                                                lane_idx
+                                            producer_tiles_in_ready_block = (
+                                                cutlass.Int32(1)
+                                            )
+                                        else:
+                                            ready_tile_n_idx = (
+                                                work_tile_info.tile_n_idx
+                                                * cutlass.Int32(self.mma_tiler[1])
+                                                // cutlass.Int32(
+                                                    self.k2_ready_tile_tokens
+                                                )
+                                            )
+                                            packed_expert_count = (
+                                                token_comm_args.expert_recv_count_sum[
+                                                    work_tile_info.expert_idx
+                                                ]
+                                            )
+                                            expert_token_count = cutlass.Int32(
+                                                cutlass.Int64(packed_expert_count)
+                                                & cutlass.Int64(0xFFFFFFFF)
+                                            )
+                                            ready_tile_valid_tokens = cutlass.min(
+                                                cutlass.Int32(
+                                                    self.k2_ready_tile_tokens
+                                                ),
+                                                expert_token_count
+                                                - ready_tile_n_idx
+                                                * cutlass.Int32(
+                                                    self.k2_ready_tile_tokens
+                                                ),
+                                            )
+                                            producer_tiles_in_ready_block = (
+                                                ready_tile_valid_tokens
                                                 + cutlass.Int32(
-                                                    queue_store_iter * 32
+                                                    self.fc1_ready_tile_tokens - 1
                                                 )
+                                            ) // cutlass.Int32(
+                                                self.fc1_ready_tile_tokens
                                             )
-                                            if queue_entry_idx < queue_entry_count:
-                                                k2_token_tile = (
-                                                    queue_entry_idx
-                                                    // cutlass.Int32(
-                                                        queue_bundle_count
-                                                    )
-                                                )
-                                                queue_bundle_idx = (
-                                                    queue_entry_idx
-                                                    % cutlass.Int32(
-                                                        queue_bundle_count
-                                                    )
-                                                )
-                                                queue_pos = (
-                                                    queue_base + queue_entry_idx
-                                                )
-                                                desc_base = (
-                                                    queue_pos * cutlass.Int32(7)
-                                                )
-                                                k2_ready_queue_desc[
-                                                    desc_base + cutlass.Int32(0)
-                                                ] = work_tile_info.expert_idx
-                                                k2_ready_queue_desc[
-                                                    desc_base + cutlass.Int32(1)
-                                                ] = (
-                                                    ready_tile_n_idx
-                                                    * cutlass.Int32(
-                                                        k2_token_tiles_per_ready_block
-                                                    )
-                                                    + k2_token_tile
-                                                )
-                                                k2_ready_queue_desc[
-                                                    desc_base + cutlass.Int32(2)
-                                                ] = work_tile_info.cumulative_data_physical_row
-                                                k2_ready_queue_desc[
-                                                    desc_base + cutlass.Int32(3)
-                                                ] = work_tile_info.cumulative_sf_physical_row
-                                                k2_ready_queue_desc[
-                                                    desc_base + cutlass.Int32(4)
-                                                ] = work_tile_info.cumulative_token_block_count
-                                                k2_ready_queue_desc[
-                                                    desc_base + cutlass.Int32(5)
-                                                ] = cutlass.min(
-                                                    cutlass.Int32(
-                                                        self.k2_token_tile_tokens
-                                                    ),
-                                                    ready_tile_valid_tokens
-                                                    - k2_token_tile
-                                                    * cutlass.Int32(
-                                                        self.k2_token_tile_tokens
-                                                    ),
-                                                )
-                                                k2_ready_queue_desc[
-                                                    desc_base + cutlass.Int32(6)
-                                                ] = (
-                                                    queue_bundle_idx
-                                                    * cutlass.Int32(
-                                                        self.k2_ready_queue_bundle
-                                                    )
-                                                )
-                                        cute.arch.sync_warp()
-                                        for queue_store_iter in cutlass.range_constexpr(
-                                            0, queue_store_iters
-                                        ):
-                                            queue_entry_idx = (
-                                                lane_idx
-                                                + cutlass.Int32(
-                                                    queue_store_iter * 32
-                                                )
+                                        bundle_expected = (
+                                            bundle_k_tiles
+                                            * cutlass.Int32(
+                                                fc1_tiles_per_fc2_k_tile
                                             )
-                                            if queue_entry_idx < queue_entry_count:
-                                                queue_pos = (
-                                                    queue_base + queue_entry_idx
-                                                )
-                                                # The release store orders this
-                                                # lane's descriptor writes; no
-                                                # second explicit GPU fence is
-                                                # required.
-                                                cute.arch.store(
-                                                    k2_ready_queue_ready.iterator
-                                                    + queue_pos,
-                                                    cutlass.Int32(1),
-                                                    sem="release",
+                                            * producer_tiles_in_ready_block
+                                        )
+                                        bundle_complete = (
+                                            (ready_old & cutlass.Int32(0xFFFF))
+                                            + cutlass.Int32(1)
+                                            == bundle_expected
+                                        )
+                                        all_bundles_complete = cutlass.Int32(0)
+                                        if bundle_complete:
+                                            completed_bundle_old = cutlass.Int32(0)
+                                            if lane_idx == cutlass.Int32(0):
+                                                # Pack the ready-block bundle count in
+                                                # the high 16 bits of its first
+                                                # contribution counter.  Queue
+                                                # publication must not depend on the
+                                                # final K bundle happening to finish
+                                                # after every earlier bundle.
+                                                completed_bundle_old = cute.arch.atomic_add(
+                                                    fc1_done_counter.iterator
+                                                    + counter_slot * fc2_ready_bundle_cnt,
+                                                    cutlass.Int32(1 << 16),
+                                                    sem="acq_rel",
                                                     scope="gpu",
                                                 )
-                        else:
-                            if lane_idx == cutlass.Int32(0):
-                                cute.arch.atomic_add(
-                                    fc1_done_counter.iterator + counter_slot,
-                                    cutlass.Int32(1),
-                                    sem="release",
-                                    scope="gpu",
-                                )
+                                            completed_bundle_old = cute.arch.shuffle_sync(
+                                                completed_bundle_old,
+                                                offset=0,
+                                                mask=0xFFFFFFFF,
+                                                mask_and_clamp=31,
+                                            )
+                                            completed_bundle_count = (
+                                                completed_bundle_old
+                                                >> cutlass.Int32(16)
+                                            ) + cutlass.Int32(1)
+                                            if (
+                                                completed_bundle_count
+                                                == cutlass.Int32(fc2_ready_bundle_cnt)
+                                            ):
+                                                all_bundles_complete = cutlass.Int32(1)
+                                        if all_bundles_complete != cutlass.Int32(0):
+                                            # Acquire every FC1 producer's release
+                                            # before this last producer publishes the
+                                            # descriptor and its ready flag.
+                                            cute.arch.fence_acq_rel_gpu()
+                                            hidden_tiles = (
+                                                self.hidden
+                                                + self.fc2_channel_tile
+                                                - 1
+                                            ) // self.fc2_channel_tile
+                                            queue_bundle_count = (
+                                                hidden_tiles
+                                                + self.k2_ready_queue_bundle
+                                                - 1
+                                            ) // self.k2_ready_queue_bundle
+                                            k2_token_tiles_per_ready_block = (
+                                                self.k2_ready_tile_tokens
+                                                // self.k2_token_tile_tokens
+                                            )
+                                            valid_k2_token_tiles = (
+                                                ready_tile_valid_tokens
+                                                + cutlass.Int32(
+                                                    self.k2_token_tile_tokens - 1
+                                                )
+                                            ) // cutlass.Int32(
+                                                self.k2_token_tile_tokens
+                                            )
+                                            queue_entry_count = (
+                                                cutlass.Int32(queue_bundle_count)
+                                                * valid_k2_token_tiles
+                                            )
+                                            queue_base = cutlass.Int32(0)
+                                            if lane_idx == cutlass.Int32(0):
+                                                queue_base = cute.arch.atomic_add(
+                                                    k2_ready_queue_state.iterator
+                                                    + cutlass.Int32(1),
+                                                    queue_entry_count,
+                                                    scope="gpu",
+                                                )
+                                            queue_base = cute.arch.shuffle_sync(
+                                                queue_base,
+                                                offset=0,
+                                                mask=0xFFFFFFFF,
+                                                mask_and_clamp=31,
+                                            )
+                                            queue_store_iters = (
+                                                queue_bundle_count
+                                                * k2_token_tiles_per_ready_block
+                                                + 31
+                                            ) // 32
+                                            for queue_store_iter in cutlass.range_constexpr(
+                                                0, queue_store_iters
+                                            ):
+                                                queue_entry_idx = (
+                                                    lane_idx
+                                                    + cutlass.Int32(
+                                                        queue_store_iter * 32
+                                                    )
+                                                )
+                                                if queue_entry_idx < queue_entry_count:
+                                                    k2_token_tile = (
+                                                        queue_entry_idx
+                                                        // cutlass.Int32(
+                                                            queue_bundle_count
+                                                        )
+                                                    )
+                                                    queue_bundle_idx = (
+                                                        queue_entry_idx
+                                                        % cutlass.Int32(
+                                                            queue_bundle_count
+                                                        )
+                                                    )
+                                                    queue_pos = (
+                                                        queue_base + queue_entry_idx
+                                                    )
+                                                    desc_base = (
+                                                        queue_pos * cutlass.Int32(7)
+                                                    )
+                                                    k2_ready_queue_desc[
+                                                        desc_base + cutlass.Int32(0)
+                                                    ] = work_tile_info.expert_idx
+                                                    k2_ready_queue_desc[
+                                                        desc_base + cutlass.Int32(1)
+                                                    ] = (
+                                                        ready_tile_n_idx
+                                                        * cutlass.Int32(
+                                                            k2_token_tiles_per_ready_block
+                                                        )
+                                                        + k2_token_tile
+                                                    )
+                                                    k2_ready_queue_desc[
+                                                        desc_base + cutlass.Int32(2)
+                                                    ] = work_tile_info.cumulative_data_physical_row
+                                                    k2_ready_queue_desc[
+                                                        desc_base + cutlass.Int32(3)
+                                                    ] = work_tile_info.cumulative_sf_physical_row
+                                                    k2_ready_queue_desc[
+                                                        desc_base + cutlass.Int32(4)
+                                                    ] = work_tile_info.cumulative_token_block_count
+                                                    k2_ready_queue_desc[
+                                                        desc_base + cutlass.Int32(5)
+                                                    ] = cutlass.min(
+                                                        cutlass.Int32(
+                                                            self.k2_token_tile_tokens
+                                                        ),
+                                                        ready_tile_valid_tokens
+                                                        - k2_token_tile
+                                                        * cutlass.Int32(
+                                                            self.k2_token_tile_tokens
+                                                        ),
+                                                    )
+                                                    k2_ready_queue_desc[
+                                                        desc_base + cutlass.Int32(6)
+                                                    ] = (
+                                                        queue_bundle_idx
+                                                        * cutlass.Int32(
+                                                            self.k2_ready_queue_bundle
+                                                        )
+                                                    )
+                                            cute.arch.sync_warp()
+                                            for queue_store_iter in cutlass.range_constexpr(
+                                                0, queue_store_iters
+                                            ):
+                                                queue_entry_idx = (
+                                                    lane_idx
+                                                    + cutlass.Int32(
+                                                        queue_store_iter * 32
+                                                    )
+                                                )
+                                                if queue_entry_idx < queue_entry_count:
+                                                    queue_pos = (
+                                                        queue_base + queue_entry_idx
+                                                    )
+                                                    # The release store orders this
+                                                    # lane's descriptor writes; no
+                                                    # second explicit GPU fence is
+                                                    # required.
+                                                    cute.arch.store(
+                                                        k2_ready_queue_ready.iterator
+                                                        + queue_pos,
+                                                        cutlass.Int32(1),
+                                                        sem="release",
+                                                        scope="gpu",
+                                                    )
+                            else:
+                                if lane_idx == cutlass.Int32(0):
+                                    cute.arch.atomic_add(
+                                        fc1_done_counter.iterator + counter_slot,
+                                        cutlass.Int32(1),
+                                        sem="release",
+                                        scope="gpu",
+                                    )
                     else:
                         iket.range_push("sm120_fc2_store")
                         hidden_base = (
@@ -8409,6 +6080,141 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                                 lane_idx=lane_idx,
                             )
 
+                        xtf = getattr(self, "xnuma_tile_fwd", None)
+                        if cutlass.const_expr(xtf is not None):
+                            cute.arch.barrier(
+                                barrier_id=self.epilog_sync_bar_id,
+                                number_of_threads=32 * len(self.compute_warp_id),
+                            )
+                            if compute_warp == cutlass.Int32(0):
+                                tile_done = cutlass.Int32(0)
+                                pool_base = (
+                                    work_tile_info.cumulative_data_physical_row
+                                    + tile_token_base
+                                )
+                                tile_slot = pool_base
+                                if lane_idx == cutlass.Int32(0):
+                                    td_ptr = cute.make_ptr(
+                                        cutlass.Int32,
+                                        cutlass.Int64(xtf.tile_done_addr)
+                                        + cutlass.Int64(tile_slot) * cutlass.Int64(4),
+                                        cute.AddressSpace.gmem,
+                                        assumed_align=4,
+                                    )
+                                    old_ht = cute.arch.atomic_add(
+                                        td_ptr,
+                                        cutlass.Int32(1),
+                                        sem="acq_rel",
+                                        scope="gpu",
+                                    )
+                                    if old_ht + cutlass.Int32(1) == cutlass.Int32(
+                                        xtf.hidden_tiles
+                                    ):
+                                        cute.arch.store(
+                                            td_ptr,
+                                            cutlass.Int32(0),
+                                            sem="relaxed",
+                                            scope="gpu",
+                                        )
+                                        tile_done = cutlass.Int32(1)
+                                tile_done = cute.arch.shuffle_sync(
+                                    tile_done,
+                                    offset=0,
+                                    mask=0xFFFFFFFF,
+                                    mask_and_clamp=31,
+                                )
+                                if tile_done != cutlass.Int32(0):
+                                    cute.arch.fence_acq_rel_gpu()
+                                    xepoch = cute.arch.load(
+                                        cute.make_ptr(
+                                            cutlass.Int64,
+                                            cutlass.Int64(xtf.epoch_addr),
+                                            cute.AddressSpace.gmem,
+                                            assumed_align=8,
+                                        ),
+                                        cutlass.Int64,
+                                        sem="relaxed",
+                                        scope="gpu",
+                                    )
+                                    xtag = xepoch & cutlass.Int64(0xFFFFFFFF)
+                                    ti = lane_idx
+                                    while ti < work_tile_info.valid_tokens_in_tile:
+                                        md_t = TokenSrcMetadata.load(
+                                            token_comm_args.token_src_metadata.iterator.toint()
+                                            + cutlass.Int64(pool_base + ti)
+                                            * cutlass.Int64(TokenSrcMetadata.nbytes)
+                                        )
+                                        if (
+                                            (cutlass.Int32(xtf.cross_mask) >> md_t.src_rank)
+                                            & cutlass.Int32(1)
+                                        ) != cutlass.Int32(0):
+                                            qpos = cute.arch.atomic_add(
+                                                cute.make_ptr(
+                                                    cutlass.Int32,
+                                                    cutlass.Int64(xtf.count_addr)
+                                                    + cutlass.Int64(md_t.src_rank)
+                                                    * cutlass.Int64(4),
+                                                    cute.AddressSpace.gmem,
+                                                    assumed_align=4,
+                                                ),
+                                                cutlass.Int32(1),
+                                                sem="relaxed",
+                                                scope="gpu",
+                                            )
+                                            entry = (
+                                                xtag << cutlass.Int64(32)
+                                            ) | cutlass.Int64(
+                                                md_t.src_token * cutlass.Int32(self.num_topk)
+                                                + md_t.src_topk
+                                            )
+                                            cute.arch.store(
+                                                cute.make_ptr(
+                                                    cutlass.Int64,
+                                                    cutlass.Int64(xtf.queue_addr)
+                                                    + (
+                                                        cutlass.Int64(md_t.src_rank)
+                                                        * cutlass.Int64(xtf.max_routes)
+                                                        + cutlass.Int64(qpos)
+                                                    )
+                                                    * cutlass.Int64(8),
+                                                    cute.AddressSpace.gmem,
+                                                    assumed_align=8,
+                                                ),
+                                                entry,
+                                                sem="release",
+                                                scope="gpu",
+                                            )
+                                        ti = ti + cutlass.Int32(32)
+                        elif cutlass.const_expr(getattr(self, "xnuma_progress_addr", None) is not None):
+                            if xprog_expert == work_tile_info.expert_idx:
+                                xprog_tokens = xprog_tokens + cutlass.Int32(
+                                    work_tile_info.valid_tokens_in_tile
+                                )
+                            else:
+                                if xprog_expert >= cutlass.Int32(0):
+                                    cute.arch.fence_acq_rel_gpu()
+                                    cute.arch.barrier(
+                                        barrier_id=self.epilog_sync_bar_id,
+                                        number_of_threads=32 * len(self.compute_warp_id),
+                                    )
+                                    if compute_warp == cutlass.Int32(0):
+                                        if lane_idx == cutlass.Int32(0):
+                                            cute.arch.atomic_add(
+                                                cute.make_ptr(
+                                                    cutlass.Int32,
+                                                    cutlass.Int64(self.xnuma_progress_addr)
+                                                    + cutlass.Int64(xprog_expert)
+                                                    * cutlass.Int64(4),
+                                                    cute.AddressSpace.gmem,
+                                                    assumed_align=4,
+                                                ),
+                                                cutlass.Int32(len(self.compute_warp_id)) * xprog_tokens,
+                                                sem="release",
+                                                scope="gpu",
+                                            )
+                                xprog_expert = work_tile_info.expert_idx
+                                xprog_tokens = cutlass.Int32(work_tile_info.valid_tokens_in_tile)
+
                         if cutlass.const_expr(self.token_back_by_dispatch):
                             # token-back consumes this tile from the local FC2
                             # workspace only after all four compute warps have
@@ -8462,6 +6268,30 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
                 iket.range_pop()
                 work_tile_info = sched_consumer.consume_work()
 
+            if cutlass.const_expr(
+                getattr(self, "xnuma_tile_fwd", None) is None
+                and getattr(self, "xnuma_progress_addr", None) is not None
+            ):
+                if xprog_expert >= cutlass.Int32(0):
+                    cute.arch.fence_acq_rel_gpu()
+                    cute.arch.barrier(
+                        barrier_id=self.epilog_sync_bar_id,
+                        number_of_threads=32 * len(self.compute_warp_id),
+                    )
+                    if compute_warp == cutlass.Int32(0):
+                        if lane_idx == cutlass.Int32(0):
+                            cute.arch.atomic_add(
+                                cute.make_ptr(
+                                    cutlass.Int32,
+                                    cutlass.Int64(self.xnuma_progress_addr)
+                                    + cutlass.Int64(xprog_expert) * cutlass.Int64(4),
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=4,
+                                ),
+                                cutlass.Int32(len(self.compute_warp_id)) * xprog_tokens,
+                                sem="release",
+                                scope="gpu",
+                            )
             if cutlass.const_expr(green_trace is not None):
                 if cutlass.const_expr(self.scheduler_phase_mode != "fused"):
                     if compute_warp == cutlass.Int32(0):

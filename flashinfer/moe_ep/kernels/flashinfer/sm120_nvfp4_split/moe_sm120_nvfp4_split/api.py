@@ -40,7 +40,9 @@ from .jit_config import Sm120JitConfig
 # Rank-local combine now reserves a source-generated contributor-plan plane.
 # Version 22 refreshes generated code for whole-warp rank-local reduction;
 # the workspace layout and completion protocol are unchanged.
-KERNEL_CACHE_ABI = 2814542101119  # FlashInfer delivery of standalone 281454210 (grouped hot-expert K1 publish, chunked p2p_split dispatch, RLC at EP > top-k, p2p_split owner combine)
+# 281454211: p2p_split flagged records (XnumaLayout.rflags: record put without
+# commit, epoch-tagged 8 B words; chunked and span dispatch) + head phase stamps.
+KERNEL_CACHE_ABI = 2814542311120  # FlashInfer delivery of standalone 281454231 (+ M=128 K1+K2, reduce_whole_warp, CHUNK_PACE T>=512, EP16 opt, generic defaults)
 
 
 @dataclass(frozen=True)
@@ -176,7 +178,24 @@ class MegaMoECompileSpec:
                     and self.jit.num_ab_stages_override in (None, 3)
                     and self.build.k1_active_clusters in (None, 80)
                     and self.build.k2_active_clusters in (None, 30))
-            if not ep4_k1_only and not ep4_k2_m128 and not (1 <= p.tokens_per_rank <= 32768 and p.expert_parallel_size == 8
+            k2_m128_prefill = (
+                1 <= p.tokens_per_rank <= 32768
+                and p.hidden % 128 == 0
+                and (
+                    k.k1_tile[0] == 64
+                    or (
+                        k.k1_tile in ((128, 64, 128), (128, 128, 128))
+                        and p.intermediate % 128 == 0
+                        and not k.k1_compact_tokens
+                    )
+                )
+                and k.k2_tile in ((128, 64, 128), (128, 128, 128))
+                and k.k2_warps == 12
+                and not k.k2_compact_tokens
+                and k.k2_launch_factor == 1
+                and k.k2_min_blocks_per_sm == 1
+            )
+            if not ep4_k1_only and not ep4_k2_m128 and not k2_m128_prefill and not (1 <= p.tokens_per_rank <= 32768 and p.expert_parallel_size == 8
                     and p.hidden % 128 == 0 and p.intermediate % 128 == 0
                     and k.k1_tile == k.k2_tile == (128, 32, 128)
                     and k.k2_warps == 12 and k.dispatch_warps == 4
@@ -238,12 +257,13 @@ class SplitKernelBundle:
     """Constructed K1/K2 objects and their shared opaque-workspace contract."""
 
     k1: Any
-    k2: Any
+    k2: Optional[Any]
     k2_drain: Optional[Any]
     k2_finalizer: Optional[Any]
     local_workspace_bytes: int
     shared_workspace_bytes: int
     cache_key: str
+    fused_launch_ctas: Optional[int] = None
 
 
 def is_calibrated_execution(
@@ -365,8 +385,15 @@ def select_compile_spec(
                       and problem.gate_up_clamp == 10.0),
         )
         resolved_jit = replace(resolved_jit, fc1_utility_postprocess=enabled)
+    if resolved_jit.weight_eviction_policy is None or resolved_jit.activation_eviction_policy is None:
+        from .tuned_table import eviction_for
+        tab_w, tab_a = eviction_for(heuristic_input, numerical_contract)
+        if resolved_jit.weight_eviction_policy is None and tab_w is not None:
+            resolved_jit = replace(resolved_jit, weight_eviction_policy=tab_w)
+        if resolved_jit.activation_eviction_policy is None and tab_a is not None:
+            resolved_jit = replace(resolved_jit, activation_eviction_policy=tab_a)
     from .heuristic import select_transport_overlay, select_mainloop_opt
-    selected = select_transport_overlay(heuristic_input, selected, transport_overlay)
+    selected = select_transport_overlay(heuristic_input, selected, transport_overlay, numerical_contract=numerical_contract)
     if resolved_jit.mainloop_opt is None:
         resolved_jit = replace(resolved_jit, mainloop_opt=select_mainloop_opt(
             heuristic_input, selected))
@@ -396,6 +423,114 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
     config = spec.kernel
     options = spec.build
     cluster_size = 1
+
+    if config.fused_single_kernel:
+        import os as _os
+        from .heuristic import FUSED_SINGLE_KERNEL_CO_RESERVE_SMS
+        from .megamoe_kernel import Sm120MegaMoENvfp4SwapABKernel
+
+        fused_tile_n = int(config.fused_tile_n)
+        _default_fused_stages = "8" if fused_tile_n <= 16 else ("6" if fused_tile_n == 32 else "4")
+        fused_stages = int(_os.environ.get("MEGAMOE_FUSED_STAGES", _default_fused_stages))
+        fused_ctas_per_sm = int(_os.environ.get("MEGAMOE_FUSED_CTAS_PER_SM", "1"))
+        fused_dw = int(_os.environ.get("MEGAMOE_FUSED_DW", "4"))
+        total_sms = config.k1_sms + config.tx_sms + config.rx_sms + config.k2_sms
+        fused_launch_ctas = (
+            total_sms * fused_ctas_per_sm
+            - FUSED_SINGLE_KERNEL_CO_RESERVE_SMS * fused_ctas_per_sm
+        )
+        fused_group_hint = options.group_hint or fused_launch_ctas
+        token_padding_block = min(CTA_TOKEN_TILE, fused_tile_n)
+        fused_jit = replace(
+            spec.jit,
+            fc2_ready_bundle_k_tiles=36,
+            fc1_utility_postprocess=True,
+            weight_eviction_policy=(
+                spec.jit.weight_eviction_policy
+                if spec.jit.weight_eviction_policy not in (None, "default")
+                else "evict_first"
+            ),
+            activation_eviction_policy=(
+                spec.jit.activation_eviction_policy
+                if spec.jit.activation_eviction_policy not in (None, "default")
+                else "evict_last"
+            ),
+        )
+        k_fused = Sm120MegaMoENvfp4SwapABKernel(
+            mma_tiler_mnk=(64, fused_tile_n, 128),
+            cluster_shape_mnk=(1, 1, 1),
+            use_2cta_instrs=False,
+            group_hint=fused_group_hint,
+            token_padding_block=token_padding_block,
+            sf_padding_block=SfPaddingBlock,
+            load_balance_mode="atomic_counter",
+            static_expert_shape=(
+                problem.num_experts_per_rank,
+                problem.intermediate,
+                problem.hidden,
+            ),
+            force_static_sched=True,
+            clc_bundle_size=None,
+            num_sched_stages=None,
+            num_ab_stages_override=fused_stages,
+            world_size=problem.expert_parallel_size,
+            local_rank=problem.expert_parallel_rank,
+            num_topk=problem.num_topk,
+            max_tokens_per_rank=problem.tokens_per_rank,
+            hidden=problem.hidden,
+            comm_backend=config.kernel_comm_backend,
+            ibgda_dispatch_chunk_tokens=config.dispatch_chunk_tokens,
+            fc2_output_dtype=cutlass.BFloat16,
+            token_back_mode="epi_warps",
+            apply_topk_in_fc1=False,
+            gate_up_clamp=problem.gate_up_clamp,
+            flag_batch=options.flag_batch,
+            epi_flag_batch=options.epi_flag_batch,
+            dispatch_warps=fused_dw,
+            dispatch_compute_overlap=config.dispatch_compute_overlap,
+            dispatch_rank_cache=False,
+            rank_local_combine=False,
+            fc1_ready_tile_tokens=fused_tile_n,
+            fc1_producer_tile_tokens=fused_tile_n,
+            fc1_channel_tile=64,
+            fc2_channel_tile=64,
+            k2_token_tile_tokens=fused_tile_n,
+            k2_ready_tile_tokens=fused_tile_n,
+            split_role="fused",
+            producer_sm_count=None,
+            k2_tail_reclaim=False,
+            skip_global_tail=False,
+            k1_ready_queue_workspace=True,
+            k2_ready_queue=False,
+            k2_ready_queue_bundle=1,
+            k2_natural_regs=False,
+            k2_min_blocks_per_sm=1,
+            k1_ready_queue_m_rotation=config.k1_ready_queue_m_rotation,
+            green_trace_role=0,
+            jit_config=fused_jit,
+        )
+        if fused_ctas_per_sm > 1:
+            k_fused.occupancy = fused_ctas_per_sm
+            k_fused.use_warpgroup_reg_realloc = False
+        k_fused.fc1_utility_postprocess = True
+        k_fused.fused_single_barrier_tail = True
+        k_fused.k1_t0_prefetch = (
+            config.k1_t0_prefetch if config.k1_t0_prefetch > 0 else 64
+        )
+        k_fused.token_comm.k1_static_order = k_fused.k1_t0_prefetch > 0
+        k_fused.weight_prefetch_ahead = config.weight_prefetch_ahead
+        k_fused.token_comm.call_end_barrier = True
+        local_bytes, shared_bytes = k_fused.get_workspace_sizes()
+        return SplitKernelBundle(
+            k1=k_fused,
+            k2=None,
+            k2_drain=None,
+            k2_finalizer=None,
+            local_workspace_bytes=local_bytes,
+            shared_workspace_bytes=shared_bytes,
+            cache_key=spec.cache_key,
+            fused_launch_ctas=fused_launch_ctas,
+        )
     # Physical K1 SMs times the residency (two CTAs per SM with dual K1).
     k1_clusters = (options.k1_active_clusters or config.k1_sms // cluster_size) * config.k1_ctas_per_sm
     k2_clusters = options.k2_active_clusters or config.k2_sms // cluster_size

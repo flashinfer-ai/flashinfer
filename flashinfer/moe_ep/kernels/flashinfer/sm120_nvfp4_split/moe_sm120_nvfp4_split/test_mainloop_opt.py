@@ -6,10 +6,14 @@ import pytest
 
 from .api import MegaMoECompileSpec, MegaMoEProblemSpec, select_compile_spec
 from .heuristic import (
+    MegaMoEHeuristicOverrides,
     DECODE_MAINLOOP_OPT,
+    DECODE_MAINLOOP_OPT_STAGED_ADEEP,
     DECODE_MAINLOOP_OPT_MAX_TOKENS,
     DECODE_MAINLOOP_OPT_MIN_TOKENS,
     PREFILL_MAINLOOP_OPT,
+    PREFILL_M128_SPLIT_MAINLOOP_OPT,
+    PREFILL_SPLIT_MAINLOOP_OPT,
 )
 from .jit_config import Sm120JitConfig
 
@@ -41,7 +45,20 @@ def test_default_follows_n128_tiles(model, tokens):
 def test_decode_and_large_ep_keep_unchanged_main_loop():
     assert _spec("dsv41", 16).jit.mainloop_opt == 0
     assert _spec("dsv41", 64).jit.mainloop_opt == 0
-    assert _spec("dsv41", 4096, ep=8).jit.mainloop_opt == 0
+    assert _spec("dsv41", 4096, ep=8).jit.mainloop_opt == PREFILL_M128_SPLIT_MAINLOOP_OPT
+    assert select_compile_spec(
+        problem=MegaMoEProblemSpec(4096, 6, 384, 5120, 4608, 8, 0, gate_up_clamp=10.0),
+        ep_same_numa_peer_count=7, ep_cross_numa_peer_count=0, num_sms=110,
+        sm_min_partition=8, sm_partition_alignment=8, numerical_contract="ordinary_topk",
+    ).jit.mainloop_opt == PREFILL_SPLIT_MAINLOOP_OPT
+    assert select_compile_spec(
+        problem=MegaMoEProblemSpec(4096, 6, 384, 5120, 4608, 8, 0, gate_up_clamp=10.0),
+        ep_same_numa_peer_count=7, ep_cross_numa_peer_count=0, num_sms=110,
+        sm_min_partition=8, sm_partition_alignment=8, numerical_contract="owner_bf16",
+        overrides=MegaMoEHeuristicOverrides(
+            k1_tile=(128, 128, 128), k2_tile=(128, 128, 128), k2_warps=12, k2_stages=4,
+        ),
+    ).jit.mainloop_opt == PREFILL_M128_SPLIT_MAINLOOP_OPT
 
 
 def test_decode_grouped_publish_default():
@@ -53,7 +70,7 @@ def test_decode_grouped_publish_default():
     assert spec.jit.mainloop_opt == DECODE_MAINLOOP_OPT
     assert _spec("glm53", 128).kernel.k1_tile[1] == 32
     assert _spec("glm53", 128).jit.mainloop_opt == 0
-    assert _spec("dsv41", 128, ep=8).jit.mainloop_opt == 0
+    assert _spec("dsv41", 128, ep=8).jit.mainloop_opt == DECODE_MAINLOOP_OPT_STAGED_ADEEP
     assert _spec("dsv41", 256).jit.mainloop_opt == 0
 
 

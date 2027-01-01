@@ -113,6 +113,7 @@ def test_owner_bf16_knobs_apply_only_to_owner_callers():
 def _shipped_cases():
     for table in tuned_table._load()["tables"]:
         h, i, k, e = table["signature"]
+        dev_sms, dev_min, dev_align = tuned_table.table_device(table)
         for entry in table["entries"]:
             ep, real = {"ep4_1numa": (4, (3, 0)), "ep8_2numa": (8, (3, 4)),
                         "ep16_2x2numa": (16, (3, 12))}[table["topology"]]
@@ -121,8 +122,8 @@ def _shipped_cases():
             yield MegaMoEHeuristicInput(
                 tokens_per_rank=entry["tokens"], hidden=h, intermediate=i, num_topk=k, num_total_experts=e,
                 data_parallel_size=1, tensor_parallel_size=1, expert_parallel_size=ep,
-                ep_same_numa_peer_count=same, ep_cross_numa_peer_count=cross, num_sms=110,
-                sm_min_partition=8, sm_partition_alignment=8), entry
+                ep_same_numa_peer_count=same, ep_cross_numa_peer_count=cross, num_sms=dev_sms,
+                sm_min_partition=dev_min, sm_partition_alignment=dev_align), entry
 
 
 def test_shipped_table_entries_select_legal_configs():
@@ -180,3 +181,101 @@ def test_every_shipped_entry_resolves_and_passes_the_launch_guard():
             select_transport_overlay(shp, select_megamoe_config(shp, o))
             count += 1
     assert count >= 50
+
+
+def test_ep16_dsv41_tuned_table_and_policy():
+    from .heuristic import (
+        MegaMoEHeuristicInput,
+        select_mainloop_opt,
+        select_megamoe_config,
+        select_transport_overlay,
+        select_xnuma_early_forwarder,
+    )
+
+    for t, want_opt in ((1, 0), (4, 0), (8, 0), (16, 0), (32, 0), (64, 64), (128, 112), (256, 64)):
+        s = MegaMoEHeuristicInput(
+            tokens_per_rank=t,
+            hidden=5120,
+            intermediate=4608,
+            num_topk=6,
+            num_total_experts=384,
+            data_parallel_size=1,
+            tensor_parallel_size=1,
+            expert_parallel_size=16,
+            ep_same_numa_peer_count=15,
+            ep_cross_numa_peer_count=0,
+            num_sms=110,
+            sm_min_partition=8,
+            sm_partition_alignment=8,
+        )
+        cfg = select_transport_overlay(s, select_megamoe_config(s))
+        assert select_mainloop_opt(s, cfg, ep_numa_split=True) == want_opt, (t, cfg)
+        assert select_xnuma_early_forwarder(cfg, t, n_cross=12) == (t == 256), (t, cfg)
+        if t <= 128:
+            assert cfg.k1_t0_prefetch == 64, (t, cfg)
+        if t == 128:
+            assert cfg.k1_tile == (64, 32, 128) and cfg.k2_tile == (64, 32, 128)
+            assert cfg.k1_sms == 80 and cfg.k2_sms == 30
+        if t == 256:
+            assert cfg.k1_tile == (128, 128, 128) and cfg.k2_tile == (128, 128, 128)
+            assert cfg.xnuma_chunks == 2
+            assert cfg.k1_sms == 64 and cfg.k2_sms == 46
+            cfg_ord = select_transport_overlay(
+                s,
+                select_megamoe_config(s, numerical_contract="ordinary_topk"),
+                numerical_contract="ordinary_topk",
+            )
+            assert cfg_ord.xnuma_chunks == 4
+            assert cfg_ord.k1_sms == 88 and cfg_ord.k2_sms == 22
+            assert select_mainloop_opt(s, cfg_ord, ep_numa_split=True) == 33
+
+
+def test_ep16_dsv41_prefill_owner_bf16_overlay():
+    from .heuristic import (
+        MegaMoEHeuristicInput,
+        select_mainloop_opt,
+        select_megamoe_config,
+        select_p2p_domain,
+        select_transport_overlay,
+    )
+
+    for t, want_owner_chunks, want_ordinary_chunks in (
+        (512, 2, 4),
+        (1024, 2, 8),
+        (2048, 4, 8),
+        (4096, 4, 8),
+        (8192, 8, 8),
+    ):
+        assert select_p2p_domain(t, 16) == "self"
+        s = MegaMoEHeuristicInput(
+            tokens_per_rank=t,
+            hidden=5120,
+            intermediate=4608,
+            num_topk=6,
+            num_total_experts=384,
+            data_parallel_size=1,
+            tensor_parallel_size=1,
+            expert_parallel_size=16,
+            ep_same_numa_peer_count=15,
+            ep_cross_numa_peer_count=0,
+            num_sms=110,
+            sm_min_partition=8,
+            sm_partition_alignment=8,
+        )
+        cfg_owner = select_transport_overlay(
+            s,
+            select_megamoe_config(s, numerical_contract="owner_bf16"),
+            numerical_contract="owner_bf16",
+        )
+        assert cfg_owner.k1_tile == (128, 128, 128), (t, cfg_owner)
+        assert cfg_owner.k2_tile == (128, 128, 128), (t, cfg_owner)
+        assert cfg_owner.dispatch_warps == 4, (t, cfg_owner)
+        assert cfg_owner.xnuma_chunks == want_owner_chunks, (t, cfg_owner)
+        assert select_mainloop_opt(s, cfg_owner, ep_numa_split=True) == 64, (t, cfg_owner)
+
+        cfg_ord = select_transport_overlay(
+            s,
+            select_megamoe_config(s, numerical_contract="ordinary_topk"),
+            numerical_contract="ordinary_topk",
+        )
+        assert cfg_ord.xnuma_chunks == want_ordinary_chunks, (t, cfg_ord)

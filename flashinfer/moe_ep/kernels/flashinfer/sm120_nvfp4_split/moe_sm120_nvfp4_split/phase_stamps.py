@@ -22,11 +22,20 @@ SLOTS = (
     ("t0", "max"),            # caller stream, right after the start event
     ("sender_in", "min"),     # p2p_split sender: first CTA entry
     ("sender_out", "max"),    # p2p_split sender: last CTA done (commit put issued)
+    ("sender_pf_out", "max"),
     ("sender_rec_out", "max"),  # chunked xnuma dispatch: last record put issued
+    ("sender_rec_built", "max"),  # xnuma: last record built (before its put)
+    ("sender_rec_put", "min"),    # xnuma: first record put issue starts
+    ("sender_chunk_put", "max"),  # chunked xnuma dispatch: last chunk put issued
+    ("sender_arr_first", "min"),  # diag (MEGAMOE_XNUMA_DIAG_ARRIVAL): record CTA sees a source's dsig
+    ("sender_arr_last", "max"),
     ("k1_entry", "min"),      # CTA 0 dispatch warp 0: dispatch body entry
     ("k1_bar0", "max"),       # CTA 0: after the reset barrier (or its elision)
     ("k1_push", "max"),       # CTA 0: after pushing its input rows (push dispatch)
     ("k1_prep", "max"),       # CTA 0: after dispatch_prep
+    ("k1_xwait_in", "max"),   # CTA 0: starts waiting for the cross-NUMA commits
+    ("x_arrive_first", "min"),  # CTA 0: first cross source's dispatch commit observed
+    ("x_arrive_last", "max"),   # CTA 0: last cross source's dispatch commit observed
     ("k1_xwait", "max"),      # CTA 0: p2p_split cross-NUMA dispatch commits arrived
     ("k1_dbar", "max"),       # CTA 0: after dispatch_barrier (counts known)
     ("k1_first_tile", "min"), # first K1 compute tile started (any CTA)
@@ -39,6 +48,7 @@ SLOTS = (
     ("k2_first_tile", "min"), # first K2 compute tile started
     ("k2_last_tile", "max"),  # last K2 compute tile finished
     ("k2_exit", "max"),       # last K2 CTA at its kernel tail
+    ("k2d_entry", "min"),     # first K2 tail-reclaim drain CTA entry (N16 dual K2)
     ("fwd_first_put", "min"), # p2p_split forwarder: first return put issued
     ("fwd_last_put", "max"),  # p2p_split forwarder: last return put issued
     ("fwd_out", "max"),       # p2p_split forwarder: last CTA done
@@ -49,9 +59,11 @@ SLOTS = (
     ("fin_a", "max"),         # K2 finalizer: after its first peer barrier
     ("fin_b", "max"),         # K2 finalizer: after its second peer barrier
     ("t1", "max"),            # caller stream, right before the end event
+    ("k2_tiles", "add"),      # K2 tiles finished by the K2-partition grid (N16 dual K2)
+    ("k2d_tiles", "add"),     # K2 tiles finished by the tail-reclaim drain grid (N16 dual K2)
 )
 SLOT = {name: i for i, (name, _) in enumerate(SLOTS)}
-N_SLOTS = 32
+N_SLOTS = 48
 _INT64_MAX = (1 << 63) - 1
 
 _buffers = {}
@@ -164,15 +176,11 @@ class Recorder:
         n_time = len(names)
         adds = [(i, n) for i, (n, red) in enumerate(SLOTS) if red == "add"]
         if adds:
-            print("---- pull per-row means (us; rows per call) ----", flush=True)
+            print("---- counters (median per call) ----", flush=True)
             for r, g in enumerate(gathered):
                 g = g.cpu()[skip:]
-                rows = g[:, adds[0][0]].double()
-                ok = rows > 0
-                if bool(ok.any()):
-                    parts = [f"rows={float(rows[ok].median()):.0f}"] + [
-                        f"{n}={float((g[ok, i].double() / rows[ok]).median()) / 1000.0:.2f}" for i, n in adds[1:]]
-                    print(f"{r:4d} " + " ".join(parts), flush=True)
+                print(f"{r:4d} " + " ".join(
+                    f"{n}={float(g[:, i].double().median()):.0f}" for i, n in adds), flush=True)
         print("---- phase stamps (us after t0, median over rounds; '-' = not stamped) ----", flush=True)
         print("rank " + " ".join(f"{n:>11s}" for n in names[1:]), flush=True)
         med_all = []

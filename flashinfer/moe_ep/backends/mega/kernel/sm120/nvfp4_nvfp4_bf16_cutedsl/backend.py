@@ -120,7 +120,6 @@ class Sm120Nvfp4Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
                 data_parallel_size=config.data_parallel_size,
                 tensor_parallel_size=config.tensor_parallel_size,
                 knobs=config.knobs,
-                numerical_contract=config.numerical_contract,
             ),
             # MEGA_NO_DIST=1 single-rank sessions intentionally have no
             # process group. Multi-rank prepare_workspace() has already
@@ -253,7 +252,6 @@ class Sm120Nvfp4Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
             config.data_parallel_size,
             config.tensor_parallel_size,
             knobs_pool_key(config.knobs),
-            config.numerical_contract,
         )
 
 
