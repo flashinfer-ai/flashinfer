@@ -138,3 +138,80 @@ def test_cuda_empty_input(column_major):
 
     assert actual_q.shape == x.shape
     assert actual_s.shape == (0, 1)
+
+
+@pytest.mark.parametrize("input_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "dst_dtype", [torch.float8_e4m3fn, torch.float8_e5m2, torch.int8]
+)
+@pytest.mark.parametrize("ue8m0", [False, True])
+def test_cuda_propagates_nan(input_dtype, dst_dtype, ue8m0):
+    torch.manual_seed(17)
+    x = torch.randn((3, 128), device="cuda", dtype=input_dtype)
+    # Group 0: single NaN among finite values.
+    x[0, 7] = float("nan")
+    # Group 1: NaN and +Inf together (NaN must win).
+    x[1, 3] = float("inf")
+    x[1, 19] = float("nan")
+    # Group 2: purely finite control group.
+
+    actual_q, actual_s = per_token_group_quant_8bit(
+        x,
+        128,
+        dst_dtype=dst_dtype,
+        column_major_scales=ue8m0,
+        scale_ue8m0=ue8m0,
+        backend="cuda",
+    )
+    expected_q, expected_s = _reference(x[2:3], dst_dtype, ue8m0)
+
+    assert torch.isnan(actual_s[0]).item()
+    assert torch.isnan(actual_s[1]).item()
+    if dst_dtype != torch.int8:
+        assert torch.isnan(actual_q[0].float()).all()
+        assert torch.isnan(actual_q[1].float()).all()
+
+    torch.testing.assert_close(actual_s[2:3], expected_s, rtol=0, atol=0)
+    torch.testing.assert_close(
+        actual_q[2:3].float(), expected_q.float(), rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("input_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "dst_dtype", [torch.float8_e4m3fn, torch.float8_e5m2, torch.int8]
+)
+@pytest.mark.parametrize("ue8m0", [False, True])
+def test_cuda_inf_saturates_with_sign(input_dtype, dst_dtype, ue8m0):
+    torch.manual_seed(23)
+    x = torch.randn((2, 128), device="cuda", dtype=input_dtype)
+    # Group 0: +Inf, -Inf, and finite values.
+    x[0, 0] = 1.0
+    x[0, 1] = -1.0
+    x[0, 2] = 0.0
+    x[0, 7] = float("inf")
+    x[0, 8] = float("-inf")
+
+    qmax = 127.0 if dst_dtype == torch.int8 else torch.finfo(dst_dtype).max
+    qmin = -128.0 if dst_dtype == torch.int8 else torch.finfo(dst_dtype).min
+
+    actual_q, actual_s = per_token_group_quant_8bit(
+        x,
+        128,
+        dst_dtype=dst_dtype,
+        column_major_scales=ue8m0,
+        scale_ue8m0=ue8m0,
+        backend="cuda",
+    )
+    expected_q, expected_s = _reference(x[1:2], dst_dtype, ue8m0)
+
+    assert torch.isinf(actual_s[0]).item() and actual_s[0].item() > 0
+    assert actual_q[0, 7].float().item() == qmax
+    assert actual_q[0, 8].float().item() == qmin
+    assert (actual_q[0, :7].float() == 0.0).all()
+    assert (actual_q[0, 9:].float() == 0.0).all()
+
+    torch.testing.assert_close(actual_s[1:2], expected_s, rtol=0, atol=0)
+    torch.testing.assert_close(
+        actual_q[1:2].float(), expected_q.float(), rtol=0, atol=0
+    )
