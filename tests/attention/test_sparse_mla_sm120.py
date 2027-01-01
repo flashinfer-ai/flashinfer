@@ -164,6 +164,44 @@ def test_sparse_mla_sm120_decode_dsv4(
     torch.testing.assert_close(out_lse, ref_lse, atol=5e-2, rtol=5e-2)
 
 
+def test_sparse_mla_sm120_decode_dsv4_rope_candidate_order() -> None:
+    """Exercise RoPE and FP8 NoPE scores across a page and a tile boundary."""
+    device = torch.device("cuda")
+    kv = torch.zeros(2, 64, 1, 512, device=device, dtype=torch.bfloat16)
+    eye = torch.eye(64, device=device, dtype=torch.bfloat16)
+    kv.view(-1, 512)[32:96, 448:] = eye
+    # Stripe each FP8 channel group differently so adjacent candidate swaps are visible.
+    row = torch.arange(64, device=device)[:, None]
+    col = torch.arange(448, device=device)[None, :]
+    signs = ((row >> (col % 6)) ^ col) & 1
+    kv.view(-1, 512)[32:96, :448] = signs * 0.5 - 0.25
+    packed = quantize_kv_dsv4(kv)
+    # Masked lanes must never read slot zero, including its separate scale footer.
+    page = packed[0].view(-1)
+    page[:576].fill_(0xFF)
+    page[64 * 576 : 64 * 576 + 8].fill_(0xFF)
+
+    q = torch.zeros(3, 64, 512, device=device, dtype=torch.bfloat16)
+    q[:2, :, 448:] = 16 * eye
+    # Isolate FP8 K address errors. Each head now matches a different candidate
+    # in reverse order, with no contribution from the RoPE part of the score.
+    q[2, :, :448] = kv.view(-1, 512)[32:96, :448].flip(0)
+    ids = torch.arange(32, 96, device=device, dtype=torch.int32)
+    indices = torch.full((3, 65), -1, device=device, dtype=torch.int32)
+    indices[0, :64] = ids
+    indices[1, 1:] = ids
+    indices[2, :64] = ids
+    ref, ref_lse = _ref_sparse_attn(q, kv, indices, 1.0, 512)
+    out = torch.empty_like(q)
+    lse = torch.empty_like(ref_lse)
+    mid_out, mid_lse = _make_decode_scratch(3, 64, 65, 512, device)
+    sparse_mla_sm120_paged_attention(
+        q, packed, indices, out, lse, 1.0, d_v=512, mid_out=mid_out, mid_lse=mid_lse
+    )
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+
+
 @pytest.mark.parametrize("num_heads", [8, 64])
 @pytest.mark.parametrize("row_stride", [656, 1088])
 def test_sparse_mla_sm120_decode_dsv3_2_padded_row(
