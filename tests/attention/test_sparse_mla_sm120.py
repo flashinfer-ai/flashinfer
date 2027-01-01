@@ -5016,3 +5016,1052 @@ def test_sparse_mla_sm120_empty_state_cuda_merge():
         )
         torch.testing.assert_close(merged, out[other : other + 1], atol=0, rtol=0)
         torch.testing.assert_close(merged_lse, lse[other : other + 1], atol=0, rtol=0)
+
+
+def test_sparse_mla_sm120_workspace_exports() -> None:
+    """Public SM120 workspace helpers are lazily exported on flashinfer.mla."""
+    import flashinfer.mla as mla
+
+    expected = {
+        "SparseMLASm120WorkspaceRequirement",
+        "get_sparse_mla_sm120_workspace_requirement",
+        "get_sparse_mla_sm120_workspace_size_bytes",
+    }
+    assert expected <= mla._SPARSE_MLA_SM120_LAZY_EXPORTS
+    assert expected <= set(dir(mla))
+
+    req = mla.get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=16, num_heads=32, topk=128
+    )
+    assert isinstance(req, mla.SparseMLASm120WorkspaceRequirement)
+    assert (
+        mla.get_sparse_mla_sm120_workspace_size_bytes(
+            num_tokens=16, num_heads=32, topk=128
+        )
+        == req.size_bytes
+    )
+
+
+def test_sparse_mla_sm120_workspace_validation() -> None:
+    """Invalid shapes, format combinations, and devices raise ValueError."""
+    from flashinfer.mla import get_sparse_mla_sm120_workspace_requirement
+
+    bad_kwargs = [
+        {"num_tokens": 0, "num_heads": 32, "topk": 128},
+        {"num_tokens": True, "num_heads": 32, "topk": 128},
+        {"num_tokens": 16, "num_heads": 0, "topk": 128},
+        {"num_tokens": 16, "num_heads": 32, "topk": 0},
+        {"num_tokens": 16, "num_heads": 32, "topk": 128, "extra_topk": -1},
+        {"num_tokens": 16, "num_heads": 32, "topk": 128, "page_size": 0},
+        {
+            "num_tokens": 16,
+            "num_heads": 32,
+            "topk": 128,
+            "extra_topk": 128,
+            "extra_page_size": 0,
+        },
+        {"num_tokens": 16, "num_heads": 32, "topk": 128, "kv_cache_format": "unknown"},
+        {
+            "num_tokens": 16,
+            "num_heads": 32,
+            "topk": 256,
+            "d_qk": 576,
+            "kv_cache_format": "nvfp4",
+        },
+        {
+            "num_tokens": 16,
+            "num_heads": 32,
+            "topk": 256,
+            "kv_cache_format": "nvfp4",
+            "kv_scale_format": "ue8m0_g32",
+        },
+        {
+            "num_tokens": 16,
+            "num_heads": 32,
+            "topk": 128,
+            "kv_cache_format": "fp8_dsv41",
+            "kv_scale_format": "arbitrary_fp32",
+        },
+        {
+            "num_tokens": 16,
+            "num_heads": 32,
+            "topk": 128,
+            "d_qk": 576,
+            "extra_topk": 64,
+        },
+        {
+            "num_tokens": 16,
+            "num_heads": 32,
+            "topk": 256,
+            "extra_topk": 0,
+            "kv_cache_format": "fp8_dsv41_fp4_ca",
+        },
+        {
+            "num_tokens": 16,
+            "num_heads": 32,
+            "topk": 256,
+            "extra_topk": 0,
+            "kv_cache_format": "fp8_dsv41_inline_fp4_ca",
+        },
+        {
+            "num_tokens": 16,
+            "num_heads": 32,
+            "topk": 128,
+            "extra_topk": 0,
+            "has_extra_topk_length": True,
+        },
+        {"num_tokens": 16, "num_heads": 32, "topk": 128, "caller_lse": "False"},
+        {"num_tokens": 16, "num_heads": 32, "topk": 128, "capture_range": 1},
+        {"num_tokens": 16, "num_heads": 32, "topk": 128, "has_topk_length": 1},
+        {
+            "num_tokens": 16,
+            "num_heads": 32,
+            "topk": 128,
+            "extra_topk": 64,
+            "has_extra_topk_length": 1,
+        },
+        {"num_tokens": 16, "num_heads": 32, "topk": 128, "has_attn_sink": 1},
+        {"num_tokens": 16, "num_heads": 32, "topk": 128, "device": "cpu"},
+        {"num_tokens": 16, "num_heads": 32, "topk": 128, "device": False},
+        {
+            "num_tokens": 16,
+            "num_heads": 32,
+            "topk": 128,
+            "device": torch.cuda.device_count(),
+        },
+    ]
+    for kwargs in bad_kwargs:
+        with pytest.raises(ValueError):
+            get_sparse_mla_sm120_workspace_requirement(**kwargs)
+
+
+def test_sparse_mla_sm120_workspace_dsv4_1m_regression() -> None:
+    """Exact byte and alignment requirement for the 1M-context DSv4 case (#10672)."""
+    from flashinfer.mla import (
+        SparseMLASm120WorkspaceRequirement,
+        get_sparse_mla_sm120_workspace_requirement,
+        get_sparse_mla_sm120_workspace_size_bytes,
+    )
+
+    # 64 tokens, 32 heads, topk=128 (2 splits) + extra_topk=8192 (128 splits) = 130 splits.
+    # bf16 partials: 64*32*130*512*2 = 272_629_760
+    # fp32 partial LSE: 64*32*130*4 = 1_064_960
+    # fp32 final LSE: 64*32*4 = 8_192
+    req_no_lse = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=64,
+        num_heads=32,
+        topk=128,
+        extra_topk=8192,
+        kv_cache_format="fp8",
+        caller_lse=False,
+    )
+    assert req_no_lse == SparseMLASm120WorkspaceRequirement(
+        size_bytes=273_702_912,
+        alignment=16,
+    )
+    assert (
+        get_sparse_mla_sm120_workspace_size_bytes(
+            num_tokens=64,
+            num_heads=32,
+            topk=128,
+            extra_topk=8192,
+            kv_cache_format="fp8",
+            caller_lse=False,
+        )
+        == 273_702_912
+    )
+
+    req_caller_lse = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=64,
+        num_heads=32,
+        topk=128,
+        extra_topk=8192,
+        kv_cache_format="fp8",
+        caller_lse=True,
+    )
+    assert req_caller_lse == SparseMLASm120WorkspaceRequirement(
+        size_bytes=273_694_720,
+        alignment=16,
+    )
+
+
+def test_sparse_mla_sm120_workspace_padded_heads_and_formats() -> None:
+    """Query accounts for padded scratch heads, dual indices, and all SM120 formats."""
+    from flashinfer.mla import get_sparse_mla_sm120_workspace_requirement
+
+    # Padded scratch heads: 24 pads to 32 for split-K partials while final LSE is unpadded.
+    req_24 = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=8, num_heads=24, topk=256, caller_lse=True
+    )
+    req_32 = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=8, num_heads=32, topk=256, caller_lse=True
+    )
+    assert req_24 == req_32
+    req_24_with_lse = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=8, num_heads=24, topk=256, caller_lse=False
+    )
+    assert req_24_with_lse.size_bytes == req_24.size_bytes + 8 * 24 * 4
+
+    # Single vs dual index width increases workspace strictly.
+    req_single = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=16, num_heads=32, topk=128, extra_topk=0
+    )
+    req_dual = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=16, num_heads=32, topk=128, extra_topk=512
+    )
+    assert req_dual.size_bytes > req_single.size_bytes
+
+    # Exercise all functional SM120 formats and families.
+    cases = [
+        {"num_tokens": 8, "num_heads": 16, "topk": 256, "d_qk": 576},
+        {
+            "num_tokens": 8,
+            "num_heads": 16,
+            "topk": 256,
+            "d_qk": 576,
+            "kv_scale_format": "arbitrary_fp32",
+        },
+        {
+            "num_tokens": 8,
+            "num_heads": 16,
+            "topk": 256,
+            "d_qk": 512,
+            "kv_scale_format": "arbitrary_fp32",
+        },
+        {"num_tokens": 8, "num_heads": 16, "topk": 513, "d_qk": 1088},
+        {"num_tokens": 8, "num_heads": 16, "topk": 513, "d_qk": 1088, "page_size": 1},
+        {"num_tokens": 8, "num_heads": 32, "topk": 128, "page_size": 1},
+        {
+            "num_tokens": 8,
+            "num_heads": 32,
+            "topk": 128,
+            "extra_topk": 128,
+            "page_size": 1,
+            "extra_page_size": 1,
+        },
+        {
+            "num_tokens": 8,
+            "num_heads": 32,
+            "topk": 128,
+            "extra_topk": 128,
+            "has_topk_length": False,
+            "has_extra_topk_length": False,
+            "has_attn_sink": True,
+            "capture_range": False,
+        },
+        {
+            "num_tokens": 8,
+            "num_heads": 32,
+            "topk": 256,
+            "kv_cache_format": "fp8_dsv41",
+        },
+        {
+            "num_tokens": 8,
+            "num_heads": 32,
+            "topk": 256,
+            "kv_cache_format": "fp8_dsv41_inline",
+        },
+        {
+            "num_tokens": 8,
+            "num_heads": 32,
+            "topk": 256,
+            "extra_topk": 256,
+            "kv_cache_format": "fp8_dsv41_fp4_ca",
+        },
+        {
+            "num_tokens": 8,
+            "num_heads": 32,
+            "topk": 256,
+            "extra_topk": 256,
+            "kv_cache_format": "fp8_dsv41_inline_fp4_ca",
+        },
+        {
+            "num_tokens": 8,
+            "num_heads": 32,
+            "topk": 128,
+            "kv_cache_format": "nvfp4",
+        },
+        {
+            "num_tokens": 8,
+            "num_heads": 32,
+            "topk": 128,
+            "extra_topk": 256,
+            "kv_cache_format": "nvfp4",
+        },
+    ]
+    for kwargs in cases:
+        req = get_sparse_mla_sm120_workspace_requirement(**kwargs)
+        assert req.size_bytes > 0
+        assert req.alignment >= 16
+
+
+def test_sparse_mla_sm120_workspace_capture_range_bounds() -> None:
+    """capture_range=True upper-bounds non-monotonic decode/prefill & DSv4.1 split-K plans."""
+    from flashinfer.mla import get_sparse_mla_sm120_workspace_requirement
+
+    # T=128 resolves to prefill (0 partial scratch), while T=64 uses split-K decode.
+    req_64 = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=64, num_heads=32, topk=128, extra_topk=256, capture_range=True
+    )
+    req_128_range = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=128, num_heads=32, topk=128, extra_topk=256, capture_range=True
+    )
+    req_128_exact = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=128, num_heads=32, topk=128, extra_topk=256, capture_range=False
+    )
+    req_128_exact_caller_lse = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=128,
+        num_heads=32,
+        topk=128,
+        extra_topk=256,
+        caller_lse=True,
+        capture_range=False,
+    )
+    assert req_128_range.size_bytes >= req_64.size_bytes
+    assert req_128_exact.size_bytes == 128 * 32 * 4
+    assert req_128_exact_caller_lse.size_bytes == 0
+    assert req_128_exact_caller_lse.alignment >= 16
+
+    # DSv4.1 FP8 split-K splits are non-monotonic in tokens (including above 64
+    # tokens via resolve_decode_attention); capture_range=True must bound every
+    # token count in 1..max_tokens.
+    for num_heads, max_tokens in ((8, 200), (32, 64)):
+        bound = get_sparse_mla_sm120_workspace_requirement(
+            num_tokens=max_tokens,
+            num_heads=num_heads,
+            topk=128,
+            kv_cache_format="fp8_dsv41",
+            capture_range=True,
+        )
+        for t in range(1, max_tokens + 1):
+            exact = get_sparse_mla_sm120_workspace_requirement(
+                num_tokens=t,
+                num_heads=num_heads,
+                topk=128,
+                kv_cache_format="fp8_dsv41",
+                capture_range=False,
+            )
+            assert bound.size_bytes >= exact.size_bytes
+            assert bound.alignment % exact.alignment == 0
+
+
+def test_sparse_mla_sm120_workspace_calibration_safety(monkeypatch) -> None:
+    """Workspace queries never trigger lazy calibration and capture_range=True is recalibration-invariant."""
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.mla import get_sparse_mla_sm120_workspace_requirement
+    from flashinfer.mla._sparse_mla_sm120 import _calibration as calibration
+    from flashinfer.mla._sparse_mla_sm120 import _dsv4_nvfp4_policy as nvfp4_pol
+    from flashinfer.mla._sparse_mla_sm120 import _policy as pol
+
+    def _forbid(*args, **kwargs):
+        pytest.fail("workspace query must not trigger lazy calibration")
+
+    monkeypatch.setattr(pol, "_lazy_calibrated_profile", _forbid)
+    monkeypatch.setattr(calibration, "refine_ordinary", _forbid)
+    monkeypatch.setattr(nvfp4_pol, "calibrate_nvfp4_sparse_mla_sm120", _forbid)
+    monkeypatch.setattr(nvfp4_pol, "refine_nvfp4", _forbid)
+
+    tuner = AutoTuner.get()
+    prev_tuning = tuner.is_tuning_mode
+    tuner.is_tuning_mode = True
+    try:
+        for capture_range in (True, False):
+            get_sparse_mla_sm120_workspace_requirement(
+                num_tokens=16,
+                num_heads=32,
+                topk=256,
+                kv_cache_format="fp8",
+                capture_range=capture_range,
+            )
+            get_sparse_mla_sm120_workspace_requirement(
+                num_tokens=16,
+                num_heads=32,
+                topk=128,
+                kv_cache_format="nvfp4",
+                capture_range=capture_range,
+            )
+
+        # Also exercise the refine_ordinary guard when a stored canonical profile
+        # exists but lacks an exact refined bucket for an off-grid token count (12).
+        partial_profile = {
+            "buckets": {
+                str(t): {"variant": int(pol.KernelVariant.DECODE_SPLITK), "cpb": 1}
+                for t in calibration._PROFILE_T
+            }
+        }
+        monkeypatch.setattr(
+            calibration, "get_ordinary_profile", lambda *args, **kwargs: partial_profile
+        )
+        for capture_range in (True, False):
+            get_sparse_mla_sm120_workspace_requirement(
+                num_tokens=12,
+                num_heads=32,
+                topk=256,
+                kv_cache_format="fp8",
+                capture_range=capture_range,
+            )
+    finally:
+        tuner.is_tuning_mode = prev_tuning
+
+    # Even if a calibration profile selects prefill for ordinary FP8, capture_range=True
+    # still reserves split-K decode scratch so later recalibration cannot invalidate it.
+    legal_prefill = pol.prefill_variant(pol._MODEL_TYPE_DSV4, 32, 256, 64, False, 0)
+    assert legal_prefill is not None
+    monkeypatch.setattr(
+        pol,
+        "profile_selection",
+        lambda *args, **kwargs: pol.PlannedCall(legal_prefill, 0),
+    )
+    prefill_exact = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=16,
+        num_heads=32,
+        topk=256,
+        kv_cache_format="fp8",
+        capture_range=False,
+    )
+    range_bound = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=16,
+        num_heads=32,
+        topk=256,
+        kv_cache_format="fp8",
+        capture_range=True,
+    )
+    assert prefill_exact.size_bytes == 16 * 32 * 4
+    assert range_bound.size_bytes > prefill_exact.size_bytes
+
+    # NVFP4 capture_range=True is invariant under recalibration between
+    # PREFILL_STREAMING and DECODE_SPLITK with any calibrated cpb >= 1.
+    nvfp4_range = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=16,
+        num_heads=32,
+        topk=128,
+        extra_topk=256,
+        kv_cache_format="nvfp4",
+        capture_range=True,
+    )
+    for planned in (
+        nvfp4_pol.NVFP4PlannedCall(nvfp4_pol.NVFP4KernelVariant.PREFILL_STREAMING, 0),
+        nvfp4_pol.NVFP4PlannedCall(nvfp4_pol.NVFP4KernelVariant.DECODE_SPLITK, 2),
+        nvfp4_pol.NVFP4PlannedCall(nvfp4_pol.NVFP4KernelVariant.DECODE_SPLITK, 1),
+    ):
+        monkeypatch.setattr(
+            nvfp4_pol,
+            "plan_nvfp4_sparse_mla_sm120",
+            lambda *args, _p=planned, **kwargs: _p,
+        )
+        exact_nvfp4 = get_sparse_mla_sm120_workspace_requirement(
+            num_tokens=16,
+            num_heads=32,
+            topk=128,
+            extra_topk=256,
+            kv_cache_format="nvfp4",
+            capture_range=False,
+        )
+        range_nvfp4 = get_sparse_mla_sm120_workspace_requirement(
+            num_tokens=16,
+            num_heads=32,
+            topk=128,
+            extra_topk=256,
+            kv_cache_format="nvfp4",
+            capture_range=True,
+        )
+        assert range_nvfp4 == nvfp4_range
+        assert range_nvfp4.size_bytes >= exact_nvfp4.size_bytes
+        if planned.cpb == 1:
+            assert range_nvfp4 == exact_nvfp4
+
+
+def test_sparse_mla_sm120_workspace_cuda_graph_capture_fp8(monkeypatch) -> None:
+    """Exact queried workspace succeeds across FULL CUDA graph captures and fails when undersized or misaligned."""
+    from flashinfer.mla import (
+        get_sparse_mla_sm120_workspace_requirement,
+        trtllm_batch_decode_sparse_mla_dsv4,
+    )
+    from flashinfer.mla._sparse_mla_sm120 import _policy as pol
+    from flashinfer.mla._sparse_mla_sm120._prepared import functional_run
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    num_heads = 32
+    topk = 128
+    extra_topk = 8192
+    page_size = 64
+    max_tokens = 64
+
+    req = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=max_tokens,
+        num_heads=num_heads,
+        topk=topk,
+        extra_topk=extra_topk,
+        page_size=page_size,
+        extra_page_size=page_size,
+        kv_cache_format="fp8",
+        caller_lse=False,
+    )
+    assert req.size_bytes == 273_702_912
+    assert req.alignment == 16
+
+    # Allocate exact queried bytes once and share across multiple captured batch sizes.
+    workspace = torch.zeros(req.size_bytes, dtype=torch.uint8, device=device)
+    assert workspace.data_ptr() % req.alignment == 0
+
+    swa_kv = quantize_kv_dsv4(
+        (
+            torch.randn(4, page_size, 1, 512, dtype=torch.bfloat16, device=device) * 0.1
+        ).clamp(-1, 1)
+    )
+    comp_kv = quantize_kv_dsv4(
+        (
+            torch.randn(4, page_size, 1, 512, dtype=torch.bfloat16, device=device) * 0.1
+        ).clamp(-1, 1)
+    )
+    sm_scale = 512**-0.5
+
+    for batch_tokens in (1, 16, max_tokens):
+        q = (
+            torch.randn(
+                batch_tokens, 1, num_heads, 512, dtype=torch.bfloat16, device=device
+            )
+            * 0.1
+        )
+        out = torch.empty(
+            batch_tokens, 1, num_heads, 512, dtype=torch.bfloat16, device=device
+        )
+        swa_idx = torch.randint(
+            0, 4 * page_size, (batch_tokens, 1, topk), dtype=torch.int32, device=device
+        )
+        swa_lens = torch.full((batch_tokens,), 64, dtype=torch.int32, device=device)
+        comp_idx = torch.randint(
+            0,
+            4 * page_size,
+            (batch_tokens, 1, extra_topk),
+            dtype=torch.int32,
+            device=device,
+        )
+        comp_lens = torch.full(
+            (batch_tokens,), extra_topk, dtype=torch.int32, device=device
+        )
+
+        def call(
+            ws: torch.Tensor = workspace, out_buf: torch.Tensor = out
+        ) -> torch.Tensor:
+            return trtllm_batch_decode_sparse_mla_dsv4(
+                query=q,
+                swa_kv_cache=swa_kv,
+                workspace_buffer=ws,
+                sparse_indices=swa_idx,
+                compressed_kv_cache=comp_kv,
+                swa_topk_lens=swa_lens,
+                extra_sparse_indices=comp_idx,
+                extra_sparse_topk_lens=comp_lens,
+                out=out_buf,
+                bmm1_scale=sm_scale,
+                bmm2_scale=1.0,
+                kv_layout="NHD",
+                kv_cache_format="fp8",
+                backend="sparse",
+            )
+
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            call()
+        torch.cuda.current_stream().wait_stream(s)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            call()
+
+        # Mutate q before replay and compare against eager reference output.
+        q.copy_(
+            torch.randn(
+                batch_tokens, 1, num_heads, 512, dtype=torch.bfloat16, device=device
+            )
+            * 0.1
+        )
+        out.zero_()
+        g.replay()
+        ref_out = torch.empty_like(out)
+        call(out_buf=ref_out)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        assert out.abs().max().item() > 0
+        torch.testing.assert_close(out, ref_out, atol=0, rtol=0)
+
+    # Undersized by one alignment quantum for the exact resolved plan must fail
+    # during capture (independent of any host calibration profile).
+    req_exact = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=max_tokens,
+        num_heads=num_heads,
+        topk=topk,
+        extra_topk=extra_topk,
+        page_size=page_size,
+        extra_page_size=page_size,
+        kv_cache_format="fp8",
+        caller_lse=False,
+        capture_range=False,
+    )
+    assert req.size_bytes >= req_exact.size_bytes
+    undersized = workspace[: max(0, req_exact.size_bytes - req_exact.alignment)]
+    q_full = (
+        torch.randn(max_tokens, 1, num_heads, 512, dtype=torch.bfloat16, device=device)
+        * 0.1
+    )
+    out_full = torch.empty_like(q_full)
+    swa_idx_full = torch.zeros(max_tokens, 1, topk, dtype=torch.int32, device=device)
+    swa_lens_full = torch.full((max_tokens,), 64, dtype=torch.int32, device=device)
+    comp_idx_full = torch.zeros(
+        max_tokens, 1, extra_topk, dtype=torch.int32, device=device
+    )
+    comp_lens_full = torch.full((max_tokens,), 64, dtype=torch.int32, device=device)
+
+    with pytest.raises(
+        ValueError, match="attention workspace insufficient for resolved plan"
+    ):
+        g_bad = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_bad):
+            trtllm_batch_decode_sparse_mla_dsv4(
+                query=q_full,
+                swa_kv_cache=swa_kv,
+                workspace_buffer=undersized,
+                sparse_indices=swa_idx_full,
+                compressed_kv_cache=comp_kv,
+                swa_topk_lens=swa_lens_full,
+                extra_sparse_indices=comp_idx_full,
+                extra_sparse_topk_lens=comp_lens_full,
+                out=out_full,
+                bmm1_scale=sm_scale,
+                bmm2_scale=1.0,
+                kv_layout="NHD",
+                kv_cache_format="fp8",
+                backend="sparse",
+            )
+
+    # Alignment contract + caller_lse=True on a compact dual-cache shape.
+    # Pin profile_selection to None so the test always resolves split-K decode
+    # regardless of any pre-existing host calibration profile.
+    monkeypatch.setattr(pol, "profile_selection", lambda *args, **kwargs: None)
+    req_lse = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=8,
+        num_heads=32,
+        topk=128,
+        extra_topk=128,
+        kv_cache_format="fp8",
+        caller_lse=True,
+        capture_range=False,
+    )
+    assert req_lse.size_bytes > 0
+    arena = torch.zeros(
+        req_lse.size_bytes + req_lse.alignment, dtype=torch.uint8, device=device
+    )
+    q_s = torch.randn(8, 32, 512, dtype=torch.bfloat16, device=device) * 0.1
+    out_s = torch.empty_like(q_s)
+    lse_s = torch.empty(8, 32, dtype=torch.float32, device=device)
+    idx_s = torch.zeros(8, 128, dtype=torch.int32, device=device)
+    lens_s = torch.full((8,), 64, dtype=torch.int32, device=device)
+
+    # Warm up functional plan.
+    aligned_ws = arena[req_lse.alignment : req_lse.alignment + req_lse.size_bytes]
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        functional_run(
+            q_s,
+            swa_kv.squeeze(2),
+            idx_s,
+            out_s,
+            aligned_ws,
+            sm_scale,
+            lengths=lens_s,
+            extra=comp_kv.squeeze(2),
+            extra_indices=idx_s,
+            extra_lengths=lens_s,
+            lse=lse_s,
+        )
+    torch.cuda.current_stream().wait_stream(s)
+
+    # Aligned sub-slice succeeds in capture.
+    g_ok = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_ok):
+        functional_run(
+            q_s,
+            swa_kv.squeeze(2),
+            idx_s,
+            out_s,
+            aligned_ws,
+            sm_scale,
+            lengths=lens_s,
+            extra=comp_kv.squeeze(2),
+            extra_indices=idx_s,
+            extra_lengths=lens_s,
+            lse=lse_s,
+        )
+    g_ok.replay()
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_s).all()
+
+    # Contiguous 2D uint8 workspace view of exact size_bytes also succeeds.
+    functional_run(
+        q_s,
+        swa_kv.squeeze(2),
+        idx_s,
+        out_s,
+        aligned_ws.view(req_lse.size_bytes, 1),
+        sm_scale,
+        lengths=lens_s,
+        extra=comp_kv.squeeze(2),
+        extra_indices=idx_s,
+        extra_lengths=lens_s,
+        lse=lse_s,
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_s).all()
+
+    # Misaligned sub-slice of exact size_bytes fails due to alignment padding overflow.
+    misaligned_ws = arena[4 : 4 + req_lse.size_bytes]
+    with pytest.raises(
+        ValueError, match="attention workspace insufficient for resolved plan"
+    ):
+        g_mis = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_mis):
+            functional_run(
+                q_s,
+                swa_kv.squeeze(2),
+                idx_s,
+                out_s,
+                misaligned_ws,
+                sm_scale,
+                lengths=lens_s,
+                extra=comp_kv.squeeze(2),
+                extra_indices=idx_s,
+                extra_lengths=lens_s,
+                lse=lse_s,
+            )
+
+
+def test_sparse_mla_sm120_workspace_cuda_graph_capture_nvfp4() -> None:
+    """Exact queried NVFP4 workspace succeeds across FULL CUDA graph captures."""
+    from flashinfer.mla import (
+        get_sparse_mla_sm120_workspace_requirement,
+        trtllm_batch_decode_sparse_mla_dsv4,
+    )
+    from flashinfer.mla._sparse_mla_sm120._dsv4_nvfp4 import (
+        nvfp4_quantize_pack_sparse_mla_cache,
+    )
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    num_heads = 32
+    topk = 128
+    extra_topk = 256
+    page_size = 64
+    max_tokens = 16
+
+    req = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=max_tokens,
+        num_heads=num_heads,
+        topk=topk,
+        extra_topk=extra_topk,
+        page_size=page_size,
+        extra_page_size=page_size,
+        kv_cache_format="nvfp4",
+        caller_lse=False,
+    )
+    assert req.size_bytes > 0
+    assert req.alignment == 16
+
+    workspace = torch.zeros(req.size_bytes, dtype=torch.uint8, device=device)
+    swa_kv = nvfp4_quantize_pack_sparse_mla_cache(
+        (
+            torch.randn(4, page_size, 512, dtype=torch.bfloat16, device=device) * 0.1
+        ).clamp(-1, 1),
+        kv_layout="NHD",
+    )
+    comp_kv = nvfp4_quantize_pack_sparse_mla_cache(
+        (
+            torch.randn(4, page_size, 512, dtype=torch.bfloat16, device=device) * 0.1
+        ).clamp(-1, 1),
+        kv_layout="NHD",
+    )
+    sm_scale = 512**-0.5
+
+    for batch_tokens in (1, max_tokens):
+        q = (
+            torch.randn(
+                batch_tokens, 1, num_heads, 512, dtype=torch.bfloat16, device=device
+            )
+            * 0.1
+        )
+        out = torch.empty(
+            batch_tokens, 1, num_heads, 512, dtype=torch.bfloat16, device=device
+        )
+        swa_idx = torch.randint(
+            0, 4 * page_size, (batch_tokens, 1, topk), dtype=torch.int32, device=device
+        )
+        swa_lens = torch.full((batch_tokens,), topk, dtype=torch.int32, device=device)
+        comp_idx = torch.randint(
+            0,
+            4 * page_size,
+            (batch_tokens, 1, extra_topk),
+            dtype=torch.int32,
+            device=device,
+        )
+        comp_lens = torch.full(
+            (batch_tokens,), extra_topk, dtype=torch.int32, device=device
+        )
+
+        def call(
+            ws: torch.Tensor = workspace, out_buf: torch.Tensor = out
+        ) -> torch.Tensor:
+            return trtllm_batch_decode_sparse_mla_dsv4(
+                query=q,
+                swa_kv_cache=swa_kv,
+                workspace_buffer=ws,
+                sparse_indices=swa_idx,
+                compressed_kv_cache=comp_kv,
+                swa_topk_lens=swa_lens,
+                extra_sparse_indices=comp_idx,
+                extra_sparse_topk_lens=comp_lens,
+                out=out_buf,
+                bmm1_scale=sm_scale,
+                bmm2_scale=1.0,
+                kv_layout="NHD",
+                kv_cache_format="nvfp4",
+                backend="sparse",
+            )
+
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            call()
+        torch.cuda.current_stream().wait_stream(s)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            call()
+
+        q.copy_(
+            torch.randn(
+                batch_tokens, 1, num_heads, 512, dtype=torch.bfloat16, device=device
+            )
+            * 0.1
+        )
+        out.zero_()
+        g.replay()
+        ref_out = torch.empty_like(out)
+        call(out_buf=ref_out)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        assert out.abs().max().item() > 0
+        torch.testing.assert_close(out, ref_out, atol=0, rtol=0)
+
+    # Undersized buffer for the exact resolved NVFP4 plan must fail during capture.
+    req_exact = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=max_tokens,
+        num_heads=num_heads,
+        topk=topk,
+        extra_topk=extra_topk,
+        page_size=page_size,
+        extra_page_size=page_size,
+        kv_cache_format="nvfp4",
+        caller_lse=False,
+        capture_range=False,
+    )
+    assert req.size_bytes >= req_exact.size_bytes
+    undersized_nvfp4 = workspace[: max(0, req_exact.size_bytes - req_exact.alignment)]
+    q_full = (
+        torch.randn(max_tokens, 1, num_heads, 512, dtype=torch.bfloat16, device=device)
+        * 0.1
+    )
+    out_full = torch.empty_like(q_full)
+    swa_idx_full = torch.zeros(max_tokens, 1, topk, dtype=torch.int32, device=device)
+    swa_lens_full = torch.full((max_tokens,), 64, dtype=torch.int32, device=device)
+    comp_idx_full = torch.zeros(
+        max_tokens, 1, extra_topk, dtype=torch.int32, device=device
+    )
+    comp_lens_full = torch.full((max_tokens,), 64, dtype=torch.int32, device=device)
+    with pytest.raises(
+        ValueError, match="attention workspace insufficient for resolved plan"
+    ):
+        g_bad = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_bad):
+            trtllm_batch_decode_sparse_mla_dsv4(
+                query=q_full,
+                swa_kv_cache=swa_kv,
+                workspace_buffer=undersized_nvfp4,
+                sparse_indices=swa_idx_full,
+                compressed_kv_cache=comp_kv,
+                swa_topk_lens=swa_lens_full,
+                extra_sparse_indices=comp_idx_full,
+                extra_sparse_topk_lens=comp_lens_full,
+                out=out_full,
+                bmm1_scale=sm_scale,
+                bmm2_scale=1.0,
+                kv_layout="NHD",
+                kv_cache_format="nvfp4",
+                backend="sparse",
+            )
+
+
+def test_sparse_mla_sm120_workspace_cuda_graph_padded_dsv41_and_v32() -> None:
+    """capture_range=True covers padded-stride DSv4.1 indices and the generic MLA entrypoint."""
+    from flashinfer.mla import (
+        get_sparse_mla_sm120_workspace_requirement,
+        trtllm_batch_decode_sparse_mla_dsv4,
+        trtllm_batch_decode_with_kv_cache_mla,
+    )
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    page_size = 64
+
+    # 1. DSv4.1 FP8 with padded sparse_indices (stride 144 > topk=128): bypasses
+    # Dsv4Fp8Decode and falls back to ordinary split-K; capture_range=True covers it.
+    num_tokens = 64
+    num_heads = 32
+    topk = 128
+    req_dsv41 = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=num_tokens,
+        num_heads=num_heads,
+        topk=topk,
+        page_size=page_size,
+        kv_cache_format="fp8_dsv41",
+        caller_lse=False,
+        capture_range=True,
+    )
+    ws_dsv41 = torch.zeros(req_dsv41.size_bytes, dtype=torch.uint8, device=device)
+    kv_dsv41 = quantize_kv_dsv4_1(
+        (
+            torch.randn(4, page_size, 1, 512, dtype=torch.bfloat16, device=device) * 0.1
+        ).clamp(-1, 1)
+    )
+    q_dsv41 = (
+        torch.randn(num_tokens, 1, num_heads, 512, dtype=torch.bfloat16, device=device)
+        * 0.1
+    )
+    out_dsv41 = torch.empty_like(q_dsv41)
+    padded_idx_backing = torch.randint(
+        0, 4 * page_size, (num_tokens, 1, 144), dtype=torch.int32, device=device
+    )
+    padded_idx = padded_idx_backing[..., :topk]
+    assert padded_idx.stride(0) == 144 and padded_idx.stride(-1) == 1
+    lens_dsv41 = torch.full((num_tokens,), 64, dtype=torch.int32, device=device)
+    sm_scale_512 = 512**-0.5
+
+    def call_dsv41(out_buf: torch.Tensor = out_dsv41) -> torch.Tensor:
+        return trtllm_batch_decode_sparse_mla_dsv4(
+            query=q_dsv41,
+            swa_kv_cache=kv_dsv41,
+            workspace_buffer=ws_dsv41,
+            sparse_indices=padded_idx,
+            swa_topk_lens=lens_dsv41,
+            out=out_buf,
+            bmm1_scale=sm_scale_512,
+            bmm2_scale=1.0,
+            kv_layout="NHD",
+            kv_cache_format="fp8_dsv41",
+            backend="sparse",
+        )
+
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        call_dsv41()
+    torch.cuda.current_stream().wait_stream(s)
+
+    g_dsv41 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_dsv41):
+        call_dsv41()
+
+    q_dsv41.copy_(
+        torch.randn(num_tokens, 1, num_heads, 512, dtype=torch.bfloat16, device=device)
+        * 0.1
+    )
+    out_dsv41.zero_()
+    g_dsv41.replay()
+    ref_dsv41 = torch.empty_like(out_dsv41)
+    call_dsv41(out_buf=ref_dsv41)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_dsv41).all()
+    assert out_dsv41.abs().max().item() > 0
+    torch.testing.assert_close(out_dsv41, ref_dsv41, atol=0, rtol=0)
+
+    # 2. Generic MLA entrypoint trtllm_batch_decode_with_kv_cache_mla (DSv3.2 d_qk=576).
+    v32_tokens = 16
+    v32_heads = 32
+    v32_topk = 256
+    req_v32 = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=v32_tokens,
+        num_heads=v32_heads,
+        topk=v32_topk,
+        d_qk=576,
+        page_size=page_size,
+        kv_cache_format="fp8",
+        caller_lse=False,
+        capture_range=True,
+    )
+    ws_v32 = torch.zeros(req_v32.size_bytes, dtype=torch.uint8, device=device)
+    kv_v32 = (
+        quantize_kv_dsv3_2(
+            (
+                torch.randn(4, page_size, 1, 576, dtype=torch.bfloat16, device=device)
+                * 0.1
+            ).clamp(-1, 1)
+        )
+        .transpose(1, 2)
+        .contiguous()
+    )
+    q_v32 = (
+        torch.randn(v32_tokens, 1, v32_heads, 576, dtype=torch.bfloat16, device=device)
+        * 0.1
+    )
+    out_v32 = torch.empty(
+        v32_tokens, 1, v32_heads, 512, dtype=torch.bfloat16, device=device
+    )
+    bt_v32 = torch.randint(
+        0, 4 * page_size, (v32_tokens, 1, v32_topk), dtype=torch.int32, device=device
+    )
+    seq_lens_v32 = torch.full((v32_tokens,), 128, dtype=torch.int32, device=device)
+    sm_scale_576 = 576**-0.5
+
+    def call_v32(out_buf: torch.Tensor = out_v32) -> torch.Tensor:
+        return trtllm_batch_decode_with_kv_cache_mla(
+            query=q_v32,
+            kv_cache=kv_v32,
+            workspace_buffer=ws_v32,
+            qk_nope_head_dim=0,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            block_tables=bt_v32,
+            seq_lens=seq_lens_v32,
+            max_seq_len=v32_topk,
+            sparse_mla_top_k=v32_topk,
+            out=out_buf,
+            bmm1_scale=sm_scale_576,
+            bmm2_scale=1.0,
+            uses_shared_paged_kv_idx=True,
+            backend="sparse",
+        )
+
+    s2 = torch.cuda.Stream()
+    s2.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s2):
+        call_v32()
+    torch.cuda.current_stream().wait_stream(s2)
+
+    g_v32 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_v32):
+        call_v32()
+
+    q_v32.copy_(
+        torch.randn(v32_tokens, 1, v32_heads, 576, dtype=torch.bfloat16, device=device)
+        * 0.1
+    )
+    out_v32.zero_()
+    g_v32.replay()
+    ref_v32 = torch.empty_like(out_v32)
+    call_v32(out_buf=ref_v32)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_v32).all()
+    assert out_v32.abs().max().item() > 0
+    torch.testing.assert_close(out_v32, ref_v32, atol=0, rtol=0)

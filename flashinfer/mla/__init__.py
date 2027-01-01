@@ -45,8 +45,11 @@ _SPARSE_MLA_SM120_LAZY_EXPORTS = frozenset(
     {
         "SparseMLASm120CalibrationReport",
         "SparseMLASm120DecodeConfig",
+        "SparseMLASm120WorkspaceRequirement",
         "SparseMLASm120Wrapper",
         "calibrate_sparse_mla_sm120",
+        "get_sparse_mla_sm120_workspace_requirement",
+        "get_sparse_mla_sm120_workspace_size_bytes",
         "supported_sparse_mla_sm120_configs",
         "dsv41_fp4_quantize_append_sparse_mla_cache",
         "dsv41_fp4_quantize_pack_sparse_mla_cache",

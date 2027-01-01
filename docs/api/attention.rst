@@ -310,6 +310,9 @@ PageAttention for MLA
     xqa_batch_decode_with_kv_cache_mla
     supported_sparse_mla_sm120_configs
     SparseMLASm120DecodeConfig
+    SparseMLASm120WorkspaceRequirement
+    get_sparse_mla_sm120_workspace_requirement
+    get_sparse_mla_sm120_workspace_size_bytes
     SparseMLASm120Wrapper
     cake_sparse_mla_sm120_dsv4_nvfp4_decode
     cake_sparse_mla_sm120_dsv4_nvfp4_prefill

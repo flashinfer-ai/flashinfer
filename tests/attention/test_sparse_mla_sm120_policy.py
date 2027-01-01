@@ -188,9 +188,23 @@ with (
         get_sparse_mla_sm120_module,
     )
     from flashinfer.mla._sparse_mla_sm120 import _api, _policy
-    from flashinfer.mla import SparseMLASm120Wrapper
+    from flashinfer.mla import (
+        SparseMLASm120WorkspaceRequirement,
+        SparseMLASm120Wrapper,
+        get_sparse_mla_sm120_workspace_requirement,
+        get_sparse_mla_sm120_workspace_size_bytes,
+    )
     assert _sparse_mla_sm120_paged_attention is _api._sparse_mla_sm120_paged_attention
     assert _SparseMLAPagedAttentionRunner is SparseMLASm120Wrapper
+    assert SparseMLASm120WorkspaceRequirement is _api.SparseMLASm120WorkspaceRequirement
+    assert (
+        get_sparse_mla_sm120_workspace_requirement
+        is _api.get_sparse_mla_sm120_workspace_requirement
+    )
+    assert (
+        get_sparse_mla_sm120_workspace_size_bytes
+        is _api.get_sparse_mla_sm120_workspace_size_bytes
+    )
     assert get_sparse_mla_sm120_module is _api.get_sparse_mla_sm120_module
     assert _DECODE_DSV4_DISPATCH is _policy._DECODE_DSV4_DISPATCH
     assert _DECODE_MAX_TOKENS == 64
@@ -1693,3 +1707,202 @@ def test_nvfp4_noncanonical_layout_skips_profile(planner_state, monkeypatch) -> 
     assert padded is not None and not calls
     _plan(4, has_topk_length=False)
     assert len(calls) == 1
+
+
+def test_workspace_query_imports_and_device_validation_stay_jit_free(
+    monkeypatch,
+) -> None:
+    """Lazy imports and non-SM12x device rejection never trigger JIT compilation."""
+    block_module_loading(monkeypatch)
+    from flashinfer.mla import (
+        SparseMLASm120WorkspaceRequirement,
+        get_sparse_mla_sm120_workspace_requirement,
+        get_sparse_mla_sm120_workspace_size_bytes,
+    )
+    from flashinfer.mla._sparse_mla_sm120 import _prepared
+
+    assert (
+        SparseMLASm120WorkspaceRequirement(size_bytes=16, alignment=16).size_bytes == 16
+    )
+
+    with pytest.raises(ValueError, match="CUDA device"):
+        get_sparse_mla_sm120_workspace_requirement(
+            num_tokens=16, num_heads=32, topk=128, device="cpu"
+        )
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(ValueError, match="CUDA device"):
+        get_sparse_mla_sm120_workspace_requirement(
+            num_tokens=16, num_heads=32, topk=128
+        )
+    with pytest.raises(ValueError, match="CUDA device"):
+        get_sparse_mla_sm120_workspace_size_bytes(
+            num_tokens=16, num_heads=32, topk=128, device=0
+        )
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(_prepared, "is_sm12x_supported", lambda _dev: False)
+    for dev in (None, 0, "cuda:0", torch.device("cuda", 0)):
+        with pytest.raises(ValueError, match=r"SM120a .* SM121a \(CUDA >= 12\.9\)"):
+            get_sparse_mla_sm120_workspace_requirement(
+                num_tokens=16,
+                num_heads=32,
+                topk=128,
+                kv_cache_format="nvfp4",
+                device=dev,
+            )
+    for bad_dev in (1, 256, "cuda:256"):
+        with pytest.raises(ValueError, match="out of range"):
+            get_sparse_mla_sm120_workspace_requirement(
+                num_tokens=16, num_heads=32, topk=128, device=bad_dev
+            )
+    with pytest.raises(ValueError, match="non-negative"):
+        get_sparse_mla_sm120_workspace_requirement(
+            num_tokens=16, num_heads=32, topk=128, device="cuda:-1"
+        )
+
+
+def test_nvfp4_plan_memo_distinguishes_canonical_and_padded_layouts(
+    planner_state, monkeypatch
+) -> None:
+    """Read-only queries do not mutate _plan_memo or _plan_epoch, and canonical
+    vs padded layouts never collide in _plan_memo."""
+    from flashinfer.mla._sparse_mla_sm120 import _calibration as cpb_mod
+
+    planner_state[_profile_key()] = _profile({8: "prefill"})
+    sentinel_key = ("sentinel",)
+    sentinel = {sentinel_key: native_policy.NVFP4KernelVariant.DECODE_SPLITK}
+    stale_epoch = cpb_mod._constants_version - 1
+    monkeypatch.setattr(native_policy, "_plan_memo", dict(sentinel))
+    monkeypatch.setattr(native_policy, "_plan_epoch", stale_epoch)
+
+    # Read-only query sees the canonical prefill profile without clearing/updating
+    # _plan_memo or _plan_epoch even when the stored epoch is stale.
+    ro = _plan(8, page_stride_bytes=64 * 384, read_only=True)
+    assert ro is not None
+    assert ro.variant is native_policy.NVFP4KernelVariant.PREFILL_STREAMING
+    assert native_policy._plan_memo == sentinel
+    assert native_policy._plan_epoch == stale_epoch
+
+    # Normal canonical call refreshes epoch, clears stale sentinel, and populates
+    # the canonical memo entry.
+    canonical_call = _plan(8, page_stride_bytes=64 * 384)
+    assert canonical_call is not None
+    assert canonical_call.variant is native_policy.NVFP4KernelVariant.PREFILL_STREAMING
+    assert native_policy._plan_epoch == cpb_mod._constants_version
+    assert sentinel_key not in native_policy._plan_memo
+    assert len(native_policy._plan_memo) == 1
+
+    # Subsequent padded-stride call must NOT hit the canonical memo entry.
+    padded_call = _plan(8, page_stride_bytes=64 * 384 + 128)
+    assert padded_call is not None
+    assert padded_call.variant is native_policy.NVFP4KernelVariant.DECODE_SPLITK
+    assert padded_call.cpb == 0
+    assert len(native_policy._plan_memo) == 2
+
+
+def test_ordinary_plan_read_only_does_not_mutate_cpb_cache(monkeypatch) -> None:
+    """Read-only ordinary CPB resolution does not clear/update _cpb_hot_cache or _cpb_hot_epoch."""
+    from flashinfer.mla._sparse_mla_sm120 import _calibration as cpb_mod
+    from flashinfer.mla._sparse_mla_sm120 import _policy as pol
+
+    block_module_loading(monkeypatch)
+    sentinel = {("sentinel",): 7}
+    stale_epoch = cpb_mod._constants_version - 1
+    monkeypatch.setattr(pol, "_cpb_hot_cache", dict(sentinel))
+    monkeypatch.setattr(pol, "_cpb_hot_epoch", stale_epoch)
+    monkeypatch.setattr(cpb_mod, "_CHUNK_WIDTH", {"dsv4": 64})
+    monkeypatch.setattr(cpb_mod, "get_constants", lambda _dev, _fam: {"alpha": 1.0})
+    monkeypatch.setattr(cpb_mod, "select_cpb", lambda *args, **kwargs: 2)
+
+    cpb = pol._resolve_cpb(torch.device("cpu"), "dsv4", 16, 32, 256, 0, read_only=True)
+    assert cpb == 2
+    assert pol._cpb_hot_cache == sentinel
+    assert pol._cpb_hot_epoch == stale_epoch
+
+
+def test_workspace_query_switches_cuda_device_context(monkeypatch) -> None:
+    """Explicit target device enters torch.cuda.device(target) before FFI calls
+    so heterogeneous AOT dispatchers pick the target SM12x provider."""
+    import contextlib
+    from types import SimpleNamespace
+
+    block_module_loading(monkeypatch)
+    from flashinfer.mla import get_sparse_mla_sm120_workspace_requirement
+    from flashinfer.mla._sparse_mla_sm120 import _prepared
+
+    active = [0]
+    observed_devices: list[tuple[str, int]] = []
+
+    @contextlib.contextmanager
+    def fake_cuda_device(dev):
+        prev = active[0]
+        active[0] = torch.device(dev).index
+        try:
+            yield
+        finally:
+            active[0] = prev
+
+    fake_plan = SimpleNamespace(
+        workspace=lambda: (
+            ((16, 32, 2, 512), "bfloat16", 16 * 32 * 2 * 512 * 2, 16),
+            ((16, 32, 2), "float32", 16 * 32 * 2 * 4, 16),
+            ((16, 32), "float32", 16 * 32 * 4, 16),
+        )
+    )
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: active[0])
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(
+        _prepared, "is_sm12x_supported", lambda dev: torch.device(dev).index == 1
+    )
+    monkeypatch.setattr(_prepared, "device_caps", lambda _dev: (128, 101376))
+    monkeypatch.setattr(
+        _prepared,
+        "resolve_model_type",
+        lambda qk_dim, scale: (
+            observed_devices.append(("resolve_model_type", active[0])) or 1
+        ),
+    )
+    monkeypatch.setattr(
+        _prepared,
+        "format_info",
+        lambda model: (
+            observed_devices.append(("format_info", active[0]))
+            or {"bytes_per_token": 584}
+        ),
+    )
+    monkeypatch.setattr(
+        _prepared,
+        "resolve_execution",
+        lambda *args, **kwargs: (
+            observed_devices.append(("resolve_execution", active[0])) or fake_plan
+        ),
+    )
+    monkeypatch.setattr(
+        _prepared,
+        "metadata_candidates",
+        lambda *args, **kwargs: (
+            observed_devices.append(("metadata_candidates", active[0])) or (0,)
+        ),
+    )
+    monkeypatch.setattr(
+        _prepared,
+        "resolve_attention",
+        lambda *args, **kwargs: (
+            observed_devices.append(("resolve_attention", active[0])) or fake_plan
+        ),
+    )
+
+    req = get_sparse_mla_sm120_workspace_requirement(
+        num_tokens=16, num_heads=32, topk=128, device="cuda:1"
+    )
+    assert req.size_bytes > 0
+    assert req.alignment == 16
+    assert observed_devices
+    assert all(dev_idx == 1 for _, dev_idx in observed_devices), observed_devices
+    assert active[0] == 0
