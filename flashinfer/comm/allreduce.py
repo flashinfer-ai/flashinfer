@@ -65,6 +65,7 @@ from flashinfer.api_logging import flashinfer_api
 from flashinfer.trace.templates.comm import allreduce_fusion_trace
 from flashinfer.utils import is_confidential_compute
 
+from .trtllm_ar import _should_use_oneshot
 from .trtllm_ar import trtllm_allreduce_fusion
 from .trtllm_ar import trtllm_create_ipc_workspace_for_all_reduce_fusion
 from .trtllm_ar import _initialize_allreduce_fusion_protocol
@@ -1594,15 +1595,18 @@ def allreduce_fusion(
                     "norm_out is required for kARResidualRMSNormOutDynamicFP8Quant"
                 )
 
-        # Dynamic FP8 and MXFP8 patterns do not materialize allreduce_out, so
-        # avoid allocating an unused tensor. This keeps the preallocated paths
-        # compatible with CUDA Graph capture.
-        if output is None and pattern not in (
-            *dynamic_fp8_patterns,
-            AllReduceFusionPattern.kARResidualRMSNormMXFP8Quant,
-            AllReduceFusionPattern.kARResidualRMSNormOutMXFP8Quant,
-        ):
-            output = torch.empty_like(input)
+        if pattern == AllReduceFusionPattern.kAllReduce:
+            if output is None:
+                output = torch.empty_like(input)
+        elif pattern == AllReduceFusionPattern.kARResidualRMSNorm:
+            if residual_in is None or rms_gamma is None:
+                raise ValueError(
+                    "kARResidualRMSNorm requires residual_in and rms_gamma"
+                )
+            if residual_out is None:
+                residual_out = torch.empty_like(input)
+            if norm_out is None:
+                norm_out = torch.empty_like(input)
 
         # Flatten all tensors to 1D for legacy trtllm_allreduce_fusion API
         # The legacy API expects flattened tensors and explicit token_num/hidden_dim
@@ -1631,6 +1635,17 @@ def allreduce_fusion(
         quant_out_flat = (
             _flatten_checked(quant_out, "quant_out") if quant_out is not None else None
         )
+
+        # Resolve one-shot policy from the workspace's collectively negotiated
+        # SM90 TP8 flag so every rank takes the same protocol.
+        if use_oneshot is None:
+            use_oneshot = _should_use_oneshot(
+                token_num,
+                hidden_dim,
+                input.dtype,
+                workspace.world_size,
+                sm90_tp8=bool(workspace.metadata.get("sm90_tp8", False)),
+            )
 
         # Call legacy API with flattened tensors
         # Note: pattern and layout_code are ints but legacy API uses pseudo-type hints
@@ -1661,15 +1676,12 @@ def allreduce_fusion(
             block_quant_group_size=block_quant_group_size,
         )
 
-        # Return the most downstream output (already in 2D shape from input views).
-        # This MXFP8 pattern also writes norm_out but returns quant_out as documented
-        # (and as the MNNVL path does).
-        if pattern == AllReduceFusionPattern.kARResidualRMSNormOutMXFP8Quant:
+        # Return the most downstream output (already in 2D shape from input views),
+        # matching the documented precedence and the MNNVL path.
+        if quant_out is not None:
             return quant_out
-        if norm_out is not None:
+        elif norm_out is not None:
             return norm_out
-        elif quant_out is not None:
-            return quant_out
         else:
             return output
 

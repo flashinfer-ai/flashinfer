@@ -491,15 +491,16 @@ __inline__ __device__ T blockReduceSumV2(T* val) {
 
   __syncthreads();
 
-  bool is_mask = threadIdx.x < warp_count;
+  if (wid == 0) {
 #pragma unroll
-  for (int i = 0; i < NUM; i++) {
-    val[i] = is_mask ? shared[i][lane] : (T)(0.0f);
-  }
-  if (is_partial_warp) {
-    warpReduceSumPartialV2<T, NUM>(val, tail_lanes);
-  } else {
-    warpReduceSumV2<T, NUM>(val);
+    for (int i = 0; i < NUM; i++) {
+      val[i] = lane < warp_count ? shared[i][lane] : (T)(0.0f);
+    }
+    if (is_partial_warp) {
+      warpReduceSumPartialV2<T, NUM>(val, tail_lanes);
+    } else {
+      warpReduceSumV2<T, NUM>(val);
+    }
   }
   return (T)0.0f;
 }
@@ -1170,9 +1171,9 @@ struct LamportComm {
 template <int NRanks>
 class Barrier {
  public:
-  __device__ __forceinline__ Barrier(int rank, SyncComm<NRanks> const& comm) {
+  __device__ __forceinline__ Barrier(int rank, SyncComm<NRanks> const& comm)
+      : m_flag_value(comm.flag_value) {
     if (threadIdx.x < NRanks) {
-      m_flag_value = comm.flag_value;
       int current_rank = rank;
       int target_rank = threadIdx.x;
       m_target_flag = reinterpret_cast<int*>(comm.barrier_flags[target_rank]) + current_rank;
@@ -1181,27 +1182,19 @@ class Barrier {
     }
   }
 
+  template <bool Final>
   __device__ __forceinline__ void sync() {
     __syncthreads();
     if (threadIdx.x < NRanks) {
       m_flag_value = next_flag(m_flag_value);
-      // To avoid the ABA problem, we need to synchronize the correct flag value to all
-      // barrier_flags, even if the corresponding CTA has not been launched.
-      // The slot of this block is written last: the peer only waits on that slot, so its
-      // release store must order the stores to the slots of CTAs that are not launched now.
-      // Otherwise a later launch with a larger grid can see a slot still holding the flag
-      // from two barriers ago, which also differs from prev_flag, and pass early.
-      //
-      // The other slots can be relaxed. In a later launch, CTA j waits on slot j until it
-      // differs from prev_flag. Within a launch, slot j is written only by the peer's CTA j
-      // as its own slot, with a release store, so the store that ends the wait always pairs
-      // with the acquire load. The relaxed value backfilled into slot j by an earlier launch
-      // is ordered before that launch's own-slot release, which this rank acquired, and that
-      // launch completes before the later one starts; so the wait cannot observe the older
-      // flag from before the backfill.
-      for (int flag_idx = blockIdx.x + gridDim.x; flag_idx < details::kBarrierFlagCount;
-           flag_idx += gridDim.x) {
-        st_flag_relaxed(m_target_flag + flag_idx * NRanks, m_flag_value);
+      if constexpr (Final) {
+        // Both barriers use the same grid. Backfill inactive slots at the end so a later
+        // larger grid sees the correct previous epoch and cannot pass early. Publish this
+        // CTA's slot last to order those relaxed stores with the peer's acquire.
+        for (int flag_idx = blockIdx.x + gridDim.x; flag_idx < details::kBarrierFlagCount;
+             flag_idx += gridDim.x) {
+          st_flag_relaxed(m_target_flag + flag_idx * NRanks, m_flag_value);
+        }
       }
       st_flag(m_target_flag + blockIdx.x * NRanks, m_flag_value);
       while (ld_flag(m_current_flag) == prev_flag(m_flag_value)) {
@@ -1212,16 +1205,16 @@ class Barrier {
 
  protected:
   __device__ __forceinline__ void st_flag(int* addr, int flag) {
-    asm volatile("st.global.release.sys.b32 [%1], %0;" ::"r"(flag), "l"(addr));
+    asm volatile("st.global.release.sys.b32 [%1], %0;" ::"r"(flag), "l"(addr) : "memory");
   }
 
   __device__ __forceinline__ void st_flag_relaxed(int* addr, int flag) {
-    asm volatile("st.global.relaxed.sys.b32 [%1], %0;" ::"r"(flag), "l"(addr));
+    asm volatile("st.global.relaxed.sys.b32 [%1], %0;" ::"r"(flag), "l"(addr) : "memory");
   }
 
   __device__ __forceinline__ int ld_flag(int* addr) {
     int flag;
-    asm volatile("ld.global.acquire.sys.b32 %0, [%1];" : "=r"(flag) : "l"(addr));
+    asm volatile("ld.global.acquire.sys.b32 %0, [%1];" : "=r"(flag) : "l"(addr) : "memory");
     return flag;
   }
 
@@ -1589,6 +1582,7 @@ __device__ __forceinline__ void set_neg_zero(T* addr) {
 
 template <typename T, uint32_t VEC_SIZE, int NRanks, bool Fp32Acc>
 __device__ __forceinline__ vec_t<T, VEC_SIZE> allreduce_sum(vec_t<T, VEC_SIZE>* vals) {
+  // Accumulate in absolute rank order even when peers were visited in a different order.
   if constexpr (Fp32Acc) {
     static_assert(!std::is_same_v<T, float>);
     // Optimization: process one element at a time to reduce register usage
@@ -1751,10 +1745,11 @@ __global__ void allreduce_fusion_kernel_twoshot_sync(AllReduceFusionParams<T> pa
     }
   }
   Barrier<NRanks> barrier(params.rank, comm);
-  barrier.sync();
+  barrier.template sync<false>();
   int comm_access_id = access_id + begin_tokens[params.rank] * params.hidden_dim / VEC_SIZE;
   int comm_tot_access =
       (begin_tokens[params.rank] + token_num_per_ranks[params.rank]) * params.hidden_dim / VEC_SIZE;
+  static_assert((NRanks & (NRanks - 1)) == 0, "NRanks must be a power of two");
   for (int idx = comm_access_id; idx < comm_tot_access; idx += access_stride) {
     vec_t<T, VEC_SIZE> vals[NRanks];
 #pragma unroll
@@ -1763,11 +1758,12 @@ __global__ void allreduce_fusion_kernel_twoshot_sync(AllReduceFusionParams<T> pa
     }
     vec_t<T, VEC_SIZE> sum_val = allreduce_sum<T, VEC_SIZE, NRanks, Fp32Acc>(vals);
 #pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
+    for (int i = 0; i < NRanks; ++i) {
+      int r = (params.rank + i) & (NRanks - 1);
       sum_val.store(reinterpret_cast<T*>(comm.comm_bufs[r]) + (tot_access + idx) * VEC_SIZE);
     }
   }
-  barrier.sync();
+  barrier.template sync<true>();
 #pragma unroll
   for (int r = 0; r < NRanks; ++r) {
     int comm_access_id = access_id + begin_tokens[r] * params.hidden_dim / VEC_SIZE;
@@ -1812,12 +1808,13 @@ cudaError_t launch_oneshot_lamport(AllReduceFusionParams<T> const& params,
 
 template <AllReduceFusionPattern Pattern, typename T, int NRanks, bool Fp32Acc,
           bool TriggerCompletionAtEnd = true>
-int get_registers_per_thread_oneshot() {
+cudaError_t get_max_threads_per_block_oneshot(int& max_threads_per_block) {
   auto kernel =
       allreduce_fusion_kernel_oneshot_lamport<Pattern, T, NRanks, Fp32Acc, TriggerCompletionAtEnd>;
   cudaFuncAttributes attr;
-  cudaFuncGetAttributes(&attr, kernel);
-  return attr.numRegs;
+  FLASHINFER_CUDA_CALL(cudaFuncGetAttributes(&attr, kernel));
+  max_threads_per_block = attr.maxThreadsPerBlock;
+  return cudaSuccess;
 }
 
 template <AllReduceFusionPattern Pattern, typename T, int NRanks, bool Fp32Acc>
@@ -1831,11 +1828,12 @@ cudaError_t launch_twoshot_sync(AllReduceFusionParams<T> const& params, cudaLaun
 }
 
 template <AllReduceFusionPattern Pattern, typename T, int NRanks, bool Fp32Acc>
-int get_registers_per_thread_twoshot() {
+cudaError_t get_max_threads_per_block_twoshot(int& max_threads_per_block) {
   auto kernel = allreduce_fusion_kernel_twoshot_sync<Pattern, T, NRanks, Fp32Acc>;
   cudaFuncAttributes attr;
-  cudaFuncGetAttributes(&attr, kernel);
-  return attr.numRegs;
+  FLASHINFER_CUDA_CALL(cudaFuncGetAttributes(&attr, kernel));
+  max_threads_per_block = attr.maxThreadsPerBlock;
+  return cudaSuccess;
 }
 
 bool use_oneshot(int token_num) { return token_num <= details::kOneShotMaxToken; }
@@ -1844,6 +1842,23 @@ template <AllReduceFusionPattern Pattern, typename T, int NRanks, bool Fp32Acc>
 cudaError_t allreduce_fusion_kernel_launcher(AllReduceFusionParams<T> const& params,
                                              bool launch_with_pdl) {
   static constexpr int VEC_SIZE = details::kBytesPerAccess / sizeof(T);
+  FLASHINFER_CHECK(params.allreduce_in && params.workspace,
+                   "allreduce_in and workspace are required");
+  FLASHINFER_CHECK(params.size > 0 && params.hidden_dim > 0, "expected a nonempty input");
+  FLASHINFER_CHECK(params.rank >= 0 && params.rank < NRanks, "invalid allreduce rank");
+  FLASHINFER_CHECK(!HasAllReduceOut<Pattern> || params.allreduce_out, "allreduce_out is required");
+  FLASHINFER_CHECK(!HasResidual<Pattern> || params.residual_in, "residual_in is required");
+  FLASHINFER_CHECK(!HasResidualOut<Pattern> || params.residual_out, "residual_out is required");
+  FLASHINFER_CHECK(!HasRMSNorm<Pattern> || params.rms_gamma, "rms_gamma is required");
+  FLASHINFER_CHECK(!HasNormOut<Pattern> || params.norm_out, "norm_out is required");
+
+  constexpr auto quant = GetQuantType<Pattern>;
+  FLASHINFER_CHECK(quant == QuantType::kNone || params.quant_out, "quant_out is required");
+  FLASHINFER_CHECK(quant == QuantType::kNone || quant == QuantType::kFP8 || params.scale_out,
+                   "scale_out is required");
+  FLASHINFER_CHECK((quant != QuantType::kFP8 && quant != QuantType::kFP4) || params.scale_factor,
+                   "scale_factor is required");
+
   FLASHINFER_CHECK(params.size % params.hidden_dim == 0, "params.size % params.hidden_dim != 0");
   FLASHINFER_CHECK(params.hidden_dim % VEC_SIZE == 0, "params.hidden_dim % VEC_SIZE != 0");
   static int SM = utils::getSMVersion();
@@ -1879,26 +1894,26 @@ cudaError_t allreduce_fusion_kernel_launcher(AllReduceFusionParams<T> const& par
     cluster_size /= 2;
   }
   int sm_count = get_sm_count();
-  int registers_per_thread;
+  int max_threads_per_block = 1024;
   if (oneshot) {
     if (params.trigger_completion_at_end) {
-      registers_per_thread = get_registers_per_thread_oneshot<Pattern, T, NRanks, Fp32Acc, true>();
+      FLASHINFER_CUDA_CALL((get_max_threads_per_block_oneshot<Pattern, T, NRanks, Fp32Acc, true>(
+          max_threads_per_block)));
     } else {
-      registers_per_thread = get_registers_per_thread_oneshot<Pattern, T, NRanks, Fp32Acc, false>();
+      FLASHINFER_CUDA_CALL((get_max_threads_per_block_oneshot<Pattern, T, NRanks, Fp32Acc, false>(
+          max_threads_per_block)));
     }
   } else {
-    registers_per_thread = get_registers_per_thread_twoshot<Pattern, T, NRanks, Fp32Acc>();
+    FLASHINFER_CUDA_CALL(
+        (get_max_threads_per_block_twoshot<Pattern, T, NRanks, Fp32Acc>(max_threads_per_block)));
   }
-  static int max_registers = -1;
-  if (max_registers < 0) {
-    max_registers = utils::getSMRegisters();
-  }
-  int max_threads_per_block = min(max_registers / registers_per_thread, 1024);
+  max_threads_per_block = std::min(max_threads_per_block, 1024);
 
   int block_size = threads_per_block;
+  int grid_limit = oneshot ? sm_count : std::min(sm_count, details::kBarrierFlagCount);
   auto is_power_of_two = [](int x) { return x > 0 && (x & (x - 1)) == 0; };
   auto adjust_for_sm_count = [&](int& threads_per_block_ref, int& cluster_size_ref) {
-    while (cluster_num * cluster_size_ref > sm_count && cluster_size_ref > 1 &&
+    while (cluster_num * cluster_size_ref > grid_limit && cluster_size_ref > 1 &&
            threads_per_block_ref <= max_threads_per_block / 2) {
       threads_per_block_ref *= 2;
       cluster_size_ref /= 2;
@@ -1973,8 +1988,6 @@ cudaError_t allreduce_fusion_kernel_launcher(AllReduceFusionParams<T> const& par
   if constexpr (GetQuantType<Pattern> == QuantType::kMXFP8) {
     FLASHINFER_CHECK(params.hidden_dim % details::kMXFP8SFVecSize == 0,
                      "hidden_dim must be divisible by 32 for MXFP8 quant");
-    FLASHINFER_CHECK(params.scale_out != nullptr && params.quant_out != nullptr,
-                     "quant_out and scale_out are required for MXFP8 quant");
     FLASHINFER_CHECK(params.layout == QuantizationSFLayout::SWIZZLED_128x4 ||
                          params.layout == QuantizationSFLayout::LINEAR,
                      "MXFP8 quant supports the SWIZZLED_128x4 and LINEAR scale layouts");
@@ -1994,7 +2007,7 @@ cudaError_t allreduce_fusion_kernel_launcher(AllReduceFusionParams<T> const& par
   FLASHINFER_CHECK(block_size <= 1024 && cluster_size > 0,
                    "block_size > 1024 or cluster_size <= 0");
 
-  int grid_size = (std::min(sm_count, cluster_num * cluster_size) / cluster_size) * cluster_size;
+  int grid_size = (std::min(grid_limit, cluster_num * cluster_size) / cluster_size) * cluster_size;
   cudaLaunchConfig_t cfg;
   cudaLaunchAttribute attribute[2];
   cfg.gridDim = grid_size;

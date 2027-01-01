@@ -16,18 +16,29 @@ limitations under the License.
 
 import functools
 import logging
+import socket
 from ctypes import c_void_p, cast, create_string_buffer
 from types import SimpleNamespace
 from typing import List, Literal, Optional, Tuple, Union
 from typing_extensions import deprecated
 
-from flashinfer.comm.mnnvl import CommBackend, SymmDeviceMemory, TorchDistBackend
+from flashinfer.comm.mnnvl import (
+    CommBackend,
+    SymmDeviceMemory,
+    TorchDistBackend,
+    is_multicast_supported,
+)
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from ..jit.comm import gen_trtllm_comm_module
-from ..utils import register_custom_op, round_up
+from ..utils import (
+    get_compute_capability,
+    get_device_properties,
+    register_custom_op,
+    round_up,
+)
 
 logger = logging.getLogger(__name__)
 from .cuda_ipc import cudart
@@ -355,6 +366,18 @@ def get_trtllm_comm_module():
 _symm_workspace_refs: dict[int, list[object]] = {}
 
 
+def _host_id() -> str:
+    """Identify the physical host via kernel boot_id (container-safe) or hostname."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            boot_id = f.read().strip()
+        if boot_id:
+            return boot_id
+    except OSError:
+        pass
+    return socket.gethostname()
+
+
 def trtllm_destroy_ipc_workspace_for_all_reduce(
     workspace: List[List[int]], group: Optional[ProcessGroup] = None
 ) -> None:
@@ -444,11 +467,11 @@ def trtllm_create_ipc_workspace_for_all_reduce_fusion(
     - If create_metadata=False: (ipc_handles, workspace_tensor)
     - If create_metadata=True: and use_symm_dev_mem=False: (ipc_handles, workspace_tensor, metadata)
       where metadata contains: tp_rank, tp_size, max_token_num, hidden_dim,
-      use_fp32_lamport, buffer_size, flag_size, lamport_comm_size, lamport_buffer_size
+      use_fp32_lamport, buffer_size, flag_size, lamport_comm_size, lamport_buffer_size, sm90_tp8
     - If create_metadata=True: and use_symm_dev_mem=True: (ipc_handles, workspace_tensor, mem_handles,metadata)
       where metadata contains: tp_rank, tp_size, max_token_num, hidden_dim,
       use_fp32_lamport, buffer_size, flag_size, lamport_comm_size,
-      lamport_buffer_size, control_flag_ptr
+      lamport_buffer_size, sm90_tp8, control_flag_ptr
       and mem_handles is a list of SymmDeviceMemory objects.
 
     Note: The optional parameters make the API clunky at this time. This will be refactored in the future, at the cost of backward compatibility, where the default behavior will be
@@ -497,6 +520,35 @@ def trtllm_create_ipc_workspace_for_all_reduce_fusion(
     lamport_buffer_size = lamport_comm_size * 3
 
     device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    sm90_tp8 = False
+    if tp_size == 8:
+        comm = (
+            comm_backend
+            if use_symm_dev_mem
+            else (TorchDistBackend(group=group) if dist.is_initialized() else None)
+        )
+        if comm is not None and comm.Get_size() == tp_size:
+            target = None
+            try:
+                if get_compute_capability(device) == (9, 0) and is_multicast_supported(
+                    device.index
+                ):
+                    target = (
+                        tp_rank,
+                        _host_id(),
+                        get_device_properties(device).multi_processor_count,
+                    )
+            except Exception:
+                target = None
+            # All ranks vote so they select the same communication protocol.
+            targets = comm.allgather(target)
+            sm90_tp8 = (
+                len(targets) == tp_size
+                and None not in targets
+                and {t[0] for t in targets} == set(range(tp_size))
+                and len({(t[1], t[2]) for t in targets}) == 1
+            )
+
     symm_refs: list[object] = []
 
     # we should init 3 buffers for all reduce fusion:
@@ -550,8 +602,7 @@ def trtllm_create_ipc_workspace_for_all_reduce_fusion(
 
     _symm_workspace_refs[id(ipc_handles)] = symm_refs
 
-    if use_symm_dev_mem:
-        cudart.cudaMemset(c_void_p(ipc_handles[1][tp_rank]), 0, flag_size)
+    cudart.cudaMemset(c_void_p(ipc_handles[1][tp_rank]), 0, flag_size)
 
     # Initialize lamport buffer
     aligned_lamport_buffer_size = round_up(lamport_buffer_size, 16)
@@ -601,8 +652,8 @@ def trtllm_create_ipc_workspace_for_all_reduce_fusion(
     workspace_tensor = torch.tensor(
         workspace, dtype=torch.int64, device=torch.device("cuda")
     )
+    torch.cuda.synchronize()
     if use_symm_dev_mem:
-        torch.cuda.synchronize()
         comm_backend.barrier()  # must sync after create_workspace
     else:
         dist.barrier(group=group)
@@ -618,6 +669,7 @@ def trtllm_create_ipc_workspace_for_all_reduce_fusion(
             "flag_size": flag_size,
             "lamport_comm_size": lamport_comm_size,
             "lamport_buffer_size": lamport_buffer_size,
+            "sm90_tp8": sm90_tp8,
         }
         if use_symm_dev_mem:
             metadata["control_flag_ptr"] = flag_ptr.value
@@ -718,16 +770,27 @@ _use_oneshot_heuristics: dict[int, int] = {
     2: 512,
     4: 64,
     8: 42,
+    16: 42,  # Use the TP8 budget until TP16 is calibrated.
 }
 
 
 def _should_use_oneshot(
-    token_num: int, hidden_dim: int, dtype: torch.dtype, world_size: int
+    token_num: int,
+    hidden_dim: int,
+    dtype: torch.dtype,
+    world_size: int,
+    *,
+    sm90_tp8: bool = False,
 ) -> bool:
-    comm_size_mb = (
-        token_num * hidden_dim * 2 * world_size * dtype.itemsize / 1024 / 1024
-    )
-    return comm_size_mb <= _use_oneshot_heuristics[world_size]
+    vec_size = 16 // dtype.itemsize
+    if token_num <= world_size or hidden_dim // vec_size < world_size:
+        return True
+
+    comm_bytes = token_num * hidden_dim * 2 * world_size * dtype.itemsize
+    if world_size == 8 and sm90_tp8 and dtype.itemsize == 2:
+        return comm_bytes <= (16 << 20)
+
+    return comm_bytes <= (_use_oneshot_heuristics[world_size] << 20)
 
 
 def check_trtllm_allreduce_fusion_workspace_metadata(
@@ -852,12 +915,14 @@ def trtllm_allreduce_fusion(
         )
 
     if use_oneshot is None:
+        # Deprecated API keeps automatic selection independent of optional metadata
+        # so ranks never diverge when metadata is omitted or workspace_ptrs is cloned.
         use_oneshot = _should_use_oneshot(
-            token_num, hidden_dim, allreduce_in.dtype, world_size
+            token_num,
+            hidden_dim,
+            allreduce_in.dtype,
+            world_size,
         )
-
-    if not use_oneshot:
-        assert token_num > world_size, "sequence length should be larger than tp_size"
 
     required_lamport_comm_size = (
         token_num * hidden_dim * 2 * world_size
@@ -870,6 +935,15 @@ def trtllm_allreduce_fusion(
             f"required_lamport_comm_size {required_lamport_comm_size} is greater than MAX_COMM_SIZE {MAX_COMM_SIZE}. Cannot use oneshot in this case."
         )
         use_oneshot = False
+    vec_size = 16 // allreduce_in.dtype.itemsize
+    if not use_oneshot:
+        if token_num <= world_size:
+            raise ValueError("sequence length should be larger than tp_size")
+        if hidden_dim // vec_size < world_size:
+            raise ValueError(
+                "hidden_dim // (16 // dtype.itemsize) must be >= world_size for two-shot"
+            )
+
     if scale_factor is not None:
         if isinstance(scale_factor, torch.Tensor):
             scale_factor = scale_factor.to(torch.float32)
