@@ -42,7 +42,9 @@ struct state_t {
 
   __device__ __forceinline__ state_t() { init(); }
 
-  __device__ __forceinline__ float get_lse() const { return m + math::ptx_log2(d); }
+  __device__ __forceinline__ float get_lse() const {
+    return isnan(m) ? m : (m + math::ptx_log2(d));
+  }
 
   /*!
    * \brief Merge the state with another state.
@@ -53,14 +55,19 @@ struct state_t {
   __device__ __forceinline__ void merge(const vec_t<float, vec_size>& other_o, float other_m,
                                         float other_d) {
     float m_prev = m, d_prev = d;
-    m = max(m_prev, other_m);
-    // max() drops the NaN from merging two empty states ((-inf) - (-inf)).
-    float f1 = math::ptx_exp2(max(m_prev - m, -math::inf));
-    float f2 = math::ptx_exp2(max(other_m - m, -math::inf));
+    bool prev_empty = (m_prev == -math::inf);
+    bool other_empty = (other_m == -math::inf);
+    // Propagate NaN logsumexp; only treat empty states (-inf) as weight 0.
+    m = (isnan(m_prev) || isnan(other_m)) ? (m_prev + other_m) : max(m_prev, other_m);
+    float f1 = isnan(m) ? m : (prev_empty ? 0.f : math::ptx_exp2(m_prev - m));
+    float f2 = isnan(m) ? m : (other_empty ? 0.f : math::ptx_exp2(other_m - m));
     d = d_prev * f1 + other_d * f2;
 #pragma unroll
     for (size_t i = 0; i < vec_size; ++i) {
-      o[i] = o[i] * f1 + other_o[i] * f2;
+      // Skip multiplying empty states (-inf) by 0 so NaN elements in unused V do not poison output.
+      float term1 = prev_empty ? 0.f : (o[i] * f1);
+      float term2 = other_empty ? 0.f : (other_o[i] * f2);
+      o[i] = term1 + term2;
     }
   }
 
@@ -73,9 +80,9 @@ struct state_t {
   }
 
   __device__ __forceinline__ void normalize() {
-    // only normalize by d when not normalized on the fly; empty states
-    // (d == 0) keep zero output instead of 0/0 = NaN
-    float d_rcp = (d > 0.f) ? __fdividef(1.f, d) : 0.f;
+    // Only normalize by d when non-zero; empty states (d == 0) keep zero output
+    // instead of 0/0 = NaN, while NaN d still propagates NaN.
+    float d_rcp = (d == 0.f) ? 0.f : __fdividef(1.f, d);
 #pragma unroll
     for (size_t i = 0; i < vec_size; ++i) {
       o[i] = o[i] * d_rcp;

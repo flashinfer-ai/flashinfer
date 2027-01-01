@@ -26,6 +26,32 @@ namespace flashinfer {
 using cp_async::PrefetchMode;
 using cp_async::SharedMemFillMode;
 
+template <size_t vec_size>
+__device__ __forceinline__ float merge_pairwise_states(const vec_t<float, vec_size>& v_a_vec,
+                                                       float s_a_val,
+                                                       const vec_t<float, vec_size>& v_b_vec,
+                                                       float s_b_val,
+                                                       vec_t<float, vec_size>& v_merged_vec) {
+  // Propagate NaN logsumexp; only treat empty states (-inf) as weight 0, while
+  // keeping empty-state merged output zero instead of 0/0 = NaN.
+  bool a_empty = (s_a_val == -math::inf);
+  bool b_empty = (s_b_val == -math::inf);
+  float s_max = (isnan(s_a_val) || isnan(s_b_val)) ? (s_a_val + s_b_val) : max(s_a_val, s_b_val);
+  float exp_a = isnan(s_max) ? s_max : (a_empty ? 0.f : math::ptx_exp2(s_a_val - s_max));
+  float exp_b = isnan(s_max) ? s_max : (b_empty ? 0.f : math::ptx_exp2(s_b_val - s_max));
+  float d_sum = exp_a + exp_b;
+  float a_scale = (d_sum == 0.f) ? 0.f : exp_a / d_sum;
+  float b_scale = (d_sum == 0.f) ? 0.f : exp_b / d_sum;
+#pragma unroll
+  for (uint32_t i = 0; i < vec_size; ++i) {
+    // Exclude empty-state (-inf) V contributions so 0 * NaN cannot poison output.
+    float a_term = a_empty ? 0.f : (a_scale * v_a_vec[i]);
+    float b_term = b_empty ? 0.f : (b_scale * v_b_vec[i]);
+    v_merged_vec[i] = a_term + b_term;
+  }
+  return isnan(s_max) ? s_max : (math::ptx_log2(d_sum) + s_max);
+}
+
 /*!
  * \brief The CUDA kernel that merges the self-attention state of two index sets A and B.
  * \tparam vec_size The vector size used in the kernel.
@@ -52,24 +78,13 @@ __global__ void MergeStateKernel(DTypeIn* __restrict__ v_a, float* __restrict__ 
 
   float s_a_val = s_a[pos * num_heads + head_idx];
   float s_b_val = s_b[pos * num_heads + head_idx];
-  float s_max = max(s_a_val, s_b_val);
-  // max() drops the NaN from merging two empty states ((-inf) - (-inf)); the
-  // d_sum guard keeps their merged output zero instead of 0/0 = NaN.
-  s_a_val = math::ptx_exp2(max(s_a_val - s_max, -math::inf));
-  s_b_val = math::ptx_exp2(max(s_b_val - s_max, -math::inf));
-  float d_sum = s_a_val + s_b_val;
-  float a_scale = (d_sum > 0.f) ? s_a_val / d_sum : 0.f;
-  float b_scale = (d_sum > 0.f) ? s_b_val / d_sum : 0.f;
   vec_t<float, vec_size> v_a_vec, v_b_vec, v_merged_vec;
   v_a_vec.cast_load(v_a + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
   v_b_vec.cast_load(v_b + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-#pragma unroll
-  for (uint32_t i = 0; i < vec_size; ++i) {
-    v_merged_vec[i] = a_scale * v_a_vec[i] + b_scale * v_b_vec[i];
-  }
+  float s_out = merge_pairwise_states(v_a_vec, s_a_val, v_b_vec, s_b_val, v_merged_vec);
   v_merged_vec.cast_store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
   if (tx == 0 && s_merged != nullptr) {
-    s_merged[pos * num_heads + head_idx] = math::ptx_log2(d_sum) + s_max;
+    s_merged[pos * num_heads + head_idx] = s_out;
   }
 }
 
@@ -100,24 +115,13 @@ __global__ void MergeStateInPlaceKernel(DType* __restrict__ v, float* __restrict
 
   float s_val = s[pos * num_heads + head_idx];
   float s_other_val = s_other[pos * num_heads + head_idx];
-  float s_max = max(s_val, s_other_val);
-  // max() drops the NaN from merging two empty states ((-inf) - (-inf)); the
-  // d_sum guard keeps their merged output zero instead of 0/0 = NaN.
-  s_val = math::ptx_exp2(max(s_val - s_max, -math::inf));
-  s_other_val = math::ptx_exp2(max(s_other_val - s_max, -math::inf));
-  float d_sum = s_val + s_other_val;
-  float scale = (d_sum > 0.f) ? s_val / d_sum : 0.f;
-  float other_scale = (d_sum > 0.f) ? s_other_val / d_sum : 0.f;
-  vec_t<float, vec_size> v_vec, v_other_vec;
+  vec_t<float, vec_size> v_vec, v_other_vec, v_merged_vec;
   v_vec.cast_load(v + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
   v_other_vec.cast_load(v_other + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-#pragma unroll
-  for (uint32_t i = 0; i < vec_size; ++i) {
-    v_vec[i] = scale * v_vec[i] + other_scale * v_other_vec[i];
-  }
-  v_vec.cast_store(v + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+  float s_out = merge_pairwise_states(v_vec, s_val, v_other_vec, s_other_val, v_merged_vec);
+  v_merged_vec.cast_store(v + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
   if (tx == 0 && s != nullptr) {
-    s[pos * num_heads + head_idx] = math::ptx_log2(d_sum) + s_max;
+    s[pos * num_heads + head_idx] = s_out;
   }
 }
 
@@ -221,6 +225,29 @@ __global__ void AttentionSumKernel(DTypeIn* __restrict__ V, DTypeO* __restrict__
 }
 
 template <uint32_t vec_size, typename DTypeIn, typename DTypeO>
+__device__ __forceinline__ void store_single_state(const DTypeIn* V, float s, DTypeO* v_merged,
+                                                   float* s_merged, uint32_t src_idx,
+                                                   uint32_t dst_idx, uint32_t head_dim, uint32_t tx,
+                                                   bool write_s) {
+  if (isnan(s)) {
+    vec_t<float, vec_size> v;
+    v.fill(s);
+    v.cast_store(v_merged + dst_idx * head_dim + tx * vec_size);
+  } else if (s == -math::inf) {
+    vec_t<DTypeO, vec_size> v;
+    v.fill(DTypeO(0.f));
+    v.store(v_merged + dst_idx * head_dim + tx * vec_size);
+  } else {
+    vec_t<DTypeO, vec_size> v;
+    v.cast_load(V + src_idx * head_dim + tx * vec_size);
+    v.store(v_merged + dst_idx * head_dim + tx * vec_size);
+  }
+  if (write_s && s_merged != nullptr) {
+    s_merged[dst_idx] = s;
+  }
+}
+
+template <uint32_t vec_size, typename DTypeIn, typename DTypeO>
 __global__ void MergeStatesKernel(DTypeIn* __restrict__ V, float* __restrict__ S,
                                   DTypeO* __restrict__ v_merged, float* __restrict__ s_merged,
                                   uint32_t num_index_sets, uint32_t num_heads, uint32_t head_dim) {
@@ -239,12 +266,8 @@ __global__ void MergeStatesKernel(DTypeIn* __restrict__ V, float* __restrict__ S
   }
 
   if (num_index_sets == 1) {
-    vec_t<DTypeO, vec_size> v;
-    v.cast_load(V + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-    v.store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-    if (tx == 0 && s_merged != nullptr) {
-      s_merged[pos * num_heads + head_idx] = S[pos * num_heads + head_idx];
-    }
+    const uint32_t idx = pos * num_heads + head_idx;
+    store_single_state<vec_size>(V, S[idx], v_merged, s_merged, idx, idx, head_dim, tx, tx == 0);
     return;
   }
 
@@ -415,12 +438,10 @@ __global__ void PersistentVariableLengthMergeStatesKernel(
     }
 
     if (num_index_sets == 1) {
-      vec_t<DTypeO, vec_size> v;
-      v.cast_load(V + (indptr[pos] * num_heads + head_idx) * head_dim + tx * vec_size);
-      v.store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-      if (tx == 0 && ty == 0 && s_merged != nullptr) {
-        s_merged[pos * num_heads + head_idx] = S[indptr[pos] * num_heads + head_idx];
-      }
+      const uint32_t src_idx = indptr[pos] * num_heads + head_idx;
+      const uint32_t dst_idx = pos * num_heads + head_idx;
+      store_single_state<vec_size>(V, S[src_idx], v_merged, s_merged, src_idx, dst_idx, head_dim,
+                                   tx, tx == 0 && ty == 0);
       continue;
     }
 
