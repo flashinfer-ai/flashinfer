@@ -63,10 +63,11 @@ class MLA {
  public:
   using Kernel = Kernel_;
 
+  static constexpr int kMaxSplits = 256;
+
   using ReductionKernel = cutlass::fmha::kernel::Sm100FmhaMlaReductionKernel<
       typename Kernel::ElementOut, typename Kernel::ElementAcc, typename Kernel::ElementAcc,
-      Kernel::TileShapeH::value, Kernel::TileShapeL::value, 256 /*Max split*/
-      >;
+      Kernel::TileShapeH::value, Kernel::TileShapeL::value, kMaxSplits>;
 
   /// Argument structure: User API
   using KernelArguments = typename Kernel::Arguments;
@@ -124,7 +125,7 @@ class MLA {
     // shapes (measured on B200/B300).
     int ctas_per_split = cute::size<0>(typename Kernel::ClusterShape{});
     int sms_per_batch = max(1, sm_count / max(1, B * ctas_per_split));
-    int split_heur = min(max_splits, sms_per_batch);
+    int split_heur = min(min(max_splits, sms_per_batch), kMaxSplits);
     int k_waves = ceil_div(max_splits, split_heur);
     int split_wave_aware = ceil_div(max_splits, k_waves);
     args.split_kv = split_wave_aware;
