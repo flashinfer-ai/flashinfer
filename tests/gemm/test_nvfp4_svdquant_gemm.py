@@ -288,10 +288,13 @@ def _make_gemm_problem(
 
 
 # n=3072 / n=12288 exercise the dedicated fast-path kernels; n=4096 the legacy
-# (generic-width) kernel. m values cover token tails and non-multiple-of-128 rows
-# (SF row padding).
+# (generic-width) kernel. The other widths give the legacy kernel a partial warp:
+# n=4080 launches 510 threads, so its last warp has 30 lanes; n=4112 and n=4160
+# (n > 4096, n % 256 != 0) end the column loop with lanes that quantize, lanes that
+# take the SF-padding branch (4112 only) and lanes that have left the loop. m values
+# cover token tails and non-multiple-of-128 rows (SF row padding).
 @pytest.mark.parametrize("m", [44, 129, 256, 1000])
-@pytest.mark.parametrize("n", [3072, 12288, 4096])
+@pytest.mark.parametrize("n", [3072, 12288, 4096, 4080, 4112, 4160])
 def test_nvfp4_quantize_smooth(m, n):
     _skip_unless_sm100(sm8x=True)
     torch.manual_seed(0)
