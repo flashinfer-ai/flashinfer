@@ -48,6 +48,10 @@ _ARCH_CAPABILITIES = {arch: capability for capability, arch in _TARGET_ARCHS.ite
 # the ``exactfused_*`` render, as on SM103).
 _SM107_ARCH = "sm_107a"
 _DEVICE_DIR = Path("generated") / "device"
+
+# GCC can spend minutes optimizing these launch wrappers on Grace.
+_HOST_OPTIMIZATION = "-O1"
+
 # Prepared two-launch host launchers, one per kernel family: the same nine
 # ``CAKE_SSD_*`` placeholders and namespace scheme; the look-back chunk-parallel
 # main kernel takes six more arguments than the exact scan
@@ -3373,6 +3377,8 @@ def _load_generated_program(name: str, arch: str):
         digest.update("\0".join(kernel.compile_flags).encode())
         device_sources.append((kernel, source_path))
 
+    host_optimization = _HOST_OPTIMIZATION
+    digest.update(f"\0host-optimization={host_optimization}".encode())
     key = digest.hexdigest()[:16]
     module_name = f"cake_mamba_ssd_{name}_{arch}_{key}"
     build_dir = jit_env.FLASHINFER_JIT_DIR / module_name
@@ -3412,7 +3418,10 @@ def _load_generated_program(name: str, arch: str):
             cpp_sources=host_source,
             embed_cubin=cubins,
             extra_include_paths=[str(nvcc.parent.parent / "include")],
-            extra_cflags=["-O3", "-DTVM_FFI_CUBIN_LAUNCHER_USE_DRIVER_API=1"],
+            extra_cflags=[
+                host_optimization,
+                "-DTVM_FFI_CUBIN_LAUNCHER_USE_DRIVER_API=1",
+            ],
             extra_ldflags=["-lcuda"],
             build_directory=str(build_dir),
         )

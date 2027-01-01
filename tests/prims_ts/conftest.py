@@ -102,6 +102,25 @@ def _scope_exhaustive_schedule_checker(monkeypatch, request):
         monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0")
 
 
+def pytest_collection_finish(session):
+    options = session.config.option
+    # Inspection modes still reach this hook. Skip prefill because its workers
+    # execute test bodies and can compile kernels.
+    if (
+        not HAS_PRIMS_TS_RUNTIME
+        or options.collectonly
+        or options.setupplan
+        or options.setuponly
+        or options.showfixtures
+        or options.show_fixtures_per_test
+    ):
+        return
+
+    from tests.prims_ts.rubin_shuffled_prefill import prefill_rubin_shuffled
+
+    prefill_rubin_shuffled(session)
+
+
 def pytest_report_header(config):
     del config
     if HAS_PRIMS_TS_RUNTIME:

@@ -3022,22 +3022,47 @@ W4A16_SM80_TACTICS = (
 )  # fmt: skip
 
 
-def _w4a16_sm80_geometry(n: int, k: int, gated: bool) -> Tuple[int, int, bool, int]:
+# Wide block scales (prepare_sm80_mxfp4_weights) end each expert's packed weights in this many bytes
+# the kernels never read: the size tells the scale encodings apart, as the kernels' module differs.
+# A multiple of 128 keeps every expert's weights on the 128 B lines the GEMMs' cp.async read
+# (a 16 B shift costs them 3 to 7 %).
+_SM80_WIDE_SCALE_PAD = 128
+
+
+def _w4a16_sm80_geometry(
+    n: int, k: int, gated: bool, wide: bool = False
+) -> Tuple[int, int, bool, int]:
     """Packed columns, K steps of 128, whether the last is a 5120 B tile, an expert's bytes."""
     cols = 2 * round_up(n // 2, 64) if gated else round_up(n, 128)
     steps = (k + 127) // 128
     half = k % 128 != 0 and k - 128 * (steps - 1) <= 64
     size = cols // 128 * ((steps - 1) * 9216 + (5120 if half else 9216))
-    return cols, steps, half, size
+    return cols, steps, half, size + _SM80_WIDE_SCALE_PAD * wide
+
+
+def _sm80_wide_scales(w1: torch.Tensor, rows: int, hidden: int, gated: bool) -> bool:
+    """Whether FC1's packed weights ``w1`` [E, bytes] hold wide block scales: a tensor of any other
+    rank is left to the callers' shape checks."""
+    return (
+        w1.ndim == 2
+        and w1.shape[-1] == _w4a16_sm80_geometry(rows, hidden, gated, True)[3]
+    )
 
 
 def _sm80_pack_weights(
-    w: torch.Tensor, scale: torch.Tensor, gated: bool, u5: bool = False
+    w: torch.Tensor,
+    scale: torch.Tensor,
+    gated: bool,
+    u5: bool = False,
+    wide: bool = False,
 ) -> torch.Tensor:
     """Packed NVFP4 [E, N, K / 2] (low nibble = even K; gated: up rows, then gate rows) and its
     linear E4M3 block scales [E, N, K / 16] (or with ``u5`` their U5 bytes, 0 a zero block) as
     packed weights [E, columns / 128 x K steps x tile]: codes [half 2][warp 8][lane 32][4 words],
-    3 + 1 bits each; scales [warp 8][g 8][16 B] U5 bytes, byte 4 j2 + 2 hi + jl; padding zero."""
+    3 + 1 bits each; scales [warp 8][g 8][16 B] U5 bytes, byte 4 j2 + 2 hi + jl; padding zero.
+    ``wide`` (with ``u5``): the scale bytes are BF16 exponents, see ``_mxfp4_scales_to_u5``."""
+    if wide and not u5:
+        raise ValueError("Wide block scales are U5 bytes: pass u5=True.")
     w = w.view(torch.uint8)
     num_experts, n, half_k = w.shape
     k, dev = 2 * half_k, w.device
@@ -3046,7 +3071,7 @@ def _sm80_pack_weights(
         rows_from = (
             torch.arange(n, device=dev).view(2, -1, 64).transpose(0, 1).flatten()
         )
-    cols, steps, half, size = _w4a16_sm80_geometry(n, k, gated)
+    cols, steps, half, size = _w4a16_sm80_geometry(n, k, gated, wide)
     chunks, kf = cols // 128, 128 * steps
     # Up to two int32 copies of an expert's padded codes live at once: cp and x.
     chunk = max(1, (1 << 30) // (2 * 4 * cols * kf))
@@ -3062,7 +3087,9 @@ def _sm80_pack_weights(
     mant, exp = torch.frexp(b.view(torch.float8_e4m3fn).float())
     enc = (exp + 21) << 3 | ((mant * 2 - 1) * 8).int()
     u5_table = torch.where(b == 0, 0, torch.where(b == 127, 0xFF, enc))
+    body = size - _SM80_WIDE_SCALE_PAD * wide
     out = torch.empty(num_experts, size, dtype=torch.uint8, device=dev)
+    out[:, body:] = 0
     for e0 in range(0, num_experts, chunk):
         q, sb = w[e0 : e0 + chunk, :, : k // 2], sf[e0 : e0 + chunk, :, : k // 16]
         if rows_from is not None:
@@ -3097,7 +3124,7 @@ def _sm80_pack_weights(
         if half:
             tail = torch.cat([rec[:, :, -1, :4096], rec[:, :, -1, 8192:]], dim=-1)
             rec = torch.cat([rec[:, :, :-1].reshape(m, chunks, -1), tail], dim=-1)
-        out[e0 : e0 + m] = rec.reshape(m, -1)
+        out[e0 : e0 + m, :body] = rec.reshape(m, -1)
         del mp, word, ub, sbytes, rec
     return out
 
@@ -3183,13 +3210,19 @@ def prepare_sm80_nvfp4_weights(
     }
 
 
-def _mxfp4_scales_to_u5(
+# The U5 codes of a nonzero block scale (0 is a zero block): the code of an expert's (row half's)
+# largest one, the lowest, and the code's shift into the byte. Narrow: the 5-bit f (30 binades,
+# byte f << 3). Wide: the BF16 exponent (127 binades, the byte itself; codes below 128 would leave
+# the BF16 normal range).
+_MXFP4_U5_CODES = {False: (30, 1, 3), True: (254, 128, 0)}
+
+
+def _mxfp4_scale_groups(
     w: torch.Tensor, scale: torch.Tensor, halves: int
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """U5 bytes [E, N, K / 16] of MXFP4 ``w`` [E, N, K / 2] under E8M0 ``scale`` [E, N, K / 32],
-    and the FP32 alphas [E, halves] that restore them: in each expert's row half (``halves``
-    of N) a block of byte b holds 2^(b - 127) as U5 f = b - base (mantissa 0), base = 30 below
-    its largest nonzero block, and 2^(base - 105) moves to the alpha."""
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """E8M0 bytes of ``scale`` [E, N, K / 32] by (expert, row half) [E, halves, N K / 32 / halves],
+    their nonzero blocks (of MXFP4 ``w`` [E, N, K / 2]), and each group's largest and lowest
+    nonzero byte (-1, 255: none)."""
     b = scale.view(torch.uint8).to(torch.int32)
     e, n, kb = b.shape
     nonzero = (w.view(torch.uint8) & 0x77).view(e, n, kb, 16).amax(-1).bool()
@@ -3199,16 +3232,60 @@ def _mxfp4_scales_to_u5(
     nz = nonzero.view(e, halves, -1)
     top = torch.where(nz, grouped, -1).amax(-1)
     low = torch.where(nz, grouped, 255).amin(-1)
-    base = torch.where(top >= 0, top - 30, 105)
-    if (low - base < 1).any():  # f from 1 (0 is a zero block) to 30
-        bad = torch.nonzero(low - base < 1)[0].tolist()
+    return grouped, nz, top, low
+
+
+def _mxfp4_groups_fit(top: torch.Tensor, low: torch.Tensor, wide: bool) -> torch.Tensor:
+    """Which groups' nonzero scales (largest ``top``, lowest ``low``) the encoding holds."""
+    top_code, low_code, _ = _MXFP4_U5_CODES[wide]
+    return (top < 0) | (top - low <= top_code - low_code)
+
+
+def _mxfp4_scales_fit(
+    w: torch.Tensor, scale: torch.Tensor, halves: int, wide: bool
+) -> bool:
+    """Whether every expert's (``halves`` row halves') nonzero block scales fit the encoding."""
+    _, _, top, low = _mxfp4_scale_groups(w, scale, halves)
+    return bool(_mxfp4_groups_fit(top, low, wide).all())
+
+
+def _mxfp4_scales_to_u5(
+    w: torch.Tensor, scale: torch.Tensor, halves: int, wide: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """U5 bytes [E, N, K / 16] of MXFP4 ``w`` [E, N, K / 2] under E8M0 ``scale`` [E, N, K / 32],
+    and the FP32 alphas [E, halves] that restore them: in each expert's row half (``halves``
+    of N) the largest nonzero block, E8M0 byte top, gets the U5 code ``top_code`` and a block of
+    byte b the code b - top + top_code, 2^(top - 135) going to the alpha (``_MXFP4_U5_CODES``).
+    Scales beyond the encoding's binades raise."""
+    top_code, low_code, shift = _MXFP4_U5_CODES[wide]
+    grouped, nz, top, low = _mxfp4_scale_groups(w, scale, halves)
+    fits = _mxfp4_groups_fit(top, low, wide)
+    if not fits.all():
+        bad = torch.nonzero(~fits)[0].tolist()
+        binades = top_code - low_code + 1
         raise ValueError(
-            f"SM80 MXFP4: expert {bad[0]} spans more than 30 binades of nonzero block "
-            "scales; the packed weights hold 30 per expert (and gated half)."
+            f"SM80 MXFP4: expert {bad[0]} spans more than {binades} binades of nonzero block "
+            f"scales; the packed weights hold {binades} per expert (and gated half)."
         )
-    f = grouped - base.unsqueeze(-1)
-    u5 = torch.where(nz, f << 3, 0).view(e, n, kb).repeat_interleave(2, dim=-1)
-    return u5.to(torch.uint8), torch.exp2((base - 105).float())
+    base = torch.where(top >= 0, top - top_code, 135 - top_code)  # code = b - base
+    e, n, kb = scale.shape
+    code = grouped - base.unsqueeze(-1)
+    u5 = torch.where(nz, code << shift, 0).view(e, n, kb).repeat_interleave(2, dim=-1)
+    return u5.to(torch.uint8), torch.exp2((base + top_code - 135).float())
+
+
+def _mxfp4_expert_scales(
+    w: torch.Tensor, scale: torch.Tensor, gated: bool, wide: bool
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``_mxfp4_scales_to_u5`` with one alpha per expert, else (``gated``, the halves apart) per
+    row half."""
+    halves = 2 if gated and not _mxfp4_scales_fit(w, scale, 1, wide) else 1
+    u5, alpha = _mxfp4_scales_to_u5(w, scale, halves, wide)
+    if halves == 1:
+        return u5, alpha
+    # An all-zero half's packed weights are zeros under any alpha: it takes the other's
+    nz = (w.view(torch.uint8) & 0x77).view(w.shape[0], 2, -1).amax(-1).bool()
+    return u5, torch.where(nz, alpha, alpha.flip(-1))
 
 
 @flashinfer_api
@@ -3231,9 +3308,12 @@ def prepare_sm80_mxfp4_weights(
     scales (uint8, 32-element K groups). The packed weights hold 30 binades of block scales per
     expert, the expert's power of two going to the FP32 ``w1_global_scale`` ([E], or [E, 2] up then
     gate when a gated expert's halves need their own) and ``w2_global_scale`` [E] that scale the
-    GEMMs as NVFP4's global scales do. All-zero blocks hold no scale; an expert whose other blocks
-    span more than 30 binades raises. BF16 activations restore all 30 binades exactly; FP16 ones
-    restore the top 24 exactly and round blocks further below to FP16 subnormals.
+    GEMMs as NVFP4's global scales do. All-zero blocks hold no scale. BF16 activations restore all
+    30 binades exactly; FP16 ones restore the top 24 exactly and round blocks further below to
+    FP16 subnormals. If an expert (or gated half) spans more, both weights are stored with the
+    block scales as BF16 exponents instead: 127 binades per expert (and gated half), exact for
+    BF16 activations, the same alphas, 128 more bytes per expert, and a BF16-only kernel module
+    (selected by the packed weights' size; FP16 activations raise). More than 127 raises.
 
     Parameters
     ----------
@@ -3277,20 +3357,18 @@ def prepare_sm80_mxfp4_weights(
     w1, s1, w2, s2 = (
         t.to(device) for t in (w1_fp4, w1_block_scale, w2_fp4, w2_block_scale)
     )
-    try:  # one shift per expert, else per gated half
-        u1, a1 = _mxfp4_scales_to_u5(w1, s1, 1)
-    except ValueError:
-        if not gated:
-            raise
-        u1, a1 = _mxfp4_scales_to_u5(w1, s1, 2)
-        # An all-zero half's packed weights are zeros under any alpha: it takes the other's
-        nz = (w1.view(torch.uint8) & 0x77).view(experts, 2, -1).amax(-1).bool()
-        a1 = torch.where(nz, a1, a1.flip(-1))
-    u2, a2 = _mxfp4_scales_to_u5(w2, s2, 1)
+    # The narrow encoding while every expert (gated: row half) fits its 30 binades, else the
+    # BF16 exponent in both GEMMs' weights
+    wide = not (
+        _mxfp4_scales_fit(w1, s1, 1 + gated, False)
+        and _mxfp4_scales_fit(w2, s2, 1, False)
+    )
+    u1, a1 = _mxfp4_expert_scales(w1, s1, gated, wide)
+    u2, a2 = _mxfp4_expert_scales(w2, s2, False, wide)
     return {
-        "w1": _sm80_pack_weights(w1, u1, gated, u5=True),
+        "w1": _sm80_pack_weights(w1, u1, gated, u5=True, wide=wide),
         "w1_global_scale": a1.view(experts, -1).squeeze(-1).contiguous(),
-        "w2": _sm80_pack_weights(w2, u2, False, u5=True),
+        "w2": _sm80_pack_weights(w2, u2, False, u5=True, wide=wide),
         "w2_global_scale": a2.view(experts).contiguous(),
     }
 

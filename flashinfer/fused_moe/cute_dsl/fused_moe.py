@@ -88,6 +88,7 @@ from ...quantization.nvfp4_quantization_utils import (
 )
 from ...utils import supported_compute_capability
 from .moe_utils import (
+    _moe_output_memset_on_stream,
     moe_output_memset_inplace,
     moe_sort,
     normalize_cute_dsl_moe_activation_type,
@@ -149,11 +150,15 @@ def _canonicalize_quant_mode(quant_mode: str) -> str:
 
 
 def _check_clamped_relu2_supported(
-    activation: ActivationType, quant_mode: str, device: Union[str, torch.device]
+    activation: ActivationType,
+    quant_mode: str,
+    device: Union[str, torch.device],
+    routing_weights_before_fc2: bool = False,
 ) -> None:
-    """ClampedRelu2 needs the SM100/SM103 gather GEMM1 epilogue: W4A16 and the
-    Rubin (SM107) NVFP4 kernels do not implement it. MXFP8 runs the SM100-family
-    kernels on SM107 too, so it is supported there."""
+    """ClampedRelu2 needs the SM100-family gather GEMM1 epilogue: W4A16 and the
+    Rubin (SM107) NVFP4 kernels do not implement it. SM107 runs the SM100-family
+    kernels for MXFP8 and for W4A4 with ``routing_weights_before_fc2``, which
+    never selects a Rubin tactic, so both are supported there."""
     if activation != ActivationType.ClampedRelu2:
         return
     if quant_mode == "w4a16":
@@ -163,12 +168,14 @@ def _check_clamped_relu2_supported(
     device = torch.device(device)
     if (
         quant_mode != "mxfp8"
+        and not (quant_mode == "w4a4" and routing_weights_before_fc2)
         and device.type == "cuda"
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability(device) == (10, 7)
     ):
         raise ValueError(
-            "ActivationType.ClampedRelu2 on SM107 requires quant_mode='mxfp8'"
+            "ActivationType.ClampedRelu2 on SM107 requires quant_mode='mxfp8', "
+            "or quant_mode='w4a4' with routing_weights_before_fc2=True"
         )
 
 
@@ -1080,6 +1087,15 @@ def _moe_core_impl(
                     "num_non_exiting_tiles to match."
                 )
 
+    # Reuse the caller's stream only within this invocation. Any temporary
+    # stream switch must restore it before the next main-stream operation.
+    main_stream = (
+        torch.cuda.current_stream() if use_async_memset and use_fused_finalize else None
+    )
+    if main_stream is not None and not swap_ab and not use_localized_path:
+        gemm1_options["_main_stream"] = main_stream
+        gemm2_options["_main_stream"] = main_stream
+
     # Step 1: Sort tokens by expert
     moe_sort_kwargs = moe_sort_buffers or {}
     (
@@ -1098,6 +1114,7 @@ def _moe_core_impl(
         num_local_experts=num_local_experts,
         tile_tokens_dim=tile_size,
         enable_pdl=enable_pdl,
+        _main_stream=main_stream,
         **moe_sort_kwargs,
     )
 
@@ -1209,7 +1226,7 @@ def _moe_core_impl(
 
     # Record event for async memset synchronization
     if use_async_memset and use_fused_finalize:
-        main_event.record()
+        main_event.record(main_stream)
         moe_output.record_stream(aux_stream)
 
     # Step 2: GEMM1 + activation
@@ -1377,11 +1394,11 @@ def _moe_core_impl(
     # writes each route to a unique scratch row.
     if use_fused_finalize:
         if use_async_memset:
-            with torch.cuda.stream(aux_stream):
-                main_event.wait()
-                moe_output_memset_inplace(moe_output)
-                memset_event.record()
-            memset_event.wait()
+            # Keep the caller's current stream unchanged throughout the fork.
+            main_event.wait(aux_stream)
+            _moe_output_memset_on_stream(moe_output, aux_stream.cuda_stream)
+            memset_event.record(aux_stream)
+            memset_event.wait(main_stream)
         elif use_localized_path:
             if localized_memset_done is None:
                 # Pin to the main stream explicitly. The FC2 fan-out below forks
@@ -1661,7 +1678,8 @@ class CuteDslMoEWrapper:
             runtime, so its value may be updated in place (e.g. between CUDA
             graph replays) without recompiling. Required with ``ClampedRelu2``
             and rejected for every other activation. Not supported by
-            ``"w4a16"`` or on SM107.
+            ``"w4a16"``. On SM107, requires ``"w4a4"`` with
+            ``routing_weights_before_fc2=True``.
         routing_weights_before_fc2 : bool
             Apply routing weights before GEMM2-input NVFP4 quantization,
             preserving BF16 rounding after GEMM1, clamping, squaring and
@@ -1673,7 +1691,9 @@ class CuteDslMoEWrapper:
         quant_mode = _canonicalize_quant_mode(quant_mode)
         validate_cute_dsl_moe_clamped_relu2_config(activation, clamped_relu2_limit)
         validate_cute_dsl_moe_situ_config(activation, situ_beta, situ_linear_beta)
-        _check_clamped_relu2_supported(activation, quant_mode, device)
+        _check_clamped_relu2_supported(
+            activation, quant_mode, device, routing_weights_before_fc2
+        )
         validate_pre_fc2_routing(
             routing_weights_before_fc2, quant_mode, activation, output_dtype, swap_ab
         )
@@ -2450,8 +2470,9 @@ def cute_dsl_fused_moe(
         ``ClampedRelu2``). The kernel reads the tensor at runtime, so the
         compiled kernel does not depend on its value. Required with
         ``ClampedRelu2`` and rejected for every other activation. Supported
-        by ``"w4a4"``, ``"w4a8"`` and ``"mxfp8"``; not by ``"w4a16"`` or on
-        SM107.
+        by ``"w4a4"``, ``"w4a8"`` and ``"mxfp8"``; not by ``"w4a16"``. On
+        SM107, requires ``"mxfp8"``, or ``"w4a4"`` with
+        ``routing_weights_before_fc2=True``.
     per_token_scale : Optional[torch.Tensor]
         Optional W4A4 per-token input row scale for GEMM1.
     nvfp4_4over6 : NVFP44Over6Config or None
@@ -2553,7 +2574,7 @@ def cute_dsl_fused_moe(
         Apply routing weights after ClampedRelu2 and before NVFP4
         quantization of the GEMM2 input. Rounds to BF16 after GEMM1,
         soft clamping, squaring, and routing-weight multiplication.
-        Requires W4A4, BF16 output and ``swap_ab=False`` on SM100/SM103.
+        Requires W4A4, BF16 output and ``swap_ab=False`` on SM100/SM103/SM107.
         Per-token scales and localized weights are unsupported. This path
         uses a single-CTA 128x128 tactic on one stream without PDL.
 
@@ -2578,7 +2599,9 @@ def cute_dsl_fused_moe(
         activation, clamped_relu2_limit, x.device
     )
     validate_cute_dsl_moe_situ_config(activation, situ_beta, situ_linear_beta)
-    _check_clamped_relu2_supported(activation, quant_mode, x.device)
+    _check_clamped_relu2_supported(
+        activation, quant_mode, x.device, routing_weights_before_fc2
+    )
     validate_pre_fc2_routing(
         routing_weights_before_fc2,
         quant_mode,

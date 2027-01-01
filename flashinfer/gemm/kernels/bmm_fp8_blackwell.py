@@ -55,6 +55,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from .epilogue_utils import (
     epilogue_tma_store_scaled,
     epilogue_scaled,
+    tcgen05_fence,
 )
 
 
@@ -724,6 +725,9 @@ class PersistentDenseGemmKernel:
 
                 if is_leader_cta:
                     acc_pipeline.producer_acquire(acc_producer_state)
+                    # The epilogue released this stage after its tcgen05.ld:
+                    # order the next tcgen05.mma after the wait.
+                    tcgen05_fence(before=False)
 
                 for k_tile in range(k_tiles_this):
                     if is_leader_cta:

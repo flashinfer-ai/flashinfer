@@ -86,6 +86,23 @@ class Test_FlashInfer_Matmul_Alpha_Beta:
         ref = self.reference(a, b, ref_c, trans_a, trans_b, alpha, beta, out_dtype)
         torch.testing.assert_close(result, ref, atol=1e-2, rtol=1e-2)
 
+    def test_sm103_fp8_autotune_rectangular(self):
+        """Exercise the FP8 shape that hit a sticky two-CTA launch error."""
+        if not torch.cuda.is_available() or get_compute_capability(
+            torch.device("cuda")
+        ) != (10, 3):
+            pytest.skip("requires SM103")
+        if not is_cuda_tile_available():
+            pytest.skip("cuda.tile not available")
+
+        torch.manual_seed(0)
+        m, n, k = 64, 14336, 4096
+        a, b = self.prepare_data(m, n, k, False, True, torch.float8_e4m3fn)
+        c = torch.rand((m, n), device=a.device, dtype=torch.bfloat16)
+        ref = self.reference(a, b, c.clone(), alpha=1.5, beta=2.0)
+        result = gemm_alpha_beta(a, b, c, alpha=1.5, beta=2.0, backend="cutile")
+        torch.testing.assert_close(result, ref, atol=1e-2, rtol=1e-2)
+
     @pytest.mark.parametrize("m, n, k", [(256, 256, 256), (512, 128, 320)])
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("backend", ["cutile"])

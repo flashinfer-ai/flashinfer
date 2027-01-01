@@ -1863,6 +1863,24 @@ def test_sampling(batch_size, vocab_size):
         assert torch.all(samples < vocab_size) and torch.all(samples >= 0)
 
 
+@pytest.mark.parametrize("vocab_size", [1028, 151936])
+@pytest.mark.parametrize("deterministic", [True, False])
+def test_sampling_from_logits_philox_offset(vocab_size, deterministic):
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    logits = torch.randn(32, vocab_size, device="cuda", generator=generator)
+
+    def sample(seed, offset):
+        return flashinfer.sampling_from_logits(
+            logits, deterministic=deterministic, seed=seed, offset=offset
+        )
+
+    # Tensor offsets always use the general path, including for aligned values.
+    seed = torch.tensor([17], device="cuda")
+    for offset in (0, 1, 2, 3, 4, (1 << 34) + 4):
+        expected = sample(seed, torch.tensor([offset], device="cuda"))
+        torch.testing.assert_close(sample(17, offset), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("batch_size", [1, 99, 989])
 @pytest.mark.parametrize("vocab_size", [111, 32000, 128256])
 def test_sampling_from_logits(batch_size, vocab_size):
@@ -1896,6 +1914,54 @@ def test_sampling_from_logits_freq(vocab_size, distribution):
     freq = counter.float() / num_trials
     similarity = torch.cosine_similarity(freq, probs)
     assert similarity > 0.99, f"similarity: {similarity}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("deterministic", [True, False])
+def test_sampling_from_logits_nan_logits_rank_highest(dtype, deterministic):
+    # NaN ranks above every number (#11398), as in torch.argmax: a row with a NaN logit returns
+    # a NaN slot, the largest such index when there are several, wherever the NaNs sit relative
+    # to the maximum and to other threads' slices. Each row has a single 1000 logit among -1000s,
+    # so Gumbel noise cannot change the answer.
+    nan = float("nan")
+    rows = [
+        [1000.0, nan, -1000.0],  # the issue's row
+        [nan, 1000.0, -1000.0],
+        [1000.0, -1000.0, nan],
+        [nan, 1000.0, nan, -1000.0],
+    ]
+    for vocab_size, hot, nan_at in (
+        (4096, 0, [4095]),
+        (32768, 10923, range(0, 32768, 97)),
+        (128256, 42753, range(0, 128256, 97)),
+        (128256, 128255, [0]),
+    ):
+        row = torch.full((vocab_size,), -1000.0)
+        row[list(nan_at)] = nan
+        row[hot] = 1000.0
+        rows.append(row.tolist())
+    for seed in range(4):
+        for row in rows:
+            cpu = torch.tensor(row).to(dtype)
+            nan_idx = torch.nonzero(torch.isnan(cpu)).flatten()
+            expected = int(nan_idx.max())
+            if nan_idx.numel() == 1:  # torch.argmax returns the first NaN on ties
+                assert int(torch.argmax(cpu.float())) == expected
+            sample = flashinfer.sampling.sampling_from_logits(
+                cpu[None].to("cuda:0"),
+                deterministic=deterministic,
+                seed=seed,
+                offset=4 * seed,
+            )
+            assert sample.item() == expected, (len(row), sample.item(), expected)
+
+    # An all-NaN row returns its last slot, with and without the padded tail of the last tile.
+    for vocab_size in (3, 4096, 5000):
+        logits = torch.full((2, vocab_size), nan, device="cuda:0", dtype=dtype)
+        samples = flashinfer.sampling.sampling_from_logits(
+            logits, deterministic=deterministic, seed=0, offset=0
+        )
+        assert torch.all(samples == vocab_size - 1)
 
 
 @pytest.mark.parametrize("batch_size", [1, 99, 989])

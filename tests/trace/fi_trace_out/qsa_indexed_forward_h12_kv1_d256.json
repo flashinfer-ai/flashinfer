@@ -77,7 +77,8 @@
         "num_q_heads",
         "head_dim"
       ],
-      "dtype": "float32"
+      "dtype": "float32",
+      "optional": true
     },
     "lse": {
       "shape": [

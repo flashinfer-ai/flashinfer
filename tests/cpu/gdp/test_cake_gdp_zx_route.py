@@ -132,7 +132,7 @@ def test_every_class_names_a_routed_zx_program(arch):
 
 def test_the_multi_item_end_times_are_the_search():
     """Every ZX_MI_ENDS entry is ``_zx_mi_end`` of its class, SM count and block count (bit for bit), and every
-    cached class has its entry at the device SM count. H40 on SM103 and SM107 uses the online search."""
+    cached class has its entry at the device SM count. H40 on SM100, SM103 and SM107 uses the online search."""
     for (arch, *key, sm), (b0, ends) in loader.ZX_MI_ENDS.items():
         cls = next(c for c in loader.ZX_CLASSES[arch] if list(c[:4]) == key)
         assert cls[11] & loader.ZX_MI and sm == SMS[arch], (arch, key, sm)
@@ -152,8 +152,12 @@ def test_the_multi_item_end_times_are_the_search():
         for c in classes:
             if not c[11] & loader.ZX_MI:
                 continue
-            if arch in ("sm_103a", "sm_107a") and c[0] == 40:
-                shared, singles = (32, 2) if arch == "sm_103a" else (52, 3)
+            if arch in ("sm_100a", "sm_103a", "sm_107a") and c[0] == 40:
+                shared, singles = {
+                    "sm_100a": (28, 2),
+                    "sm_103a": (32, 2),
+                    "sm_107a": (52, 3),
+                }[arch]
                 for blocks in range(-(-c[1] // 64), -(-c[2] // 64) + 1):
                     end = loader._zx_mi_end(shared, 40, singles, blocks, c, arch)
                     assert end is not None
@@ -161,15 +165,16 @@ def test_the_multi_item_end_times_are_the_search():
                 assert (arch, *c[:4], SMS[arch]) in loader.ZX_MI_ENDS, (arch, c)
 
 
-def test_two_single_segments_can_own_both_chain_roles(route_on):
+@pytest.mark.parametrize("arch,sm", [("sm_100a", 148), ("sm_103a", 152)])
+def test_two_single_segments_can_own_both_chain_roles(arch, sm, route_on):
     """The remaining CTAs take two segments and never wait on a role they own."""
     for length in (14337, 16384, 18432):
         launch = loader.prefill_v6_launch(
-            [0, length], num_heads=40, num_householder=3, sm_count=152, arch="sm_103a"
+            [0, length], num_heads=40, num_householder=3, sm_count=sm, arch=arch
         )
         zx = launch.zx
-        assert zx.name == loader._ZX_PROGRAMS["sm_103a"][loader.ZX_MI | 2]
-        assert 120 < zx.grid <= 152 and zx.grid < zx.num_items <= 2 * zx.grid
+        assert zx.name == loader._ZX_PROGRAMS[arch][loader.ZX_MI | 2]
+        assert 120 < zx.grid <= sm and zx.grid < zx.num_items <= 2 * zx.grid
         heads, ns, _, _, _, roles = _tiles(zx)
         assert (heads, ns) == (40, 2)
         assert all(r == -1 for r in roles[: zx.num_items - zx.grid])
@@ -795,7 +800,7 @@ def test_the_probe_bound_is_the_scaled_inference_threshold():
 
 @pytest.mark.parametrize("arch", [*ARCHES, "sm_107a"])
 def test_long_h40_probe_domain(arch, route_on):
-    """Only the single-sequence dense FP32 case on SM103 and SM107 has the long H40 probe."""
+    """Only the single-sequence dense FP32 case on SM100, SM103 and SM107 has the long H40 probe."""
 
     def launch(cu, heads=40, dtype="f32", pool=False):
         return loader.prefill_v6_launch(
@@ -810,7 +815,7 @@ def test_long_h40_probe_domain(arch, route_on):
         ).zx
 
     for length in (8192, 10240, 10241, 14336, 14337, 16384, 18432, 18433, 32768):
-        assert (launch([0, length]) is not None) == (arch != "sm_100a")
+        assert launch([0, length]) is not None
     for cu in ([0, 8191], [0, 32769], [0, 1, 16385], [0, 8192, 16384]):
         assert launch(cu) is None
     for heads in (39, 41):
@@ -826,12 +831,12 @@ def test_each_class_takes_its_probe_bound(arch, route_on):
     bounds = loader.ZX_PROBE_BOUNDS[arch]
     assert set(bounds) == {tuple(c[:5]) for c in loader.ZX_CLASSES[arch]}
     long_h40 = {8192: -35_500, 10241: -19_000, 14337: -13_500, 18433: -11_100}
-    if arch == "sm_107a":
+    if arch in ("sm_100a", "sm_107a"):
         long_h40[14337] = -23_500
         long_h40[24577] = -11_100
     for cls in loader.ZX_CLASSES[arch]:
         bound = bounds[tuple(cls[:5])]
-        if arch != "sm_100a" and cls[0] == 40 and cls[1] >= 8192:
+        if cls[0] == 40 and cls[1] >= 8192:
             assert bound == long_h40[cls[1]]
         else:
             assert -300_000 < bound < -22_000, (cls, bound)
@@ -848,9 +853,9 @@ def test_each_class_takes_its_probe_bound(arch, route_on):
         )
         assert launch.zx is not None, cls
         assert bound == loader.zx_probe_bound(arch, cls)
-        if arch != "sm_100a" and H == 40 and 8192 <= hi <= 32768:
+        if H == 40 and 8192 <= hi <= 32768:
             factor = 6 if arch == "sm_107a" and hi > 18432 else 5
             if launch.flags & loader.V6_FLAG_RECORD_CUTS:
-                factor = 10
+                factor = 6 if arch == "sm_100a" else 10
             bound = min(bound, round(-14.43 * 65536) * 64 * factor // hi)
         assert launch.zx.bound == bound, cls

@@ -733,11 +733,21 @@ __device__ __forceinline__ vec_t<DType, VEC_SIZE> GenerateGumbelNoise(uint64_t p
   }
 }
 
-// Equal values resolve to the larger position, as they did when each vocabulary tile was
-// reduced separately: CUB folds left to right, DataAndIndex::operator+ keeps the right
-// operand on a tie, and later tiles replaced earlier ones. Deciding ties by position makes
-// the result independent of reduction order, so each thread keeps a single candidate.
+// Strict total order on (value, position): NaN above every number, ties to the larger position.
 struct LogitsArgMaxOp {
+  template <typename T>
+  __device__ __forceinline__ T operator()(const T& a, const T& b) const {
+    const bool a_nan = a.data != a.data;
+    const bool b_nan = b.data != b.data;
+    if (a_nan || b_nan) {
+      return (a_nan == b_nan) ? (a.index > b.index ? a : b) : (a_nan ? a : b);
+    }
+    return (a.data > b.data || (a.data == b.data && a.index > b.index)) ? a : b;
+  }
+};
+
+// The same order for blocks with no NaN: larger value wins, ties to the larger position.
+struct LogitsArgMaxFiniteOp {
   template <typename T>
   __device__ __forceinline__ T operator()(const T& a, const T& b) const {
     return (a.data > b.data || (a.data == b.data && a.index > b.index)) ? a : b;
@@ -746,7 +756,7 @@ struct LogitsArgMaxOp {
 
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
-          typename DType, typename IdType>
+          typename DType, typename IdType, bool ALIGNED_OFFSET = false>
 __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLogitsKernel(
     DType* logits, IdType* output, IdType* indices, uint32_t d, uint64_t* seed_arr,
     uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, uint32_t seed_stride,
@@ -755,7 +765,14 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
 
   // Resolve seed/offset from tensor or scalar
   uint64_t philox_seed = seed_arr ? seed_arr[bx * seed_stride] : seed_val;
-  uint64_t philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
+  uint64_t philox_offset;
+  if constexpr (ALIGNED_OFFSET) {
+    // Dispatch checked the low bits. Expose this to curand_uniform4 so the compiler
+    // can eliminate the second Philox block used for draws that span two blocks.
+    philox_offset = offset_val & ~uint64_t(3);
+  } else {
+    philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
+  }
 
   const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
   // Positions are 32-bit whatever IdType is. Slots past d keep their position, so a row
@@ -767,6 +784,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
 
   vec_t<DType, VEC_SIZE> logits_vec;
   Candidate max_data = {-cuda::std::numeric_limits<DType>::infinity(), 0};
+  Candidate nan_data = max_data;
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
@@ -781,11 +799,20 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
       const uint32_t token_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE + j;
       const DType value = token_idx < d ? logits_vec[j] + gumbel_noise[j]
                                         : -cuda::std::numeric_limits<DType>::infinity();
-      max_data = LogitsArgMaxOp()(max_data, Candidate{value, token_idx});
+      max_data = max_data.data > value ? max_data : Candidate{value, token_idx};
+      nan_data = value != value ? Candidate{value, token_idx} : nan_data;
     }
   }
-  max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
-                 .Reduce(max_data, LogitsArgMaxOp());
+  const bool thread_has_nan = nan_data.data != nan_data.data;
+  if (thread_has_nan) max_data = nan_data;
+  // The flag is block-uniform, so exactly one of the two reductions runs on temp_storage.
+  if (__syncthreads_or(thread_has_nan)) {
+    max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
+                   .Reduce(max_data, LogitsArgMaxOp());
+  } else {
+    max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
+                   .Reduce(max_data, LogitsArgMaxFiniteOp());
+  }
   if (tx == 0) {
     output[bx] = max_data.index < d ? max_data.index : 0;
   }
@@ -1910,6 +1937,12 @@ cudaError_t SamplingFromLogits(T* logits, IdType* output, IdType* indices, uint3
         vec_size, VEC_SIZE, {DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, {
           auto kernel = SamplingFromLogitsKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE,
                                                  DETERMINISTIC, T, IdType>;
+          if constexpr (VEC_SIZE == 4) {
+            if (offset_arr == nullptr && offset_val % 4 == 0) {
+              kernel = SamplingFromLogitsKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE,
+                                                DETERMINISTIC, T, IdType, true>;
+            }
+          }
           FLASHINFER_CUDA_CALL(
               cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
         })});

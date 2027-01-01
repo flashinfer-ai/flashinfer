@@ -1198,7 +1198,7 @@ class Sm100DenseGemmBf16Fp4Kernel:
                             (None, tile_info_producer_state.index)
                         ]
                         with cute.arch.elect_one():
-                            cur_sTile_info[0] = cta_tile_coord_m
+                            cur_sTile_info[0] = cutlass.Int32(cta_tile_coord_m)
                             cur_sTile_info[1] = route_start
                             cur_sTile_info[2] = group_idx
                             cur_sTile_info[3] = distance_to_boundary
@@ -1248,7 +1248,7 @@ class Sm100DenseGemmBf16Fp4Kernel:
                                 (None, tile_info_producer_state.index)
                             ]
                             with cute.arch.elect_one():
-                                cur_sTile_info[0] = cta_tile_coord_m
+                                cur_sTile_info[0] = cutlass.Int32(cta_tile_coord_m)
                                 cur_sTile_info[1] = route_start
                                 cur_sTile_info[2] = group_idx
                                 cur_sTile_info[3] = distance_to_boundary
