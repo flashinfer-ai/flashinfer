@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <cuda_pipeline.h>
 #include <cutlass/array.h>
 #include <cutlass/cutlass.h>
 #include <cutlass/numeric_conversion.h>
@@ -1578,147 +1579,180 @@ __global__ void __launch_bounds__(FINALIZE_WARP_THREADS)
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-// Small-batch finalize: each CTA reduces one hidden-dim slice of one token. The topK reduction is
-// split across blockDim.y thread groups so every thread issues at most
-// SMALL_BATCH_FINALIZE_MAX_LOADS independent 128-bit loads, and the partial sums are combined
-// through shared memory. This spreads a few tokens over many SMs instead of serializing topK
-// dependent loads per thread, which dominates finalize latency at decode batch sizes.
-constexpr int SMALL_BATCH_FINALIZE_THREADS = 256;
-constexpr int SMALL_BATCH_FINALIZE_MAX_LOADS = 4;
-// Cap on topK groups: keeps at least 16 threads per block across the hidden dimension.
-constexpr int SMALL_BATCH_FINALIZE_MAX_TOPK_GROUPS = 16;
+// Stage expert rows in parallel, then give each output element one accumulator.
+// Splitting the sum across warps changes FP32 rounding relative to prefill.
+constexpr int SMALL_BATCH_ELEMS_PER_THREAD = 2;
+
+// Keep the staged rows within 32 KiB even with two 16-bit inputs.
+constexpr int smallBatchThreads(int slots) { return slots <= 32 ? 128 : 64; }
 
 template <typename KernelParams>
-__global__ void __launch_bounds__(SMALL_BATCH_FINALIZE_THREADS)
+__global__ void __launch_bounds__(smallBatchThreads(KernelParams::TopKUnrollFactor))
     finalizeKernelSmallBatch(KernelParams params) {
   using Type = typename KernelParams::Type;
   using TypeOut = typename KernelParams::TypeOut;
-  using TypeExpW = typename KernelParams::TypeExpW;
-  constexpr int ElemPerVec = 128 / cutlass::sizeof_bits<Type>::value;
-  using VecElem = cutlass::Array<Type, ElemPerVec>;
-  using OutVecElem = cutlass::Array<TypeOut, ElemPerVec>;
-  using ComputeElem = cutlass::Array<float, ElemPerVec>;
+  constexpr int Threads = smallBatchThreads(KernelParams::TopKUnrollFactor);
+  constexpr int Elems = SMALL_BATCH_ELEMS_PER_THREAD;
+  constexpr int Cols = Threads * Elems;
+  constexpr int Inputs = KernelParams::UseSecondInput ? 2 : 1;
+  constexpr int CopyElems = 128 / cutlass::sizeof_bits<Type>::value;
+  constexpr int ThreadsPerRow = Cols / CopyElems;
+  constexpr int RowsPerStep = Threads / ThreadsPerRow;
+  constexpr int Steps = (KernelParams::TopKUnrollFactor + RowsPerStep - 1) / RowsPerStep;
+  constexpr int Slots = Steps * RowsPerStep;
+  using Input = cutlass::Array<Type, Elems>;
+  using Output = cutlass::Array<TypeOut, Elems>;
+  using Acc = cutlass::Array<float, Elems>;
 
-  __shared__ float partialSmem[SMALL_BATCH_FINALIZE_THREADS][ElemPerVec];
-
-  int const kSplit = blockDim.y;
-  int64_t const tokenIdx = blockIdx.x;
-  int const vecIdx = blockIdx.y * blockDim.x + threadIdx.x;
-  int const numVecs = params.hiddenDim / ElemPerVec;
-  int64_t const numVecsPadded = params.hiddenDimPadded / ElemPerVec;
-  bool const active = vecIdx < numVecs;
-
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  // Let the next kernel launch while this one runs; it waits on this grid before reading the
-  // output.
-  if constexpr (KernelParams::UsePdl) {
-    cudaTriggerProgrammaticLaunchCompletion();
-  }
-#endif
+  __shared__ uint4 rows[Inputs][Slots][ThreadsPerRow];
+  __shared__ float weights[Slots];
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  // Wait on the primary kernel before reading anything another kernel wrote, including the
-  // permutation and expert weights from routing. Under PDL, the kernels before this one trigger
-  // early, so routing may still be running (or its writes not yet visible) when this kernel
-  // starts. Only this wait guarantees that their writes are visible.
   if constexpr (KernelParams::UsePdl) {
+    // Triggering too early lets waiting CTAs compete with the larger staged tiles.
+    if constexpr (Inputs == 1 && Slots <= 16) {
+      cudaTriggerProgrammaticLaunchCompletion();
+    }
     cudaGridDependencySynchronize();
   }
 #endif
 
-  // Rows at or beyond the device token count hold no token; tokenIdx is block-uniform.
-  if (tokenIdx >= activeTokenCount(params)) {
+  int64_t const token = blockIdx.x;
+  if (token >= activeTokenCount(params)) {
     return;
   }
+  int64_t const base = token * params.topK;
+  int const col = blockIdx.y * Cols;
+  int const lane = threadIdx.x % ThreadsPerRow;
+  int const laneCol = lane * CopyElems;
+  int const group = threadIdx.x / ThreadsPerRow;
 
-  int permutedIdx[SMALL_BATCH_FINALIZE_MAX_LOADS];
-  float scale[SMALL_BATCH_FINALIZE_MAX_LOADS];
-#pragma unroll
-  for (int j = 0; j < SMALL_BATCH_FINALIZE_MAX_LOADS; ++j) {
-    int const k = threadIdx.y + j * kSplit;
-    permutedIdx[j] = -1;
-    scale[j] = 0.f;
-    if (active && k < params.topK) {
-      int64_t const expandedIdx = tokenIdx * params.topK + k;
-      permutedIdx[j] = params.expandedIdxToPermutedIdx[expandedIdx];
-      scale[j] = params.expertWeightsPtr != nullptr
-                     ? static_cast<float>(params.expertWeightsPtr[expandedIdx])
-                     : 1.f;
+  static_assert(Slots <= Threads);
+  constexpr bool CanCompact = Inputs == 2 && Slots > 32;
+  constexpr int CompactSlots = 32;
+  int const outCol = col + threadIdx.x * Elems;
+  int const copyCol = col + laneCol;
+  Acc acc;
+  acc.fill(0.f);
+  auto accumulate = [&](int k) {
+    Acc x = arrayConvert<Input, Acc>(reinterpret_cast<Input const*>(rows[0][k])[threadIdx.x]);
+    if constexpr (KernelParams::UseSecondInput) {
+      x = x + arrayConvert<Input, Acc>(reinterpret_cast<Input const*>(rows[1][k])[threadIdx.x]);
     }
-  }
+    acc = acc + weights[k] * x;
+  };
+  auto store = [&]() {
+    *reinterpret_cast<Output*>(params.outPtr + token * params.hiddenDim + outCol) =
+        arrayConvert<Acc, Output>(acc);
+  };
 
-  if (!params.zeroRowsWithoutLocalExpert) {
-    // writesTokenRow from the expanded indices read above: the block's first vector is always
-    // active and holds every topK slot of the token.
-    bool hasLocalExpert = false;
+  int indices[Steps];
+  bool local = false;
+  if constexpr (CanCompact) {
+    // Each warp reads the same routes so it can rank local slots without a block scan.
+    static_assert(Threads == 64 && Slots <= 64);
+    int const warpLane = threadIdx.x % 32;
+    int const first = params.expandedIdxToPermutedIdx[base + warpLane];
+    int const second =
+        warpLane + 32 < params.topK ? params.expandedIdxToPermutedIdx[base + warpLane + 32] : -1;
+    unsigned const lo = __ballot_sync(0xffffffff, first != -1);
+    unsigned const hi = __ballot_sync(0xffffffff, second != -1);
+    int const count = __popc(lo) + __popc(hi);
+    if (count <= CompactSlots) {
+      __shared__ int order[CompactSlots];
+      int const slot = threadIdx.x;
+      int const id = slot < 32 ? first : second;
+      if (id != -1) {
+        unsigned const mask = slot < 32 ? lo : hi;
+        int const rank = (slot < 32 ? 0 : __popc(lo)) + __popc(mask & ((1u << warpLane) - 1));
+        order[rank] = id;
+        weights[rank] = params.expertWeightsPtr ? float(params.expertWeightsPtr[base + slot]) : 1.f;
+      }
+      __syncthreads();
 #pragma unroll
-    for (int j = 0; j < SMALL_BATCH_FINALIZE_MAX_LOADS; ++j) {
-      hasLocalExpert = hasLocalExpert || permutedIdx[j] != -1;
-    }
-    if (!__syncthreads_or(hasLocalExpert)) {
+      for (int k = group; k < CompactSlots; k += RowsPerStep) {
+        if (k < count && copyCol < params.hiddenDim) {
+          int64_t const offset = int64_t(order[k]) * params.hiddenDimPadded + copyCol;
+          __pipeline_memcpy_async(&rows[0][k][lane], params.inPtr + offset, 16);
+          __pipeline_memcpy_async(&rows[1][k][lane], params.inPtr2 + offset, 16);
+        }
+      }
+      __pipeline_commit();
+      __pipeline_wait_prior(0);
+      __syncthreads();
+      if (outCol >= params.hiddenDim || (count == 0 && !params.zeroRowsWithoutLocalExpert)) {
+        return;
+      }
+#pragma unroll 4
+      for (int k = 0; k < count; ++k) {
+        accumulate(k);
+      }
+      store();
       return;
     }
+#pragma unroll
+    for (int i = 0; i < Steps; ++i) {
+      int const k = group + i * RowsPerStep;
+      indices[i] = __shfl_sync(0xffffffff, k < 32 ? first : second, k % 32);
+    }
+    local = (threadIdx.x < 32 ? first : second) != -1;
+  } else {
+#pragma unroll
+    for (int i = 0; i < Steps; ++i) {
+      int const k = group + i * RowsPerStep;
+      indices[i] = k < params.topK ? params.expandedIdxToPermutedIdx[base + k] : -1;
+    }
   }
+#pragma unroll
+  for (int i = 0; i < Steps; ++i) {
+    int const k = group + i * RowsPerStep;
+    bool const valid = indices[i] != -1 && copyCol < params.hiddenDim;
+    int64_t offset;
+    if constexpr (CanCompact) {
+      int const safeCol = copyCol < params.hiddenDim ? copyCol : 0;
+      offset = int64_t(max(indices[i], 0)) * params.hiddenDimPadded + safeCol;
+    } else {
+      offset = valid ? int64_t(indices[i]) * params.hiddenDimPadded + copyCol : 0;
+    }
+    __pipeline_memcpy_async(&rows[0][k][lane], params.inPtr + offset, 16, valid ? 0 : 16);
+    if constexpr (KernelParams::UseSecondInput) {
+      __pipeline_memcpy_async(&rows[1][k][lane], params.inPtr2 + offset, 16, valid ? 0 : 16);
+    }
+  }
+  __pipeline_commit();
 
-  ComputeElem acc;
-  acc.fill(0.f);
-  if (active) {
-    VecElem in[SMALL_BATCH_FINALIZE_MAX_LOADS];
-    VecElem in2[SMALL_BATCH_FINALIZE_MAX_LOADS];
-#pragma unroll
-    for (int j = 0; j < SMALL_BATCH_FINALIZE_MAX_LOADS; ++j) {
-      if (permutedIdx[j] != -1) {
-        float4 const v = vectorizedLoadPtx(reinterpret_cast<float4 const*>(params.inPtr) +
-                                           permutedIdx[j] * numVecsPadded + vecIdx);
-        in[j] = *reinterpret_cast<VecElem const*>(&v);
-        if constexpr (KernelParams::UseSecondInput) {
-          float4 const v2 = vectorizedLoadPtx(reinterpret_cast<float4 const*>(params.inPtr2) +
-                                              permutedIdx[j] * numVecsPadded + vecIdx);
-          in2[j] = *reinterpret_cast<VecElem const*>(&v2);
-        }
-      }
+  if (threadIdx.x < Slots) {
+    int const k = threadIdx.x;
+    if constexpr (!CanCompact) {
+      local = k < params.topK && params.expandedIdxToPermutedIdx[base + k] != -1;
     }
-#pragma unroll
-    for (int j = 0; j < SMALL_BATCH_FINALIZE_MAX_LOADS; ++j) {
-      if (permutedIdx[j] != -1) {
-        ComputeElem expertResult = arrayConvert<VecElem, ComputeElem>(in[j]);
-        if constexpr (KernelParams::UseSecondInput) {
-          expertResult = expertResult + arrayConvert<VecElem, ComputeElem>(in2[j]);
-        }
-        acc = acc + scale[j] * expertResult;
-      }
-    }
+    // A zero-filled row times -0 preserves either sign of a zero accumulator.
+    weights[k] =
+        local ? (params.expertWeightsPtr ? float(params.expertWeightsPtr[base + k]) : 1.f) : -0.f;
   }
-
-  int const tid = threadIdx.y * blockDim.x + threadIdx.x;
-  if (threadIdx.y > 0) {
-#pragma unroll
-    for (int e = 0; e < ElemPerVec; ++e) {
-      partialSmem[tid][e] = acc[e];
-    }
+  __pipeline_wait_prior(0);
+  bool hasLocalExpert = true;
+  if constexpr (CanCompact) {
+    __syncthreads();
+  } else {
+    hasLocalExpert = __syncthreads_or(local);
   }
-  __syncthreads();
-  if (threadIdx.y == 0 && active) {
-    for (int g = 1; g < kSplit; ++g) {
-#pragma unroll
-      for (int e = 0; e < ElemPerVec; ++e) {
-        acc[e] += partialSmem[g * blockDim.x + threadIdx.x][e];
-      }
-    }
-    reinterpret_cast<OutVecElem*>(params.outPtr +
-                                  static_cast<int64_t>(tokenIdx) * params.hiddenDim)[vecIdx] =
-        arrayConvert<ComputeElem, OutVecElem>(acc);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  if constexpr (KernelParams::UsePdl && Inputs == 1 && Slots > 16) {
+    cudaTriggerProgrammaticLaunchCompletion();
   }
+#endif
+  if (outCol >= params.hiddenDim || (!hasLocalExpert && !params.zeroRowsWithoutLocalExpert)) {
+    return;
+  }
+#pragma unroll
+  for (int k = 0; k < Slots; ++k) {
+    accumulate(k);
+  }
+  store();
 }
 
-////////////////////////////////////////////////////////////////////////////////////////////////////
-
-// Ordered small-batch finalize, for SMALL_BATCH_FINALIZE_MAX_LOADS < topK <=
-// ORDERED_FINALIZE_LOADS. Same (token, hidden slice) grid as finalizeKernelSmallBatch, but each
-// thread sums its topK outputs itself in k order, like finalizeKernel, finalizeKernelVecLoad and
-// the warp-per-token kernels. A token's output then does not depend on the batch size
-// (flashinfer-ai/flashinfer#8831), at about the cost of the split: up to 8 independent 128-bit
-// loads per thread are in flight.
+// Up to eight slots fit in registers without staging the rows in shared memory.
 constexpr int ORDERED_FINALIZE_THREADS = 128;
 constexpr int ORDERED_FINALIZE_LOADS = 8;
 
@@ -1916,6 +1950,15 @@ dim3 warpPerTokenGrid(Data const& data, int elemPerVec) {
   return dim3(numBlocksX, numSlices);
 }
 
+template <int Slots>
+void launchSmallBatch(Data const& data, void* stream) {
+  constexpr int Threads = smallBatchThreads(Slots);
+  constexpr int Cols = Threads * SMALL_BATCH_ELEMS_PER_THREAD;
+  dim3 numBlocks(data.numTokens, (data.hiddenDim - 1) / Cols + 1);
+  LAUNCH_EXPW(LAUNCH_FINALIZE_PDL, data, finalizeKernelSmallBatch, Slots, numBlocks, Threads, 0,
+              stream);
+}
+
 void run(Data const& data, void* stream) {
   FLASHINFER_CHECK(data.mDtypeOut == tg::Dtype::Void || data.mDtypeOut == data.mDtypeElt ||
                        (data.mDtypeOut == tg::Dtype::Fp32 && !data.mUseDeepSeekFp8 &&
@@ -1960,12 +2003,8 @@ void run(Data const& data, void* stream) {
     bool const vectorWidthAligned =
         data.hiddenDim > 0 && data.hiddenDim % finalizeElemsPerVector == 0 &&
         data.hiddenDimPadded % finalizeElemsPerVector == 0 && vectorPointersAligned;
-    // With topK <= SMALL_BATCH_FINALIZE_MAX_LOADS there is a single topK group, and the
-    // shared-memory reduction costs more than the split saves.
-    bool const useSmallBatch =
-        numBlocksX * numBlocksY < 1184 && vectorWidthAligned &&
-        data.topK > SMALL_BATCH_FINALIZE_MAX_LOADS &&
-        data.topK <= SMALL_BATCH_FINALIZE_MAX_TOPK_GROUPS * SMALL_BATCH_FINALIZE_MAX_LOADS;
+    bool const useSmallBatch = numBlocksX * numBlocksY < 1184 && vectorWidthAligned &&
+                               data.topK > 4 && data.topK <= MaxTopK;
     if (useSmallBatch && data.topK <= ORDERED_FINALIZE_LOADS) {
       // One topK group summed in k order, so decode-sized batches match the large-batch kernels.
       int const numVecs = data.hiddenDim / finalizeElemsPerVector;
@@ -1974,16 +2013,19 @@ void run(Data const& data, void* stream) {
       LAUNCH_TOPK_EXPW(data, finalizeKernelSmallBatchOrdered, numBlocks, ORDERED_FINALIZE_THREADS,
                        0, stream);
     } else if (useSmallBatch) {
-      // Fewest topK groups that keep each thread at SMALL_BATCH_FINALIZE_MAX_LOADS loads or fewer.
-      int kSplit = 1;
-      while (kSplit * SMALL_BATCH_FINALIZE_MAX_LOADS < data.topK) {
-        kSplit *= 2;
+      if (data.topK <= 12) {
+        launchSmallBatch<12>(data, stream);
+      } else if (data.topK <= 16) {
+        launchSmallBatch<16>(data, stream);
+      } else if (data.topK <= 24) {
+        launchSmallBatch<24>(data, stream);
+      } else if (data.topK <= 32) {
+        launchSmallBatch<32>(data, stream);
+      } else if (data.topK <= 48) {
+        launchSmallBatch<48>(data, stream);
+      } else {
+        launchSmallBatch<64>(data, stream);
       }
-      int const vecsPerBlock = SMALL_BATCH_FINALIZE_THREADS / kSplit;
-      int const numVecs = data.hiddenDim / finalizeElemsPerVector;
-      dim3 numBlocks(data.numTokens, (numVecs + vecsPerBlock - 1) / vecsPerBlock);
-      dim3 blockDim(vecsPerBlock, kSplit);
-      LAUNCH_TOPK_EXPW(data, finalizeKernelSmallBatch, numBlocks, blockDim, 0, stream);
     } else if (numBlocksX * numBlocksY < 1184 || !vectorWidthAligned) {
       // The number 1184 comes from 148 * 8, where 148 is the number of SMs (Streaming
       // Multiprocessors) in the Blackwell architecture, and the value 8 means that each Streaming
