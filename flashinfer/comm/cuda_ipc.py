@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import contextlib
 import ctypes
 import os
 import platform
@@ -305,23 +306,34 @@ def create_shared_buffer(
         for the others).
     """
     pointer = cudart.cudaMalloc(size_in_bytes)
-    handle = cudart.cudaIpcGetMemHandle(pointer)
-    if group is None:
-        group = dist.group.WORLD
-    world_size = dist.get_world_size(group=group)
-    rank = dist.get_rank(group=group)
-    handles = [None] * world_size
-    dist.all_gather_object(handles, handle, group=group)
+    opened_peers: List[ctypes.c_void_p] = []
+    try:
+        handle = cudart.cudaIpcGetMemHandle(pointer)
+        if group is None:
+            group = dist.group.WORLD
+        world_size = dist.get_world_size(group=group)
+        rank = dist.get_rank(group=group)
+        handles = [None] * world_size
+        dist.all_gather_object(handles, handle, group=group)
 
-    pointers: List[int] = []
-    for i, h in enumerate(handles):
-        if i == rank:
-            pointers.append(pointer.value)
-        else:
-            pointers.append(cudart.cudaIpcOpenMemHandle(h).value)
+        pointers: List[int] = []
+        for i, h in enumerate(handles):
+            if i == rank:
+                pointers.append(pointer.value)
+            else:
+                peer_ptr = cudart.cudaIpcOpenMemHandle(h)
+                opened_peers.append(peer_ptr)
+                pointers.append(peer_ptr.value)
 
-    dist.barrier(group=group)
-    return pointers
+        dist.barrier(group=group)
+        return pointers
+    except BaseException:
+        for peer_ptr in opened_peers:
+            with contextlib.suppress(Exception):
+                cudart.cudaIpcCloseMemHandle(peer_ptr)
+        with contextlib.suppress(Exception):
+            cudart.cudaFree(pointer)
+        raise
 
 
 def free_shared_buffer(
@@ -350,10 +362,21 @@ def free_shared_buffer(
     if group is None:
         group = dist.group.WORLD
     rank = dist.get_rank(group=group)
+    first_error: Optional[Exception] = None
     for i, ptr in enumerate(pointers or []):
         if i != rank and ptr is not None:
-            cudart.cudaIpcCloseMemHandle(ctypes.c_void_p(ptr))
+            try:
+                cudart.cudaIpcCloseMemHandle(ctypes.c_void_p(ptr))
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
     dist.barrier(group=group)
     if pointers and len(pointers) > rank and pointers[rank] is not None:
-        cudart.cudaFree(ctypes.c_void_p(pointers[rank]))
+        try:
+            cudart.cudaFree(ctypes.c_void_p(pointers[rank]))
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
     dist.barrier(group=group)
+    if first_error is not None:
+        raise first_error
