@@ -3744,6 +3744,9 @@ class FrostLowLatencyConfig:
     intermediate and ordered combine contract;
     FMA remains the untuned default and a tuning candidate.
 
+    Finalized BF16/FP16 calls write ``MoEActivationPack.output`` in place
+    when it is provided.
+
     Ordinary per-tensor E4M3 FP8 uses static calibration multipliers, with
     BF16 FC1 preactivation rounding as in the CUTLASS per-tensor backbone.
     Activation and intermediate quantization remain fused into FC1; FC2
@@ -6009,9 +6012,10 @@ class MoEActivationPack:
     )  # [num_experts] bfloat16 or float32 (independent of logits dtype)
     # Optional contiguous, 16-byte aligned [M, H] bfloat16 buffer on the
     # device of the activations (disjoint from the pack's input tensors), for
-    # the finalized output.
-    # Runners that write it in place (Prims-TS, batch-invariant) write it here
-    # and return it; the others allocate their own. Callers use the returned tensor.
+    # the finalized output; FP16-output frost_low_latency takes float16.
+    # Runners that write it in place (Prims-TS, batch-invariant, BF16/FP16
+    # frost_low_latency) write it here and return it; the others allocate
+    # their own. Callers use the returned tensor.
     output: Optional[Tensor] = field(default=None, kw_only=True)
     # Whether the output rows of tokens without a local expert (no top-k id in
     # this rank's local expert range) are written as zeros. False is for
