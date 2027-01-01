@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -80,8 +81,25 @@ def _script(check=True):
     )
 
 
+@pytest.fixture
+def cache_workspace(tmp_path):
+    if os.name != "nt":
+        yield tmp_path
+        return
+    from flashinfer.jit import env as jit_env
+
+    root = jit_env.FLASHINFER_CACHE_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix="", dir=root, ignore_cleanup_errors=True
+    ) as cache_dir:
+        yield Path(cache_dir)
+
+
 def _env(workspace, **extra):
     env = dict(os.environ, FLASHINFER_WORKSPACE_BASE=str(workspace))
+    if os.name == "nt":
+        env["FLASHINFER_CACHE_DIR"] = str(workspace)
     env.pop("FLASHINFER_CUTE_DSL_DISABLE_CACHE", None)
     env.update(extra)
     return env
@@ -109,14 +127,14 @@ def _require_two_workers():
         pytest.skip("CPU or memory limits allow fewer than two compile workers")
 
 
-def test_precompile_then_plan_loads_from_disk(tmp_path):
+def test_precompile_then_plan_loads_from_disk(cache_workspace):
     """Workers build every distinct kernel; planning then compiles nothing and
     the disk-loaded kernels match the FP64 oracle. A second process does no work."""
     pytest.importorskip("triton")  # the oracle module imports it
     _require_two_workers()
-    env = _env(tmp_path)
+    env = _env(cache_workspace)
     first = _run(_script(), env)
-    kernels = _artifacts(tmp_path)
+    kernels = _artifacts(cache_workspace)
     assert 1 < len(kernels) < len(BATCH_SIZES)
     assert first["precompiled"] == len(kernels)
     # The caller never compiles: the workers published every kernel.
@@ -125,11 +143,11 @@ def test_precompile_then_plan_loads_from_disk(tmp_path):
     assert second == dict(precompiled=0, precompile_builds=[], plan_builds=[])
 
 
-def test_concurrent_ranks_compile_each_kernel_once(tmp_path):
+def test_concurrent_ranks_compile_each_kernel_once(tmp_path, cache_workspace):
     """Processes sharing one cache (TP ranks of a host) wait for one another
     and every kernel is published exactly once."""
     _require_two_workers()
-    env = _env(tmp_path)
+    env = _env(cache_workspace)
     logs = [tmp_path / f"rank{i}.log" for i in range(3)]
     procs = []
     deadline = time.monotonic() + 1800
@@ -159,18 +177,18 @@ def test_concurrent_ranks_compile_each_kernel_once(tmp_path):
         assert proc.returncode == 0, text[-4000:]
         line = [x for x in text.splitlines() if x.startswith("RESULT ")][-1]
         results.append(json.loads(line.removeprefix("RESULT ")))
-    kernels = _artifacts(tmp_path)
+    kernels = _artifacts(cache_workspace)
     assert kernels and len(kernels) == len(set(kernels))
-    assert not list(tmp_path.rglob("*.tmp.*"))
+    assert not list(cache_workspace.rglob("*.tmp.*"))
     # One rank compiled everything; the others found it on disk.
     assert sorted(r["precompiled"] for r in results) == [0, 0, len(kernels)]
     assert all(r["precompile_builds"] == r["plan_builds"] == [] for r in results)
 
 
-def test_disabled_cache_is_a_no_op(tmp_path):
+def test_disabled_cache_is_a_no_op(cache_workspace):
     """Without the disk cache there is nothing to share: plan() compiles."""
-    env = _env(tmp_path, FLASHINFER_CUTE_DSL_DISABLE_CACHE="1")
+    env = _env(cache_workspace, FLASHINFER_CUTE_DSL_DISABLE_CACHE="1")
     script = _script(check=False).replace(str(BATCH_SIZES), "(1,)")
     result = _run(script, env)
     assert result["precompiled"] == 0
-    assert not _artifacts(tmp_path)
+    assert not _artifacts(cache_workspace)
