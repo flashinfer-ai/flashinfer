@@ -414,6 +414,25 @@ def test_quantized_d512(precision):
     weights = prepare_multi_head_latent_moe_weights(
         gate, up, down, router, quantization=precision
     )
+    if precision == "fp8" and ARCH == 9:
+        from dataclasses import replace
+
+        from flashinfer.fused_moe.multi_head_latent_moe import _fp8
+
+        if hasattr(_fp8.TensorDescriptor, "from_tensor"):
+            assert len(weights.experts) == 5
+            legacy = replace(weights, experts=weights.experts[:4])
+            # Exercise BM128 with more than one 131072-row FC1 chunk.
+            large = x.repeat(65, 1, 1)
+            large[::2] *= 2**-16
+            expected, ids, probs = _op(large, legacy, bias, 8)
+            output, indices, scores = _op(large, weights, bias, 8)
+            assert torch.equal(ids, indices)
+            assert torch.equal(probs, scores)
+            assert (
+                output.float() - expected.float()
+            ).norm() < 0.12 * expected.float().norm()
+            _check_graph_replay(large, bias, weights, 8)
     for a in (x, x[:17] * 2**-16):
         target, ids, probs = _op(a, reference, bias, 8)
         result, indices, scores = _op(a, weights, bias, 8)

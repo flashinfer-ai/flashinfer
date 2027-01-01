@@ -65,7 +65,7 @@ def quantized_layout(backend, precision, *, gate_bound=False):
         for name, rows, _ in projections:
             shape = (groups,) if backend == "sm100" else (groups, rows)
             yield name + "_scales", shape, torch.float32
-        if backend == "sm120" and gate_bound:
+        if backend in ("sm90", "sm120") and gate_bound:
             yield "gate_bound", (groups,), torch.float32
         return
     if precision == "nvfp4":

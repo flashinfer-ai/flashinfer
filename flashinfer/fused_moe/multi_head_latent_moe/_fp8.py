@@ -50,7 +50,7 @@ def prepare_weights(gate, up, down):
         raise ValueError(
             "FP8 expert weights must be finite and scales finite and positive"
         )
-    if torch.cuda.get_device_capability(device)[0] != 12 or not hasattr(
+    if torch.cuda.get_device_capability(device)[0] not in (9, 12) or not hasattr(
         TensorDescriptor, "from_tensor"
     ):
         return gate_up, down, sg, sd
@@ -156,7 +156,7 @@ def _project(
 
 
 @triton.jit
-def _sm120_input(X, Q, S):
+def _tma_input(X, Q, S):
     row = tl.program_id(0)
     offsets = row.to(tl.int64) * 512 + tl.arange(0, 512)
     a = tl.load(X + offsets).to(tl.float32)
@@ -167,7 +167,7 @@ def _sm120_input(X, Q, S):
 
 
 @triton.jit
-def _sm120_gather(X, XS, Src, Count, A, AS, start, BM: tl.constexpr):
+def _tma_gather(X, XS, Src, Count, A, AS, start, BM: tl.constexpr):
     # One gathered 512-byte activation per routed slot for all 32 FC1 panels.
     pid = tl.program_id(0)
     if start + pid // (BM // 8) >= tl.load(Count):
@@ -185,7 +185,7 @@ def _sm120_gather(X, XS, Src, Count, A, AS, start, BM: tl.constexpr):
 
 
 @triton.jit
-def _sm120_tile(
+def _tma_tile(
     X,
     XS,
     W,
@@ -218,7 +218,10 @@ def _sm120_tile(
     for i in range(RED // BK):
         a = X.load([local * BM, i * BK])
         w = W.load([wrow, i * BK])
-        acc = tl.dot(a, tl.trans(w), acc, max_num_imprecise_acc=BK)
+        if BK == 128:
+            acc = tl.dot(a, tl.trans(w), acc)
+        else:
+            acc = tl.dot(a, tl.trans(w), acc, max_num_imprecise_acc=BK)
     acc *= sx[:, None]
     acc *= sw[None, :]
     if FIRST:
@@ -261,7 +264,7 @@ def _sm120_tile(
 
 
 @triton.jit
-def _sm120_project(
+def _tma_project(
     X,
     X64,
     X32,
@@ -285,15 +288,21 @@ def _sm120_project(
     DIM: tl.constexpr = 2048 if FIRST else 512
     COLS: tl.constexpr = DIM // BN
     pid = tl.program_id(0)
-    local, tile = pid // COLS, pid % COLS
+    if BK == 128:
+        # Reuse an expert weight panel across adjacent blocks of routed rows.
+        local, tile = tl.swizzle2d(
+            pid // COLS, pid % COLS, tl.num_programs(0) // COLS, COLS, 16
+        )
+    else:
+        local, tile = pid // COLS, pid % COLS
     block = start + local
     if block >= tl.load(Count):
         return
     coords = (tl.load(Blk + block), local, tile)
-    if BM == 128:
+    if BM == 128 and BK == 64:
         if tl.load(Src + block * BM + 64) < 0:
             if tl.load(Src + block * BM + 32) < 0:
-                _sm120_tile(
+                _tma_tile(
                     X32,
                     XS,
                     W,
@@ -311,7 +320,7 @@ def _sm120_project(
                     32,
                 )
             else:
-                _sm120_tile(
+                _tma_tile(
                     X64,
                     XS,
                     W,
@@ -329,60 +338,77 @@ def _sm120_project(
                     64,
                 )
             return
-    _sm120_tile(X, XS, W, WS, Y, YS, GX, coords, alpha, limit, FIRST, BM, BN, BK, BM)
+    _tma_tile(X, XS, W, WS, Y, YS, GX, coords, alpha, limit, FIRST, BM, BN, BK, BM)
 
 
-def _sm120_run(x, src, blocks, nvb, weights, m_max, bm):
+def _tma_run(x, src, blocks, nvb, weights, m_max, bm):
     w1, w2, s1, s2, gx = weights
     y = x.new_empty((m_max, 512))
     if not m_max:
         return y
-    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-    chunk = min(m_max, 65536, ((sms + 1) // 2) * bm * 2)
+    hopper = torch.cuda.get_device_capability(x.device)[0] == 9
+    fused = hopper and bm == 128
+    if fused:
+        try:
+            from ._hopper_up import up
+        except ImportError:
+            fused = False
+        sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+        packed_up = w1
+    bk = 128 if hopper else 64
+    if hopper:
+        # Bound the gathered input and FP8 intermediate to 320 MiB.
+        chunk = min(m_max, 1 << 17)
+    else:
+        sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+        chunk = min(m_max, 65536, ((sms + 1) // 2) * bm * 2)
     hq = x.new_empty((chunk, 2048), dtype=_DTYPE)
     hs = x.new_empty(chunk, dtype=torch.float32)
     xq = torch.empty_like(x, dtype=_DTYPE)
     xs = x.new_empty(len(x), dtype=torch.float32)
-    _sm120_input[(len(x),)](x, xq, xs, num_warps=1)
-    w1 = TensorDescriptor.from_tensor(w1.view(-1, 512), [128, 64])
-    w2 = TensorDescriptor.from_tensor(w2.view(-1, 2048), [128, 64])
-    q = TensorDescriptor.from_tensor(hq, [bm, 64])
-    q64 = TensorDescriptor.from_tensor(hq, [64, 64])
-    q32 = TensorDescriptor.from_tensor(hq, [32, 64])
+    _tma_input[(len(x),)](x, xq, xs, num_warps=1)
+    w1 = TensorDescriptor.from_tensor(w1.view(-1, 512), [128, bk])
+    w2 = TensorDescriptor.from_tensor(w2.view(-1, 2048), [128, bk])
+    q = TensorDescriptor.from_tensor(hq, [bm, bk])
+    q64 = q if hopper else TensorDescriptor.from_tensor(hq, [64, bk])
+    q32 = q if hopper else TensorDescriptor.from_tensor(hq, [32, bk])
     aq = x.new_empty((chunk, 512), dtype=_DTYPE)
     asc = x.new_empty(chunk, dtype=torch.float32)
-    a = TensorDescriptor.from_tensor(aq, [bm, 64])
-    a64 = TensorDescriptor.from_tensor(aq, [64, 64])
-    a32 = TensorDescriptor.from_tensor(aq, [32, 64])
+    a = TensorDescriptor.from_tensor(aq, [bm, bk])
+    a64 = a if hopper else TensorDescriptor.from_tensor(aq, [64, bk])
+    a32 = a if hopper else TensorDescriptor.from_tensor(aq, [32, bk])
     for start in range(0, m_max, chunk):
         rows = min(m_max - start, chunk)
-        _sm120_gather[(rows // 8,)](
+        _tma_gather[(rows // 8,)](
             xq, xs, src, nvb, aq, asc, start // bm, bm, num_warps=4
         )
-        _sm120_project[(rows // bm * 32,)](
-            a,
-            a64,
-            a32,
-            asc,
-            w1,
-            s1,
-            src,
-            blocks,
-            nvb,
-            hq,
-            hs,
-            gx,
-            start // bm,
-            1.702,
-            7.0,
-            True,
-            bm,
-            64,
-            64,
-            num_warps=4,
-            num_stages=3,
-        )
-        _sm120_project[(rows // bm * 4,)](
+        if fused:
+            up(aq, asc, packed_up, s1, blocks, nvb, hq, hs, gx, start // bm, rows, sms)
+        else:
+            _tma_project[(rows // bm * 32,)](
+                a,
+                a64,
+                a32,
+                asc,
+                w1,
+                s1,
+                src,
+                blocks,
+                nvb,
+                hq,
+                hs,
+                gx,
+                start // bm,
+                1.702,
+                7.0,
+                True,
+                bm,
+                64,
+                bk,
+                num_warps=4,
+                num_stages=2 if hopper else 3,
+            )
+        _tma_project[(rows // bm * 4,)](
             q,
             q64,
             q32,
@@ -401,7 +427,7 @@ def _sm120_run(x, src, blocks, nvb, weights, m_max, bm):
             False,
             bm,
             128,
-            64,
+            bk,
             num_warps=4,
             num_stages=3,
         )
@@ -411,7 +437,7 @@ def _sm120_run(x, src, blocks, nvb, weights, m_max, bm):
 def run_experts(x, src, blocks, nvb, weights, m_max, *, block_m):
     bm = block_m
     if len(weights) == 5:
-        return _sm120_run(x, src, blocks, nvb, weights, m_max, bm)
+        return _tma_run(x, src, blocks, nvb, weights, m_max, bm)
     w1, w2, s1, s2 = weights
     y = x.new_empty((m_max, 512))
     if not m_max:
