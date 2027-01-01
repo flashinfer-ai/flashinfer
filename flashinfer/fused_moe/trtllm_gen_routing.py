@@ -183,6 +183,7 @@ def get_trtllm_gen_routing_module():
         routing_method_type: int,
         norm_topk_prob: bool,
         enable_pdl: bool,
+        deterministic: bool = False,
     ) -> None:
         module.trtllm_gen_routing(
             routing_logits,
@@ -207,6 +208,7 @@ def get_trtllm_gen_routing_module():
             routing_method_type,
             norm_topk_prob,
             enable_pdl,
+            deterministic,
         )
 
     return SimpleNamespace(trtllm_gen_routing=trtllm_gen_routing)
@@ -289,6 +291,10 @@ def trtllm_gen_routing(
     direct id output in from-logits mode): permuted slot ``p`` lies in CTA
     tile ``p // tile_tokens_dim``, whose expert is
     ``cta_idx_xy_to_batch_idx[p // tile_tokens_dim] + local_expert_offset``.
+
+    With PyTorch deterministic algorithms enabled, standalone routing
+    assigns slots within each local expert in token order, then top-k order.
+    Expert selection and tile padding are unchanged.
     """
     device = routing_logits.device
     num_tokens, num_experts = routing_logits.shape
@@ -344,23 +350,11 @@ def trtllm_gen_routing(
         int(routing_method),
         norm_topk_prob,
         enable_pdl,
+        torch.are_deterministic_algorithms_enabled(),
     )
 
-    # Reconstruct expert ids from the permuted layout: slot p -> CTA tile
-    # p // tile_tokens_dim -> expert. cta_idx_xy_to_batch_idx holds the
-    # *local* expert index of each CTA tile. Slots with e2p < 0 (experts
-    # outside the local shard) get id -1.
-    e2p = expanded_idx_to_permuted_idx.long()
-    active = e2p >= 0
-    experts_of_cta = cta_idx_xy_to_batch_idx.long() + local_expert_offset
-    topk_ids = torch.where(
-        active,
-        experts_of_cta[e2p.clamp(min=0) // tile_tokens_dim],
-        torch.full_like(e2p, -1),
-    ).to(torch.int32)
-
     return TrtllmGenRoutingResult(
-        topk_ids=topk_ids,
+        topk_ids=topk_packed,
         topk_weights=topk_weights,
         total_num_padded_tokens=total_num_padded_tokens,
         expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,

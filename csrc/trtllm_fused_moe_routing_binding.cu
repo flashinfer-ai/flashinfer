@@ -15,6 +15,8 @@
  */
 #include <algorithm>
 #include <cstdint>
+#include <cub/block/block_scan.cuh>
+#include <type_traits>
 
 #include "flashinfer/trtllm/fused_moe/runner.h"
 #include "tvm_ffi_utils.h"
@@ -27,6 +29,136 @@ using RoutingMethodType = Routing::RoutingMethodType;
 using tvm::ffi::Optional;
 using tvm::ffi::TensorView;
 
+// Unpack global expert IDs from the permuted slot map directly into the
+// runner's topk_packed scratch buffer. Non-local assignments stay -1.
+__global__ void unpackExpertIds(int const* __restrict__ slots, int const* __restrict__ experts,
+                                int* __restrict__ ids, int routes, int tile_shift, int offset) {
+  int const i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < routes) {
+    int const slot = slots[i];
+    ids[i] = slot < 0 ? -1 : experts[slot >> tile_shift] + offset;
+  }
+}
+
+// Each active expert owns a contiguous run of tiles in cta_idx_xy_to_batch_idx.
+// Rank its routes in flattened token-major (then top-k) order without changing
+// tile boundaries, tile counts, or inter-expert padding.
+template <int ExpertsPerBlock>
+__global__ void orderExpertSlots(int const* __restrict__ ids, int const* __restrict__ experts,
+                                 int const* __restrict__ num_tiles_ptr, int* __restrict__ slots,
+                                 int* __restrict__ tokens, int routes, int top_k,
+                                 int num_local_experts, int tile_shift, int offset) {
+  static_assert(ExpertsPerBlock == 1 || ExpertsPerBlock == 4);
+  int const expert_base = static_cast<int>(blockIdx.x) * ExpertsPerBlock;
+  int const num_tiles = *num_tiles_ptr;
+
+  int base[ExpertsPerBlock];
+  bool any_active = false;
+#pragma unroll
+  for (int k = 0; k < ExpertsPerBlock; ++k) {
+    int const expert = expert_base + k;
+    if (expert >= num_local_experts) {
+      base[k] = -1;
+      continue;
+    }
+    int first = 0;
+    int last = num_tiles;
+    while (first < last) {
+      int const mid = (first + last) >> 1;
+      if (experts[mid] < expert) {
+        first = mid + 1;
+      } else {
+        last = mid;
+      }
+    }
+    if (first < num_tiles && experts[first] == expert) {
+      base[k] = first << tile_shift;
+      any_active = true;
+    } else {
+      base[k] = -1;
+    }
+  }
+  if (!any_active) return;
+
+  constexpr int kBlockSize = 256;
+  constexpr int kItems = 16;
+  // Each chunk spans at most kBlockSize * kItems = 4096 routes (< 2^16), so four
+  // independent 16-bit prefix sums pack without carry into one uint64_t scan.
+  using ScanType = std::conditional_t<ExpertsPerBlock == 1, int, uint64_t>;
+  using Scan = cub::BlockScan<ScanType, kBlockSize>;
+  __shared__ typename Scan::TempStorage temp;
+
+  bool const aligned_ids = (reinterpret_cast<uintptr_t>(ids) & 15u) == 0;
+  int const target_base = expert_base + offset;
+  for (int chunk = 0; chunk < routes; chunk += kBlockSize * kItems) {
+    int const start = chunk + static_cast<int>(threadIdx.x) * kItems;
+    int vals[kItems];
+    if (aligned_ids && start + kItems <= routes) {
+#pragma unroll
+      for (int j = 0; j < kItems; j += 4) {
+        int4 const v = *reinterpret_cast<int4 const*>(ids + start + j);
+        vals[j] = v.x;
+        vals[j + 1] = v.y;
+        vals[j + 2] = v.z;
+        vals[j + 3] = v.w;
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < kItems; ++j) {
+        vals[j] = (start + j < routes) ? ids[start + j] : -1;
+      }
+    }
+
+    unsigned masks[ExpertsPerBlock] = {};
+#pragma unroll
+    for (int j = 0; j < kItems; ++j) {
+      if constexpr (ExpertsPerBlock == 1) {
+        if (vals[j] == target_base) masks[0] |= 1u << j;
+      } else {
+        unsigned const rel = static_cast<unsigned>(vals[j] - target_base);
+        if (rel < static_cast<unsigned>(ExpertsPerBlock)) {
+          masks[rel] |= 1u << j;
+        }
+      }
+    }
+
+    ScanType thread_count = 0;
+#pragma unroll
+    for (int k = 0; k < ExpertsPerBlock; ++k) {
+      if constexpr (ExpertsPerBlock == 1) {
+        thread_count = __popc(masks[0]);
+      } else {
+        thread_count |= static_cast<uint64_t>(__popc(masks[k])) << (16 * k);
+      }
+    }
+
+    ScanType block_rank = 0;
+    ScanType block_total = 0;
+    Scan(temp).ExclusiveSum(thread_count, block_rank, block_total);
+
+#pragma unroll
+    for (int k = 0; k < ExpertsPerBlock; ++k) {
+      if (base[k] < 0) continue;
+      int rank = (ExpertsPerBlock == 1) ? static_cast<int>(block_rank)
+                                        : static_cast<int>((block_rank >> (16 * k)) & 0xFFFFu);
+      int const count = (ExpertsPerBlock == 1)
+                            ? static_cast<int>(block_total)
+                            : static_cast<int>((block_total >> (16 * k)) & 0xFFFFu);
+      unsigned mask = masks[k];
+      while (mask) {
+        int const i = start + __ffs(mask) - 1;
+        int const dst = base[k] + rank;
+        slots[i] = dst;
+        tokens[dst] = i / top_k;
+        ++rank;
+        mask &= mask - 1;
+      }
+      base[k] += count;
+    }
+    __syncthreads();
+  }
+}
+
 /*!
  * \brief Standalone TVM-FFI entry point for the trtllm-gen MoE routing stage.
  *
@@ -37,18 +169,21 @@ using tvm::ffi::TensorView;
  *
  *   routing_logits              : [num_tokens, num_experts] float32 or bfloat16
  *   routing_bias                : [num_experts] float32 or bfloat16 (optional)
- *   topk_packed                 : [num_tokens, top_k + num_fused_shared_experts] int32 (scratch)
- *                                 PackedScoreIdx pipeline scratch, layout (score << 16) | idx;
- *                                 contents are an internal intermediate, NOT the final selection
- *                                 (expert ids are reconstructed from the permutation in Python)
- *   topk_weights                : [num_tokens, top_k + num_fused_shared_experts] bfloat16 (output)
- *   expert_count_histogram      : [>= max(2 * total_num_experts, 512)] int32 (scratch/output)
- *   total_num_padded_tokens     : [1] int32 (output)
- *   expanded_idx_to_permuted_idx: [num_tokens, top_k + num_fused_shared_experts] int32 (output)
- *   permuted_idx_to_token_idx   : [>= max_num_padded_tokens] int32 (output)
+ *   topk_packed                 : [num_tokens, top_k + num_fused_shared_experts] int32
+ * (scratch/out) Used as PackedScoreIdx pipeline scratch during routing, then overwritten in-place
+ * with unpacked global expert IDs (-1 for experts outside the local shard). topk_weights :
+ * [num_tokens, top_k + num_fused_shared_experts] bfloat16 (output) expert_count_histogram      :
+ * [>= max(2 * total_num_experts, 512)] int32 (scratch/output) total_num_padded_tokens     : [1]
+ * int32 (output) expanded_idx_to_permuted_idx: [num_tokens, top_k + num_fused_shared_experts] int32
+ * (output) permuted_idx_to_token_idx   : [>= max_num_padded_tokens] int32 (output)
  *   cta_idx_xy_to_batch_idx     : [>= max_num_ctas] int32 (output)
  *   cta_idx_xy_to_mn_limit      : [>= max_num_ctas] int32 (output)
  *   num_non_exiting_ctas        : [1] int32 (output)
+ *
+ * When deterministic is true, per-expert slot indices in
+ * expanded_idx_to_permuted_idx and permuted_idx_to_token_idx are assigned in
+ * deterministic token-major (then top-k) order without changing expert
+ * selection or tile padding.
  *
  * The expert-weight output dtype is always bfloat16: Routing::Runner hard-codes
  * mDtypeOutput = Bfloat16 for every routing method (see
@@ -63,7 +198,8 @@ void trtllm_gen_routing(TensorView routing_logits, Optional<TensorView> routing_
                         int64_t top_k, int64_t num_fused_shared_experts, int64_t n_group,
                         int64_t topk_group, int64_t local_expert_offset, int64_t local_num_experts,
                         double routed_scaling_factor, int64_t tile_tokens_dim,
-                        int64_t routing_method_type, bool norm_topk_prob, bool enable_pdl) {
+                        int64_t routing_method_type, bool norm_topk_prob, bool enable_pdl,
+                        bool deterministic) {
   CHECK_INPUT(routing_logits);
   CHECK_DIM(2, routing_logits);
   TVM_FFI_ICHECK(routing_logits.dtype() == dl_float32 || routing_logits.dtype() == dl_bfloat16)
@@ -145,8 +281,6 @@ void trtllm_gen_routing(TensorView routing_logits, Optional<TensorView> routing_
     TVM_FFI_ICHECK(t.numel() >= min_numel)
         << name << " must have at least " << min_numel << " elements, got " << t.numel();
   };
-  // topk_packed is required pipeline scratch even though its contents are not
-  // surfaced (RoutingKernel.h: "required if the number of tokens is large").
   check_i32_output(topk_packed, "topk_packed", num_tokens * total_experts_per_token);
   check_i32_output(expert_count_histogram, "expert_count_histogram", histogram_size);
   check_i32_output(total_num_padded_tokens, "total_num_padded_tokens", 1);
@@ -187,6 +321,29 @@ void trtllm_gen_routing(TensorView routing_logits, Optional<TensorView> routing_
       /*useRoutingScalesOnInput=*/false, /*useDeepSeekFp8=*/false,
       static_cast<RoutingMethodType>(routing_method_type), stream, dtype_logits, norm_topk_prob,
       /*routing_replay_out=*/nullptr, enable_pdl);
+
+  auto* ids = static_cast<int*>(topk_packed.data_ptr());
+  auto* slots = static_cast<int*>(expanded_idx_to_permuted_idx.data_ptr());
+  auto* experts = static_cast<int*>(cta_idx_xy_to_batch_idx.data_ptr());
+  int const routes = static_cast<int>(num_tokens * total_experts_per_token);
+  int const shift = __builtin_ctzll(static_cast<unsigned long long>(tile_tokens_dim));
+  unpackExpertIds<<<(routes + 255) / 256, 256, 0, stream>>>(slots, experts, ids, routes, shift,
+                                                            static_cast<int>(local_expert_offset));
+  if (deterministic) {
+    int const num_local = static_cast<int>(local_num_experts + num_fused_shared_experts);
+    auto* num_tiles = static_cast<int const*>(num_non_exiting_ctas.data_ptr());
+    auto* tokens = static_cast<int*>(permuted_idx_to_token_idx.data_ptr());
+    if (num_local >= 256) {
+      orderExpertSlots<4><<<(num_local + 3) / 4, 256, 0, stream>>>(
+          ids, experts, num_tiles, slots, tokens, routes, static_cast<int>(total_experts_per_token),
+          num_local, shift, static_cast<int>(local_expert_offset));
+    } else {
+      orderExpertSlots<1><<<num_local, 256, 0, stream>>>(
+          ids, experts, num_tiles, slots, tokens, routes, static_cast<int>(total_experts_per_token),
+          num_local, shift, static_cast<int>(local_expert_offset));
+    }
+  }
+  TVM_FFI_ICHECK_EQ(cudaGetLastError(), cudaSuccess) << "Failed to assemble routing maps";
 }
 
 }  // namespace flashinfer::trtllm_gen_routing
