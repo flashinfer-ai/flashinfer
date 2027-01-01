@@ -800,8 +800,11 @@ output = layer.forward(tensors, workspace=workspace)
 
 Repeat for representative live-token buckets; use `--skew` for skewed routing.
 `layer.live_token_buckets(1024)` lists the cached buckets. Calls without a
-workspace handle use the layer's default capacity profile; they do not select
-a live-token profile from the incoming batch automatically.
+workspace handle use the layer's default capacity profile unless they set
+`MoEEpTensors.runtime_max_tokens_per_rank`, the step's maximum live token count
+over the EP ranks. The hint selects the cached bucket by the same lookup rule;
+the first eager call with each selected bucket creates its workspace on all EP
+ranks, so warm every expected hint before CUDA graph capture.
 `FLASHINFER_MOE_EP_KNOB_CACHE` controls the cache path (`off` disables it).
 Entries require matching GPU/SM count, CUDA/Torch/DSL compiler stack, compiler
 options, implementation revision, operation attributes and EP geometry.
