@@ -7,6 +7,7 @@
 #include <cuda_fp4.h>
 #endif
 
+#include <cuda/atomic>
 #include <cuda/std/limits>
 #include <cuda/std/optional>
 #include <tuple>
@@ -1093,24 +1094,41 @@ struct SyncComm {
   __device__ __forceinline__ SyncComm(void** workspace) {
     counter_ptr = &reinterpret_cast<int*>(workspace[NRanks * 3])[0];
     flag_ptr = &reinterpret_cast<int*>(workspace[NRanks * 3])[1];
-    flag_value = *flag_ptr;
     for (int r = 0; r < NRanks; ++r) {
       comm_bufs[r] = workspace[r];
       barrier_flags[r] = workspace[NRanks + r];
     }
-    __syncthreads();
+    __shared__ int s_flag_value;
+#if defined(__CUDA_ARCH__)
     if (threadIdx.x == 0) {
-      atomicAdd(counter_ptr, 1);
+      cuda::atomic_ref<int, cuda::thread_scope_device> flag_ref(*flag_ptr);
+      s_flag_value = flag_ref.load(cuda::memory_order_relaxed);
     }
+    __syncthreads();
+    flag_value = s_flag_value;
+    if (threadIdx.x == 0) {
+      cuda::atomic_ref<int, cuda::thread_scope_device> counter_ref(*counter_ptr);
+      counter_ref.fetch_add(1, cuda::memory_order_release);
+    }
+#else
+    (void)s_flag_value;
+    flag_value = 0;
+#endif
   }
 
   __device__ __forceinline__ void update(int new_flag_value) {
+#if defined(__CUDA_ARCH__)
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-      while (*reinterpret_cast<int volatile*>(counter_ptr) != gridDim.x) {
+      cuda::atomic_ref<int, cuda::thread_scope_device> counter_ref(*counter_ptr);
+      while (counter_ref.load(cuda::memory_order_acquire) != static_cast<int>(gridDim.x)) {
       }
-      *flag_ptr = new_flag_value;
-      *counter_ptr = 0;
+      cuda::atomic_ref<int, cuda::thread_scope_device> flag_ref(*flag_ptr);
+      flag_ref.store(new_flag_value, cuda::memory_order_relaxed);
+      counter_ref.store(0, cuda::memory_order_relaxed);
     }
+#else
+    (void)new_flag_value;
+#endif
   }
 
   int* counter_ptr;
@@ -1131,9 +1149,27 @@ struct LamportComm {
     // which count bf16 / fp16 elements, so the unit is fixed at 2 bytes; readers round it up to
     // whole 16-byte stores.
     clear_ptr = &reinterpret_cast<int*>(workspace[NRanks * 3])[4];
-    flag_value = *flag_ptr;
     int comm_size = reinterpret_cast<int*>(workspace[NRanks * 3])[3];
-    clear_size = *clear_ptr;
+    __shared__ int s_meta[2];
+#if defined(__CUDA_ARCH__)
+    if (threadIdx.x == 0) {
+      cuda::atomic_ref<int, cuda::thread_scope_device> flag_ref(*flag_ptr);
+      cuda::atomic_ref<int, cuda::thread_scope_device> clear_ref(*clear_ptr);
+      s_meta[0] = flag_ref.load(cuda::memory_order_relaxed);
+      s_meta[1] = clear_ref.load(cuda::memory_order_relaxed);
+    }
+    __syncthreads();
+    flag_value = s_meta[0];
+    clear_size = s_meta[1];
+    if (threadIdx.x == 0) {
+      cuda::atomic_ref<int, cuda::thread_scope_device> counter_ref(*counter_ptr);
+      counter_ref.fetch_add(1, cuda::memory_order_release);
+    }
+#else
+    (void)s_meta;
+    flag_value = 0;
+    clear_size = 0;
+#endif
     int data_offset = flag_value % 3;
     int clear_offset = (flag_value + 2) % 3;
     for (int r = 0; r < NRanks; ++r) {
@@ -1142,20 +1178,23 @@ struct LamportComm {
     }
     clear_buf = reinterpret_cast<uint8_t*>(workspace[2 * NRanks + rank]) +
                 static_cast<int64_t>(clear_offset) * comm_size;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      atomicAdd(counter_ptr, 1);
-    }
   }
 
   __device__ __forceinline__ void update(int new_clear_size) {
+#if defined(__CUDA_ARCH__)
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-      while (*reinterpret_cast<int volatile*>(counter_ptr) != gridDim.x) {
+      cuda::atomic_ref<int, cuda::thread_scope_device> counter_ref(*counter_ptr);
+      while (counter_ref.load(cuda::memory_order_acquire) != static_cast<int>(gridDim.x)) {
       }
-      *flag_ptr = (flag_value + 1) % 3;
-      *clear_ptr = new_clear_size;
-      *counter_ptr = 0;
+      cuda::atomic_ref<int, cuda::thread_scope_device> flag_ref(*flag_ptr);
+      cuda::atomic_ref<int, cuda::thread_scope_device> clear_ref(*clear_ptr);
+      flag_ref.store((flag_value + 1) % 3, cuda::memory_order_relaxed);
+      clear_ref.store(new_clear_size, cuda::memory_order_relaxed);
+      counter_ref.store(0, cuda::memory_order_relaxed);
     }
+#else
+    (void)new_clear_size;
+#endif
   }
 
   int* counter_ptr;
