@@ -428,7 +428,9 @@ __global__ void __launch_bounds__(vertical_constants::NUM_WARPS * 32, 2)
   auto const* __restrict__ state_batch_indices =
       reinterpret_cast<stateIndex_t const*>(params.state_batch_indices);
   auto const state_batch =
-      state_batch_indices ? (int64_t)state_batch_indices[batch] : (int64_t)batch;
+      state_batch_indices
+          ? (int64_t)state_batch_indices[batch * params.state_batch_indices_stride_batch]
+          : (int64_t)batch;
   bool const is_pad = (state_batch == (int64_t)params.pad_slot_id);
 
   // ── Init barriers (warp 0, lane 0) ──────────────────────────────────────
