@@ -3541,7 +3541,7 @@ class Sm100W4A16GroupedGemmKernel:
         a_scale_m_mode = max(cta_tile_shape_mnk[0] // _NVFP4_SCALE_GRANULARITY_M, 1)
         a_scale_bytes_per_stage = cute.round_up(
             cute.size_in_bytes(
-                tiled_mma.op.a_dtype,
+                self.a_scale_dtype,
                 cute.make_layout((a_scale_m_mode, a_scale_k_mode)),
             ),
             smem_buffer_align_bytes,
@@ -3551,12 +3551,18 @@ class Sm100W4A16GroupedGemmKernel:
             if use_dynamic_scheduler and cute.size(self.cluster_shape_mn) > 1
             else 0
         )
-        carveout_smem_bytes = (
+        # SharedStorage sits at SMEM offset 0 before the first 1024-byte-aligned
+        # tensor buffer; reserve one aligned block so barrier/metadata padding
+        # never overflows SMEM capacity when stage counts increase.
+        storage_header_bytes = cute.round_up(
             bytes_per_pipeline_stage * accumulator_stage_count
-            + c_bytes
-            + finalize_metadata_bytes
             + tile_info_bytes
             + sched_broadcast_bytes
+            + 32,
+            smem_buffer_align_bytes,
+        )
+        carveout_smem_bytes = (
+            storage_header_bytes + c_bytes + finalize_metadata_bytes
         )
 
         # Compute transform stages if A is in TMEM
@@ -3675,7 +3681,15 @@ class Sm100W4A16GroupedGemmKernel:
             cluster_shape_mnl,
             raster_along_m=raster_along_m,
         )
-        grid = (cluster_shape_mn[0], cluster_shape_mn[1], max_active_clusters)
+        num_problem_clusters = cute.size(tile_sched_params.problem_layout_ncluster_mnl)
+        grid_z = cutlass.max(
+            cutlass.Int32(1),
+            cutlass.min(
+                cutlass.Int32(max_active_clusters),
+                cutlass.Int32(num_problem_clusters),
+            ),
+        )
+        grid = (cluster_shape_mn[0], cluster_shape_mn[1], grid_z)
         return tile_sched_params, grid
 
     @staticmethod

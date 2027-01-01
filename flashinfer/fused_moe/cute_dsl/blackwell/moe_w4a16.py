@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Dict, Optional, Tuple
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -32,6 +33,7 @@ from flashinfer.tllm_enums import (
     DEFAULT_SWIGLU_BETA,
     DEFAULT_SWIGLU_LIMIT,
 )
+from flashinfer.utils import get_compute_capability
 
 from .moe_finalize import moe_unpermute
 from .moe_scheduler import (
@@ -56,12 +58,18 @@ DEFAULT_W4A16_MOE_TACTIC: W4A16MoeTactic = (
 @dataclass
 class _W4A16Workspace:
     moe_sort_buffers: Dict[str, torch.Tensor]
-    hidden_workspace: torch.Tensor
+    hidden_workspace: Optional[torch.Tensor]
     intermediate: torch.Tensor
 
 
 _kernel_cache: Dict[Tuple, object] = {}
 _gated_weight_group_size_cache: Dict[Tuple[Optional[int], bool], int] = {}
+
+
+def _w4a16_ptr(address, dtype, alignment: int = 16):
+    if address is None or not isinstance(address, int):
+        return address
+    return make_ptr(dtype, address, cutlass.AddressSpace.gmem, assumed_align=alignment)
 
 
 def _get_gated_weight_group_size(device: torch.device, swap_ab: bool) -> int:
@@ -115,6 +123,7 @@ def _get_workspace(
     num_local_experts: int,
     intermediate_size: int,
     route_tile: int,
+    use_fused_finalize: bool = False,
 ) -> _W4A16Workspace:
     num_tokens = int(x.size(0))
     route_slots = get_max_num_permuted_tokens(
@@ -132,8 +141,12 @@ def _get_workspace(
         # Match the established W4A4 wrapper path: scratch tensors are local to
         # one invocation, so PyTorch's caching allocator can reuse them across
         # sequential layers and its private graph pool owns captured addresses.
-        hidden_workspace=torch.empty(
-            (route_slots, x.size(1)), dtype=torch.bfloat16, device=x.device
+        hidden_workspace=(
+            None
+            if use_fused_finalize
+            else torch.empty(
+                (route_slots, x.size(1)), dtype=torch.bfloat16, device=x.device
+            )
         ),
         intermediate=torch.empty(
             (route_slots, intermediate_size),
@@ -177,6 +190,7 @@ def _get_compiled_kernel(
     raster_along_m: bool,
     gated_weight_group_size: int,
     gather_input: bool,
+    compute_capability: Optional[Tuple[int, int]] = None,
 ):
     mma_tiler_m, route_tile, mma_tiler_k = mma_tiler_mnk
     use_2cta_instrs = mma_tiler_m == 256
@@ -184,6 +198,7 @@ def _get_compiled_kernel(
     m_cluster_aligned = m > 0 and m % (cta_tile_m * cluster_shape_mn[0]) == 0
     transform_fragment_size = 128
     cache_key = (
+        compute_capability,
         num_local_experts,
         m,
         k,
@@ -237,32 +252,36 @@ def _get_compiled_kernel(
             gather_input=gather_input,
             gather_top_k=top_k if gather_input else 1,
         )
+        compile_options = (
+            "--enable-tvm-ffi --ptxas-options='-maxrregcount=96'"
+            if kernel.threads_per_cta > 512
+            else "--enable-tvm-ffi"
+        )
+        compile_stream = (
+            cuda.CUstream(stream) if isinstance(stream, int) else stream
+        )
         compile_fn = partial(
             cute.compile,
             kernel.wrapper,
-            weight_ptr,
-            weight_sf_ptr,
-            activation_ptr,
-            tile_idx_to_expert_idx_ptr,
-            tile_idx_to_mn_limit_ptr,
-            num_non_exiting_tiles_ptr,
-            alpha_ptr,
-            output_ptr,
-            permuted_idx_to_expanded_idx_ptr,
-            token_final_scales_ptr,
-            sched_counter_ptr,
+            _w4a16_ptr(weight_ptr, cutlass.Float4E2M1FN, 32),
+            _w4a16_ptr(weight_sf_ptr, cutlass.Float8E4M3FN, 16),
+            _w4a16_ptr(activation_ptr, cutlass.BFloat16, 16),
+            _w4a16_ptr(tile_idx_to_expert_idx_ptr, cutlass.Int32, 16),
+            _w4a16_ptr(tile_idx_to_mn_limit_ptr, cutlass.Int32, 16),
+            _w4a16_ptr(num_non_exiting_tiles_ptr, cutlass.Int32, 16),
+            _w4a16_ptr(alpha_ptr, cutlass.Float32, 16),
+            _w4a16_ptr(output_ptr, cutlass.BFloat16, 32),
+            _w4a16_ptr(permuted_idx_to_expanded_idx_ptr, cutlass.Int32, 16),
+            _w4a16_ptr(token_final_scales_ptr, cutlass.Float32, 16),
+            _w4a16_ptr(sched_counter_ptr, cutlass.Int32, 8),
             m,
             n,
             k,
             num_tokens,
             top_k,
             max_active_clusters=max_active_clusters,
-            stream=stream,
-            options=(
-                "--ptxas-options='-maxrregcount=96'"
-                if kernel.threads_per_cta > 512
-                else ""
-            ),
+            stream=compile_stream,
+            options=compile_options,
         )
         compiled = _compile_in_process(compile_fn)
         _kernel_cache[cache_key] = compiled
@@ -278,6 +297,9 @@ def _prepare_sched_counter(
     tactic: W4A16GemmTactic,
     max_active_clusters: int,
     slot: int,
+    cur_dev: Optional[int] = None,
+    stream_id: Optional[int] = None,
+    is_capturing: Optional[bool] = None,
 ) -> Tuple[bool, Optional[torch.Tensor], Optional[torch.cuda.Event]]:
     use_dynamic = _uses_dynamic_scheduler(
         m=m,
@@ -289,7 +311,13 @@ def _prepare_sched_counter(
     )
     if not use_dynamic:
         return False, None, None
-    counter, event = _acquire_sched_counter(device, slot=slot)
+    counter, event = _acquire_sched_counter(
+        device,
+        slot=slot,
+        cur_dev=cur_dev,
+        stream_id=stream_id,
+        is_capturing=is_capturing,
+    )
     return True, counter, event
 
 
@@ -322,6 +350,10 @@ def _run_grouped_gemm(
     use_dynamic_scheduler: Optional[bool] = None,
     max_active_clusters: Optional[int] = None,
     gated_weight_group_size: Optional[int] = None,
+    _main_stream: Optional[torch.cuda.Stream] = None,
+    _stream_int: Optional[int] = None,
+    _cur_dev: Optional[int] = None,
+    _compute_capability: Optional[Tuple[int, int]] = None,
 ) -> None:
     if gated_weight_group_size is None:
         gated_weight_group_size = _get_gated_weight_group_size(weight.device, swap_ab)
@@ -344,86 +376,48 @@ def _run_grouped_gemm(
         )
     if use_dynamic_scheduler and sched_counter is None:
         sched_counter, sched_counter_event = _acquire_sched_counter(
-            weight.device, slot=0 if activation_type is not None else 1
+            weight.device,
+            slot=0 if activation_type is not None else 1,
+            cur_dev=_cur_dev,
+            stream_id=_stream_int,
         )
-    weight_ptr = make_ptr(
-        cutlass.Float4E2M1FN,
-        weight.data_ptr(),
-        cute.AddressSpace.gmem,
-        assumed_align=32,
-    )
-    weight_sf_ptr = make_ptr(
-        cutlass.Float8E4M3FN,
-        weight_sf.data_ptr(),
-        cute.AddressSpace.gmem,
-        assumed_align=16,
-    )
-    activation_ptr = make_ptr(
-        cutlass.BFloat16,
-        activations.data_ptr(),
-        cute.AddressSpace.gmem,
-        assumed_align=16,
-    )
-    tile_idx_to_expert_idx_ptr = make_ptr(
-        cutlass.Int32,
-        tile_idx_to_expert_idx.data_ptr(),
-        cute.AddressSpace.gmem,
-        assumed_align=16,
-    )
-    tile_idx_to_mn_limit_ptr = make_ptr(
-        cutlass.Int32,
-        tile_idx_to_mn_limit.data_ptr(),
-        cute.AddressSpace.gmem,
-        assumed_align=16,
-    )
-    num_non_exiting_tiles_ptr = make_ptr(
-        cutlass.Int32,
-        num_non_exiting_tiles.data_ptr(),
-        cute.AddressSpace.gmem,
-        assumed_align=16,
-    )
-    alpha_ptr = make_ptr(
-        cutlass.Float32,
-        alpha.data_ptr(),
-        cute.AddressSpace.gmem,
-        assumed_align=16,
-    )
-    output_ptr = make_ptr(
-        cutlass.BFloat16,
-        output.data_ptr(),
-        cute.AddressSpace.gmem,
-        assumed_align=32,
-    )
+    weight_ptr = weight.data_ptr()
+    weight_sf_ptr = weight_sf.data_ptr()
+    activation_ptr = activations.data_ptr()
+    tile_idx_to_expert_idx_ptr = tile_idx_to_expert_idx.data_ptr()
+    tile_idx_to_mn_limit_ptr = tile_idx_to_mn_limit.data_ptr()
+    num_non_exiting_tiles_ptr = num_non_exiting_tiles.data_ptr()
+    alpha_ptr = alpha.data_ptr()
+    output_ptr = output.data_ptr()
     permuted_idx_to_expanded_idx_ptr = (
-        make_ptr(
-            cutlass.Int32,
-            permuted_idx_to_expanded_idx.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        )
+        permuted_idx_to_expanded_idx.data_ptr()
         if permuted_idx_to_expanded_idx is not None
         else None
     )
     token_final_scales_ptr = (
-        make_ptr(
-            cutlass.Float32,
-            token_final_scales.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        )
-        if token_final_scales is not None
-        else None
+        token_final_scales.data_ptr() if token_final_scales is not None else None
     )
     sched_counter_ptr = (
-        make_ptr(
-            cutlass.Int32,
-            sched_counter.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=8,
-        )
+        sched_counter.data_ptr()
         if use_dynamic_scheduler and sched_counter is not None
         else None
     )
+    if (weight_ptr | output_ptr) % 32:
+        raise ValueError("weight and output must be 32-byte aligned")
+    align16_bits = (
+        weight_sf_ptr
+        | activation_ptr
+        | tile_idx_to_expert_idx_ptr
+        | tile_idx_to_mn_limit_ptr
+        | num_non_exiting_tiles_ptr
+        | alpha_ptr
+        | (permuted_idx_to_expanded_idx_ptr or 0)
+        | (token_final_scales_ptr or 0)
+    )
+    if align16_bits % 16:
+        raise ValueError("scale, activation, and metadata tensors must be 16-byte aligned")
+    if sched_counter_ptr is not None and sched_counter_ptr % 8:
+        raise ValueError("scheduler counter must be 8-byte aligned")
     num_tokens = (
         int(activations.size(0))
         if gather_input
@@ -440,12 +434,25 @@ def _run_grouped_gemm(
     )
 
     dev_idx = weight.device.index
-    prev_dev = torch.cuda.current_device()
+    prev_dev = torch.cuda.current_device() if _cur_dev is None else _cur_dev
     switch_dev = dev_idx is not None and dev_idx != prev_dev
     if switch_dev:
         torch.cuda.set_device(dev_idx)
     try:
-        stream = current_cuda_stream()
+        if _stream_int is not None:
+            stream_int = _stream_int
+            current_stream = _main_stream
+        elif _main_stream is not None:
+            current_stream = _main_stream
+            stream_int = current_stream.cuda_stream
+        else:
+            current_stream = torch.cuda.current_stream(weight.device)
+            stream_int = current_stream.cuda_stream
+        cc = (
+            get_compute_capability(weight.device)
+            if _compute_capability is None
+            else _compute_capability
+        )
         compiled = _get_compiled_kernel(
             num_local_experts,
             weight_ptr,
@@ -465,7 +472,7 @@ def _run_grouped_gemm(
             num_tokens,
             top_k,
             max_active_clusters,
-            stream,
+            stream_int,
             activation_type,
             swiglu_alpha,
             swiglu_beta,
@@ -480,6 +487,7 @@ def _run_grouped_gemm(
             raster_along_m,
             gated_weight_group_size,
             gather_input,
+            compute_capability=cc,
         )
         compiled(
             weight_ptr,
@@ -495,10 +503,12 @@ def _run_grouped_gemm(
             sched_counter_ptr,
             n,
             num_tokens,
-            stream=stream,
+            stream_int,
         )
         if sched_counter_event is not None:
-            sched_counter_event.record(torch.cuda.current_stream(weight.device))
+            if current_stream is None:
+                current_stream = torch.cuda.current_stream(weight.device)
+            sched_counter_event.record(current_stream)
     finally:
         if switch_dev:
             torch.cuda.set_device(prev_dev)
@@ -557,139 +567,178 @@ def launch_w4a16_moe(
         num_local_experts,
         intermediate_size,
         route_tile,
-    )
-    dev_idx = x.device.index
-    gated_weight_group_size = _get_gated_weight_group_size(x.device, swap_ab)
-    num_tokens = int(x.size(0))
-    route_slots = int(workspace.intermediate.size(0))
-    gemm1_cluster_size = gemm1_tactic[1][0] * gemm1_tactic[1][1]
-    gemm2_cluster_size = gemm2_tactic[1][0] * gemm2_tactic[1][1]
-    gemm1_max_active_clusters = get_max_active_clusters(gemm1_cluster_size, dev_idx)
-    gemm2_max_active_clusters = (
-        gemm1_max_active_clusters
-        if gemm2_cluster_size == gemm1_cluster_size
-        else get_max_active_clusters(gemm2_cluster_size, dev_idx)
-    )
-    gemm1_use_dynamic, gemm1_sched_counter, gemm1_sched_event = _prepare_sched_counter(
-        x.device,
-        int(w1_weight.size(1)),
-        route_slots,
-        int(w1_weight.size(2)) * 2,
-        num_tokens,
-        gemm1_tactic,
-        gemm1_max_active_clusters,
-        slot=0,
-    )
-    gemm2_use_dynamic, gemm2_sched_counter, gemm2_sched_event = _prepare_sched_counter(
-        x.device,
-        int(w2_weight.size(1)),
-        route_slots,
-        intermediate_size,
-        num_tokens,
-        gemm2_tactic,
-        gemm2_max_active_clusters,
-        slot=1,
-    )
-
-    (
-        tile_idx_to_expert_idx,
-        tile_idx_to_mn_limit,
-        expanded_idx_to_permuted_idx,
-        permuted_idx_to_expanded_idx,
-        _,
-        num_non_exiting_tiles,
-    ) = moe_sort(
-        token_selected_experts=token_selected_experts,
-        token_final_scales=token_final_scales,
-        num_experts=num_experts,
-        top_k=top_k,
-        local_expert_offset=local_expert_offset,
-        num_local_experts=num_local_experts,
-        tile_tokens_dim=route_tile,
-        enable_pdl=enable_pdl,
-        **workspace.moe_sort_buffers,
-    )
-    hidden_workspace = workspace.hidden_workspace
-    intermediate = workspace.intermediate
-    _run_grouped_gemm(
-        weight=w1_weight,
-        weight_sf=w1_weight_sf,
-        activations=x,
-        tile_idx_to_expert_idx=tile_idx_to_expert_idx,
-        tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-        num_non_exiting_tiles=num_non_exiting_tiles,
-        alpha=w1_alpha,
-        output=intermediate,
-        num_local_experts=num_local_experts,
-        activation_type=activation_type,
-        swiglu_alpha=swiglu_alpha,
-        swiglu_beta=swiglu_beta,
-        swiglu_limit=swiglu_limit,
-        situ_beta=situ_beta,
-        situ_linear_beta=situ_linear_beta,
-        use_fused_finalize=False,
-        permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-        token_final_scales=None,
-        enable_pdl=enable_pdl,
-        tactic=gemm1_tactic,
-        swap_ab=swap_ab,
-        gather_input=True,
-        gather_top_k=top_k,
-        sched_counter=gemm1_sched_counter,
-        sched_counter_event=gemm1_sched_event,
-        use_dynamic_scheduler=gemm1_use_dynamic,
-        max_active_clusters=gemm1_max_active_clusters,
-        gated_weight_group_size=gated_weight_group_size,
-    )
-    gemm2_output = moe_output if use_fused_finalize else hidden_workspace
-    if use_fused_finalize:
-        moe_output_memset_inplace(moe_output)
-    _run_grouped_gemm(
-        weight=w2_weight,
-        weight_sf=w2_weight_sf,
-        activations=intermediate,
-        tile_idx_to_expert_idx=tile_idx_to_expert_idx,
-        tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-        num_non_exiting_tiles=num_non_exiting_tiles,
-        alpha=w2_alpha,
-        output=gemm2_output,
-        num_local_experts=num_local_experts,
-        activation_type=None,
-        swiglu_alpha=DEFAULT_SWIGLU_ALPHA,
-        swiglu_beta=DEFAULT_SWIGLU_BETA,
-        swiglu_limit=DEFAULT_SWIGLU_LIMIT,
-        situ_beta=None,
-        situ_linear_beta=None,
         use_fused_finalize=use_fused_finalize,
-        permuted_idx_to_expanded_idx=(
-            permuted_idx_to_expanded_idx if use_fused_finalize else None
-        ),
-        token_final_scales=token_final_scales if use_fused_finalize else None,
-        enable_pdl=enable_pdl,
-        tactic=gemm2_tactic,
-        swap_ab=swap_ab,
-        gather_input=False,
-        gather_top_k=1,
-        sched_counter=gemm2_sched_counter,
-        sched_counter_event=gemm2_sched_event,
-        use_dynamic_scheduler=gemm2_use_dynamic,
-        max_active_clusters=gemm2_max_active_clusters,
-        gated_weight_group_size=gated_weight_group_size,
     )
-    if not use_fused_finalize:
-        moe_unpermute(
-            permuted_input=gemm2_output,
-            output=moe_output,
-            expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
-            topk_scales=token_final_scales,
-            num_tokens=int(x.size(0)),
-            top_k=top_k,
-            enable_pdl=enable_pdl,
-            expected_active_slots=max(
-                1, (top_k * num_local_experts) // max(num_experts, 1)
-            ),
+    device = x.device
+    dev_idx = device.index
+    prev_dev = torch.cuda.current_device()
+    active_dev = dev_idx if dev_idx is not None else prev_dev
+    switch_dev = dev_idx is not None and dev_idx != prev_dev
+    if switch_dev:
+        torch.cuda.set_device(dev_idx)
+    try:
+        main_stream = torch.cuda.current_stream(device)
+        stream_int = main_stream.cuda_stream
+        is_capturing = torch.cuda.is_current_stream_capturing()
+        cc = get_compute_capability(device)
+        gated_weight_group_size = _get_gated_weight_group_size(device, swap_ab)
+        num_tokens = int(x.size(0))
+        route_slots = int(workspace.intermediate.size(0))
+        gemm1_cluster_size = gemm1_tactic[1][0] * gemm1_tactic[1][1]
+        gemm2_cluster_size = gemm2_tactic[1][0] * gemm2_tactic[1][1]
+        gemm1_max_active_clusters = get_max_active_clusters(gemm1_cluster_size, dev_idx)
+        gemm2_max_active_clusters = (
+            gemm1_max_active_clusters
+            if gemm2_cluster_size == gemm1_cluster_size
+            else get_max_active_clusters(gemm2_cluster_size, dev_idx)
         )
-    return moe_output
+        gemm1_use_dynamic, gemm1_sched_counter, gemm1_sched_event = (
+            _prepare_sched_counter(
+                device,
+                int(w1_weight.size(1)),
+                route_slots,
+                int(w1_weight.size(2)) * 2,
+                num_tokens,
+                gemm1_tactic,
+                gemm1_max_active_clusters,
+                slot=0,
+                cur_dev=active_dev,
+                stream_id=stream_int,
+                is_capturing=is_capturing,
+            )
+        )
+        gemm2_use_dynamic, gemm2_sched_counter, gemm2_sched_event = (
+            _prepare_sched_counter(
+                device,
+                int(w2_weight.size(1)),
+                route_slots,
+                intermediate_size,
+                num_tokens,
+                gemm2_tactic,
+                gemm2_max_active_clusters,
+                slot=1,
+                cur_dev=active_dev,
+                stream_id=stream_int,
+                is_capturing=is_capturing,
+            )
+        )
+
+        (
+            tile_idx_to_expert_idx,
+            tile_idx_to_mn_limit,
+            expanded_idx_to_permuted_idx,
+            permuted_idx_to_expanded_idx,
+            _,
+            num_non_exiting_tiles,
+        ) = moe_sort(
+            token_selected_experts=token_selected_experts,
+            token_final_scales=token_final_scales,
+            num_experts=num_experts,
+            top_k=top_k,
+            local_expert_offset=local_expert_offset,
+            num_local_experts=num_local_experts,
+            tile_tokens_dim=route_tile,
+            enable_pdl=enable_pdl,
+            _main_stream=main_stream,
+            **workspace.moe_sort_buffers,
+        )
+        hidden_workspace = workspace.hidden_workspace
+        intermediate = workspace.intermediate
+        _run_grouped_gemm(
+            weight=w1_weight,
+            weight_sf=w1_weight_sf,
+            activations=x,
+            tile_idx_to_expert_idx=tile_idx_to_expert_idx,
+            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
+            num_non_exiting_tiles=num_non_exiting_tiles,
+            alpha=w1_alpha,
+            output=intermediate,
+            num_local_experts=num_local_experts,
+            activation_type=activation_type,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            swiglu_limit=swiglu_limit,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            use_fused_finalize=False,
+            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
+            token_final_scales=None,
+            enable_pdl=enable_pdl,
+            tactic=gemm1_tactic,
+            swap_ab=swap_ab,
+            gather_input=True,
+            gather_top_k=top_k,
+            sched_counter=gemm1_sched_counter,
+            sched_counter_event=gemm1_sched_event,
+            use_dynamic_scheduler=gemm1_use_dynamic,
+            max_active_clusters=gemm1_max_active_clusters,
+            gated_weight_group_size=gated_weight_group_size,
+            _main_stream=main_stream,
+            _stream_int=stream_int,
+            _cur_dev=active_dev,
+            _compute_capability=cc,
+        )
+        if use_fused_finalize:
+            gemm2_output = moe_output
+            moe_output_memset_inplace(moe_output)
+        else:
+            assert hidden_workspace is not None
+            gemm2_output = hidden_workspace
+        _run_grouped_gemm(
+            weight=w2_weight,
+            weight_sf=w2_weight_sf,
+            activations=intermediate,
+            tile_idx_to_expert_idx=tile_idx_to_expert_idx,
+            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
+            num_non_exiting_tiles=num_non_exiting_tiles,
+            alpha=w2_alpha,
+            output=gemm2_output,
+            num_local_experts=num_local_experts,
+            activation_type=None,
+            swiglu_alpha=DEFAULT_SWIGLU_ALPHA,
+            swiglu_beta=DEFAULT_SWIGLU_BETA,
+            swiglu_limit=DEFAULT_SWIGLU_LIMIT,
+            situ_beta=None,
+            situ_linear_beta=None,
+            use_fused_finalize=use_fused_finalize,
+            permuted_idx_to_expanded_idx=(
+                permuted_idx_to_expanded_idx if use_fused_finalize else None
+            ),
+            token_final_scales=token_final_scales if use_fused_finalize else None,
+            enable_pdl=enable_pdl,
+            tactic=gemm2_tactic,
+            swap_ab=swap_ab,
+            gather_input=False,
+            gather_top_k=1,
+            sched_counter=gemm2_sched_counter,
+            sched_counter_event=gemm2_sched_event,
+            use_dynamic_scheduler=gemm2_use_dynamic,
+            max_active_clusters=gemm2_max_active_clusters,
+            gated_weight_group_size=gated_weight_group_size,
+            _main_stream=main_stream,
+            _stream_int=stream_int,
+            _cur_dev=active_dev,
+            _compute_capability=cc,
+        )
+        if not use_fused_finalize:
+            moe_unpermute(
+                permuted_input=gemm2_output,
+                output=moe_output,
+                expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
+                topk_scales=token_final_scales,
+                num_tokens=num_tokens,
+                top_k=top_k,
+                enable_pdl=enable_pdl,
+                expected_active_slots=max(
+                    1, (top_k * num_local_experts) // max(num_experts, 1)
+                ),
+                _stream_int=stream_int,
+                _cur_dev=active_dev,
+            )
+        return moe_output
+    finally:
+        if switch_dev:
+            torch.cuda.set_device(prev_dev)
 
 
 __all__ = ["launch_w4a16_moe"]

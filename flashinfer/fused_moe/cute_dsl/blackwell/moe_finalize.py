@@ -396,6 +396,9 @@ def moe_unpermute(
     enable_pdl: bool = False,
     input_is_expanded: bool = False,
     expected_active_slots: int | None = None,
+    _main_stream: torch.cuda.Stream | None = None,
+    _stream_int: int | None = None,
+    _cur_dev: int | None = None,
 ) -> None:
     """Reduce BF16 expert rows in ascending top-k order using FP32 FMA.
 
@@ -474,36 +477,41 @@ def moe_unpermute(
     )
     mapping_ptr = expanded_idx_to_permuted_idx.data_ptr()
     scales_ptr = topk_scales.data_ptr()
-    prev_dev = torch.cuda.current_device()
+    prev_dev = torch.cuda.current_device() if _cur_dev is None else _cur_dev
     switch_dev = dev_idx is not None and dev_idx != prev_dev
     if switch_dev:
         torch.cuda.set_device(dev_idx)
     try:
-        stream = torch.cuda.current_stream(output.device).cuda_stream
+        if _stream_int is not None:
+            stream = _stream_int
+        elif _main_stream is not None:
+            stream = _main_stream.cuda_stream
+        else:
+            stream = torch.cuda.current_stream(output.device).cuda_stream
         compiled = _kernel_cache.get(cache_key)
         if compiled is None:
             pointers = (
                 make_ptr(
                     cutlass.BFloat16,
                     in_ptr,
-                    cute.AddressSpace.gmem,
+                    cutlass.AddressSpace.gmem,
                     assumed_align=ptr_align,
                 ),
                 make_ptr(
                     cutlass.BFloat16,
                     out_ptr,
-                    cute.AddressSpace.gmem,
+                    cutlass.AddressSpace.gmem,
                     assumed_align=ptr_align,
                 ),
                 make_ptr(
                     cutlass.Int32,
                     mapping_ptr,
-                    cute.AddressSpace.gmem,
+                    cutlass.AddressSpace.gmem,
                 ),
                 make_ptr(
                     torch_to_cutlass_dtype(topk_scales.dtype),
                     scales_ptr,
-                    cute.AddressSpace.gmem,
+                    cutlass.AddressSpace.gmem,
                 ),
             )
             kernel = _MoeFinalizeKernel(

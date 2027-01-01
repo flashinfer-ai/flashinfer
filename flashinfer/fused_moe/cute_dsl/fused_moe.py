@@ -1090,9 +1090,11 @@ def _moe_core_impl(
     # Reuse the caller's stream only within this invocation. Any temporary
     # stream switch must restore it before the next main-stream operation.
     main_stream = (
-        torch.cuda.current_stream() if use_async_memset and use_fused_finalize else None
+        torch.cuda.current_stream(x.device)
+        if not use_localized_path
+        else None
     )
-    if main_stream is not None and not swap_ab and not use_localized_path:
+    if main_stream is not None:
         gemm1_options["_main_stream"] = main_stream
         gemm2_options["_main_stream"] = main_stream
 
@@ -1513,6 +1515,7 @@ def _moe_core_impl(
             expected_active_slots=max(
                 1, (top_k * num_local_experts) // max(num_experts, 1)
             ),
+            _main_stream=main_stream,
         )
 
     return moe_output[:num_tokens]
