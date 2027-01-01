@@ -18,21 +18,6 @@ DEFAULT_MMA_TILER_MN = (128, 128)
 DEFAULT_CLUSTER_SHAPE_MN = (1, 1)
 SF_VEC_SIZE = 16
 
-# Row-pair TMA candidates.
-# Entries that share a tile differ by the AB pipeline stage count.
-ROW_PAIR_TACTICS = (
-    ((128, 8), (1, 1), 5),
-    ((128, 16), (1, 1), 6),
-    ((128, 16), (1, 1), 5),
-    ((128, 24), (1, 1), None),
-    ((128, 32), (1, 1), 5),
-    ((128, 32), (1, 1), None),
-    ((128, 64), (1, 1), None),
-    ((128, 128), (1, 1), None),
-    ((256, 64), (2, 1), None),
-    ((256, 128), (2, 1), None),
-    ((256, 256), (2, 1), None),
-)
 # Widths with per-tile SFB selection and TMEM addressing.
 _ADDRESSED_WIDTHS = (64, 128, 192, 256)
 # Widths below 64 are valid only when every activation row fits in tile 0.
@@ -55,9 +40,7 @@ def _cutlass_modules():
         cute,
         make_ptr,
         get_max_active_clusters,
-        {
-            "sm100": Sm100BlockScaledPersistentDenseGemmKernel,
-        },
+        Sm100BlockScaledPersistentDenseGemmKernel,
     )
 
 
@@ -65,48 +48,29 @@ def _compile_fold_gemm(
     mma_tiler_mn: tuple[int, int],
     cluster_shape_mn: tuple[int, int],
     out_dtype: torch.dtype,
-    kernel_arch: str = "sm100",
-    ab_stage_override: int | None = None,
     strided_weight: bool = False,
-    fp4_format: str = "nvfp4",
-    compile_if_missing: bool = True,
 ):
     """Compile or retrieve an SM100 Fold kernel."""
-    if kernel_arch != "sm100":
-        raise ValueError("Fold supports SM100; SM103 Fold is not supported")
-
-    if fp4_format not in ("nvfp4", "mxfp4"):
-        raise ValueError(f"unknown FP4 format: {fp4_format}")
-    sf_vec_size = 32 if fp4_format == "mxfp4" else SF_VEC_SIZE
     key = (
         torch.cuda.current_device(),
-        fp4_format,
         mma_tiler_mn,
         cluster_shape_mn,
         out_dtype,
-        kernel_arch,
-        ab_stage_override,
         strided_weight,
     )
     if key in _KERNEL_CACHE:
         return _KERNEL_CACHE[key]
-    if not compile_if_missing:
-        return None
 
-    cutlass, cute, make_ptr, get_max_active_clusters, kernel_classes = (
-        _cutlass_modules()
-    )
-    kernel_cls = kernel_classes[kernel_arch]
+    cutlass, cute, make_ptr, get_max_active_clusters, kernel_cls = _cutlass_modules()
     c_cutlass_dtype = (
         cutlass.BFloat16 if out_dtype == torch.bfloat16 else cutlass.Float16
     )
 
     gemm = kernel_cls(
-        sf_vec_size=sf_vec_size,
+        sf_vec_size=SF_VEC_SIZE,
         mma_tiler_mn=mma_tiler_mn,
         cluster_shape_mn=cluster_shape_mn,
         enable_pdl=True,
-        ab_stage_override=ab_stage_override,
     )
 
     sym_m = cute.sym_int()
@@ -134,15 +98,10 @@ def _compile_fold_gemm(
         stride_order=(1, 0),
         assumed_align=16,
     )
-    sf_dtype = cutlass.Float8E8M0FNU if fp4_format == "mxfp4" else cutlass.Float8E4M3FN
-    a_sf_ptr = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, 16)
-    b_sf_ptr = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, 16)
-    alpha_fake = (
-        None
-        if fp4_format == "mxfp4" and kernel_arch == "sm100"
-        else cute.runtime.make_fake_compact_tensor(
-            cutlass.Float32, (1,), assumed_align=4
-        )
+    a_sf_ptr = make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, 16)
+    b_sf_ptr = make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, 16)
+    alpha_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32, (1,), assumed_align=4
     )
     max_active_clusters = get_max_active_clusters(
         cluster_shape_mn[0] * cluster_shape_mn[1]
@@ -191,22 +150,14 @@ def _ceil_div(a: int, b: int) -> int:
 
 
 def select_row_pair_tactic(m_tok: int) -> tuple[tuple[int, int], tuple[int, int]]:
-    """Return the static row-pair tile and cluster for a token count.
-
-    Uses the default pipeline stage count.
-    """
+    """Return the static row-pair tile and cluster for a token count."""
     if m_tok <= 8:
-        wanted, cluster = (128, 24), (1, 1)
-    elif m_tok <= 16:
-        wanted, cluster = (128, 32), (1, 1)
-    elif m_tok < 256:
-        wanted, cluster = (128, 64), (1, 1)
-    else:
-        wanted, cluster = (256, 128), (2, 1)
-    for tiler, tactic_cluster, stages in ROW_PAIR_TACTICS:
-        if tiler == wanted and tactic_cluster == cluster and stages is None:
-            return tiler, tactic_cluster
-    raise RuntimeError(f"no static row-pair tactic for M={m_tok}")
+        return (128, 24), (1, 1)
+    if m_tok <= 16:
+        return (128, 32), (1, 1)
+    if m_tok < 256:
+        return (128, 64), (1, 1)
+    return (256, 128), (2, 1)
 
 
 def _check_tile_width(mma_tiler_mn: tuple[int, int], m_tok: int):
@@ -237,9 +188,6 @@ def mext_fold_gemm(
     out_dtype: torch.dtype = torch.bfloat16,
     mma_tiler_mn: tuple[int, int] = DEFAULT_MMA_TILER_MN,
     cluster_shape_mn: tuple[int, int] = DEFAULT_CLUSTER_SHAPE_MN,
-    kernel_arch: str = "sm100",
-    ab_stage_override: int | None = None,
-    fp4_format: str = "nvfp4",
 ) -> torch.Tensor:
     """Fold adjacent base/residue rows against shared weights using TMA stores."""
     n_w, k_packed = weight_fp4.shape
@@ -270,27 +218,17 @@ def mext_fold_gemm(
             f"{act_fp4_rowpair.stride()}"
         )
 
-    no_alpha = fp4_format == "mxfp4" and kernel_arch == "sm100"
-    if not no_alpha and alpha.numel() != 1:
+    if alpha.numel() != 1:
         raise ValueError("alpha must contain one element")
 
     compiled = _compile_fold_gemm(
-        mma_tiler_mn,
-        cluster_shape_mn,
-        out_dtype,
-        kernel_arch=kernel_arch,
-        ab_stage_override=ab_stage_override,
-        strided_weight=_strided_w,
-        fp4_format=fp4_format,
+        mma_tiler_mn, cluster_shape_mn, out_dtype, strided_weight=_strided_w
     )
 
-    if no_alpha:
-        alpha_t = None
-    else:
-        alpha_t = alpha.reshape(1).to(torch.float32)
+    alpha_t = alpha.reshape(1).to(torch.float32)
     sf_m = _ceil_div(n_w, 128)
     sf_n = _ceil_div(m2, 128)
-    sf_k = _ceil_div(k, (32 if fp4_format == "mxfp4" else SF_VEC_SIZE) * 4)
+    sf_k = _ceil_div(k, SF_VEC_SIZE * 4)
 
     d_t = torch.empty(m_tok, n_w, dtype=out_dtype, device=weight_fp4.device)
     compiled(

@@ -29,14 +29,11 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         mma_tiler_mn: Tuple[int, int],
         cluster_shape_mn: Tuple[int, int],
         enable_pdl: bool = True,
-        ab_stage_override: int | None = None,
     ):
         """Configure the MMA tile, cluster and fold geometry."""
 
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = sf_vec_size
-
-        self.ab_stage_override = ab_stage_override
 
         self.use_2cta_instrs = mma_tiler_mn[0] == 256
         self.cluster_shape_mn = cluster_shape_mn
@@ -171,14 +168,6 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             self.smem_capacity,
             self.occupancy,
         )
-
-        if self.ab_stage_override is not None:
-            if self.ab_stage_override > self.num_ab_stage:
-                raise ValueError(
-                    f"ab_stage_override {self.ab_stage_override} exceeds smem-max "
-                    f"{self.num_ab_stage}"
-                )
-            self.num_ab_stage = self.ab_stage_override
 
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
             tiled_mma,
@@ -1093,9 +1082,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             )
 
             # Read alpha after griddepcontrol_wait; only the epilogue uses it.
-            alpha_value = cutlass.Float32(1.0)
-            if cutlass.const_expr(alpha is not None):
-                alpha_value = alpha[0].to(cutlass.Float32)
+            alpha_value = alpha[0].to(cutlass.Float32)
 
             while work_tile.is_valid_tile:
                 cur_tile_coord = work_tile.tile_idx

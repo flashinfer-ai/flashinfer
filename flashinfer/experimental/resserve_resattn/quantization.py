@@ -11,7 +11,7 @@ from ...jit.core import current_compilation_context, gen_jit_spec
 def gen_resserve_grouped_q_module():
     return gen_jit_spec(
         "resserve_grouped_q",
-        [jit_env.FLASHINFER_CSRC_DIR / "resserve_grouped_q.cu"],
+        [jit_env.FLASHINFER_CSRC_DIR / "experimental/resserve/grouped_q.cu"],
         extra_cuda_cflags=current_compilation_context.get_nvcc_flags_list(
             supported_major_versions=[10]
         ),

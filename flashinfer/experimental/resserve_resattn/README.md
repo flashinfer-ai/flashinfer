@@ -12,6 +12,7 @@ Explicit opt-in, SM100, BF16 original Q/output, NVFP4 page32 KV, D128/D256,
 GQA4/6/8. K scales are linear within a page; V scales use four-token
 interleave. K/V data may use HND or NHD storage without copying. Page-strided
 cache views and padded block-table rows are accepted.
+SM103 (B300/GB300) is untested and currently rejected.
 The caller owns KV writing, layout, reconstruction scales and metadata.
 No cache reordering or host synchronization occurs in decode.
 
