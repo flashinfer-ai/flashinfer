@@ -1,3 +1,5 @@
+from functools import partial
+
 import pytest
 import torch
 from tests.attention.test_helpers.sink_attention_reference import sink_attention_unified
@@ -1328,6 +1330,55 @@ def test_xqa_batch_decode_mask_mode_deterministic(
         rtol=2e-2,
         atol=5e-2,
     )
+
+
+_dense_errors = ["shared", "expanded", "int32", "misaligned", "wrong_q_len", "cpu"]
+_ragged_errors = ["undersized", "unpacked_3d", "expanded", "misaligned"]
+_mask_errors = [(False, k) for k in _dense_errors] + [(True, k) for k in _ragged_errors]
+_larger = [("mask_larger", d, g) for d in ("bf16", "fp8") for g in (4, 16)]
+
+
+def _spec_dec_case(ragged, kv_dtype="bf16", group=4):
+    if get_compute_capability(torch.device(GPU_DEVICE))[0] not in (9, 10, 12):
+        pytest.skip("XQA requires SM90, SM100 or SM120/SM121")
+    torch.manual_seed(0)
+    lens = torch.IntTensor([1, 3, 2, 4] if ragged else [4] * 4)
+    seq = lens + torch.IntTensor([16, 20, 12, 24] if ragged else [32, 18, 23, 32])
+    make_mask = generate_ragged_spec_dec_mask if ragged else generate_spec_dec_mask
+    mask = make_mask(lens if ragged else 4, 4, GPU_DEVICE)
+    cu = generate_cumsum_lens(lens) if ragged else None
+    q, qs, _ = create_query_tensor(lens, 2 * group, 128, "bf16")
+    kv, ks, vs, *_ = create_kv_cache(4, seq, 16, 2, 128, kv_dtype, "bf16", "NHD")
+    table, _, _ = create_page_table(4, seq, 16)
+    work, _ = create_workspace_buffers(GPU_DEVICE)
+    args = q, kv, work, table, seq.to(q.device), int(seq.max()), qs * ks * 128**-0.5, vs
+    decode = flashinfer.decode.xqa_batch_decode_with_kv_cache
+    return mask, partial(decode, *args, q_len_per_req=4, q_cu_seq_lens=cu)
+
+
+@pytest.mark.parametrize("ragged,kind", _mask_errors)
+def test_xqa_batch_decode_rejects_invalid_spec_dec_mask(ragged, kind):
+    mask, run = _spec_dec_case(ragged)
+    bad = {
+        "shared": mask[0],
+        "expanded": mask.new_zeros(1).expand_as(mask),
+        "int32": mask.int(),
+        "misaligned": mask.new_zeros(mask.numel() + 1)[1:].view_as(mask),
+        "wrong_q_len": mask.new_zeros(4, 6, 2),
+        "cpu": mask.new_zeros(mask.shape, device="cpu"),
+        "undersized": mask[:-1],
+        "unpacked_3d": mask.new_zeros(4, 4, 2),
+    }[kind]
+    pytest.raises(ValueError, run, mask=bad).match("mask")
+
+
+@pytest.mark.parametrize("kind,kv_dtype,group", _larger + [("ragged", "bf16", 4)])
+def test_xqa_batch_decode_accepts_oversized_mask(kind, kv_dtype, group):
+    ragged = kind == "ragged"
+    exact, run = _spec_dec_case(ragged, kv_dtype, group)
+    larger = exact.new_full((14 if ragged else 6, *exact.shape[1:]), 0xFFFF)
+    larger[: len(exact)].copy_(exact)
+    assert torch.equal(run(mask=larger), run(mask=exact))
 
 
 if __name__ == "__main__":
