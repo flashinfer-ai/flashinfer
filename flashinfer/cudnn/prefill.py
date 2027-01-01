@@ -1383,13 +1383,14 @@ class _PrefillMetadata:
                 else self.batch_offsets_k is not None
             )
         )
-        # Hopper D256 spends work inside SDPA on the declared batch, even when
-        # execution overrides it. Keep sequence-class reuse with a bounded batch.
+        # Hopper cuDNN SDPA spends work on every declared batch entry, even when
+        # execution overrides the batch. Keep sequence-class reuse with a
+        # bounded batch. Below D256, 9.24 runs a plan whose cost does not
+        # depend on the declared batch, so it keeps the single cached graph.
         self._bounded_batch = bool(
             direct
             and not paged
             and q_dtype in (torch.float16, torch.bfloat16)
-            and head_dim_qk == head_dim_vo == 256
             and num_kv_heads > 0
             and num_qo_heads % num_kv_heads == 0
             and num_qo_heads // num_kv_heads in (1, 2, 4, 8, 16)
@@ -1401,6 +1402,7 @@ class _PrefillMetadata:
             and self.sinks is None
             and self.batch_offsets_q.device.type == "cuda"
             and get_compute_capability(self.batch_offsets_q.device) == (9, 0)
+            and (head_dim_qk == head_dim_vo == 256 or cudnn.backend_version() >= 92500)
         )
         # The wrapper's initialization capacity is already fixed across
         # graph-mode replans. Preserve it without padding the packed total.
