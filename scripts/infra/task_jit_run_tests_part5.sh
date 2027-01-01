@@ -20,6 +20,7 @@ pytest -s tests/attention/test_batch_prefill_kernels.py -k 'nvfp4 and large_head
 pytest -s tests/utils/test_logits_processor.py
 pytest -s tests/attention/test_block_sparse.py
 pytest -s tests/attention/test_cake_vsa_planning.py
+pytest -s tests/gdn/test_cake_gdp_decode.py
 pytest -s tests/cli/test_cli_cmds.py
 pytest -s tests/cli/test_cli_cmds_gpu.py
 pytest -s tests/moe/test_bgmv_moe.py

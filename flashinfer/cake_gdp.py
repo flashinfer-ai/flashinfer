@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 Cake Gated DeltaProduct (GDP) decode and MTP verification
-(SM90 / SM100 / SM103 / SM107).
+(SM90 / SM100 / SM103 / SM107, and SM8x).
 
 GDP (arXiv:2502.10297) generalizes the gated delta rule from one Householder
 update per token to ``n = num_householder`` of them, with one per-head scalar
@@ -41,6 +41,10 @@ store rounds the FP32 state to FP16, to nearest even or, with a ``rand_seed``,
 stochastically (Philox random bits added below the FP16 precision, then
 truncated: the hardware ``cvt.rs`` conversion on SM100 / SM103 / SM107, the
 same rounding in integer arithmetic on SM90).
+
+SM8x runs one FlashInfer kernel (``cake_gdp_backend/gdp_decode_sm8x.cu``)
+behind the same function, for an FP32 pool and ``T <= 16``; an FP16 pool, and
+with it ``rand_seed``, is not available there.
 
 Usage::
 
@@ -222,7 +226,9 @@ def cake_gated_delta_product_mtp(
     -----
     - Requires an SM90, SM100, SM103 or SM107 device (``sm_90a`` /
       ``sm_100a`` / ``sm_103a`` / ``sm_107a`` programs), for a float32 or a
-      float16 pool.
+      float16 pool, or an SM8x device, for a float32 pool.  The next bullet
+      describes the exported programs and does not apply to SM8x, which runs
+      one kernel for every shape.
     - ``T`` is a runtime value up to the exported maximum (16); ``T`` of 1 to 8
       and 16 with ``num_householder == 3`` run programs compiled for that token
       count, selected by ``B x HV``.
