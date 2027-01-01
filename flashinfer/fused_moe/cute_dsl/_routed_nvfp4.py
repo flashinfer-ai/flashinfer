@@ -36,7 +36,7 @@ from .moe_utils import (
     moe_unpermute,
 )
 
-# SM107 runs the same SM100-family kernels; this path never selects a Rubin tactic.
+# The generic path uses SM100-family kernels on all three architectures.
 _SUPPORTED_COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 
 # Fused finalize: GEMM1's idle warp zeroes the output (after its grid-dependency
@@ -45,6 +45,27 @@ _SUPPORTED_COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 # kernel directly through programmatic dependent launch. Tests set this to False
 # to compare against the memset path.
 _ZERO_OUTPUT_IN_GEMM1 = True
+
+
+def _use_packed_projections(x, w1, mapping):
+    # Smaller batches may not amortize packing. Keep larger, unmeasured
+    # workspaces on the generic path without reading live GPU counts.
+    if not 12288 <= x.shape[0] <= 131072:
+        return False
+    # Six resident panels of 256 FP4 channels fill the FC1 pipeline.
+    # FC2 consumes pairs of 128-column tiles from the intermediate.
+    _, intermediate, packed_hidden = w1.shape
+    if packed_hidden != 768 or intermediate % 256 or not 4096 <= intermediate <= 8192:
+        return False
+    # Each padded activation row uses 216 int32 words in the gather kernel.
+    return mapping.numel() * 216 < 2**31 and get_compute_capability(x.device) == (10, 7)
+
+
+def _packed_scales(sf, weight):
+    # convert_sf_to_mma_layout exposes this expert-major storage as a strided view.
+    groups, rows, k_bytes = weight.shape
+    shape = (32, 4, rows // 128, 4, k_bytes // 32, groups)
+    return sf.shape == shape and sf.permute(5, 2, 4, 0, 1, 3).is_contiguous()
 
 
 def _nvfp4_moe_with_pre_fc2_routing_weights(
@@ -103,6 +124,35 @@ def _nvfp4_moe_with_pre_fc2_routing_weights(
         and output_bytes % 16 == 0
         and output_bytes <= ZERO_OUTPUT_MAX_BYTES
     )
+    if (
+        zero_in_gemm1
+        and _use_packed_projections(x, w1, mapping)
+        and _packed_scales(w1_sf, w1)
+        and _packed_scales(w2_sf, w2)
+    ):
+        args = (
+            x,
+            x_sf,
+            weights,
+            w1,
+            w1_sf,
+            alpha1,
+            scale2,
+            w2,
+            w2_sf,
+            alpha2,
+            tiles,
+            limits,
+            mapping,
+            active,
+            clamp,
+            output,
+        )
+        if all(t.data_ptr() % 16 == 0 for t in args):
+            from . import _packed_nvfp4
+
+            return _packed_nvfp4.run(*args)
+
     # Zero the atomically finalized output first so GEMM1 -> GEMM2 stay
     # adjacent and can overlap through programmatic dependent launch.
     if use_fused_finalize:
