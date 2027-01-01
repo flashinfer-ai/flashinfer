@@ -19,6 +19,8 @@
 #include <cuda.h>
 
 #include <cstdint>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "flashinfer/exception.h"
@@ -144,6 +146,11 @@ struct TrtllmGenBatchedGemmPartition {
   // SMs available to the launch's stream; 0 uses the whole device.
   int32_t smCount{0};
 };
+
+// Artifact path and sha256 of each batched-GEMM config's cubin, as loadCubinData fetches them,
+// so a caller can download a tactic set's cubins before the first launches need them.
+std::vector<std::pair<std::string, std::string>> getBatchedGemmCubinArtifacts(
+    std::vector<int64_t> const& configIndices);
 
 class TrtllmGenBatchedGemmRunner {
  public:

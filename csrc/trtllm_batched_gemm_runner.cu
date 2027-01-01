@@ -15,6 +15,7 @@
  */
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -896,6 +897,29 @@ bool TrtllmGenBatchedGemmRunner::supportsPartition(int32_t configIndex, int32_t 
   // domain for a cluster and for every split-K slice of it.
   return options.mUseTmaStore && !options.mUseCMultiCast && !options.mUseDeepSeekFp8 &&
          clusterSize <= smCount && options.mNumSlicesForSplitK <= smCount / clusterSize;
+}
+
+std::vector<std::pair<std::string, std::string>> getBatchedGemmCubinArtifacts(
+    std::vector<int64_t> const& configIndices) {
+  auto const bmm = BatchedGemmInterface();
+  auto const configs = bmm.getBatchedGemmConfigs();
+  auto const numConfigs = static_cast<int64_t>(bmm.getNumBatchedGemmConfigs());
+  std::vector<std::pair<std::string, std::string>> artifacts;
+  artifacts.reserve(configIndices.size());
+  for (int64_t const index : configIndices) {
+    FLASHINFER_CHECK(index >= 0 && index < numConfigs, "Batched-GEMM config index ", index,
+                     " out of range [0, ", numConfigs, ")");
+    BatchedGemmConfig const& config = configs[index];
+    // Mirrors loadCubinData in the export header: the file name is the function name with its
+    // first letter upper-cased.
+    std::string fileName = config.mFunctionName;
+    if (!fileName.empty()) {
+      fileName[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(fileName[0])));
+    }
+    artifacts.emplace_back(std::string(TLLM_GEN_GEMM_CUBIN_PATH) + "/" + fileName + ".cubin",
+                           config.mHash ? config.mHash : "");
+  }
+  return artifacts;
 }
 
 }  // namespace kernels

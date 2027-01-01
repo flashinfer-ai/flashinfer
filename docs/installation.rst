@@ -51,6 +51,10 @@ FlashInfer provides three packages:
     flashinfer download-kernels
 
 This reduces compilation and downloading overhead at runtime.
+Without ``flashinfer-cubin``, kernel binaries are downloaded on first use into
+the cache directory (``~/.cache/flashinfer`` by default), for example the
+few hundred cubins that autotuning one trtllm-gen MoE layer tries, so the first
+start on a machine or a fresh container waits on that download.
 ``flashinfer download-kernels`` installs the ``flashinfer-cubin`` and
 ``flashinfer-jit-cache`` wheels that match the installed ``flashinfer-python``
 version and the CUDA version of the installed PyTorch. By default it installs
