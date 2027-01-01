@@ -1328,3 +1328,187 @@ def test_prepare_nvfp4_w2_scales_k256_matches_w1_panel_layout():
         prepare_nvfp4_w2_scales_k256(w2_scale[:, :100].contiguous())
     with pytest.raises(TypeError):
         prepare_nvfp4_w2_scales_k256(w2_scale.view(torch.uint8))
+
+
+@pytest.mark.parametrize("block_m", [8, 16], ids=["block8", "block16"])
+def test_alphamoe_nvfp4_aligned_moe_negative_expert_ids(block_m: int):
+    """Unrouted (-1) entries in topk_ids / expert_ids must not index scale
+    buffers at -1 or accumulate expert 0 onto unrouted token slots (#11326)."""
+    _skip_if_not_supported()
+    from flashinfer.fused_moe import alphamoe_nvfp4_sm100 as api
+
+    # 1. Decode path via alphamoe_nvfp4_align_and_seed_output (M=1 and M=8).
+    for m in (1, 8):
+        n, k, num_experts, top_k = 256, 256, 256, 8
+        case = _make_case(
+            f"neg_decode_m{m}_b{block_m}",
+            m,
+            n,
+            k,
+            num_experts,
+            top_k,
+            block_m,
+            1.0,
+            2.5,
+            29300 + m + block_m,
+        )
+        ids = torch.arange(m * top_k, dtype=torch.int32, device="cuda").reshape(
+            m, top_k
+        )
+        ids %= num_experts
+        ids[0, -1] = -1
+        if m == 8:
+            ids[3, :] = -1
+            ids[5, ::2] = -1
+
+        pairs = ids.numel()
+        sorted_ids = torch.zeros(pairs * block_m, dtype=torch.int32, device="cuda")
+        expert_ids = torch.zeros(pairs, dtype=torch.int32, device="cuda")
+        num_padded = torch.zeros(1, dtype=torch.int32, device="cuda")
+        cumsum = torch.zeros(num_experts + 2, dtype=torch.int32, device="cuda")
+        neg_zero_out = torch.full((m, k), -0.0, dtype=torch.bfloat16, device="cuda")
+        seeded_acc = torch.zeros((m, k), dtype=torch.float32, device="cuda")
+
+        api.alphamoe_nvfp4_align_and_seed_output(
+            ids,
+            num_experts + 1,
+            block_m,
+            sorted_ids,
+            expert_ids,
+            num_padded,
+            cumsum,
+            neg_zero_out,
+            seeded_acc,
+        )
+        case["sorted_token_ids"] = sorted_ids
+        case["expert_ids"] = expert_ids
+        case["num_tokens_post_padded"] = num_padded
+        # Give unrouted slots large weights so accidental expert-0 execution fails.
+        case["topk_weights"] = torch.where(
+            ids < 0,
+            torch.full_like(case["topk_weights"], 10.0),
+            case["topk_weights"],
+        )
+
+        actual = neg_zero_out.clone()
+        _launch(case, out=actual)
+        torch.cuda.synchronize()
+
+        expected = _reference(case, out_init=neg_zero_out)
+        _assert_nvfp4_close(
+            actual, expected, f"aligned_moe negative expert_ids m={m} block={block_m}"
+        )
+        if m == 8:
+            assert torch.equal(
+                actual[3].view(torch.int16), neg_zero_out[3].view(torch.int16)
+            ), "all--1 row did not preserve -0.0 seed"
+
+    # 2. Batch Family B path (M=64) with explicit -1 blocks before expert 0.
+    batch_case = _make_case(
+        f"neg_batch_m64_b{block_m}",
+        64,
+        256,
+        256,
+        8,
+        2,
+        block_m,
+        1.0,
+        2.5,
+        29400 + block_m,
+    )
+    # Prefix two -1 route blocks carrying real pair indices before valid blocks.
+    old_extent = int(batch_case["num_tokens_post_padded"].item())
+    sentinel = batch_case["M"] * batch_case["top_k"]
+    neg_pairs = torch.full((2 * block_m,), sentinel, dtype=torch.int32, device="cuda")
+    neg_pairs[0] = 0
+    neg_pairs[block_m] = 1
+    active_sorted = batch_case["sorted_token_ids"][:old_extent].clone()
+    active_sorted = torch.where(
+        (active_sorted == 0) | (active_sorted == 1),
+        torch.full_like(active_sorted, sentinel),
+        active_sorted,
+    )
+    batch_case["sorted_token_ids"] = torch.cat(
+        [neg_pairs, active_sorted, batch_case["sorted_token_ids"][old_extent:]]
+    )
+    batch_case["expert_ids"] = torch.cat(
+        [
+            torch.full((2,), -1, dtype=torch.int32, device="cuda"),
+            batch_case["expert_ids"],
+        ]
+    )
+    batch_case["num_tokens_post_padded"] = torch.tensor(
+        [old_extent + 2 * block_m], dtype=torch.int32, device="cuda"
+    )
+    batch_case["topk_weights"].reshape(-1)[:2] = 10.0
+
+    batch_init = _initial_output(batch_case, 29450 + block_m)
+    batch_actual = _launch(batch_case, out=batch_init.clone())
+    torch.cuda.synchronize()
+    _assert_nvfp4_close(
+        batch_actual,
+        _reference(batch_case, out_init=batch_init),
+        f"batch aligned_moe negative expert_ids block={block_m}",
+    )
+
+
+@pytest.mark.parametrize(
+    "m,prepared_data",
+    [(1, False), (8, True), (128, False), (1000, True)],
+    ids=["m1", "m8_prepared", "m128", "m1000_token_tile"],
+)
+def test_alphamoe_nvfp4_routed_moe_negative_topk_ids(m: int, prepared_data: bool):
+    """Routed NVFP4 entrypoints (including compact-owner and token-tile routes)
+    must skip negative topk_ids without out-of-bounds scale reads (#11326)."""
+    _skip_if_not_supported()
+    from flashinfer.fused_moe import alphamoe_nvfp4_sm100 as api
+
+    if m == 1000:
+        case, general, seed_out, workspaces = _token_tile_route_case(m, 4500 + m)
+        case["topk_ids"][:, -1] = -1
+        case["topk_ids"][0, :] = -1
+        case["topk_weights"][:, -1] = 10.0
+        general["topk_ids"] = case["topk_ids"].clone()
+        general["topk_weights"] = case["topk_weights"].clone()
+
+        out_tile = seed_out.clone()
+        api.alphamoe_nvfp4_routed_moe(out=out_tile, **workspaces(), **case)
+        out_general = seed_out.clone()
+        api.alphamoe_nvfp4_routed_moe(out=out_general, **workspaces(), **general)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_tile.float()).all()
+        assert torch.equal(out_tile, out_general)
+        assert torch.equal(out_tile[0].view(torch.int16), seed_out[0].view(torch.int16))
+        return
+
+    case, seed_out, workspaces = _complete_route_case(
+        m, 4600 + m, prepared_data=prepared_data
+    )
+    zero_equiv = dict(case)
+    neg_ids = case["topk_ids"].clone()
+    neg_weights = case["topk_weights"].clone()
+    neg_ids[:, -1] = -1
+    neg_weights[:, -1] = 10.0
+    if m >= 8:
+        neg_ids[2, :] = -1
+        neg_weights[2, :] = 10.0
+    case["topk_ids"] = neg_ids
+    case["topk_weights"] = neg_weights
+
+    # Equivalent valid routing with 0 weight on those slots must match closely.
+    zero_equiv["topk_ids"] = torch.where(
+        neg_ids < 0, torch.zeros_like(neg_ids), neg_ids
+    )
+    zero_equiv["topk_weights"] = torch.where(
+        neg_ids < 0, torch.zeros_like(neg_weights), neg_weights
+    )
+
+    actual = seed_out.clone()
+    api.alphamoe_nvfp4_routed_moe(out=actual, **workspaces(), **case)
+    expected = seed_out.clone()
+    api.alphamoe_nvfp4_routed_moe(out=expected, **workspaces(), **zero_equiv)
+    torch.cuda.synchronize()
+    assert torch.isfinite(actual.float()).all()
+    _assert_nvfp4_close(actual, expected, f"routed_moe negative topk_ids m={m}")
+    if m >= 8:
+        assert torch.equal(actual[2].view(torch.int16), seed_out[2].view(torch.int16))

@@ -164,6 +164,10 @@ kernel_alpha_moe_nvfp4_up_workspace_contiguous_gate_up(const __grid_constant__ C
                 pair_upper_l = live_subtiles_l >= 2;
                 has_second_l = live_subtiles_l >= 3;
                 second_upper_l = live_subtiles_l == 4;
+                if (route_expert_l < 0) {
+                    owns_route_l = 0;
+                    route_expert_l = 0;
+                }
             }
             unsigned int _phase_up_free = 1;
             if (owns_route_l) {
@@ -207,6 +211,10 @@ kernel_alpha_moe_nvfp4_up_workspace_contiguous_gate_up(const __grid_constant__ C
                 pair_upper_m = live_subtiles_m >= 2;
                 has_second_m = live_subtiles_m >= 3;
                 second_upper_m = live_subtiles_m == 4;
+                if (route_expert_m < 0) {
+                    owns_route_m = 0;
+                    route_expert_m = 0;
+                }
             }
             unsigned int _phase_up_full = 0;
             if (owns_route_m) {
@@ -364,6 +372,10 @@ kernel_alpha_moe_nvfp4_up_workspace_contiguous_gate_up(const __grid_constant__ C
                 pair_upper_c = live_subtiles_c >= 2;
                 has_second_c = live_subtiles_c >= 3;
                 second_upper_c = live_subtiles_c == 4;
+                if (route_expert_c < 0) {
+                    owns_route_c = 0;
+                    route_expert_c = 0;
+                }
             }
             unsigned int _phase_up_free_1 = 1;
             unsigned int _phase_up_free_2 = 1;
@@ -643,6 +655,10 @@ kernel_alpha_moe_nvfp4_up_workspace_contiguous_gate_up(const __grid_constant__ C
                 pair_upper_c_1 = live_subtiles_c_1 >= 2;
                 has_second_c_1 = live_subtiles_c_1 >= 3;
                 second_upper_c_1 = live_subtiles_c_1 == 4;
+                if (route_expert_c_1 < 0) {
+                    owns_route_c_1 = 0;
+                    route_expert_c_1 = 0;
+                }
             }
             unsigned int _phase_up_ready = 0;
             if (owns_route_c_1) {

@@ -250,6 +250,10 @@ kernel_alpha_moe_nvfp4_down_split_k4_merge_workspace(const __grid_constant__ CUt
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             unsigned int down_stage = 0;
             int w2_sf_cols = intermediate_blocks * 8;
@@ -564,6 +568,10 @@ kernel_alpha_moe_nvfp4_down_split_k4_merge_workspace(const __grid_constant__ CUt
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -1014,49 +1022,54 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 4 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
+                if (route_expert_l < 0) {
+                    owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 4 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
                         }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    int group_first_tile_l = blockIdx.x - pair_position_l % 4;
+                    int group_base_l = group_first_tile_l * 8;
+                    bool group_has_three_l = 0;
+                    if (route_extent_l > group_base_l + 16) {
+                        int group_expert0_l = expert_ids[group_base_l / route_block_m];
+                        int group_expert1_l = expert_ids[(group_base_l + 8) / route_block_m];
+                        int group_expert2_l = expert_ids[(group_base_l + 16) / route_block_m];
+                        group_has_three_l = group_expert0_l == route_expert_l && group_expert1_l == route_expert_l && group_expert2_l == route_expert_l;
+                    }
+                    has_second_l = group_has_three_l;
+                    owns_route_l = group_has_three_l && pair_position_l % 4 == 0 || !group_has_three_l && pair_position_l % 2 == 0;
+                    if (owns_route_l) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
                         }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                int group_first_tile_l = blockIdx.x - pair_position_l % 4;
-                int group_base_l = group_first_tile_l * 8;
-                bool group_has_three_l = 0;
-                if (route_extent_l > group_base_l + 16) {
-                    int group_expert0_l = expert_ids[group_base_l / route_block_m];
-                    int group_expert1_l = expert_ids[(group_base_l + 8) / route_block_m];
-                    int group_expert2_l = expert_ids[(group_base_l + 16) / route_block_m];
-                    group_has_three_l = group_expert0_l == route_expert_l && group_expert1_l == route_expert_l && group_expert2_l == route_expert_l;
-                }
-                has_second_l = group_has_three_l;
-                owns_route_l = group_has_three_l && pair_position_l % 4 == 0 || !group_has_three_l && pair_position_l % 2 == 0;
-                if (owns_route_l) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                    if (has_second_l) {
-                        if (route_extent_l > route_base_l + 24) {
-                            int fourth_expert_l = expert_ids[(route_base_l + 24) / route_block_m];
-                            second_upper_l = fourth_expert_l == route_expert_l;
+                        if (has_second_l) {
+                            if (route_extent_l > route_base_l + 24) {
+                                int fourth_expert_l = expert_ids[(route_base_l + 24) / route_block_m];
+                                second_upper_l = fourth_expert_l == route_expert_l;
+                            }
                         }
                     }
                 }
@@ -1169,49 +1182,54 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 4 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
+                if (route_expert_m < 0) {
+                    owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 4 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
                         }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    int group_first_tile_m = blockIdx.x - pair_position_m % 4;
+                    int group_base_m = group_first_tile_m * 8;
+                    bool group_has_three_m = 0;
+                    if (route_extent_m > group_base_m + 16) {
+                        int group_expert0_m = expert_ids[group_base_m / route_block_m];
+                        int group_expert1_m = expert_ids[(group_base_m + 8) / route_block_m];
+                        int group_expert2_m = expert_ids[(group_base_m + 16) / route_block_m];
+                        group_has_three_m = group_expert0_m == route_expert_m && group_expert1_m == route_expert_m && group_expert2_m == route_expert_m;
+                    }
+                    has_second_m = group_has_three_m;
+                    owns_route_m = group_has_three_m && pair_position_m % 4 == 0 || !group_has_three_m && pair_position_m % 2 == 0;
+                    if (owns_route_m) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
                         }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                int group_first_tile_m = blockIdx.x - pair_position_m % 4;
-                int group_base_m = group_first_tile_m * 8;
-                bool group_has_three_m = 0;
-                if (route_extent_m > group_base_m + 16) {
-                    int group_expert0_m = expert_ids[group_base_m / route_block_m];
-                    int group_expert1_m = expert_ids[(group_base_m + 8) / route_block_m];
-                    int group_expert2_m = expert_ids[(group_base_m + 16) / route_block_m];
-                    group_has_three_m = group_expert0_m == route_expert_m && group_expert1_m == route_expert_m && group_expert2_m == route_expert_m;
-                }
-                has_second_m = group_has_three_m;
-                owns_route_m = group_has_three_m && pair_position_m % 4 == 0 || !group_has_three_m && pair_position_m % 2 == 0;
-                if (owns_route_m) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                    if (has_second_m) {
-                        if (route_extent_m > route_base_m + 24) {
-                            int fourth_expert_m = expert_ids[(route_base_m + 24) / route_block_m];
-                            second_upper_m = fourth_expert_m == route_expert_m;
+                        if (has_second_m) {
+                            if (route_extent_m > route_base_m + 24) {
+                                int fourth_expert_m = expert_ids[(route_base_m + 24) / route_block_m];
+                                second_upper_m = fourth_expert_m == route_expert_m;
+                            }
                         }
                     }
                 }
@@ -1336,49 +1354,54 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 4 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
+                if (route_expert_c < 0) {
+                    owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 4 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
                         }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    int group_first_tile_c = blockIdx.x - pair_position_c % 4;
+                    int group_base_c = group_first_tile_c * 8;
+                    bool group_has_three_c = 0;
+                    if (route_extent_c > group_base_c + 16) {
+                        int group_expert0_c = expert_ids[group_base_c / route_block_m];
+                        int group_expert1_c = expert_ids[(group_base_c + 8) / route_block_m];
+                        int group_expert2_c = expert_ids[(group_base_c + 16) / route_block_m];
+                        group_has_three_c = group_expert0_c == route_expert_c && group_expert1_c == route_expert_c && group_expert2_c == route_expert_c;
+                    }
+                    has_second_c = group_has_three_c;
+                    owns_route_c = group_has_three_c && pair_position_c % 4 == 0 || !group_has_three_c && pair_position_c % 2 == 0;
+                    if (owns_route_c) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
                         }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                int group_first_tile_c = blockIdx.x - pair_position_c % 4;
-                int group_base_c = group_first_tile_c * 8;
-                bool group_has_three_c = 0;
-                if (route_extent_c > group_base_c + 16) {
-                    int group_expert0_c = expert_ids[group_base_c / route_block_m];
-                    int group_expert1_c = expert_ids[(group_base_c + 8) / route_block_m];
-                    int group_expert2_c = expert_ids[(group_base_c + 16) / route_block_m];
-                    group_has_three_c = group_expert0_c == route_expert_c && group_expert1_c == route_expert_c && group_expert2_c == route_expert_c;
-                }
-                has_second_c = group_has_three_c;
-                owns_route_c = group_has_three_c && pair_position_c % 4 == 0 || !group_has_three_c && pair_position_c % 2 == 0;
-                if (owns_route_c) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                    if (has_second_c) {
-                        if (route_extent_c > route_base_c + 24) {
-                            int fourth_expert_c = expert_ids[(route_base_c + 24) / route_block_m];
-                            second_upper_c = fourth_expert_c == route_expert_c;
+                        if (has_second_c) {
+                            if (route_extent_c > route_base_c + 24) {
+                                int fourth_expert_c = expert_ids[(route_base_c + 24) / route_block_m];
+                                second_upper_c = fourth_expert_c == route_expert_c;
+                            }
                         }
                     }
                 }
@@ -1915,36 +1938,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free = 1;
@@ -2026,36 +2054,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_up_full = 0;
@@ -2139,36 +2172,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free_1 = 1;
@@ -2637,36 +2675,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, co
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_down_free = 1;
@@ -2744,36 +2787,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, co
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_output_free = 1;
@@ -2906,36 +2954,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, co
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_output_ready = 0;
@@ -3230,36 +3283,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free = 1;
@@ -3339,36 +3397,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_up_full = 0;
@@ -3452,36 +3515,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free_1 = 1;
@@ -3994,36 +4062,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_down_free = 1;
@@ -4335,36 +4408,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_output_free = 1;
@@ -4497,36 +4575,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_output_ready = 0;
@@ -4818,36 +4901,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free = 1;
@@ -4927,36 +5015,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_up_full = 0;
@@ -5040,36 +5133,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free_1 = 1;
@@ -5630,36 +5728,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_down_free = 1;
@@ -5808,36 +5911,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_output_free = 1;
@@ -5970,36 +6078,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_output_ready = 0;
@@ -6294,6 +6407,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int lane_pair_up = M * top_k;
             if (route_active) {
@@ -6418,6 +6535,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             float gate_scale_scalar_c = output1_scale_gate_scalar[expert_c];
             float up_scale_scalar_c = output1_scale_scalar[expert_c];
@@ -6950,6 +7071,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int lane_pair_up = M * top_k;
             if (route_active) {
@@ -7074,6 +7199,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             float gate_scale_scalar_c = output1_scale_gate_scalar[expert_c];
             float up_scale_scalar_c = output1_scale_scalar[expert_c];
@@ -7651,36 +7780,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free = 1;
@@ -7760,36 +7894,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_up_full = 0;
@@ -7873,36 +8012,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free_1 = 1;
@@ -8431,36 +8575,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_down_free = 1;
@@ -8772,36 +8921,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_output_free = 1;
@@ -8934,36 +9088,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_output_ready = 0;
@@ -9255,36 +9414,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free = 1;
@@ -9364,36 +9528,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_up_full = 0;
@@ -9477,36 +9646,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free_1 = 1;
@@ -10072,36 +10246,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_down_free = 1;
@@ -10250,36 +10429,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_output_free = 1;
@@ -10412,36 +10596,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_output_ready = 0;
@@ -10737,6 +10926,10 @@ kernel_alpha_moe_nvfp4_up_split_k4_workspace(const __grid_constant__ CUtensorMap
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int lane_pair_up = M * top_k;
             if (route_active) {
@@ -10865,6 +11058,10 @@ kernel_alpha_moe_nvfp4_up_split_k4_workspace(const __grid_constant__ CUtensorMap
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -11249,6 +11446,10 @@ kernel_alpha_moe_nvfp4_down_split_k4_merge_workspace(const __grid_constant__ CUt
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             asm volatile("barrier.sync 14, 192;" ::: "memory");
             unsigned int down_stage = 0;
@@ -11561,6 +11762,10 @@ kernel_alpha_moe_nvfp4_down_split_k4_merge_workspace(const __grid_constant__ CUt
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -12000,6 +12205,10 @@ kernel_alpha_moe_nvfp4_up_split_k4_workspace(const __grid_constant__ CUtensorMap
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int lane_pair_up = M * top_k;
             if (route_active) {
@@ -12128,6 +12337,10 @@ kernel_alpha_moe_nvfp4_up_split_k4_workspace(const __grid_constant__ CUtensorMap
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -12560,6 +12773,10 @@ kernel_alpha_moe_nvfp4_down_split_k4_merge_workspace(const __grid_constant__ CUt
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             asm volatile("barrier.sync 14, 192;" ::: "memory");
             unsigned int down_stage = 0;
@@ -12758,6 +12975,10 @@ kernel_alpha_moe_nvfp4_down_split_k4_merge_workspace(const __grid_constant__ CUt
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -13400,35 +13621,40 @@ kernel_alpha_moe_nvfp4_up_down(const __grid_constant__ CakeTensorMap64 x, const 
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int boundary_mask_l = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        if (boundary_mask_l != 0) {
-                            int _find_first_set_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _find_first_set_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int boundary_mask_l = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            if (boundary_mask_l != 0) {
+                                int _find_first_set_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _find_first_set_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free = 1;
@@ -13746,35 +13972,40 @@ kernel_alpha_moe_nvfp4_up_down(const __grid_constant__ CakeTensorMap64 x, const 
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int boundary_mask_m = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        if (boundary_mask_m != 0) {
-                            int _find_first_set_0_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _find_first_set_0_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int boundary_mask_m = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            if (boundary_mask_m != 0) {
+                                int _find_first_set_0_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _find_first_set_0_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_up_full = 0;
@@ -13890,35 +14121,40 @@ kernel_alpha_moe_nvfp4_up_down(const __grid_constant__ CakeTensorMap64 x, const 
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int boundary_mask_c = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        if (boundary_mask_c != 0) {
-                            int _find_first_set_0_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _find_first_set_0_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int boundary_mask_c = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            if (boundary_mask_c != 0) {
+                                int _find_first_set_0_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _find_first_set_0_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free_1 = 1;
@@ -14564,36 +14800,41 @@ kernel_alpha_moe_nvfp4_up_down(const __grid_constant__ AlphamoeTensorMap64 x, co
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free = 1;
@@ -14817,36 +15058,41 @@ kernel_alpha_moe_nvfp4_up_down(const __grid_constant__ AlphamoeTensorMap64 x, co
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_up_full = 0;
@@ -14962,36 +15208,41 @@ kernel_alpha_moe_nvfp4_up_down(const __grid_constant__ AlphamoeTensorMap64 x, co
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free_1 = 1;
@@ -15872,6 +16123,10 @@ kernel_alpha_moe_nvfp4_up_split_k2_workspace(const __grid_constant__ CUtensorMap
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int lane_pair_up = M * top_k;
             if (route_active) {
@@ -16000,6 +16255,10 @@ kernel_alpha_moe_nvfp4_up_split_k2_workspace(const __grid_constant__ CUtensorMap
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -16385,6 +16644,10 @@ kernel_alpha_moe_nvfp4_down_split_k2_merge_workspace(const __grid_constant__ CUt
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             asm volatile("barrier.sync 14, 192;" ::: "memory");
             unsigned int down_stage = 0;
@@ -16697,6 +16960,10 @@ kernel_alpha_moe_nvfp4_down_split_k2_merge_workspace(const __grid_constant__ CUt
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -17133,6 +17400,10 @@ kernel_alpha_moe_nvfp4_up_split_k2_workspace(const __grid_constant__ CUtensorMap
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int lane_pair_up = M * top_k;
             if (route_active) {
@@ -17261,6 +17532,10 @@ kernel_alpha_moe_nvfp4_up_split_k2_workspace(const __grid_constant__ CUtensorMap
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -17694,6 +17969,10 @@ kernel_alpha_moe_nvfp4_down_split_k2_merge_workspace(const __grid_constant__ CUt
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             asm volatile("barrier.sync 14, 192;" ::: "memory");
             unsigned int down_stage = 0;
@@ -17892,6 +18171,10 @@ kernel_alpha_moe_nvfp4_down_split_k2_merge_workspace(const __grid_constant__ CUt
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -18331,6 +18614,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int lane_pair_up = M * top_k;
             if (route_active) {
@@ -18455,6 +18742,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             float gate_scale_scalar_c = output1_scale_gate_scalar[expert_c];
             float up_scale_scalar_c = output1_scale_scalar[expert_c];
@@ -18982,6 +19273,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             asm volatile("barrier.sync 14, 192;" ::: "memory");
             unsigned int down_stage = 0;
@@ -19294,6 +19589,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -19566,6 +19865,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int lane_pair_up = M * top_k;
             if (route_active) {
@@ -19690,6 +19993,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             float gate_scale_scalar_c = output1_scale_gate_scalar[expert_c];
             float up_scale_scalar_c = output1_scale_scalar[expert_c];
@@ -20265,6 +20572,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             asm volatile("barrier.sync 14, 192;" ::: "memory");
             unsigned int down_stage = 0;
@@ -20463,6 +20774,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -22873,6 +23188,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int lane_pair_up = M * top_k;
             if (route_active) {
@@ -23023,6 +23342,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             float gate_scale_scalar_c = output1_scale_gate_scalar[expert_c];
             float up_scale_scalar_c = output1_scale_scalar[expert_c];
@@ -23551,6 +23874,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             unsigned int down_stage = 0;
             int w2_sf_cols = intermediate_blocks * 8;
@@ -23865,6 +24192,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -24188,36 +24519,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free = 1;
@@ -24303,36 +24639,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_up_full = 0;
@@ -24416,36 +24757,41 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_up_free_1 = 1;
@@ -25093,6 +25439,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_l = live_subtiles_l >= 2;
                 has_second_l = live_subtiles_l >= 3;
                 second_upper_l = live_subtiles_l == 4;
+                if (route_expert_l < 0) {
+                    owns_route_l = 0;
+                    route_expert_l = 0;
+                }
             }
             unsigned int _phase_up_free = 1;
             if (owns_route_l) {
@@ -25207,6 +25557,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_m = live_subtiles_m >= 2;
                 has_second_m = live_subtiles_m >= 3;
                 second_upper_m = live_subtiles_m == 4;
+                if (route_expert_m < 0) {
+                    owns_route_m = 0;
+                    route_expert_m = 0;
+                }
             }
             unsigned int _phase_up_full = 0;
             if (owns_route_m) {
@@ -25361,6 +25715,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_c = live_subtiles_c >= 2;
                 has_second_c = live_subtiles_c >= 3;
                 second_upper_c = live_subtiles_c == 4;
+                if (route_expert_c < 0) {
+                    owns_route_c = 0;
+                    route_expert_c = 0;
+                }
             }
             unsigned int _phase_up_free_1 = 1;
             unsigned int _phase_up_ready_0 = 0;
@@ -25909,36 +26267,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_l) {
                 int current_route_block_l = route_base_l / route_block_m;
                 route_expert_l = expert_ids[current_route_block_l];
-                int subtiles_per_block_l = route_block_m / 8;
-                int pair_position_l = blockIdx.x;
-                if (subtiles_per_block_l % 2 != 0) {
-                    int run_first_block_l = current_route_block_l;
-                    #pragma unroll 1
-                    for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
-                        int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
-                        bool at_boundary_l = 1;
-                        if (probe_block_l >= 0) {
-                            int probe_expert_l = expert_ids[probe_block_l];
-                            at_boundary_l = probe_expert_l != route_expert_l;
-                        }
-                        unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
-                        unsigned int boundary_mask_l = _vote_0;
-                        if (boundary_mask_l != 0) {
-                            int _ffs_0 = __ffs(boundary_mask_l);
-                            int first_boundary_lane_l = _ffs_0 - 1;
-                            run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
-                            break;
-                        }
-                    }
-                    pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
-                }
-                if (pair_position_l % 2 == 0) {
-                    if (route_extent_l > route_base_l + 8) {
-                        int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
-                        pair_upper_l = next_expert_l == route_expert_l;
-                    }
-                } else {
+                if (route_expert_l < 0) {
                     owns_route_l = 0;
+                    route_expert_l = 0;
+                } else {
+                    int subtiles_per_block_l = route_block_m / 8;
+                    int pair_position_l = blockIdx.x;
+                    if (subtiles_per_block_l % 2 != 0) {
+                        int run_first_block_l = current_route_block_l;
+                        #pragma unroll 1
+                        for (int run_chunk_l = 0; run_chunk_l < (current_route_block_l + 32) / 32; run_chunk_l++) {
+                            int probe_block_l = (unsigned int)(current_route_block_l - 1 - run_chunk_l * 32) - lane;
+                            bool at_boundary_l = 1;
+                            if (probe_block_l >= 0) {
+                                int probe_expert_l = expert_ids[probe_block_l];
+                                at_boundary_l = probe_expert_l != route_expert_l;
+                            }
+                            unsigned int _vote_0 = __ballot_sync(0xFFFFFFFF, at_boundary_l);
+                            unsigned int boundary_mask_l = _vote_0;
+                            if (boundary_mask_l != 0) {
+                                int _ffs_0 = __ffs(boundary_mask_l);
+                                int first_boundary_lane_l = _ffs_0 - 1;
+                                run_first_block_l = current_route_block_l - run_chunk_l * 32 - first_boundary_lane_l;
+                                break;
+                            }
+                        }
+                        pair_position_l = blockIdx.x - run_first_block_l * subtiles_per_block_l;
+                    }
+                    if (pair_position_l % 2 == 0) {
+                        if (route_extent_l > route_base_l + 8) {
+                            int next_expert_l = expert_ids[(route_base_l + 8) / route_block_m];
+                            pair_upper_l = next_expert_l == route_expert_l;
+                        }
+                    } else {
+                        owns_route_l = 0;
+                    }
                 }
             }
             unsigned int _phase_down_free = 1;
@@ -26255,36 +26618,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_m) {
                 int current_route_block_m = route_base_m / route_block_m;
                 route_expert_m = expert_ids[current_route_block_m];
-                int subtiles_per_block_m = route_block_m / 8;
-                int pair_position_m = blockIdx.x;
-                if (subtiles_per_block_m % 2 != 0) {
-                    int run_first_block_m = current_route_block_m;
-                    #pragma unroll 1
-                    for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
-                        int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
-                        bool at_boundary_m = 1;
-                        if (probe_block_m >= 0) {
-                            int probe_expert_m = expert_ids[probe_block_m];
-                            at_boundary_m = probe_expert_m != route_expert_m;
-                        }
-                        unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
-                        unsigned int boundary_mask_m = _vote_1;
-                        if (boundary_mask_m != 0) {
-                            int _ffs_1 = __ffs(boundary_mask_m);
-                            int first_boundary_lane_m = _ffs_1 - 1;
-                            run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
-                            break;
-                        }
-                    }
-                    pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
-                }
-                if (pair_position_m % 2 == 0) {
-                    if (route_extent_m > route_base_m + 8) {
-                        int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
-                        pair_upper_m = next_expert_m == route_expert_m;
-                    }
-                } else {
+                if (route_expert_m < 0) {
                     owns_route_m = 0;
+                    route_expert_m = 0;
+                } else {
+                    int subtiles_per_block_m = route_block_m / 8;
+                    int pair_position_m = blockIdx.x;
+                    if (subtiles_per_block_m % 2 != 0) {
+                        int run_first_block_m = current_route_block_m;
+                        #pragma unroll 1
+                        for (int run_chunk_m = 0; run_chunk_m < (current_route_block_m + 32) / 32; run_chunk_m++) {
+                            int probe_block_m = (unsigned int)(current_route_block_m - 1 - run_chunk_m * 32) - lane;
+                            bool at_boundary_m = 1;
+                            if (probe_block_m >= 0) {
+                                int probe_expert_m = expert_ids[probe_block_m];
+                                at_boundary_m = probe_expert_m != route_expert_m;
+                            }
+                            unsigned int _vote_1 = __ballot_sync(0xFFFFFFFF, at_boundary_m);
+                            unsigned int boundary_mask_m = _vote_1;
+                            if (boundary_mask_m != 0) {
+                                int _ffs_1 = __ffs(boundary_mask_m);
+                                int first_boundary_lane_m = _ffs_1 - 1;
+                                run_first_block_m = current_route_block_m - run_chunk_m * 32 - first_boundary_lane_m;
+                                break;
+                            }
+                        }
+                        pair_position_m = blockIdx.x - run_first_block_m * subtiles_per_block_m;
+                    }
+                    if (pair_position_m % 2 == 0) {
+                        if (route_extent_m > route_base_m + 8) {
+                            int next_expert_m = expert_ids[(route_base_m + 8) / route_block_m];
+                            pair_upper_m = next_expert_m == route_expert_m;
+                        }
+                    } else {
+                        owns_route_m = 0;
+                    }
                 }
             }
             unsigned int _phase_output_free = 1;
@@ -26417,36 +26785,41 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             if (owns_route_c) {
                 int current_route_block_c = route_base_c / route_block_m;
                 route_expert_c = expert_ids[current_route_block_c];
-                int subtiles_per_block_c = route_block_m / 8;
-                int pair_position_c = blockIdx.x;
-                if (subtiles_per_block_c % 2 != 0) {
-                    int run_first_block_c = current_route_block_c;
-                    #pragma unroll 1
-                    for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
-                        int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
-                        bool at_boundary_c = 1;
-                        if (probe_block_c >= 0) {
-                            int probe_expert_c = expert_ids[probe_block_c];
-                            at_boundary_c = probe_expert_c != route_expert_c;
-                        }
-                        unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
-                        unsigned int boundary_mask_c = _vote_2;
-                        if (boundary_mask_c != 0) {
-                            int _ffs_2 = __ffs(boundary_mask_c);
-                            int first_boundary_lane_c = _ffs_2 - 1;
-                            run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
-                            break;
-                        }
-                    }
-                    pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
-                }
-                if (pair_position_c % 2 == 0) {
-                    if (route_extent_c > route_base_c + 8) {
-                        int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
-                        pair_upper_c = next_expert_c == route_expert_c;
-                    }
-                } else {
+                if (route_expert_c < 0) {
                     owns_route_c = 0;
+                    route_expert_c = 0;
+                } else {
+                    int subtiles_per_block_c = route_block_m / 8;
+                    int pair_position_c = blockIdx.x;
+                    if (subtiles_per_block_c % 2 != 0) {
+                        int run_first_block_c = current_route_block_c;
+                        #pragma unroll 1
+                        for (int run_chunk_c = 0; run_chunk_c < (current_route_block_c + 32) / 32; run_chunk_c++) {
+                            int probe_block_c = (unsigned int)(current_route_block_c - 1 - run_chunk_c * 32) - lane;
+                            bool at_boundary_c = 1;
+                            if (probe_block_c >= 0) {
+                                int probe_expert_c = expert_ids[probe_block_c];
+                                at_boundary_c = probe_expert_c != route_expert_c;
+                            }
+                            unsigned int _vote_2 = __ballot_sync(0xFFFFFFFF, at_boundary_c);
+                            unsigned int boundary_mask_c = _vote_2;
+                            if (boundary_mask_c != 0) {
+                                int _ffs_2 = __ffs(boundary_mask_c);
+                                int first_boundary_lane_c = _ffs_2 - 1;
+                                run_first_block_c = current_route_block_c - run_chunk_c * 32 - first_boundary_lane_c;
+                                break;
+                            }
+                        }
+                        pair_position_c = blockIdx.x - run_first_block_c * subtiles_per_block_c;
+                    }
+                    if (pair_position_c % 2 == 0) {
+                        if (route_extent_c > route_base_c + 8) {
+                            int next_expert_c = expert_ids[(route_base_c + 8) / route_block_m];
+                            pair_upper_c = next_expert_c == route_expert_c;
+                        }
+                    } else {
+                        owns_route_c = 0;
+                    }
                 }
             }
             unsigned int _phase_output_ready = 0;
@@ -27941,6 +28314,10 @@ kernel_alpha_moe_nvfp4_up_split_k4_workspace(const __grid_constant__ CUtensorMap
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int lane_pair_up = M * top_k;
             if (route_active) {
@@ -28069,6 +28446,10 @@ kernel_alpha_moe_nvfp4_up_split_k4_workspace(const __grid_constant__ CUtensorMap
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -28503,6 +28884,10 @@ kernel_alpha_moe_nvfp4_up_split_k4_workspace(const __grid_constant__ CUtensorMap
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int lane_pair_up = M * top_k;
             if (route_active) {
@@ -28635,6 +29020,10 @@ kernel_alpha_moe_nvfp4_up_split_k4_workspace(const __grid_constant__ CUtensorMap
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -29301,6 +29690,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             asm volatile("barrier.sync 14, 192;" ::: "memory");
             unsigned int down_stage = 0;
@@ -29613,6 +30006,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -29955,6 +30352,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int lane_pair_up = M * top_k;
             if (route_active) {
@@ -30079,6 +30480,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             float gate_scale_scalar_c = output1_scale_gate_scalar[expert_c];
             float up_scale_scalar_c = output1_scale_scalar[expert_c];
@@ -30620,6 +31025,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             asm volatile("barrier.sync 14, 192;" ::: "memory");
             int first_panel_l = blockIdx.y * 4;
@@ -31059,6 +31468,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -31369,6 +31782,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_l = live_subtiles_l >= 2;
                 has_second_l = live_subtiles_l >= 3;
                 second_upper_l = live_subtiles_l == 4;
+                if (route_expert_l < 0) {
+                    owns_route_l = 0;
+                    route_expert_l = 0;
+                }
             }
             unsigned int _phase_up_free = 1;
             if (owns_route_l) {
@@ -31409,6 +31826,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_m = live_subtiles_m >= 2;
                 has_second_m = live_subtiles_m >= 3;
                 second_upper_m = live_subtiles_m == 4;
+                if (route_expert_m < 0) {
+                    owns_route_m = 0;
+                    route_expert_m = 0;
+                }
             }
             unsigned int _phase_up_full = 0;
             if (owns_route_m) {
@@ -31563,6 +31984,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_c = live_subtiles_c >= 2;
                 has_second_c = live_subtiles_c >= 3;
                 second_upper_c = live_subtiles_c == 4;
+                if (route_expert_c < 0) {
+                    owns_route_c = 0;
+                    route_expert_c = 0;
+                }
             }
             unsigned int _phase_up_free_1 = 1;
             unsigned int _phase_up_free_2 = 1;
@@ -32217,6 +32642,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
                 int expert = 0;
                 if (route_active) {
                     expert = expert_ids[route_block];
+                    if (expert < 0) {
+                        route_active = false;
+                        expert = 0;
+                    }
                 }
                 asm volatile("barrier.sync 14, 192;" ::: "memory");
                 int first_panel_l = blockIdx.y * 4;
@@ -32666,6 +33095,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
                 int expert_c = 0;
                 if (route_active_c) {
                     expert_c = expert_ids[route_block_c];
+                    if (expert_c < 0) {
+                        route_active_c = false;
+                        expert_c = 0;
+                    }
                 }
                 const int consumer_warp = warp % 4;
                 const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -32956,6 +33389,10 @@ kernel_alpha_moe_nvfp4_down_split_k4_merge_route_workspace(const __grid_constant
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             {
                 asm volatile("barrier.sync 14, 192;" ::: "memory");
@@ -33156,6 +33593,10 @@ kernel_alpha_moe_nvfp4_down_split_k4_merge_route_workspace(const __grid_constant
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -33607,6 +34048,10 @@ kernel_alpha_moe_nvfp4_down_split_k4_merge_route_workspace(const __grid_constant
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             unsigned int down_stage = 0;
             int w2_sf_cols = intermediate_blocks * 8;
@@ -33925,6 +34370,10 @@ kernel_alpha_moe_nvfp4_down_split_k4_merge_route_workspace(const __grid_constant
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -34629,6 +35078,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_l = live_subtiles_l >= 2;
                 has_second_l = live_subtiles_l >= 3;
                 second_upper_l = live_subtiles_l == 4;
+                if (route_expert_l < 0) {
+                    owns_route_l = 0;
+                    route_expert_l = 0;
+                }
             }
             unsigned int _phase_up_free = 1;
             if (owns_route_l) {
@@ -34672,6 +35125,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_m = live_subtiles_m >= 2;
                 has_second_m = live_subtiles_m >= 3;
                 second_upper_m = live_subtiles_m == 4;
+                if (route_expert_m < 0) {
+                    owns_route_m = 0;
+                    route_expert_m = 0;
+                }
             }
             unsigned int _phase_up_full = 0;
             if (owns_route_m) {
@@ -34829,6 +35286,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_c = live_subtiles_c >= 2;
                 has_second_c = live_subtiles_c >= 3;
                 second_upper_c = live_subtiles_c == 4;
+                if (route_expert_c < 0) {
+                    owns_route_c = 0;
+                    route_expert_c = 0;
+                }
             }
             unsigned int _phase_up_free_1 = 1;
             unsigned int _phase_up_free_2 = 1;
@@ -35128,6 +35589,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_c_1 = live_subtiles_c_1 >= 2;
                 has_second_c_1 = live_subtiles_c_1 >= 3;
                 second_upper_c_1 = live_subtiles_c_1 == 4;
+                if (route_expert_c_1 < 0) {
+                    owns_route_c_1 = 0;
+                    route_expert_c_1 = 0;
+                }
             }
             unsigned int _phase_up_ready = 0;
             if (owns_route_c_1) {
@@ -35537,6 +36002,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
                 route_active_l = 1;
                 first_tile_l = compact_owner_plan[owner_l * 3];
                 expert_l = compact_owner_plan[owner_l * 3 + 1];
+                if (expert_l < 0) {
+                    route_active_l = 0;
+                    expert_l = 0;
+                }
             }
             unsigned int _phase_down_free = 1;
             if (route_active_l) {
@@ -35885,6 +36354,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
                 route_active_m = 1;
                 first_tile_m = compact_owner_plan[owner_m * 3];
                 expert_m = compact_owner_plan[owner_m * 3 + 1];
+                if (expert_m < 0) {
+                    route_active_m = 0;
+                    expert_m = 0;
+                }
             }
             unsigned int _phase_output_free = 1;
             unsigned int _phase_down_full = 0;
@@ -36002,6 +36475,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
                 route_active_c = 1;
                 first_tile_c = compact_owner_plan[owner_c * 3];
                 expert_c = compact_owner_plan[owner_c * 3 + 1];
+                if (expert_c < 0) {
+                    route_active_c = 0;
+                    expert_c = 0;
+                }
             }
             unsigned int _phase_output_ready = 0;
             if (route_active_c) {
@@ -36533,6 +37010,10 @@ kernel_alpha_moe_nvfp4_down_workspace_c358_preparedw2_evictfirst(const __grid_co
                 route_active_l = 1;
                 first_tile_l = compact_owner_plan[owner_l * 3];
                 expert_l = compact_owner_plan[owner_l * 3 + 1];
+                if (expert_l < 0) {
+                    route_active_l = 0;
+                    expert_l = 0;
+                }
             }
             unsigned int _phase_down_free = 1;
             if (route_active_l) {
@@ -36889,6 +37370,10 @@ kernel_alpha_moe_nvfp4_down_workspace_c358_preparedw2_evictfirst(const __grid_co
                 route_active_m = 1;
                 first_tile_m = compact_owner_plan[owner_m * 3];
                 expert_m = compact_owner_plan[owner_m * 3 + 1];
+                if (expert_m < 0) {
+                    route_active_m = 0;
+                    expert_m = 0;
+                }
             }
             unsigned int _phase_output_free = 1;
             unsigned int _phase_down_full = 0;
@@ -37006,6 +37491,10 @@ kernel_alpha_moe_nvfp4_down_workspace_c358_preparedw2_evictfirst(const __grid_co
                 route_active_c = 1;
                 first_tile_c = compact_owner_plan[owner_c * 3];
                 expert_c = compact_owner_plan[owner_c * 3 + 1];
+                if (expert_c < 0) {
+                    route_active_c = 0;
+                    expert_c = 0;
+                }
             }
             unsigned int _phase_output_ready = 0;
             if (route_active_c) {
@@ -37509,6 +37998,10 @@ kernel_alpha_moe_nvfp4_down_workspace_c358nd_k256panels(const __grid_constant__ 
                 route_active_l = 1;
                 first_tile_l = compact_owner_plan[owner_l * 3];
                 expert_l = compact_owner_plan[owner_l * 3 + 1];
+                if (expert_l < 0) {
+                    route_active_l = 0;
+                    expert_l = 0;
+                }
             }
             unsigned int _phase_down_free = 1;
             if (route_active_l) {
@@ -37558,6 +38051,10 @@ kernel_alpha_moe_nvfp4_down_workspace_c358nd_k256panels(const __grid_constant__ 
                 route_active_m = 1;
                 first_tile_m = compact_owner_plan[owner_m * 3];
                 expert_m = compact_owner_plan[owner_m * 3 + 1];
+                if (expert_m < 0) {
+                    route_active_m = 0;
+                    expert_m = 0;
+                }
             }
             unsigned int _phase_output_free = 1;
             unsigned int _phase_down_full = 0;
@@ -37647,6 +38144,10 @@ kernel_alpha_moe_nvfp4_down_workspace_c358nd_k256panels(const __grid_constant__ 
                 route_active_c = 1;
                 first_tile_c = compact_owner_plan[owner_c * 3];
                 expert_c = compact_owner_plan[owner_c * 3 + 1];
+                if (expert_c < 0) {
+                    route_active_c = 0;
+                    expert_c = 0;
+                }
             }
             unsigned int _phase_output_ready = 0;
             if (route_active_c) {
@@ -38806,6 +39307,9 @@ kernel_alpha_moe_nvfp4_up_token_tile_c500ag(const __grid_constant__ CUtensorMap 
                 int item_i_l = item_l;
                 int tile_l = item_i_l / intermediate_blocks_total;
                 int expert_l = tile_expert_ids[tile_l];
+                if (expert_l < 0) {
+                    expert_l = 0;
+                }
                 int ib_l = item_i_l % intermediate_blocks_total;
                 int panel_l = (expert_l * (2 * intermediate_blocks_total) + ib_l) * (K / 256);
                 #pragma unroll 1
@@ -39069,6 +39573,9 @@ kernel_alpha_moe_nvfp4_up_token_tile_c500ag(const __grid_constant__ CUtensorMap 
                 int tile_c = item_i_c / intermediate_blocks_total;
                 const int consumer_warp = warp % 4;
                 int expert_c = tile_expert_ids[tile_c];
+                if (expert_c < 0) {
+                    expert_c = 0;
+                }
                 int ib_c = item_i_c % intermediate_blocks_total;
                 int tile_row_base_c = tile_c * 128;
                 int pair_limit_c = M * top_k;
@@ -39522,8 +40029,9 @@ kernel_alpha_moe_nvfp4_up_token_tile_c500ag(const __grid_constant__ CUtensorMap 
                 int tile_e = item_i_e / intermediate_blocks_total;
                 int expert_e = tile_expert_ids[tile_e];
                 int ib_e = item_i_e % intermediate_blocks_total;
-                float gate_scale_scalar_e = output1_scale_gate_scalar[expert_e];
-                float up_scale_scalar_e = output1_scale_scalar[expert_e];
+                int clamped_expert_e = expert_e > 0 ? expert_e : 0;
+                float gate_scale_scalar_e = output1_scale_gate_scalar[clamped_expert_e];
+                float up_scale_scalar_e = output1_scale_scalar[clamped_expert_e];
                 const int quant_warp_e = warp % 4;
                 const int row_e = quant_warp_e * 32 + lane;
                 int pair_e = sorted_token_ids[tile_e * 128 + row_e];
@@ -41732,6 +42240,9 @@ kernel_alpha_moe_nvfp4_up_token_tile_c500y(const __grid_constant__ CUtensorMap x
                 int item_i_l = item_l;
                 int tile_l = item_i_l / intermediate_blocks_total;
                 int expert_l = tile_expert_ids[tile_l];
+                if (expert_l < 0) {
+                    expert_l = 0;
+                }
                 int ib_l = item_i_l % intermediate_blocks_total;
                 int panel_l = (expert_l * (2 * intermediate_blocks_total) + ib_l) * (K / 256);
                 #pragma unroll 1
@@ -41939,6 +42450,9 @@ kernel_alpha_moe_nvfp4_up_token_tile_c500y(const __grid_constant__ CUtensorMap x
                 int tile_c = item_i_c / intermediate_blocks_total;
                 const int consumer_warp = warp % 4;
                 int expert_c = tile_expert_ids[tile_c];
+                if (expert_c < 0) {
+                    expert_c = 0;
+                }
                 int ib_c = item_i_c % intermediate_blocks_total;
                 int tile_row_base_c = tile_c * 128;
                 int pair_limit_c = M * top_k;
@@ -43690,6 +44204,9 @@ kernel_alpha_moe_nvfp4_down_token_tile_c502t(const __grid_constant__ CUtensorMap
                     int tile_l = item_l / down_z;
                     int ob0_l = item_l % down_z * ob_count_l;
                     int expert_l = tile_expert_ids[tile_l >> tile_expert_shift];
+                    if (expert_l < 0) {
+                        expert_l = 0;
+                    }
                     #pragma unroll 1
                     for (int ob_l = ob0_l; ob_l < ob0_l + 3; ob_l++) {
                         mbarrier_wait(down_free_addr + (down_stage) * 8, _phase_down_free);
@@ -44101,7 +44618,7 @@ kernel_alpha_moe_nvfp4_down_token_tile_c502t(const __grid_constant__ CUtensorMap
                     if (pair_limit_c > sorted_token_ids[tile_c * 128 + consumer_warp * 32 + 24]) {
                         sub_live_w[3] = 1;
                     }
-                    float down_scale_scalar_c = output2_scale_scalar[expert_c];
+                    float down_scale_scalar_c = output2_scale_scalar[expert_c > 0 ? expert_c : 0];
                     #pragma unroll 1
                     for (int ob_c = ob0_c; ob_c < ob0_c + ob_count_c; ob_c++) {
                         mbarrier_wait(output_ready_addr + (output_stage_c) * 8, _phase_output_ready);
@@ -44723,6 +45240,9 @@ kernel_alpha_moe_nvfp4_down_token_tile_c502u(const __grid_constant__ CUtensorMap
                     int tile_l = item_l / down_z;
                     int ob0_l = item_l % down_z * ob_count_l;
                     int expert_l = tile_expert_ids[tile_l >> tile_expert_shift];
+                    if (expert_l < 0) {
+                        expert_l = 0;
+                    }
                     #pragma unroll 1
                     for (int ob_l = ob0_l; ob_l < ob0_l + 3; ob_l++) {
                         mbarrier_wait(down_free_addr + (down_stage) * 8, _phase_down_free);
@@ -45134,7 +45654,7 @@ kernel_alpha_moe_nvfp4_down_token_tile_c502u(const __grid_constant__ CUtensorMap
                     if (pair_limit_c > sorted_token_ids[tile_c * 128 + consumer_warp * 32 + 24]) {
                         sub_live_w[3] = 1;
                     }
-                    float down_scale_scalar_c = output2_scale_scalar[expert_c];
+                    float down_scale_scalar_c = output2_scale_scalar[expert_c > 0 ? expert_c : 0];
                     #pragma unroll 1
                     for (int ob_c = ob0_c; ob_c < ob0_c + ob_count_c; ob_c++) {
                         mbarrier_wait(output_ready_addr + (output_stage_c) * 8, _phase_output_ready);
@@ -47436,6 +47956,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int first_panel_l = blockIdx.y * 4;
             int _min_0 = ((4) < (intermediate_blocks - first_panel_l) ? (4) : (intermediate_blocks - first_panel_l));
@@ -47879,6 +48403,10 @@ kernel_alpha_moe_nvfp4_down_workspace(const __grid_constant__ CUtensorMap W2, ui
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -48749,6 +49277,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_l = live_subtiles_l >= 2;
                 has_second_l = live_subtiles_l >= 3;
                 second_upper_l = live_subtiles_l == 4;
+                if (route_expert_l < 0) {
+                    owns_route_l = 0;
+                    route_expert_l = 0;
+                }
             }
             unsigned int _phase_up_free = 1;
             if (owns_route_l) {
@@ -48792,6 +49324,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_m = live_subtiles_m >= 2;
                 has_second_m = live_subtiles_m >= 3;
                 second_upper_m = live_subtiles_m == 4;
+                if (route_expert_m < 0) {
+                    owns_route_m = 0;
+                    route_expert_m = 0;
+                }
             }
             unsigned int _phase_up_full = 0;
             if (owns_route_m) {
@@ -48949,6 +49485,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_c = live_subtiles_c >= 2;
                 has_second_c = live_subtiles_c >= 3;
                 second_upper_c = live_subtiles_c == 4;
+                if (route_expert_c < 0) {
+                    owns_route_c = 0;
+                    route_expert_c = 0;
+                }
             }
             unsigned int _phase_up_free_1 = 1;
             unsigned int _phase_up_free_2 = 1;
@@ -49248,6 +49788,10 @@ kernel_alpha_moe_nvfp4_up_workspace(const __grid_constant__ CUtensorMap x, const
                 pair_upper_c_1 = live_subtiles_c_1 >= 2;
                 has_second_c_1 = live_subtiles_c_1 >= 3;
                 second_upper_c_1 = live_subtiles_c_1 == 4;
+                if (route_expert_c_1 < 0) {
+                    owns_route_c_1 = 0;
+                    route_expert_c_1 = 0;
+                }
             }
             unsigned int _phase_up_ready = 0;
             if (owns_route_c_1) {
@@ -50709,6 +51253,10 @@ kernel_alpha_moe_nvfp4_up_workspace_readback_x8_m128(const __grid_constant__ CUt
                 pair_upper_l = live_subtiles_l >= 2;
                 has_second_l = live_subtiles_l >= 3;
                 second_upper_l = live_subtiles_l == 4;
+                if (route_expert_l < 0) {
+                    owns_route_l = 0;
+                    route_expert_l = 0;
+                }
             }
             unsigned int _phase_up_free = 1;
             if (owns_route_l) {
@@ -50752,6 +51300,10 @@ kernel_alpha_moe_nvfp4_up_workspace_readback_x8_m128(const __grid_constant__ CUt
                 pair_upper_m = live_subtiles_m >= 2;
                 has_second_m = live_subtiles_m >= 3;
                 second_upper_m = live_subtiles_m == 4;
+                if (route_expert_m < 0) {
+                    owns_route_m = 0;
+                    route_expert_m = 0;
+                }
             }
             unsigned int _phase_up_full = 0;
             if (owns_route_m) {
@@ -50909,6 +51461,10 @@ kernel_alpha_moe_nvfp4_up_workspace_readback_x8_m128(const __grid_constant__ CUt
                 pair_upper_c = live_subtiles_c >= 2;
                 has_second_c = live_subtiles_c >= 3;
                 second_upper_c = live_subtiles_c == 4;
+                if (route_expert_c < 0) {
+                    owns_route_c = 0;
+                    route_expert_c = 0;
+                }
             }
             unsigned int _phase_up_free_1 = 1;
             unsigned int _phase_up_free_2 = 1;
@@ -51208,6 +51764,10 @@ kernel_alpha_moe_nvfp4_up_workspace_readback_x8_m128(const __grid_constant__ CUt
                 pair_upper_c_1 = live_subtiles_c_1 >= 2;
                 has_second_c_1 = live_subtiles_c_1 >= 3;
                 second_upper_c_1 = live_subtiles_c_1 == 4;
+                if (route_expert_c_1 < 0) {
+                    owns_route_c_1 = 0;
+                    route_expert_c_1 = 0;
+                }
             }
             unsigned int _phase_up_ready = 0;
             if (owns_route_c_1) {
@@ -51844,6 +52404,10 @@ kernel_alpha_moe_nvfp4_up_workspace_singleton_n8_k64_interleave(const __grid_con
                 pair_upper_l = live_subtiles_l >= 2;
                 has_second_l = live_subtiles_l >= 3;
                 second_upper_l = live_subtiles_l == 4;
+                if (route_expert_l < 0) {
+                    owns_route_l = 0;
+                    route_expert_l = 0;
+                }
             }
             unsigned int _phase_up_free = 1;
             if (owns_route_l) {
@@ -51884,6 +52448,10 @@ kernel_alpha_moe_nvfp4_up_workspace_singleton_n8_k64_interleave(const __grid_con
                 pair_upper_m = live_subtiles_m >= 2;
                 has_second_m = live_subtiles_m >= 3;
                 second_upper_m = live_subtiles_m == 4;
+                if (route_expert_m < 0) {
+                    owns_route_m = 0;
+                    route_expert_m = 0;
+                }
             }
             unsigned int _phase_up_full = 0;
             if (owns_route_m) {
@@ -52155,6 +52723,10 @@ kernel_alpha_moe_nvfp4_up_workspace_singleton_n8_k64_interleave(const __grid_con
                 pair_upper_c = live_subtiles_c >= 2;
                 has_second_c = live_subtiles_c >= 3;
                 second_upper_c = live_subtiles_c == 4;
+                if (route_expert_c < 0) {
+                    owns_route_c = 0;
+                    route_expert_c = 0;
+                }
             }
             unsigned int _phase_up_free_1 = 1;
             unsigned int _phase_up_free_2 = 1;
@@ -52949,6 +53521,10 @@ kernel_alpha_moe_nvfp4_up_workspace_singleton_n8_prepacked_w1(const __grid_const
                 pair_upper_l = live_subtiles_l >= 2;
                 has_second_l = live_subtiles_l >= 3;
                 second_upper_l = live_subtiles_l == 4;
+                if (route_expert_l < 0) {
+                    owns_route_l = 0;
+                    route_expert_l = 0;
+                }
             }
             unsigned int _phase_up_free = 1;
             if (owns_route_l) {
@@ -52989,6 +53565,10 @@ kernel_alpha_moe_nvfp4_up_workspace_singleton_n8_prepacked_w1(const __grid_const
                 pair_upper_m = live_subtiles_m >= 2;
                 has_second_m = live_subtiles_m >= 3;
                 second_upper_m = live_subtiles_m == 4;
+                if (route_expert_m < 0) {
+                    owns_route_m = 0;
+                    route_expert_m = 0;
+                }
             }
             unsigned int _phase_up_full = 0;
             if (owns_route_m) {
@@ -53260,6 +53840,10 @@ kernel_alpha_moe_nvfp4_up_workspace_singleton_n8_prepacked_w1(const __grid_const
                 pair_upper_c = live_subtiles_c >= 2;
                 has_second_c = live_subtiles_c >= 3;
                 second_upper_c = live_subtiles_c == 4;
+                if (route_expert_c < 0) {
+                    owns_route_c = 0;
+                    route_expert_c = 0;
+                }
             }
             unsigned int _phase_up_free_1 = 1;
             unsigned int _phase_up_free_2 = 1;
@@ -54029,6 +54613,10 @@ kernel_alpha_moe_nvfp4_down_workspace_m8_bf16_routes(const __grid_constant__ CUt
             int expert = 0;
             if (route_active) {
                 expert = expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int first_panel_l = blockIdx.y * 4;
             int _min_0 = ((4) < (intermediate_blocks - first_panel_l) ? (4) : (intermediate_blocks - first_panel_l));
@@ -54472,6 +55060,10 @@ kernel_alpha_moe_nvfp4_down_workspace_m8_bf16_routes(const __grid_constant__ CUt
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = (unsigned int)(consumer_warp * 32) + lane;
@@ -55024,6 +55616,10 @@ kernel_alpha_moe_nvfp4_up_split_k4_merge_tail_acqrel_m1_v3b(const __grid_constan
             int expert = 0;
             if (route_active) {
                 expert = smem_expert_ids[route_block];
+                if (expert < 0) {
+                    route_active = false;
+                    expert = 0;
+                }
             }
             int lane_pair_up = M * top_k;
             if (route_active) {
@@ -55151,6 +55747,10 @@ kernel_alpha_moe_nvfp4_up_split_k4_merge_tail_acqrel_m1_v3b(const __grid_constan
             int expert_c = 0;
             if (route_active_c) {
                 expert_c = smem_expert_ids[route_block_c];
+                if (expert_c < 0) {
+                    route_active_c = false;
+                    expert_c = 0;
+                }
             }
             const int consumer_warp = warp % 4;
             const int physical_feature = consumer_warp * 32 + lane;
@@ -58296,6 +58896,10 @@ kernel_alpha_moe_nvfp4_down_workspace_m8_bf16_routes_persistent_v7fitz(const __g
                 int expert = 0;
                 if (route_active) {
                     expert = expert_ids[route_block];
+                    if (expert < 0) {
+                        route_active = false;
+                        expert = 0;
+                    }
                 }
                 int first_panel_l = blockIdx.y * 4;
                 int group_width_l = ((4) < (intermediate_blocks - first_panel_l) ? (4) : (intermediate_blocks - first_panel_l));
@@ -58415,6 +59019,10 @@ kernel_alpha_moe_nvfp4_down_workspace_m8_bf16_routes_persistent_v7fitz(const __g
                 int expert_c = 0;
                 if (route_active_c) {
                     expert_c = expert_ids[route_block_c];
+                    if (expert_c < 0) {
+                        route_active_c = false;
+                        expert_c = 0;
+                    }
                 }
                 const int consumer_warp = warp % 4;
                 const int physical_feature = consumer_warp * 32 + lane;
@@ -58913,6 +59521,10 @@ kernel_alpha_moe_nvfp4_down_c360_preparedw2_evictfirst(const __grid_constant__ C
                 int expert = 0;
                 if (route_active) {
                     expert = expert_ids[route_block];
+                    if (expert < 0) {
+                        route_active = false;
+                        expert = 0;
+                    }
                 }
                 asm volatile("barrier.sync 1, 192;" ::: "memory");
                 int first_panel_l = blockIdx.y * 4;
@@ -59370,6 +59982,10 @@ kernel_alpha_moe_nvfp4_down_c360_preparedw2_evictfirst(const __grid_constant__ C
                 int expert_c = 0;
                 if (route_active_c) {
                     expert_c = expert_ids[route_block_c];
+                    if (expert_c < 0) {
+                        route_active_c = false;
+                        expert_c = 0;
+                    }
                 }
                 const int consumer_warp = warp % 4;
                 const int physical_feature = consumer_warp * 32 + lane;
@@ -60605,6 +61221,10 @@ kernel_alpha_moe_nvfp4_up_workspace_prepacked_w1_c340el_evictlast_w1(const __gri
                 pair_upper_l = live_subtiles_l >= 2;
                 has_second_l = live_subtiles_l >= 3;
                 second_upper_l = live_subtiles_l == 4;
+                if (route_expert_l < 0) {
+                    owns_route_l = 0;
+                    route_expert_l = 0;
+                }
             }
             unsigned int _phase_up_free = 1;
             if (owns_route_l) {
@@ -60656,6 +61276,10 @@ kernel_alpha_moe_nvfp4_up_workspace_prepacked_w1_c340el_evictlast_w1(const __gri
                 pair_upper_m = live_subtiles_m >= 2;
                 has_second_m = live_subtiles_m >= 3;
                 second_upper_m = live_subtiles_m == 4;
+                if (route_expert_m < 0) {
+                    owns_route_m = 0;
+                    route_expert_m = 0;
+                }
             }
             unsigned int _phase_up_full = 0;
             if (owns_route_m) {
@@ -60813,6 +61437,10 @@ kernel_alpha_moe_nvfp4_up_workspace_prepacked_w1_c340el_evictlast_w1(const __gri
                 pair_upper_c = live_subtiles_c >= 2;
                 has_second_c = live_subtiles_c >= 3;
                 second_upper_c = live_subtiles_c == 4;
+                if (route_expert_c < 0) {
+                    owns_route_c = 0;
+                    route_expert_c = 0;
+                }
             }
             unsigned int _phase_up_free_1 = 1;
             unsigned int _phase_up_free_2 = 1;
@@ -61120,6 +61748,10 @@ kernel_alpha_moe_nvfp4_up_workspace_prepacked_w1_c340el_evictlast_w1(const __gri
                 pair_upper_c_1 = live_subtiles_c_1 >= 2;
                 has_second_c_1 = live_subtiles_c_1 >= 3;
                 second_upper_c_1 = live_subtiles_c_1 == 4;
+                if (route_expert_c_1 < 0) {
+                    owns_route_c_1 = 0;
+                    route_expert_c_1 = 0;
+                }
             }
             unsigned int _phase_up_ready = 0;
             if (owns_route_c_1) {
@@ -63395,6 +64027,10 @@ kernel_alpha_moe_nvfp4_up_workspace_prepacked_w1_m128_c336el_evictlast_w1(const 
                 pair_upper_l = live_subtiles_l >= 2;
                 has_second_l = live_subtiles_l >= 3;
                 second_upper_l = live_subtiles_l == 4;
+                if (route_expert_l < 0) {
+                    owns_route_l = 0;
+                    route_expert_l = 0;
+                }
             }
             unsigned int _phase_up_free = 1;
             if (owns_route_l) {
@@ -63446,6 +64082,10 @@ kernel_alpha_moe_nvfp4_up_workspace_prepacked_w1_m128_c336el_evictlast_w1(const 
                 pair_upper_m = live_subtiles_m >= 2;
                 has_second_m = live_subtiles_m >= 3;
                 second_upper_m = live_subtiles_m == 4;
+                if (route_expert_m < 0) {
+                    owns_route_m = 0;
+                    route_expert_m = 0;
+                }
             }
             unsigned int _phase_up_full = 0;
             if (owns_route_m) {
@@ -63603,6 +64243,10 @@ kernel_alpha_moe_nvfp4_up_workspace_prepacked_w1_m128_c336el_evictlast_w1(const 
                 pair_upper_c = live_subtiles_c >= 2;
                 has_second_c = live_subtiles_c >= 3;
                 second_upper_c = live_subtiles_c == 4;
+                if (route_expert_c < 0) {
+                    owns_route_c = 0;
+                    route_expert_c = 0;
+                }
             }
             unsigned int _phase_up_free_1 = 1;
             unsigned int _phase_up_free_2 = 1;
@@ -63910,6 +64554,10 @@ kernel_alpha_moe_nvfp4_up_workspace_prepacked_w1_m128_c336el_evictlast_w1(const 
                 pair_upper_c_1 = live_subtiles_c_1 >= 2;
                 has_second_c_1 = live_subtiles_c_1 >= 3;
                 second_upper_c_1 = live_subtiles_c_1 == 4;
+                if (route_expert_c_1 < 0) {
+                    owns_route_c_1 = 0;
+                    route_expert_c_1 = 0;
+                }
             }
             unsigned int _phase_up_ready = 0;
             if (owns_route_c_1) {
