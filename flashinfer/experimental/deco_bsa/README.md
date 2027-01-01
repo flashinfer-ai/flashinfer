@@ -39,10 +39,10 @@ SM103 uses the barrier in both modes.
 Q and its scales stay in tensor memory for the entire list. The
 issuer stages the next K scales before waiting for the score buffer.
 SM100 issues three K=64 QK products and SM103 issues two K=96 products
-per tile. SM100 loads K and V together in five stages. SM103
-uses separate loader warps with four K stages and six V stages. QK
-completion releases K for the next load while PV and mean correction
-still own the V stage.
+per tile. Separate warps load K and V on both architectures. SM100
+uses five K stages and five V stages. SM103 uses four K stages and
+six V stages. QK completion releases K for the next load while PV
+and mean correction still own the V stage.
 
 Each FP32 tile weight is decomposed into three BF16 components. SM100
 batches 16 tiles and issues one K=16 matrix product per component.

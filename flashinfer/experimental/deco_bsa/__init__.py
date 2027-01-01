@@ -31,7 +31,7 @@ def _module(cc):
     flags = {
         (10, 0): sm100a_nvcc_flags,
         # Share the SM103 launch geometry between host and device code.
-        (10, 3): [*sm103a_nvcc_flags, "-DFLASHINFER_DECO_SPLIT_KV"],
+        (10, 3): [*sm103a_nvcc_flags, "-DFLASHINFER_DECO_SM103"],
         (12, 0): sm120a_nvcc_flags,
     }[cc]
     src = Path(__file__).parent / "csrc"

@@ -31,25 +31,25 @@ struct alignas(1024) Tile {
   uint8_t sf[3][512];
 };
 
-// SM103 can recycle a K stage as soon as QK finishes. A separate loader
-// keeps six V stages in flight without holding their K tiles until PV.
-// SM100 benefits from keeping both transfers on a single five-stage ring.
-#ifdef FLASHINFER_DECO_SPLIT_KV
-constexpr bool kSplitKV = true;
+// Both architectures issue K and V from separate warps. A completed
+// QK releases its K slot without waiting for PV or mean correction.
+// Only SM103 uses different depths for the two rings.
+#ifdef FLASHINFER_DECO_SM103
+constexpr bool kSm103 = true;
 #else
-constexpr bool kSplitKV = false;
+constexpr bool kSm103 = false;
 #endif
-constexpr int kStages = kSplitKV ? 6 : 5;
-constexpr int kKeyStages = kSplitKV ? 4 : kStages;
-constexpr int kThreads = kSplitKV ? 384 : 352;
-constexpr int kCachedIds = kSplitKV ? 1024 : 512;
-// Reuse all 16 sum columns on SM100 to amortize mean correction. With
-// separate K and V rings SM103 is faster with two smaller corrections.
-constexpr int kMeanTiles = kSplitKV ? 8 : 16;
+constexpr int kStages = kSm103 ? 6 : 5;
+constexpr int kKeyStages = kSm103 ? 4 : 5;
+constexpr int kThreads = 384;
+constexpr int kCachedIds = kSm103 ? 1024 : 512;
+// Use all 16 sum columns on SM100 to amortize mean correction.
+// SM103 is faster with two smaller corrections.
+constexpr int kMeanTiles = kSm103 ? 8 : 16;
 constexpr int kMeanMmas = kMeanTiles == 16 ? 3 : 2;
 
 struct Stage {
-#ifndef FLASHINFER_DECO_SPLIT_KV
+#ifndef FLASHINFER_DECO_SM103
   Tile k;
 #endif
   alignas(1024) uint8_t v[128][128];
@@ -57,21 +57,17 @@ struct Stage {
 
 struct Shared {
   Tile q;
-#ifdef FLASHINFER_DECO_SPLIT_KV
+#ifdef FLASHINFER_DECO_SM103
   Tile keys[kKeyStages];
-  uint64_t key_free[kKeyStages], key_ready[kKeyStages];
   __device__ Tile& key(int slot) { return keys[slot]; }
-  __device__ uint64_t* k_ready() { return key_ready; }
-  __device__ uint64_t* k_free() { return key_free; }
 #else
   __device__ Tile& key(int slot) { return stages[slot].k; }
-  __device__ uint64_t* k_ready() { return ready; }
-  __device__ uint64_t* k_free() { return free_slot; }
 #endif
+  uint64_t key_free[kKeyStages], key_ready[kKeyStages];
   Stage stages[kStages];
   // With mass voting the warps write weights directly. Otherwise the PV
   // uses one-hot columns to sum the rounded probabilities.
-#ifdef FLASHINFER_DECO_SPLIT_KV
+#ifdef FLASHINFER_DECO_SM103
   alignas(1024) uint32_t ones[4 * kMeanTiles][32];
 #else
   union alignas(1024) {
@@ -83,7 +79,7 @@ struct Shared {
   alignas(1024) bf16 bmean[3][16][64];
   alignas(1024) bf16 amean[kMeanMmas][128][16];
 
-#ifdef FLASHINFER_DECO_SPLIT_KV
+#ifdef FLASHINFER_DECO_SM103
   float weights[kMeanTiles][128];
 #endif
   unsigned mask[kStages];
@@ -353,7 +349,7 @@ __device__ __forceinline__ void stage_means(Shared& sm, int r, unsigned pv, int 
         unsigned words[16];
         ptx::tcgen05_ld_32x32b(words, pv + j);
         ptx::tcgen05_wait_ld();
-#pragma unroll(kSplitKV ? 8 : 4)
+#pragma unroll(kSm103 ? 8 : 4)
         for (int i = 0; i < kMeanTiles; ++i) {
           const bf16* row = sm.vmean[bank][i] + j;
           float weight = tail[i];
@@ -408,7 +404,7 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
   source += 128 * wg;
   // The previous group can publish its anchor while we load scores.
   unsigned anchor_ready = 0;
-  if constexpr (kSplitKV || SkipMass) {
+  if constexpr (kSm103 || SkipMass) {
     if (step > 0)
       anchor_ready = probe_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1);
   }
@@ -444,7 +440,7 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
 #else
 #pragma unroll
   for (int i = 0; i < 4; i++) ptx::tcgen05_ld_32x32b(scores[i], source + i * 32);
-  if constexpr (!kSplitKV && !SkipMass) {
+  if constexpr (!kSm103 && !SkipMass) {
     // A producer cannot overwrite a row until the other group
     // consumes it and publishes the next step. The aligned 64-bit word
     // contains the step and the unmodified FP32 anchor. Relaxed
@@ -475,7 +471,7 @@ __device__ __forceinline__ void softmax(unsigned source, Shared& sm, int wg, int
   for (int i = 1; i < 8; i++) peak = fmaxf(peak, peaks[i]);
 #endif
   float next = peak * scale > anchor + 4.f ? peak * scale : anchor;
-  if constexpr (!kSplitKV && !SkipMass) {
+  if constexpr (!kSm103 && !SkipMass) {
     auto tagged = (static_cast<unsigned long long>(step + 1) << 32) | __float_as_uint(next);
     asm volatile("st.relaxed.cta.shared::cta.u64 [%0], %1;"
                  :
@@ -588,12 +584,10 @@ template <bool KeysOnly, bool SkipMean, bool SkipMass>
 __device__ __forceinline__ void load_tiles(Shared& sm, const Params& p, const int* ids, size_t tile,
                                            int head, size_t first, unsigned elected) {
   constexpr int stages = KeysOnly ? kKeyStages : kStages;
-  constexpr bool load_k = KeysOnly || !kSplitKV;
-  constexpr bool load_v = !KeysOnly;
-  constexpr unsigned bytes = (load_k ? sizeof(Tile::data) + sizeof(Tile::sf) : 0) +
-                             (load_v ? sizeof(Stage::v) + (SkipMean ? 0 : 128 * sizeof(bf16)) : 0);
-  auto* free = KeysOnly ? sm.k_free() : sm.free_slot;
-  auto* ready = KeysOnly ? sm.k_ready() : sm.ready;
+  constexpr unsigned bytes = KeysOnly ? sizeof(Tile::data) + sizeof(Tile::sf)
+                                      : sizeof(Stage::v) + (SkipMean ? 0 : 128 * sizeof(bf16));
+  auto* free = KeysOnly ? sm.key_free : sm.free_slot;
+  auto* ready = KeysOnly ? sm.key_ready : sm.ready;
 #pragma unroll(KeysOnly || SkipMass ? 1 : 4)
   for (int i = 0; i < p.keep; ++i) {
     int id = i < kCachedIds ? sm.idx[i] : ids[i];
@@ -606,12 +600,11 @@ __device__ __forceinline__ void load_tiles(Shared& sm, const Params& p, const in
       asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(addr(bar)),
                    "r"(bytes)
                    : "memory");
-      if constexpr (load_k) {
+      if constexpr (KeysOnly) {
         Tile& key = sm.key(slot);
         tma_tile(key.data, &p.k_map, head, first + id * 128, bar);
         tma_linear(key.sf, p.ks + (tile + id) * 1536, 1536, bar);
-      }
-      if constexpr (load_v) {
+      } else {
         tma_tile(sm.stages[slot].v, &p.v_map, head, first + id * 128, bar);
         if constexpr (!SkipMean) {
           tma_linear(sm.vmean[(i / kMeanTiles) & 1][i % kMeanTiles], p.mean + (tile + id) * 128,
@@ -646,12 +639,12 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
     ptx::mbarrier_init(sm.p_ready + t, 4);
     if (!t) ptx::mbarrier_init(sm.pv_ready, 1);
   }
-  if constexpr (kSplitKV || SkipMass) {
+  if constexpr (kSm103 || SkipMass) {
     if (t < 8) ptx::mbarrier_init(sm.anchor_ready + t, 1);
   }
-  if (kSplitKV && t < kKeyStages) {
-    ptx::mbarrier_init(sm.k_ready() + t, 1);
-    ptx::mbarrier_init(sm.k_free() + t, 1);
+  if (t < kKeyStages) {
+    ptx::mbarrier_init(sm.key_ready + t, 1);
+    ptx::mbarrier_init(sm.key_free + t, 1);
   }
   if (t < kStages) {
     if constexpr (SkipMass) sm.mask[t] = 0;
@@ -661,7 +654,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
   if (t < 128) {
     stage_qk(sm.q, p.q + start + qb * stride, p.qs + (tile + qb) * 1536, p.heads);
     sm.mass[r] = 0;
-    if constexpr (!kSplitKV && !SkipMass) sm.tagged_anchor[r] = __float_as_uint(-CUDART_INF_F);
+    if constexpr (!kSm103 && !SkipMass) sm.tagged_anchor[r] = __float_as_uint(-CUDART_INF_F);
     if constexpr (SkipMass) {
 #pragma unroll
       for (int j = 0; j < kMeanTiles; j++) sm.weights[j][r] = 0;
@@ -698,7 +691,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
   unsigned elected = 0;
   asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; @p mov.u32 %0, 1; }" : "+r"(elected));
   const int warp = __shfl_sync(0xffffffff, t >> 5, 0);
-  if (kSplitKV && warp == 11) {
+  if (warp == 11) {
     load_tiles<true, SkipMean, SkipMass>(sm, p, ids, tile, head, first, elected);
   } else if (warp == 8) {
     load_tiles<false, SkipMean, SkipMass>(sm, p, ids, tile, head, first, elected);
@@ -716,7 +709,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
     for (int i = 0; i < p.keep; ++i) {
       // The producer owns this score slot again once all four softmax
       // warps have loaded the previous contents into registers.
-      wait_stage(sm.k_ready() + i % kKeyStages, (i / kKeyStages) & 1);
+      wait_stage(sm.key_ready + i % kKeyStages, (i / kKeyStages) & 1);
       // Stage K scales while the previous scores drain. Only the
       // following MMA writes the score tile.
       if (elected) copy_scales(base + kKS, sm.key(i % kKeyStages));
@@ -724,14 +717,14 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
       __syncwarp();
       if (elected) {
         issue_qk(base, sm.key(i % kKeyStages), i);
-        if constexpr (kSplitKV) ptx::tcgen05_commit(ptx::cta_group_1, sm.k_free() + i % kKeyStages);
+        ptx::tcgen05_commit(ptx::cta_group_1, sm.key_free + i % kKeyStages);
         ptx::tcgen05_commit(ptx::cta_group_1, sm.qk_ready + (i & 1));
       }
     }
   } else if (warp == 10) {
 #pragma unroll 4
     for (int i = 0; i < p.keep; ++i) {
-      if constexpr (kSplitKV) wait_stage(sm.ready + i % kStages, (i / kStages) & 1);
+      wait_stage(sm.ready + i % kStages, (i / kStages) & 1);
       wait_stage(sm.p_ready + (i & 1), (i >> 1) & 1);
       // Consume the completed vote once and clear it before releasing
       // the slot. Do not reuse a cached mask across ring iterations.
@@ -757,7 +750,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
     }
   } else if (warp < 8) {
     float scale = 0.f, scale_sub = 0.f;
-    if constexpr (!kSplitKV) {
+    if constexpr (!kSm103) {
       scale = __ldg(p.score_scale);
       scale_sub = exp_scale(scale);
     }
@@ -765,7 +758,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
     unsigned scores_ready = 0;
     for (int i = wg; i < p.keep; i += 2) {
       wait_stage(sm.qk_ready + wg, (i >> 1) & 1, scores_ready);
-      if constexpr (kSplitKV) {
+      if constexpr (kSm103) {
         scale = *p.score_scale;
         scale_sub = exp_scale(scale);
       }
@@ -776,7 +769,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
       unsigned pv = row + kPV;
       int last = p.keep - 1;
       wait_stage(sm.free_slot + last % kStages, (last / kStages) & 1);
-      if constexpr (!kSplitKV && !SkipMass) {
+      if constexpr (!kSm103 && !SkipMass) {
         anchor = __uint_as_float(unsigned(sm.tagged_anchor[r]));
       } else {
         anchor = sm.anchor[last & 1][r];
