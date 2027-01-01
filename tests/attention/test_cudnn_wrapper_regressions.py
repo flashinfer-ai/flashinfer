@@ -104,6 +104,29 @@ def test_prefill_override_respects_indptr_layout(monkeypatch):
     assert not graph.matches_plan(q, k, k, 0.125, plan, False)
 
 
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        flashinfer.BatchPrefillWithPagedKVCacheWrapper,
+        flashinfer.BatchPrefillWithRaggedKVCacheWrapper,
+    ],
+)
+@pytest.mark.parametrize("backend", ["cudnn", "auto"])
+def test_prefill_integer_workspace(wrapper, backend):
+    ws = torch.empty(1 << 20, dtype=torch.uint8, device="cuda")
+    w = wrapper(ws, backend=backend)
+    needs_workspace = backend == "auto"
+    assert (w._int_workspace_buffer.nbytes > 0) == needs_workspace
+    for buf in w._pin_memory_int_workspace_buffers:
+        assert buf.nbytes == w._int_workspace_buffer.nbytes
+
+    replacement = torch.empty_like(ws)
+    w.reset_workspace_buffer(ws, replacement)
+    assert w._int_workspace_buffer is replacement
+    for buf in w._pin_memory_int_workspace_buffers:
+        assert buf.nbytes == (replacement.nbytes if needs_workspace else 0)
+
+
 def _paged_inputs():
     torch.manual_seed(7)
     q = torch.randn(5, 8, 128, device="cuda", dtype=torch.bfloat16)
