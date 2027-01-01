@@ -74,11 +74,11 @@ constexpr int kUnroll = 4;                          // K64 steps per K256 block
 constexpr int kMaxWorld = FLASHINFER_MEGAMOE_SM120_MAX_WORLD;
 static_assert(kMaxWorld >= 1 && kMaxWorld <= 32, "kMaxWorld must be in [1, 32]");
 constexpr int kMaxEl = 2048 / kMaxWorld;  // Map::cnt keeps 2048 uint16 entries (4 KB)
-constexpr int kMaxTokens = 224;
+constexpr int kMaxTokens = 256;
 constexpr int kMaxTopk = 8;
 constexpr int kMaxTiles = kMaxEl + kMaxWorld * kMaxTokens * kMaxTopk / kTile;
 constexpr int kRtRoutes =
-    kMaxTokens * kMaxTopk;  // 1792 = 7 * 256: covers all T <= 224, TOPK <= 8 in SMEM
+    kMaxTokens * kMaxTopk;  // 2048 = 8 * 256: covers all T <= 256, TOPK <= 8 in SMEM
 constexpr int kDispChunks = 4;
 constexpr size_t kChunkBytesW = size_t(512) * (5120 + 5120 / 32 + 16);  // 512 W4A8 rows of H=5120
 constexpr size_t kChunkBytesF =
@@ -140,7 +140,10 @@ __host__ __device__ __forceinline__ int chunk_first(int c, int EL) {
   }
   return c * EL / kDispChunks;
 }
-__host__ __device__ constexpr int p2p_nchunks(int T, int TOPK, int EL, int I) {
+__host__ __device__ __forceinline__ int p2p_nchunks(int T, int TOPK, int EL, int I) {
+  // Use 8 uniform chunks when P2P comm / weight > 0.04 (PCIe-dispatch-bound high-T/K regimes) for
+  // a smaller 12.5% chunk-0 time-to-first-compute; otherwise 4 non-uniform chunks amortize PCIe
+  // fence/flag overhead.
   return (!kA4 && EL >= 8 && 50ll * T * TOPK * (1 + 2 * kXB) > 3ll * kXB * EL * I) ? 8 : 4;
 }
 __host__ __device__ __forceinline__ int p2p_chunk_first(int g, int EL, int nc) {
@@ -200,11 +203,13 @@ enum : int {
   kCtrPfGo = 16,
   kCtrQuant = 17,
   kCtrGinDisp = 18,
+  kMaxP2pChunks = 8,
   kCtrNcopy = 19,  // [kMaxWorld] GIN: routes sent to d; P2P: chunk count from w
-  kCtrCombSent = kCtrNcopy + kMaxWorld,  // [kMaxWorld] combine rows staged for single-sig peer
-  kCtrL1 = kCtrCombSent + kMaxWorld,     // [kMaxTiles] per-tile FC1 completion count
-  kCtrTile = kCtrL1 + kMaxTiles,         // [kMaxTiles] per-tile FC2 completion count
-  kGinCounts = 3 + kDispChunks,          // 0: route, 1: dispatch, 2: combine, 3..6: chunks 0..3
+  kCtrCombSent = kCtrNcopy + kMaxWorld,   // [kMaxWorld] combine rows staged for single-sig peer
+  kCtrP2pSub = kCtrCombSent + kMaxWorld,  // [kMaxWorld * kMaxP2pChunks] dual sub-pusher barrier
+  kCtrL1 = kCtrP2pSub + kMaxWorld * kMaxP2pChunks,  // [kMaxTiles] per-tile FC1 completion count
+  kCtrTile = kCtrL1 + kMaxTiles,                    // [kMaxTiles] per-tile FC2 completion count
+  kGinCounts = 3 + kDispChunks,  // 0: route, 1: dispatch, 2: combine, 3..6: chunks 0..3
   kCtrCum = ((kCtrTile + kMaxTiles) + 1) & ~1,  // 8B aligned [kGinCounts * kMaxWorld] u64
   kCtrInts = kCtrCum + 2 * kGinCounts * kMaxWorld,
 };
@@ -600,7 +605,7 @@ __device__ __forceinline__ void item_gemm_ring(float (&acc)[kNbPerWarp][NT][4], 
   constexpr int kS = xstages(NT), kT = NT * kTile;
   const int warp = threadIdx.x / 32, g = lane / 4, c = lane % 4;
   const int kch = K / 64, kw = K / kSfPer, nst = kch / kUnroll;
-  constexpr bool kCoalSf = kA4;
+  constexpr bool kCoalSf = kA4 || (NT >= 4);
   constexpr bool kRmShfl = rm_use_shfl(NT);
   constexpr bool kRmShfl8 = kRmShfl && ((kA4 && NT == 2) || NT == 3 || NT == 4);
   constexpr int kRmSmem = rm_wsmem_stage_kb(NT);
@@ -781,6 +786,8 @@ __device__ __forceinline__ void item_gemm_ring(float (&acc)[kNbPerWarp][NT][4], 
 
     uint4 av_h[kA4 ? NT : 1];
     uint32_t asf_h[kA4 ? NT : 1][kNv ? 2 : 1];
+    constexpr bool kHoistSfbA8 = !kA4 && (NT >= 4);
+    uint32_t sfb_a8[kHoistSfbA8 ? NT : 1];
     uint32_t sa_cur[kCoalSf ? kNbPerWarp : 1];
 #pragma unroll
     for (int u4 = 0; u4 < kUnroll; ++u4) {
@@ -805,41 +812,87 @@ __device__ __forceinline__ void item_gemm_ring(float (&acc)[kNbPerWarp][NT][4], 
         }
       }
       if constexpr (!kA4) {
-        uint4 xv[NT];
+        if ((u4 & 1) == 0) {
+          if constexpr (kHoistSfbA8) {
 #pragma unroll
-        for (int s = 0; s < NT; ++s)
-          xv[s] = *reinterpret_cast<const uint4*>(xst + (s * kTile + g) * kXPad +
-                                                  (c * 16 + u4 * 4) * 4);
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const int step = kc * 2 + h;
-          const uint16_t sel = uint16_t(step & 3);
-          uint32_t b0[NT], b1[NT], sfb_h[NT];
-#pragma unroll
-          for (int s = 0; s < NT; ++s) {
-            b0[s] = h ? xv[s].z : xv[s].x;
-            b1[s] = h ? xv[s].w : xv[s].y;
-            sfb_h[s] = xsrow[s][kc / 2];
+            for (int s = 0; s < NT; ++s) sfb_a8[s] = xsrow[s][kc / 2];
           }
+          if constexpr (kCoalSf) {
+            const int s0 = g + (lane & 1) * 8;
 #pragma unroll
-          for (int j = 0; j < kNbPerWarp; ++j) {
-            uint32_t wa[4];
-            if constexpr (kRmSmem == 16) {
-              const int s_k32 = 2 * u4 + h;
-              const uint32_t off = sw_sm + uint32_t(g * 128 + (s_k32 ^ g) * 16 + c * 4);
-              expand(ld_smem_u32(off), wa[0], wa[2]);
-              expand(ld_smem_u32(off + 1024u), wa[1], wa[3]);
-            } else {
+            for (int j = 0; j < kNbPerWarp; ++j)
+              sa_cur[j] = __shfl_sync(0xffffffffu, sfa[j][0], s0 | ((u4 >> 1) << 4));
+          }
+        }
+        if constexpr (NT == 4) {
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const int step = kc * 2 + h;
+            const uint16_t sel = uint16_t(step & 3);
+            uint32_t b0[NT], b1[NT];
+#pragma unroll
+            for (int s = 0; s < NT; ++s) {
+              const uint2 x2 = *reinterpret_cast<const uint2*>(xst + (s * kTile + g) * kXPad +
+                                                               (c * 16 + u4 * 4 + h * 2) * 4);
+              b0[s] = x2.x;
+              b1[s] = x2.y;
+            }
+#pragma unroll
+            for (int j = 0; j < kNbPerWarp; ++j) {
+              const uint32_t sa = kCoalSf ? sa_cur[j] : sfa[j][u4 / 2];
+              uint32_t wa[4];
               const int hi = u4 >> 1;
               const uint4 w0 = wv[j][hi], w1 = wv[j][2 + hi];
               const uint32_t d0 = (u4 & 1) ? (h ? w0.w : w0.z) : (h ? w0.y : w0.x);
               const uint32_t d1 = (u4 & 1) ? (h ? w1.w : w1.z) : (h ? w1.y : w1.x);
               expand(d0, wa[0], wa[2]);
               expand(d1, wa[1], wa[3]);
+#pragma unroll
+              for (int s = 0; s < NT; ++s)
+                mma_w4a8(acc[j][s], wa, b0[s], b1[s], sa, sel, sfb_a8[s], sel);
+            }
+          }
+        } else {
+          uint4 xv[NT];
+#pragma unroll
+          for (int s = 0; s < NT; ++s)
+            xv[s] = *reinterpret_cast<const uint4*>(xst + (s * kTile + g) * kXPad +
+                                                    (c * 16 + u4 * 4) * 4);
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const int step = kc * 2 + h;
+            const uint16_t sel = uint16_t(step & 3);
+            uint32_t b0[NT], b1[NT];
+            uint32_t sfb_h[kHoistSfbA8 ? 1 : NT];
+#pragma unroll
+            for (int s = 0; s < NT; ++s) {
+              b0[s] = h ? xv[s].z : xv[s].x;
+              b1[s] = h ? xv[s].w : xv[s].y;
+              if constexpr (!kHoistSfbA8) sfb_h[s] = xsrow[s][kc / 2];
             }
 #pragma unroll
-            for (int s = 0; s < NT; ++s)
-              mma_w4a8(acc[j][s], wa, b0[s], b1[s], sfa[j][u4 / 2], sel, sfb_h[s], sel);
+            for (int j = 0; j < kNbPerWarp; ++j) {
+              const uint32_t sa = kCoalSf ? sa_cur[j] : sfa[j][u4 / 2];
+              uint32_t wa[4];
+              if constexpr (kRmSmem == 16) {
+                const int s_k32 = 2 * u4 + h;
+                const uint32_t off = sw_sm + uint32_t(g * 128 + (s_k32 ^ g) * 16 + c * 4);
+                expand(ld_smem_u32(off), wa[0], wa[2]);
+                expand(ld_smem_u32(off + 1024u), wa[1], wa[3]);
+              } else {
+                const int hi = u4 >> 1;
+                const uint4 w0 = wv[j][hi], w1 = wv[j][2 + hi];
+                const uint32_t d0 = (u4 & 1) ? (h ? w0.w : w0.z) : (h ? w0.y : w0.x);
+                const uint32_t d1 = (u4 & 1) ? (h ? w1.w : w1.z) : (h ? w1.y : w1.x);
+                expand(d0, wa[0], wa[2]);
+                expand(d1, wa[1], wa[3]);
+              }
+#pragma unroll
+              for (int s = 0; s < NT; ++s) {
+                const uint32_t sfb = kHoistSfbA8 ? sfb_a8[s] : sfb_h[s];
+                mma_w4a8(acc[j][s], wa, b0[s], b1[s], sa, sel, sfb, sel);
+              }
+            }
           }
         }
       } else {
@@ -1035,7 +1088,6 @@ __device__ __forceinline__ void item_gemm(float (&acc)[kNbPerWarp][NT][4], const
 #pragma unroll 2
   for (int k0 = 0; k0 < kch; k0 += kUnroll) {
     const bool has_next = (k0 + kUnroll < kch);
-    if (k0 > 0) __syncwarp();
     st_smem_v4(sw_w0, wv[0][0]);
     st_smem_v4(sw_w1, wv[0][1]);
     st_smem_v4(sw_w0 + 1024u, wv[0][2]);
@@ -1118,6 +1170,7 @@ __device__ __forceinline__ void item_gemm(float (&acc)[kNbPerWarp][NT][4], const
         }
       }
     }
+    if (has_next) __syncwarp();
     if constexpr (kDb) {
 #pragma unroll
       for (int j = 0; j < kNbPerWarp; ++j)
@@ -1249,9 +1302,9 @@ __device__ __forceinline__ void quant_group(const float (&in)[kSfVec], float gin
     }
   } else if constexpr (kNv) {
     const __nv_fp8_storage_t s8 =
-        __nv_cvt_float_to_fp8(__fdiv_rn(amax, 6.f) * ginv, __NV_SATFINITE, __NV_E4M3);
+        __nv_cvt_float_to_fp8(amax * (ginv * (1.f / 6.f)), __NV_SATFINITE, __NV_E4M3);
     const float s = __half2float(__half(__nv_cvt_fp8_to_halfraw(s8, __NV_E4M3)));
-    const float inv = s > 0.f ? __fdiv_rn(ginv, s) : 0.f;
+    const float inv = s > 0.f ? __fdividef(ginv, s) : 0.f;
     sc = static_cast<uint8_t>(s8);
     float v[kSfVec];
 #pragma unroll
@@ -1557,13 +1610,11 @@ SM120_NOINLINE void prefetch_first_item(const Args& a, const Map& m, int epoch, 
   const int ntiles = m.tiles_prefix[EL];
   const int item = first_item(blockIdx.x, gridDim.x);
   const int pf_cap = int(kFirstPfBytes / (size_t(kRowsPerItem) * H / 2));
-  const int p2p_pf_cap = int((size_t(80) << 20) / (size_t(kRowsPerItem) * H / 2));
+  const int p2p_pf_cap = int((size_t(48) << 20) / (size_t(kRowsPerItem) * H / 2));
   const int p2p_nc = p2p_nchunks(a.T, a.TOPK, EL, I);
   const bool p2p_wb = p2p_ch && (80ll * a.T * a.TOPK * (1 + 2 * kXB) <= 3ll * kXB * EL * I);
-  const bool p2p_pf_break = a.T <= 128;
-  if (p2p_ch && (int(blockIdx.x) < npush || (a.T > 64 && !p2p_wb) || (!kA4 && a.T > 160) ||
-                 (NT >= 8 && !p2p_wb)))
-    return;
+  const bool p2p_pf_break = true;
+  if (p2p_ch && (int(blockIdx.x) < npush || (NT >= 8 && !p2p_wb))) return;
   if (item >= ntiles * (nblk1 + nblk2)) return;
   if (p2p_ch && item >= p2p_pf_cap) return;
   if ((a.gin.flags & kNicWaitPf) && item >= pf_cap) return;
@@ -1572,7 +1623,7 @@ SM120_NOINLINE void prefetch_first_item(const Args& a, const Map& m, int epoch, 
   item_decode(item, ntiles, nblk1, nblk2, m.lag, m.drain, l1, tile_g, rb);
   int el, tile_unused;
   decode_tile(m, EL, tile_g, el, tile_unused);
-  if (p2p_ch && (!l1 || el >= p2p_chunk_first(p2p_pf_break ? 2 : 1, EL, p2p_nc))) return;
+  if (p2p_ch && (!l1 || el >= p2p_chunk_first(1, EL, p2p_nc))) return;
   if (p2p_ch) {
     if (threadIdx.x == 0) {
       const uint64_t t0 = gtime();
@@ -1822,8 +1873,9 @@ __device__ __forceinline__ void p2p_stream_range(const Args& a, const int16_t* s
   }
 }
 
-SM120_NOINLINE void p2p_push_peer(const Args& a, const int16_t* s_rt, int d, int nqcta, int epoch,
-                                  float* s_dyn) {
+SM120_NOINLINE void p2p_push_peer(const Args& a, const int16_t* s_rt, int d, int sub, int nsub,
+                                  int nqcta, int epoch, float* s_dyn) {
+  if (d == a.rank && sub != 0) return;
   const int W = a.W, H = a.H, EL = a.EL, TOPK = a.TOPK, TCAP = a.TCAP;
   const int PS = pool_slots(TCAP, TOPK, EL);
   const int XB = int(act_bytes(H));
@@ -1894,14 +1946,26 @@ SM120_NOINLINE void p2p_push_peer(const Args& a, const int16_t* s_rt, int d, int
   }
   for (int c = 0; c < nc; ++c) {
     const int el0 = p2p_chunk_first(c, EL, nc), el1 = p2p_chunk_first(c + 1, EL, nc);
-    const int pk0 = s_pk[el0], pk1 = s_pk[el1];
+    int e0 = el0, e1 = el1;
+    if (nsub > 1) {
+      const int e_mid = (el0 + el1) >> 1;
+      e0 = sub == 0 ? el0 : e_mid;
+      e1 = sub == 0 ? e_mid : el1;
+    }
+    const int pk0 = s_pk[e0], pk1 = s_pk[e1];
     if (pk1 > pk0) {
       p2p_stream_range(a, s_rt, pool_d, s_pk, s_cur, s_src, kBatch, all_in_smem, e_lo, ntot, pk0,
-                       pk1, el0, el1, rx, row_q4, nq4, true);
+                       pk1, e0, e1, rx, row_q4, nq4, true);
       __threadfence_system();
     }
     __syncthreads();
-    if (threadIdx.x == 0) st_release_sys(a.peers.recv_flag[d] + c * W + a.rank, epoch);
+    if (threadIdx.x == 0) {
+      int* sub_ctr = a.ctr + kCtrP2pSub + d * kMaxP2pChunks + c;
+      if (nsub == 1 || atomicAdd(sub_ctr, 1) == nsub - 1) {
+        if (nsub > 1) *sub_ctr = 0;
+        st_release_sys(a.peers.recv_flag[d] + c * W + a.rank, epoch);
+      }
+    }
   }
 }
 
@@ -2269,7 +2333,7 @@ SM120_NOINLINE void gin_first_p2p_ni(const Args& a, const uint8_t* s_q, const ui
 // Per-tile GIN combine sender: puts contiguous runs of a peer's finished FC2 rows.
 // Under kNicMultiWarp, assigns 1 warp per peer using __ballot_sync/__ffs/__popc (O(1) per warp).
 // Under NCCL >= 2.32 with kNicSingleSigComb, uses nosig puts + one strong signal per peer.
-template <int kT>
+template <int kT, bool kAllowSingleSig = true>
 __device__ __forceinline__ void send_tile_combine_impl(const Args& a, const Map& m, const int* s_tw,
                                                        const int* s_tp, int ntok) {
   const int H = a.H, TCAP = a.TCAP, TOPK = a.TOPK, EL = a.EL;
@@ -2307,16 +2371,18 @@ __device__ __forceinline__ void send_tile_combine_impl(const Args& a, const Map&
   const size_t bytes = size_t(n) * size_t(H) * 2;
   const int ctx = rx_gin_ctx(a, m, w);
 #if MEGAMOE_SM120_NCCL_232
-  if (a.gin.flags & kNicSingleSigComb) {
-    const int total_w = int(m.pk_off[w][EL - 1]) + int(m.cnt[w][EL - 1]);
-    if (n == total_w) {
-      gin_put<false>(a, w, dst_off, src_off, bytes, kSigComb + a.rank, uint64_t(n), ctx);
-    } else {
-      gin_put_nosig(a, w, dst_off, src_off, bytes, ctx);
-      if (atomicAdd(a.ctr + kCtrCombSent + w, n) + n == total_w)
-        gin_sig_strong(a, w, kSigComb + a.rank, uint64_t(total_w), ctx);
+  if constexpr (kAllowSingleSig) {
+    if (a.gin.flags & kNicSingleSigComb) {
+      const int total_w = int(m.pk_off[w][EL - 1]) + int(m.cnt[w][EL - 1]);
+      if (n == total_w) {
+        gin_put<false>(a, w, dst_off, src_off, bytes, kSigComb + a.rank, uint64_t(n), ctx);
+      } else {
+        gin_put_nosig(a, w, dst_off, src_off, bytes, ctx);
+        if (atomicAdd(a.ctr + kCtrCombSent + w, n) + n == total_w)
+          gin_sig_strong(a, w, kSigComb + a.rank, uint64_t(total_w), ctx);
+      }
+      return;
     }
-    return;
   }
 #endif
   gin_put<false>(a, w, dst_off, src_off, bytes, kSigComb + a.rank, uint64_t(n), ctx);
@@ -2325,7 +2391,7 @@ __device__ __forceinline__ void send_tile_combine_impl(const Args& a, const Map&
 template <int kT>
 SM120_NOINLINE void send_tile_combine_ni(const Args& a, const Map& m, const int* s_tw,
                                          const int* s_tp, int ntok) {
-  send_tile_combine_impl<kT>(a, m, s_tw, s_tp, ntok);
+  send_tile_combine_impl<kT, true>(a, m, s_tw, s_tp, ntok);
 }
 
 // Keep kGate (tight 128-reg budget at NT<=4) out-of-line so item_gemm never spills registers,
@@ -2336,7 +2402,7 @@ __device__ __forceinline__ void send_tile_combine(const Args& a, const Map& m, c
   if constexpr (kNoInline)
     send_tile_combine_ni<kT>(a, m, s_tw, s_tp, ntok);
   else
-    send_tile_combine_impl<kT>(a, m, s_tw, s_tp, ntok);
+    send_tile_combine_impl<kT, false>(a, m, s_tw, s_tp, ntok);
 }
 
 SM120_NOINLINE int wait_chunk(const Args& a, const Map& m, int c, int lane) {
@@ -2601,7 +2667,7 @@ SM120_NOINLINE void stream_combine_workers_dyn_ni(const Args& a, const int16_t* 
 
 // Warp-parallel streaming combine worker (overlapped with poll_combine_peers on warp 0 of the
 // poller CTA, and on all warps of every other CTA).
-template <int NT, bool kAllowDyn = ((kA4 || FLASHINFER_MEGAMOE_SM120_GIN) && NT >= 8)>
+template <int NT, bool kAllowDyn = (NT >= 4)>
 __device__ __forceinline__ void stream_combine_workers_impl(const Args& a, const int16_t* s_rt,
                                                             int* s_ok) {
   const int warp = int(threadIdx.x) / 32, lane = int(threadIdx.x) & 31;
@@ -2717,7 +2783,7 @@ __device__ __forceinline__ float ue8m0_inv(float amax, float qmax, uint8_t& sc) 
     sc = 0;
     return 0.f;
   }
-  const float ratio = __fdiv_rn(amax, qmax);
+  const float ratio = amax * ((qmax == 448.f) ? (1.f / 448.f) : (1.f / 6.f));
   const uint32_t bits = __float_as_uint(ratio);
   int e = int((bits + 0x007FFFFFu) >> 23) - 127;
   e = max(-127, min(127, e));
@@ -2733,8 +2799,8 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
     sm120_mega_moe_kernel(Args a) {
   constexpr int NT = kTileN / kTile;
   constexpr int kS = xstages(NT);
-  constexpr bool kPackFc2 = kA4 || NT >= 8;
-  constexpr bool kSplitFc2 = (kA4 || NT >= 8) && (kGate || NT >= 2);
+  constexpr bool kPackFc2 = kA4 || NT >= 4;
+  constexpr bool kSplitFc2 = (kA4 || NT >= 4) && (kGate || NT >= 2);
   const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
   const int H = a.H, I = a.I, EL = a.EL, W = a.W, TOPK = a.TOPK, TCAP = a.TCAP;
   __shared__ Map m;
@@ -2809,7 +2875,9 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
 
   const int disp_ctas = min(a.T, int(gridDim.x) - 2);
   const int ndisp = disp_ctas + 1;  // CTAs 0..disp_ctas-1 dispatch tokens, CTA disp_ctas is route
-  const int npush = W;
+  const int p2p_nsub =
+      (p2p_ch && int(gridDim.x) > 2 * W + 16 && 100ll * a.T * TOPK >= 1ll * EL * I) ? 2 : 1;
+  const int npush = W * p2p_nsub;
   const int nqcta = min(a.T, max(0, int(gridDim.x) - 2 - npush));
   const int route_block = p2p_ch ? int(gridDim.x) - 2 : disp_ctas;
   const bool poller = blockIdx.x == gridDim.x - 1;
@@ -2824,7 +2892,7 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
       int(blockIdx.x) == route_block || do_pf0 ||
       (p2p_ch ? (int(blockIdx.x) < npush ||
                  (int(blockIdx.x) >= npush + nqcta && int(blockIdx.x) < route_block && EL <= 64 &&
-                  (route_block - (npush + nqcta)) >= 64))
+                  (route_block - (npush + nqcta)) >= 16))
               : int(blockIdx.x) < disp_ctas);
   bool rt_loaded = false;
   if (need_rt_early) {
@@ -2846,15 +2914,16 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
 #if !FLASHINFER_MEGAMOE_SM120_GIN
   if (p2p_ch) {
     if (int(blockIdx.x) < npush) {
-      const int d = (a.rank + 1 + int(blockIdx.x)) % W;
-      p2p_push_peer(a, s_rt, d, nqcta, epoch, s_dyn);
+      const int d = (a.rank + 1 + int(blockIdx.x) / p2p_nsub) % W;
+      const int sub = int(blockIdx.x) % p2p_nsub;
+      p2p_push_peer(a, s_rt, d, sub, p2p_nsub, nqcta, epoch, s_dyn);
       SM120_STAMP(1);
     } else if (int(blockIdx.x) < npush + nqcta) {
       uint8_t* s_q = reinterpret_cast<uint8_t*>(s_dyn);
       uint8_t* s_sc = s_q + kDispGroups * kSfVec / kXB;
       p2p_quant_tokens(a, ginv1, int(blockIdx.x) - npush, nqcta, s_q, s_sc);
       SM120_STAMP(1);
-    } else if (int(blockIdx.x) < route_block && EL <= 64 && (route_block - (npush + nqcta)) >= 64) {
+    } else if (int(blockIdx.x) < route_block && EL <= 64 && (route_block - (npush + nqcta)) >= 16) {
       __shared__ unsigned long long s_kn;
       __shared__ int s_stop;
       if (threadIdx.x == 0) s_kn = 0;
@@ -2899,9 +2968,10 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
     __shared__ int s_rowk[8], s_dstk[8], s_pk[8];
     bool did_gin_first = false;
 #if MEGAMOE_SM120_GIN_DEVICE
-    if constexpr (kA4) {
+    if constexpr (kA4 || kGate) {
       const bool gin_first = (a.gin.flags & kNicGinFirst) && (kGate || a.T >= 64) && a.T > 0 &&
-                             H / kSfVec <= kDispGroups;
+                             H / kSfVec <= kDispGroups &&
+                             (kA4 || (a.W <= 16 && (NT >= 8 || 50ll * a.T * TOPK <= 1ll * EL * I)));
       if (gin_first) {
         did_gin_first = true;
         if (int(blockIdx.x) < disp_ctas)
@@ -3153,6 +3223,12 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
       m.defer_p2p = (defer && p2p_sum > 0 && tiles_sum >= 8 * EL) ? 1 : 0;
 #endif
       int eff_lag = lag0;
+      bool p2p_nodrain = false;
+      if (p2p_ch && !a.gin.mask && tiles_sum >= 2 * lag0 &&
+          size_t(a.T) * TOPK * H * 2 >= (12ull << 20)) {
+        eff_lag = lag1;
+        p2p_nodrain = true;
+      }
       if (a.gin.mask) {
         if constexpr (kGate) {
           const int c0 =
@@ -3168,7 +3244,7 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
         }
       }
       m.lag = eff_lag;
-      m.drain = max(0, min(eff_lag - lag1, tiles_sum - eff_lag));
+      m.drain = p2p_nodrain ? 0 : max(0, min(eff_lag - lag1, tiles_sum - eff_lag));
       s_ntiles = tiles_sum;
     }
   }
@@ -3467,13 +3543,13 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
             float inv0, inv1;
             if constexpr (kNv) {
               const __nv_fp8_storage_t f0 =
-                  __nv_cvt_float_to_fp8(__fdiv_rn(am0, 6.f) * ginv2, __NV_SATFINITE, __NV_E4M3);
+                  __nv_cvt_float_to_fp8(am0 * (ginv2 * (1.f / 6.f)), __NV_SATFINITE, __NV_E4M3);
               const __nv_fp8_storage_t f1 =
-                  __nv_cvt_float_to_fp8(__fdiv_rn(am1, 6.f) * ginv2, __NV_SATFINITE, __NV_E4M3);
+                  __nv_cvt_float_to_fp8(am1 * (ginv2 * (1.f / 6.f)), __NV_SATFINITE, __NV_E4M3);
               const float s0 = __half2float(__half(__nv_cvt_fp8_to_halfraw(f0, __NV_E4M3)));
               const float s1 = __half2float(__half(__nv_cvt_fp8_to_halfraw(f1, __NV_E4M3)));
-              inv0 = s0 > 0.f ? __fdiv_rn(ginv2, s0) : 0.f;
-              inv1 = s1 > 0.f ? __fdiv_rn(ginv2, s1) : 0.f;
+              inv0 = s0 > 0.f ? __fdividef(ginv2, s0) : 0.f;
+              inv1 = s1 > 0.f ? __fdividef(ginv2, s1) : 0.f;
               sc0 = uint8_t(f0);
               sc1 = uint8_t(f1);
             } else {
@@ -3780,6 +3856,7 @@ exit_kernel:
       ctr[kCtrNcopy + threadIdx.x] = 0;
       ctr[kCtrCombSent + threadIdx.x] = 0;
     }
+    for (int i = int(threadIdx.x); i < W * kMaxP2pChunks; i += blockDim.x) ctr[kCtrP2pSub + i] = 0;
     __syncthreads();
     if (threadIdx.x == 0) {
       __threadfence();

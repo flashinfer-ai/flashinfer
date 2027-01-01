@@ -39,6 +39,7 @@ _CTR_SLOT = 13
 # (1.8 vs 2.5 ms at 128 tokens per rank) and sixteen added signal-poll cost at small batches.
 GIN_CONTEXTS = 4
 _AUTO_P2P_COMM_WEIGHT_RATIO = 0.037
+_AUTO_P2P_DISPATCH_BYTES = 6 << 20
 _AUTO_ALL_GIN_P2P_BYTES = 1 << 20
 _AUTO_ALL_GIN_NIC_BYTES = 13 << 19
 
@@ -54,8 +55,9 @@ def counter_ints(wide: bool = False) -> int:
     # kMaxTiles: the capacity's tokens per rank, top-8, 8 per tile
     max_tiles = max_local + max_world * MAX_TOKENS_PER_RANK
     gin_counts = 3 + 4  # route, dispatch, combine, the four GIN row chunks (kGinCounts)
-    # 19 scalar counters + kCtrNcopy[W] + kCtrCombSent[W] + kCtrL1[T] + kCtrTile[T], aligned to 8B for u64 gin_cum
-    ctr_cum = (19 + 2 * max_world + 2 * max_tiles + 1) & ~1
+    max_p2p_chunks = 8  # kMaxP2pChunks
+    # 19 scalar counters + kCtrNcopy[W] + kCtrCombSent[W] + kCtrP2pSub[W*8] + kCtrL1[T] + kCtrTile[T], aligned to 8B for u64 gin_cum
+    ctr_cum = (19 + (2 + max_p2p_chunks) * max_world + 2 * max_tiles + 1) & ~1
     return ctr_cum + 2 * gin_counts * max_world
 
 
@@ -289,7 +291,9 @@ class NosyncWorkspace:
             * (3 * self.hidden * self.intermediate)
             // 2
         )
-        return int((_AUTO_P2P_COMM_WEIGHT_RATIO * weight_bytes) // comm_per_tok)
+        by_ratio = int((_AUTO_P2P_COMM_WEIGHT_RATIO * weight_bytes) // comm_per_tok)
+        by_disp = int(_AUTO_P2P_DISPATCH_BYTES // (self.top_k * row_bytes))
+        return min(by_ratio, by_disp)
 
     def _auto_all_gin_min_tokens(self, max_nic_peers: int) -> int:
         p2p_peers = (self.world_size - 1) - max_nic_peers

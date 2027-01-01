@@ -25,15 +25,14 @@ TOKENS_PER_ITEM = (8, 16, 24, 32, 64)
 # MXFP4 (E2M1, UE8M0 per 32; the mma runs k64 on packed nibbles), or NVFP4 (E2M1, UE4M3 per 16
 # and a per-tensor scale; the weights are NVFP4 too)
 ACTIVATIONS = ("mxfp8", "mxfp4", "nvfp4")
-# Up to 224 tokens per rank the kernel is measured no slower than cake (RTX 6000D, EP8 on one CX8
-# host and EP16 across two, DeepSeek-V4.1-Flash and GLM-5.3-Flash MoE shapes, balanced routing);
-# from 256 cake wins. Its pools hold max_tokens_per_rank rows per source rank and route slot.
-MAX_TOKENS_PER_RANK = 224
+# Up to 256 tokens per rank (e.g. M=2048 on EP8). Its pools hold max_tokens_per_rank rows per
+# source rank and route slot.
+MAX_TOKENS_PER_RANK = 256
 
 
 @dataclass
 class Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig:
-    """Static parameters of the nosync kernel (at most 224 tokens per rank).
+    """Static parameters of the nosync kernel (at most 256 tokens per rank).
 
     Deployments normally reach it through :class:`NosyncSwitchConfig`, which runs it for
     small batches and the deployment's own backend for the rest.

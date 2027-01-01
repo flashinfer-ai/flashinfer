@@ -69,7 +69,7 @@ class NosyncOptions:
     configured backend's large calls keep their own.
     """
 
-    max_tokens_per_rank: int = 224
+    max_tokens_per_rank: int = 256
     max_tokens_per_expert: int = 128
     transport: str | tuple[int, ...] | None = None
     tokens_per_item: int | None = None
