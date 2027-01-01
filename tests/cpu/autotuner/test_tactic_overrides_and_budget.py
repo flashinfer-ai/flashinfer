@@ -203,7 +203,7 @@ def test_exhaustive_policy_satisfies_shortlisted_and_strict_replay(
         mode="tune", cache_root=cache_root, cache_scope="context", max_candidates=0
     ):
         assert tuner.choose_one("exhaustive_op", [runner], cfg, inp) == (runner, 0)
-    assert len(profiled) == 30
+    assert len(profiled) == 31
 
     profiled.clear()
     with autotune_v2(
