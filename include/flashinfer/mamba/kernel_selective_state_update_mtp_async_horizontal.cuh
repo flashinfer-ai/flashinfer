@@ -122,9 +122,8 @@ __device__ __forceinline__ void load_async_horizontal(SramT& sram, int lane, int
       sram.x[step][col] = x_ptr[src];
     }
 
-    // Load dt[step] (scalar per step) — only a few values, single thread suffices
-    if (flat_tid < NTOKENS) {
-      int const step = flat_tid;
+    // Load dt[step] (scalar per step)
+    for (int step = flat_tid; step < NTOKENS; step += num_threads) {
       float dt_bias_val = dt_bias_ptr ? toFloat(dt_bias_ptr[head]) : 0.f;
       float dt_val =
           toFloat(dt_ptr[batch * params.dt_stride_batch + step * params.dt_stride_mtp + head]);
