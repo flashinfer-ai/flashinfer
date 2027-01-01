@@ -1656,6 +1656,27 @@ class BlockSparseAttentionWrapper:
         return (out, lse) if return_lse else out
 
 
+def _var_block_sparse_indices_torch(
+    mask: torch.Tensor,
+    col_sz: torch.Tensor,
+    col_base: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    row_lengths = (mask * col_sz[:, None, :]).sum(-1, dtype=torch.int32)
+    indptr = torch.cat(
+        (row_lengths.new_zeros(1), row_lengths.flatten().cumsum(0, dtype=torch.int32))
+    )
+    h, _, c = mask.nonzero(as_tuple=True)
+    lengths = col_sz[h, c]
+    if lengths.numel() == 0:
+        return indptr, lengths
+
+    cum = lengths.cumsum(0, dtype=torch.int32)
+    offsets = col_base[h, c] - (cum - lengths)
+    indices = torch.arange(cum[-1], device=mask.device, dtype=torch.int32)
+    indices += torch.repeat_interleave(offsets, lengths, output_size=indices.numel())
+    return indptr, indices
+
+
 class VariableBlockSparseAttentionWrapper:
     r"""Wrapper class for attention computation with a block-sparse matrix as attention mask.
     This API supports variable block sizes provided by ``block_row_sz`` and ``block_col_sz``.
@@ -1940,6 +1961,25 @@ class VariableBlockSparseAttentionWrapper:
         num_blocks_row = block_row_sz.shape[-1]
         num_blocks_col = block_col_sz.shape[-1]
 
+        assert num_qo_heads % num_kv_heads == 0, (
+            "num_qo_heads must be a multiple of num_kv_heads"
+        )
+        assert (
+            block_mask_map.ndim == 3
+            and block_row_sz.ndim == 2
+            and block_col_sz.ndim == 2
+        )
+        assert (
+            num_kv_heads
+            == block_mask_map.shape[0]
+            == block_row_sz.shape[0]
+            == block_col_sz.shape[0]
+        )
+        assert (
+            num_blocks_row == block_mask_map.shape[1]
+            and num_blocks_col == block_mask_map.shape[2]
+        )
+
         # q layout: [seq_len, num_kv_heads, gqa_group_size, head_dim]
         # padded into: [seq_len * num_kv_heads, 1, gqa_group_size, head_dim]
         qo_indptr = torch.cat(
@@ -1949,7 +1989,6 @@ class VariableBlockSparseAttentionWrapper:
             ],
             dim=0,
         )
-        qo_indptr_host = qo_indptr.to("cpu", non_blocking=non_blocking)
         last_block_len = torch.full(
             (num_blocks_row * num_kv_heads,),
             1,
@@ -1957,62 +1996,43 @@ class VariableBlockSparseAttentionWrapper:
             device=block_mask_map.device,
         )  # We use page_size == 1 for variable length support
 
-        # HND kv layout: [num_kv_heads, num_blocks, block_size, head_dim]
-        # padded into: [num_kv_heads * num_blocks, block_size, 1, head_dim]
-        # for customized attention mask for each kv_head
-        # NOTE(Yilong): This could be perf bottleneck. Consider Triton implementation.
-        def _block_mask_map_to_expanded_indices(
-            block_mask_map: torch.Tensor,  # [H, R, C] bool / {0,1}
-            block_col_sz: torch.Tensor,  # [H, C]     int
-        ) -> Tuple[torch.Tensor, torch.Tensor]:
-            """
-            Args:
-                block_mask_map:  bool/int  [num_kv_heads, num_blocks_row, num_blocks_col]
-                block_col_sz:    int32/64  [num_kv_heads, num_blocks_col]
-            Returns:
-                kv_indptr:  [H*R + 1]  int32  —  CSR indptr
-                kv_indices: [nnz]      int32  —  token indices per (head, row)
-            """
-            device = block_mask_map.device
-            dtype_i = torch.int32
-
-            # 1) Calculate the total length of each row (head, row)
-            row_lengths = (block_mask_map * block_col_sz[:, None, :]).sum(-1)  # [H,R]
-            kv_indptr = torch.cat(
-                [
-                    torch.zeros(1, dtype=dtype_i, device=device),
-                    torch.cumsum(row_lengths.flatten(), 0),
-                ],
-                dim=0,
-            )
-
-            # 2) Calculate the offset of each column block within its head
-            col_offset = (
-                torch.cumsum(block_col_sz.to(dtype_i), 1) - block_col_sz
-            )  # [H,C]
-            head_len = block_col_sz.sum(1, dtype=dtype_i)
-            head_offset = torch.cumsum(head_len, 0) - head_len
-
-            # 3) Find all selected (h,r,c)
-            h_idx, r_idx, c_idx = block_mask_map.nonzero(as_tuple=True)
-            lengths = block_col_sz[h_idx, c_idx].to(dtype_i)  # [N]
-            base = head_offset[h_idx] + col_offset[h_idx, c_idx]  # [N]
-
-            # 4) Expand variable-length column blocks into token-level indices
-            cum = torch.cumsum(lengths, 0)
-            starts = torch.repeat_interleave(cum - lengths, lengths)  # [total]
-            offsets_within = torch.arange(cum[-1], device=device) - starts
-            kv_indices = torch.repeat_interleave(base, lengths) + offsets_within
-
-            return kv_indptr.to(dtype=dtype_i, device=device), kv_indices.to(
-                dtype=dtype_i, device=device
-            )
-
-        kv_indptr, kv_indices = _block_mask_map_to_expanded_indices(
-            block_mask_map, block_col_sz
+        mask = (
+            block_mask_map
+            if block_mask_map.dtype == torch.bool
+            else block_mask_map.ne(0)
+        ).contiguous()
+        col_sz = block_col_sz.to(device=mask.device, dtype=torch.int32).contiguous()
+        col_base = (
+            col_sz.flatten().cumsum(0, dtype=torch.int32).view_as(col_sz) - col_sz
         )
-        kv_indptr_host = kv_indptr.to("cpu", non_blocking=non_blocking)
-        kv_indices_host = kv_indices.to("cpu", non_blocking=non_blocking)
+        use_triton = mask.is_cuda and mask.numel() > 0
+        if use_triton:
+            try:
+                from .triton.sparse import (
+                    _var_block_sparse_expand_indices,
+                    _var_block_sparse_tile_offsets,
+                )
+            except ImportError:
+                use_triton = False
+
+        if use_triton:
+            kv_indptr, tile_starts = _var_block_sparse_tile_offsets(mask, col_sz)
+        else:
+            kv_indptr, kv_indices = _var_block_sparse_indices_torch(
+                mask, col_sz, col_base
+            )
+
+        if qo_indptr.is_cuda and qo_indptr.device == kv_indptr.device:
+            indptrs_host = torch.stack((qo_indptr, kv_indptr), dim=0).to("cpu")
+            qo_indptr_host, kv_indptr_host = indptrs_host
+        else:
+            qo_indptr_host, kv_indptr_host = qo_indptr.cpu(), kv_indptr.cpu()
+
+        if use_triton:
+            total_tokens = int(kv_indptr_host[-1].item())
+            kv_indices = _var_block_sparse_expand_indices(
+                mask, col_sz, col_base, tile_starts, total_tokens
+            )
 
         self._qo_indptr = qo_indptr.to(self.device, non_blocking=non_blocking)
         self._paged_kv_indptr_buf = kv_indptr.to(self.device, non_blocking=non_blocking)
@@ -2022,22 +2042,10 @@ class VariableBlockSparseAttentionWrapper:
         self._paged_kv_last_page_len = last_block_len.to(
             self.device, non_blocking=non_blocking
         )
-        torch.cuda.synchronize()  # for non-blocking copy
         self._mask_mode = MaskMode.CAUSAL.value if causal else MaskMode.NON_CAUSAL.value
 
-        # Sanity check
-        assert num_qo_heads % num_kv_heads == 0, (
-            "num_qo_heads must be a multiple of num_kv_heads"
-        )
         assert num_blocks_row * num_kv_heads + 1 == kv_indptr_host.shape[0]
-        assert kv_indptr_host[-1].item() == kv_indices_host.shape[0], (
-            f"{kv_indptr_host[-1].item()} != {kv_indices_host.shape[0]}"
-        )
-        assert num_kv_heads == block_mask_map.shape[0]
-        assert num_kv_heads == block_row_sz.shape[0]
-        assert num_kv_heads == block_col_sz.shape[0]
-        assert num_blocks_row == block_mask_map.shape[1]
-        assert num_blocks_col == block_mask_map.shape[2]
+        assert kv_indptr_host[-1].item() == kv_indices.shape[0]
 
         if self._backend == "auto":
             self._backend = determine_attention_backend(
