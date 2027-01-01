@@ -56,6 +56,7 @@ from cutlass.experimental.task_scheduling.resources import (
 )
 from cutlass.experimental.task_scheduling.resources import consumer_work, producer_work
 from cutlass.experimental.task_scheduling.enums import WorkAttr
+from ...task_compat import TS_TREE_WALKING_TASK
 from ..helpers.math import final_lse
 from ...mask import kv_tile_needs_right_mask
 from ...tensor_map import transform_ragged_coords
@@ -470,10 +471,48 @@ class MlaWorkQueue(WorkQueue):
 
     @cute.jit
     def initial_work_tile_info(self):
+        if cutlass.const_expr(TS_TREE_WALKING_TASK and not self.use_clc_dynamic):
+            # The tree-walking work-tile loop starts from the real first tile;
+            # older tasks computed it themselves.
+            return self.initial_static_work_tile()
         work_tile = self.tile_scheduler.initial_work_tile_info()
         if cutlass.const_expr(self.use_clc_dynamic):
             return self._work_tile_from_clc_tile(work_tile)
         return self.wrap_work_tile(work_tile)
+
+    @cute.jit
+    def initial_static_work_tile(self):
+        """First tile of a static launch: this CTA's block, or grid-stride lane."""
+        if cutlass.const_expr(self.tile_sched_params.is_persistent):
+            return self._work_tile_from_linear_idx(cute.arch.block_idx()[0])
+        return self._work_tile_from_block_idx(cute.arch.block_idx())
+
+    @cute.jit
+    def linear_idx_from_tile(self, tile_idx):
+        """Inverse of ``_work_tile_from_linear_idx`` for grid-stride advancement."""
+        params = self.tile_sched_params
+        cluster_idx, s_idx, b_idx, split_kv_idx = tile_idx
+        return (
+            ((split_kv_idx * params.problem_shape_b + b_idx) * params.problem_shape_s)
+            + s_idx
+        ) * params.cluster_shape_mnk[0] + cluster_idx
+
+    @cute.jit
+    def next_static_work_tile(self, work_tile):
+        """Grid-stride to the next tile; a non-persistent launch has only one."""
+        if cutlass.const_expr(self.tile_sched_params.is_persistent):
+            return self._work_tile_from_linear_idx(
+                self.linear_idx_from_tile(work_tile.tile_idx)
+                + cute.size(cute.arch.grid_dim())
+            )
+        # The work-tile loop carries this tile, so keep the cached K-domain fields.
+        return MlaTsWorkTileInfo(
+            work_tile.tile_idx,
+            Boolean(False),
+            work_tile.k_len,
+            work_tile.k_tile_count,
+            work_tile.k_index_base,
+        )
 
     @cute.jit
     def wrap_work_tile(self, work_tile):
@@ -654,10 +693,13 @@ class MlaWorkQueue(WorkQueue):
             Boolean(True),
         )
 
-    @consumer_work(returns=work_tile)
     @cute.jit
-    def advance_tile(self, stage_info: StageInfo):
-        """Advance CLC through its response pipeline; static is task-owned."""
+    def _get_and_advance_work_tile_impl(self, stage_info: StageInfo):
+        """Return the next tile: from the CLC response, or by static grid-stride.
+
+        The tree-walking work-tile loop calls this directly and carries its
+        ``MlaTsWorkTileInfo`` result as the loop's next tile.
+        """
         if cutlass.const_expr(self.use_clc_dynamic):
             # Decode through the public scheduler/config surfaces so the
             # task-local value keeps its MLA type and cached runtime K-domain
@@ -673,6 +715,14 @@ class MlaWorkQueue(WorkQueue):
                 stage_response_ptr
             )
             return self._work_tile_from_clc_tile(work_tile)
+        return self.next_static_work_tile(stage_info.work_tile)
+
+    @consumer_work(returns=work_tile)
+    @cute.jit
+    def advance_tile(self, stage_info: StageInfo):
+        """Advance CLC through its response pipeline; static is task-owned."""
+        if cutlass.const_expr(self.use_clc_dynamic or TS_TREE_WALKING_TASK):
+            return self._get_and_advance_work_tile_impl(stage_info)
         return stage_info.work_tile
 
 

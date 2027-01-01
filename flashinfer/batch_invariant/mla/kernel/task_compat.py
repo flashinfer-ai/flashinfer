@@ -12,15 +12,41 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compatibility for the CuTe DSL 4.7/4.8 task execution APIs."""
+"""Compatibility for the CuTe DSL 4.7/4.8 and tree-walking (4.9+) task execution APIs.
+
+This file is the frozen copy's counterpart of ``prims_ts/device/task.py``
+(the kernel tree must stay self-contained, so it cannot import the attention
+tree). DSL 4.9 replaced the captured HEAD/LOOP/TAIL task body with a
+tree-walking ``Task``: ``_run_task_body_impl`` / ``_run_task_body_persistent``
+are gone and the body is walked from ``_run_selected_body``. The probe below
+detects that once at import; the pre-4.9 signature check must never touch
+``Task._run_task_body_impl`` on 4.9, where the attribute no longer exists
+(upstream issue #10934).
+"""
 
 import inspect
+from dataclasses import dataclass
+from typing import Any
 
 from cutlass.experimental.task_scheduling.memory import ResourceContext
+from cutlass.experimental.task_scheduling.resources import StageInfo
+from cutlass.experimental.task_scheduling.schedule_builder import (
+    ConditionalBlock,
+    DomainLoop,
+    Step,
+    WorkTileLoop,
+)
 from cutlass.experimental.task_scheduling.task import Task
 
 
-_TASK_ACCEPTS_CONTEXT = (
+# Releases before the tree-walking Task (DSL < 4.9) run captured bodies through
+# ``_run_task_body_impl`` / ``_run_task_body_persistent`` and the HEAD/LOOP/TAIL
+# entry-group helpers. Newer ones walk the schedule tree from
+# ``Task._run_selected_body``, with persistence and tile skipping as schedule
+# nodes.
+TS_TREE_WALKING_TASK = hasattr(Task, "_run_selected_body")
+
+_TASK_ACCEPTS_CONTEXT = not TS_TREE_WALKING_TASK and (
     "context" in inspect.signature(Task._run_task_body_impl).parameters
 )
 
@@ -31,8 +57,162 @@ def task_context_kwargs(
     """Supply the explicit execution context only on the 4.7 task API.
 
     DSL 4.8 removed this argument from task execution and stage-info methods:
-    ``init_variables`` now stores it on the task. Keep the 4.7 propagation,
-    including ``None``, while allowing both APIs to call PrimTS overrides.
-    Signature detection happens once at import; this helper runs at trace time.
+    ``init_variables`` now stores it on the task, and the 4.9 tree-walking
+    task stores it on the task and passes it through ``StageInfo``. Keep the
+    4.7 propagation, including ``None``, while allowing both APIs to call
+    PrimTS overrides. Signature detection happens once at import; this helper
+    runs at trace time.
     """
     return {"context": context} if _TASK_ACCEPTS_CONTEXT else {}
+
+
+if TS_TREE_WALKING_TASK:
+
+    @dataclass(frozen=True)
+    class StageInfoWithTaskCache(StageInfo):
+        """``StageInfo`` carrying the task's cached per-thread values.
+
+        Tree-walking ``StageInfo`` dropped ``task_cache``; resource work methods
+        still read the cache the task builds in ``make_task_cache``.
+        """
+
+        task_cache: Any = None
+
+    class TaskCacheStageInfoMixin:
+        """Restore the ``StageInfo`` values tree-walking tasks no longer build.
+
+        List before ``Task`` in the bases. Every ``StageInfo`` the task builds
+        carries ``make_task_cache()``; tasks without one carry ``None``, matching
+        the pre-tree-walking default.
+
+        A task with ``restore_loop_state_outside_loop`` also gets the loop state
+        older tasks reported on head/tail work, where the tree walker leaves it
+        unavailable: ``loop_start/end/step`` resolved from the task's first
+        ``DomainLoop`` for the current tile, and ``loop_offset`` of 0 in head work
+        (before that loop) or the last iteration's index in tail work (after it).
+
+        It also exposes ``begin_work_tile`` / ``end_work_tile`` hooks around each
+        persistent work tile, which the tree-walking ``Task`` has no override
+        point for (older tasks overrode ``_run_task_body_impl``).
+        """
+
+        restore_loop_state_outside_loop = False
+        # Set when ``resolve_domain`` caches per-tile values that ``make_task_cache``
+        # reads, so it must run for every work tile even with static loop bounds.
+        resolve_domain_every_tile = False
+
+        def _resolve_bound(self, bound, work_tile):
+            """Resolve a loop bound, running ``resolve_domain`` for its side effects.
+
+            Pre-tree-walking tasks called ``get_domain`` for every work tile, and a
+            task's ``resolve_domain`` may cache per-tile values (such as the KV
+            length behind ``make_task_cache``) as a side effect. The tree walker
+            resolves only callable bounds, so a task whose loops have static
+            bounds would keep the zero-initialized cache for all of its work.
+            """
+            if self.resolve_domain_every_tile and not callable(bound):
+                self.resolve_domain(work_tile.tile_idx, bound)
+            return super()._resolve_bound(bound, work_tile)
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            # Classified here, outside any runtime control flow: ``_create_stage_info``
+            # is traced inside it, where generators and new attributes are not allowed.
+            # Only Python values are kept: a runtime loop bound stored on the task
+            # would be threaded through the walker's staged loops as task state.
+            self.has_domain_loop = False
+            self.step_follows_domain_loop = {}
+            if self.restore_loop_state_outside_loop:
+                self.classify_steps_around_domain_loop()
+
+        def first_domain_loop(self):
+            """The schedule's first ``DomainLoop``, or ``None``."""
+
+            def walk(nodes):
+                for node in nodes:
+                    if isinstance(node, DomainLoop):
+                        return node
+                    if isinstance(node, (ConditionalBlock, WorkTileLoop)):
+                        found = walk(node.body)
+                        if found is not None:
+                            return found
+                return None
+
+            return walk(self.schedule.body)
+
+        def classify_steps_around_domain_loop(self):
+            """Record each step's position relative to the first ``DomainLoop``."""
+            seen_loop = [False]
+
+            def walk(nodes):
+                for node in nodes:
+                    if isinstance(node, DomainLoop):
+                        self.has_domain_loop = True
+                        seen_loop[0] = True
+                    elif isinstance(node, Step):
+                        self.step_follows_domain_loop[id(node)] = seen_loop[0]
+                    elif isinstance(node, (ConditionalBlock, WorkTileLoop)):
+                        walk(node.body)
+
+            walk(self.schedule.body)
+
+        def run_nodes(self, nodes, ctx):
+            """Bracket each persistent work tile's body with the per-tile hooks."""
+            if not self.is_work_tile_loop_body(nodes):
+                return super().run_nodes(nodes, ctx)
+            self.begin_work_tile(ctx.work_tile)
+            advanced_tile = super().run_nodes(nodes, ctx)
+            self.end_work_tile(ctx.skip, ctx.work_tile)
+            return advanced_tile
+
+        def is_work_tile_loop_body(self, nodes):
+            """Whether ``nodes`` is the persistent loop's per-tile body.
+
+            The walker passes the body as a shallow copy, so compare its nodes, and
+            read the loop from the live schedule: explicit-state insertion can
+            rebuild the tree after construction.
+            """
+            work_tile_loop_node = self._find_work_tile_loop()
+            return (
+                work_tile_loop_node is not None
+                and len(nodes) == len(work_tile_loop_node.body)
+                and all(
+                    a is b for a, b in zip(nodes, work_tile_loop_node.body, strict=True)
+                )
+            )
+
+        def begin_work_tile(self, work_tile):
+            """Per-tile hook run before the body; ``work_tile`` is this tile."""
+
+        def end_work_tile(self, skip, work_tile):
+            """Per-tile hook run after the body; ``skip`` is None or a runtime flag."""
+
+        def _create_stage_info(self, step, ctx):
+            values = dict(super()._create_stage_info(step, ctx).__dict__)
+            if self.has_domain_loop and ctx.loop is None:
+                loop = self.first_domain_loop()
+                start_bound, end_bound, step_bound = loop.start, loop.end, loop.step
+                start = self._resolve_bound(start_bound, ctx.work_tile)
+                end = self._resolve_bound(end_bound, ctx.work_tile)
+                stride = self._resolve_bound(step_bound, ctx.work_tile)
+                values["loop_start"] = start
+                values["loop_end"] = end
+                values["loop_step"] = stride
+                if self.step_follows_domain_loop.get(id(step), False):
+                    last_iteration = (end - start + stride - 1) // stride - 1
+                    values["loop_offset"] = start + last_iteration * stride
+                else:
+                    values["loop_offset"] = 0
+            make_task_cache = getattr(self, "make_task_cache", None)
+            values["task_cache"] = (
+                None if make_task_cache is None else make_task_cache()
+            )
+            return StageInfoWithTaskCache(**values)
+
+else:
+    StageInfoWithTaskCache = StageInfo
+
+    class TaskCacheStageInfoMixin:
+        """No-op: pre-tree-walking ``Task`` builds ``StageInfo.task_cache``."""
+
+        restore_loop_state_outside_loop = False
