@@ -251,6 +251,14 @@ def parse_norm_args(line, parser):
         help="Output both swizzled and unswizzled scale factors. When enabled, "
         "overrides --is_sf_swizzled_layout and returns both layouts. Default: False",
     )
+    parser.add_argument(
+        "--weight_bias",
+        type=float,
+        required=False,
+        default=0.0,
+        help="Constant added to the weight, e.g. 1.0 for Gemma-style (1 + weight) norms "
+        "(add_rmsnorm_fp4quant only). Default: 0.0",
+    )
 
     # fused_qk_rmsnorm_rope specific arguments
     parser.add_argument(
@@ -339,6 +347,8 @@ def parse_norm_args(line, parser):
     if args.routine != "mhc":
         args.mhc_mode = ""
         args.num_splits = ""
+    if args.routine != "add_rmsnorm_fp4quant":
+        args.weight_bias = ""
     if args.verbose >= 1:
         print(f"[INFO] {args = }")
     return args
@@ -1862,6 +1872,7 @@ def testAddRmsnormFp4quant(args):
     use_global_scale = args.use_global_scale
     is_sf_swizzled_layout = args.is_sf_swizzled_layout
     output_both_sf_layouts = args.output_both_sf_layouts
+    weight_bias = args.weight_bias
     enable_pdl = args.enable_pdl
     is_cuda_graph_compatible = not args.no_cuda_graph
     run_refcheck = args.refcheck
@@ -1928,6 +1939,7 @@ def testAddRmsnormFp4quant(args):
         print(f"[VVERBOSE] {use_global_scale = }")
         print(f"[VVERBOSE] {is_sf_swizzled_layout = }")
         print(f"[VVERBOSE] {output_both_sf_layouts = }")
+        print(f"[VVERBOSE] {weight_bias = }")
 
     # Warn user that refcheck is not supported for FP4 quantization fusion
     if run_refcheck:
@@ -1945,6 +1957,7 @@ def testAddRmsnormFp4quant(args):
                 is_sf_swizzled_layout=is_sf_swizzled_layout,
                 output_both_sf_layouts=output_both_sf_layouts,
                 enable_pdl=enable_pdl,
+                weight_bias=weight_bias,
             )
         else:
             raise ValueError(f"Unsupported backend: {backend}")
@@ -2005,6 +2018,7 @@ def testAddRmsnormFp4quant(args):
                 cur_res["use_global_scale"] = use_global_scale
                 cur_res["is_sf_swizzled_layout"] = is_sf_swizzled_layout
                 cur_res["output_both_sf_layouts"] = output_both_sf_layouts
+                cur_res["weight_bias"] = weight_bias
                 cur_res["backend"] = backend
                 cur_res["case_tag"] = args.case_tag
                 res.append(cur_res)

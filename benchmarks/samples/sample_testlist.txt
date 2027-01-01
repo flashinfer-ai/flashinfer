@@ -196,6 +196,9 @@
 # NVFP4 with swizzled scale factor layout for tensor core GEMM
 --routine add_rmsnorm_fp4quant --batch_size 32 --hidden_size 4096 --input_dtype bfloat16 --is_sf_swizzled_layout -vv --generate_repro_command --case_tag "add_rmsnorm_fp4quant_nvfp4_swizzled"
 
+# NVFP4 with weight_bias=1.0 (Gemma-style (1 + weight) norm)
+--routine add_rmsnorm_fp4quant --batch_size 32 --hidden_size 4096 --input_dtype bfloat16 --weight_bias 1.0 -vv --generate_repro_command --case_tag "add_rmsnorm_fp4quant_nvfp4_weight_bias"
+
 # MXFP4 format (block_size=32, ue8m0 scale factors)
 --routine add_rmsnorm_fp4quant --batch_size 32 --hidden_size 4096 --input_dtype bfloat16 --out_dtype mxfp4 -vv --generate_repro_command --case_tag "add_rmsnorm_fp4quant_mxfp4"
 
