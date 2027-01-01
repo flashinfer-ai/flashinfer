@@ -544,6 +544,8 @@ def test_get_checksums_falls_back_to_cached_manifest(monkeypatch, tmp_path):
 def test_get_subdir_file_list(monkeypatch, tmp_path):
     from flashinfer import artifacts
 
+    monkeypatch.delenv("FLASHINFER_CUBIN_EXCLUDE_ARCHS", raising=False)
+
     # Set up temporary directory for downloading checksums
     temp_cubin_dir = tmp_path / "cubins"
     temp_cubin_dir.mkdir(exist_ok=True)
@@ -682,6 +684,53 @@ f9a0b1c2d3e4 kernel.fp8_m_grouped_gemm.0457375eb02f.cubin
         if path.startswith(artifact_paths.TRTLLM_GEN_FMHA) and path.endswith(".cubin")
     }
     assert fmha_cubins == expected_fmha_cubin_files
+
+
+def test_exclude_cubin_archs(monkeypatch, tmp_path):
+    from flashinfer import artifacts
+
+    monkeypatch.setattr(artifacts, "FLASHINFER_CUBIN_DIR", tmp_path)
+    monkeypatch.setattr(artifacts, "_get_host_cpu_arch", lambda: "x86_64")
+    fmha = ArtifactPath.TRTLLM_GEN_FMHA
+    gemm = ArtifactPath.TRTLLM_GEN_GEMM
+    bmm = ArtifactPath.TRTLLM_GEN_BMM
+    excluded = {
+        fmha + "fmhaSm100aKernel.cubin",
+        gemm + "Gemm_sm103a.cubin",
+        ArtifactPath.DSL_FMHA + "x86_64/sm_100a/kernel.cubin",
+    }
+    retained = {
+        fmha + "include/flashInferMetaInfo.h",
+        gemm + "include/flashinferMetaInfo.h",
+        bmm + "include/flashinferMetaInfo.h",
+        fmha + "include/Sm100a.h",
+        gemm + "Gemm_sm100f.cubin",
+        bmm + "Bmm_sm1030.cubin",
+        ArtifactPath.DEEPGEMM + "kernel.cubin",
+    }
+    checksum = hashlib.sha256(b"kernel").hexdigest()
+
+    def fake_checksums(subdirs):
+        return {p: checksum for p in excluded | retained if p.startswith(subdirs[0])}
+
+    monkeypatch.setattr(artifacts, "get_checksums", fake_checksums)
+    monkeypatch.setenv("FLASHINFER_CUBIN_EXCLUDE_ARCHS", " , ")
+    unfiltered = dict(get_subdir_file_list())
+    assert excluded | retained <= unfiltered.keys()
+
+    monkeypatch.setenv("FLASHINFER_CUBIN_EXCLUDE_ARCHS", " 100A, ,103 ")
+    filtered = dict(get_subdir_file_list())
+    assert filtered == {k: v for k, v in unfiltered.items() if k not in excluded}
+
+    # A cached cubin from an earlier, unfiltered build must not enter the wheel.
+    for name in unfiltered:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"kernel")
+    monkeypatch.setattr(artifacts, "verify_cubin", lambda *args: True)
+    artifacts.download_artifacts()
+    assert all((tmp_path / name).is_file() for name in filtered)
+    assert all(not (tmp_path / name).exists() for name in excluded)
 
 
 @responses.activate

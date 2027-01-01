@@ -281,6 +281,19 @@ def get_subdir_file_list() -> Generator[tuple[str, str], None, None]:
     for path in meta_headers:
         yield (path, checksums[path])
 
+    # Multi-architecture packages can tag the filename (fmhaSm100aKernel,
+    # Gemm_..._sm100f) or the directory (sm_100a/). Keep shared files.
+    excluded_archs = [
+        re.escape(arch.strip())
+        for arch in os.getenv("FLASHINFER_CUBIN_EXCLUDE_ARCHS", "").split(",")
+        if arch.strip()
+    ]
+    excluded = (
+        re.compile(r"sm_?(?:" + "|".join(excluded_archs) + r")(?![0-9])", re.IGNORECASE)
+        if excluded_archs
+        else None
+    )
+
     # Enumerate from the checksum manifests rather than artifactory's HTML
     # directory index: the FMHA index is a ~13 MB page that is slow to serve
     # and was the most frequent CI download failure. The manifests list the
@@ -289,6 +302,8 @@ def get_subdir_file_list() -> Generator[tuple[str, str], None, None]:
         checksum_path = safe_urljoin(cubin_dir, "checksums.txt")
         yield (checksum_path, CheckSumHash.map_checksums[checksum_path])
         for full_path, sha256 in manifests[cubin_dir].items():
+            if excluded and full_path.endswith(".cubin") and excluded.search(full_path):
+                continue
             if full_path.endswith((".cubin", ".h")) and full_path not in meta_headers:
                 yield (full_path, sha256)
 
