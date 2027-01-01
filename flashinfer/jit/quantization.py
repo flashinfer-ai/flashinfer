@@ -18,6 +18,12 @@ from . import env as jit_env
 from .core import JitSpec, gen_jit_spec
 
 
+def gen_bsr_packbits_module() -> JitSpec:
+    return gen_jit_spec(
+        "bsr_packbits", [jit_env.FLASHINFER_CSRC_DIR / "bsr_packbits_jit_binding.cu"]
+    )
+
+
 def gen_quantization_module() -> JitSpec:
     return gen_jit_spec(
         "quantization",
