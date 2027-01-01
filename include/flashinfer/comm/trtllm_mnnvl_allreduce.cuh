@@ -24,6 +24,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <cuda/std/bit>
 #include <cuda/std/limits>
 #include <iostream>
 #include <tuple>
@@ -287,9 +288,9 @@ __device__ struct __attribute__((aligned(32))) LamportFlags {
   __device__ void clearDirtyLamportBuf(void* bufferBasePtr, int stageIdx = -1) {
     // Rasterize the threads to 1D for flexible clearing
 
-    uint32_t globalCtaIdx = blockIdx.x * gridDim.y + blockIdx.y;
-    uint32_t globalTid = globalCtaIdx * blockDim.x + threadIdx.x;
-    uint32_t numThreads = gridDim.x * gridDim.y * blockDim.x;
+    size_t const globalCtaIdx = static_cast<size_t>(blockIdx.x) * gridDim.y + blockIdx.y;
+    size_t const globalTid = globalCtaIdx * blockDim.x + threadIdx.x;
+    size_t const numThreads = static_cast<size_t>(gridDim.x) * gridDim.y * blockDim.x;
 
     if (stageIdx == -1) {
       // Clear all stages
@@ -339,7 +340,16 @@ __device__ struct __attribute__((aligned(32))) LamportFlags {
     }
     if (isLastCtaT0) {
       uint4* flagPtr = reinterpret_cast<uint4*>(mBufferFlagsPtr);
-      while (*reinterpret_cast<uint32_t volatile*>(mFlagAccessPtr) < targetCount) {
+      auto loadArrivalCount = [&]() -> uint32_t {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        uint32_t count;
+        asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(count) : "l"(mFlagAccessPtr) : "memory");
+        return count;
+#else
+        return *reinterpret_cast<uint32_t volatile*>(mFlagAccessPtr);
+#endif
+      };
+      while (loadArrivalCount() < static_cast<uint32_t>(targetCount)) {
       }
       // 'Current' becomes 'Dirty'
       flagPtr[0] = {(mCurrentIndex + 1) % 3,          // Current index
@@ -374,12 +384,12 @@ __device__ struct __attribute__((aligned(32))) LamportFlags {
     }
   }
 
-  inline __device__ void clearPackedBuf(void* bufferBasePtr, uint32_t globalTid,
-                                        uint32_t numThreads, uint32_t bytesToClear,
-                                        uint8_t dirtyIndex, uint8_t stageIdx) {
+  inline __device__ void clearPackedBuf(void* bufferBasePtr, size_t globalTid, size_t numThreads,
+                                        uint32_t bytesToClear, uint8_t dirtyIndex,
+                                        uint8_t stageIdx) {
     // Round up to the float4 boundary
-    uint32_t clearBoundary = ceil_div<uint32_t>(bytesToClear, sizeof(PackedType));
-    for (uint32_t packedIdx = globalTid; packedIdx < clearBoundary; packedIdx += numThreads) {
+    size_t const clearBoundary = ceil_div<size_t>(bytesToClear, sizeof(PackedType));
+    for (size_t packedIdx = globalTid; packedIdx < clearBoundary; packedIdx += numThreads) {
       reinterpret_cast<PackedType*>(
           mDirtyBufferLayout.getStagePtr(bufferBasePtr, dirtyIndex, stageIdx))[packedIdx] =
           getPackedLamportInit<PackedType, float>();
@@ -392,20 +402,30 @@ union PackedVec {
   PackedType packed;
   T elements[sizeof(PackedType) / sizeof(T)];
 
-  __device__ PackedVec& operator+=(PackedVec& other) {
+  __device__ PackedVec& operator+=(PackedVec const& other) {
+    constexpr int kElements = sizeof(PackedType) / sizeof(T);
+    if constexpr (std::is_same_v<T, __nv_half> || std::is_same_v<T, __nv_bfloat16>) {
+      using Pair = std::conditional_t<std::is_same_v<T, __nv_half>, __half2, __nv_bfloat162>;
+      static_assert(kElements % 2 == 0);
 #pragma unroll
-    for (int i = 0; i < sizeof(PackedType) / sizeof(T); i++) {
-      elements[i] += other.elements[i];
+      for (int i = 0; i < kElements; i += 2) {
+        auto const sum = __hadd2(Pair{elements[i], elements[i + 1]},
+                                 Pair{other.elements[i], other.elements[i + 1]});
+        elements[i] = sum.x;
+        elements[i + 1] = sum.y;
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < kElements; i++) {
+        elements[i] += other.elements[i];
+      }
     }
     return *this;
   }
 
-  __device__ PackedVec operator+(PackedVec& other) {
-    PackedVec result;
-#pragma unroll
-    for (int i = 0; i < sizeof(PackedType) / sizeof(T); i++) {
-      result.elements[i] = elements[i] + other.elements[i];
-    }
+  __device__ PackedVec operator+(PackedVec const& other) const {
+    PackedVec result = *this;
+    result += other;
     return result;
   }
 };
@@ -428,6 +448,37 @@ inline __device__ PackedType loadPacked(T* ptr) {
 template <typename PackedType, typename T>
 inline __device__ const PackedType loadPacked(T const* ptr) {
   return *reinterpret_cast<PackedType const*>(ptr);
+}
+
+template <typename PackedType, typename T>
+__device__ __forceinline__ void storePackedSys(T* ptr, PackedType value) {
+  static_assert(sizeof(PackedType) == 16, "storePackedSys requires a 16-byte packed type");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  auto const v = cuda::std::bit_cast<uint4>(value);
+  asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+#else
+  *reinterpret_cast<PackedType*>(ptr) = value;
+#endif
+}
+
+template <typename PackedType, typename T>
+__device__ __forceinline__ void storeMulticastPacked(T* ptr, PackedType value) {
+  static_assert(sizeof(PackedType) == 16, "storeMulticastPacked requires a 16-byte packed type");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  // Multicast addresses require a multimem instruction. Transport the payload as raw bits.
+  auto const v = cuda::std::bit_cast<float4>(value);
+  asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+               : "memory");
+#else
+  (void)ptr;
+  (void)value;
+  __trap();
+#endif
 }
 
 template <typename PackedType>
@@ -478,9 +529,9 @@ inline __device__ bool isLamportDirty(VolatilePackedLoad<PackedType> const& valu
 
 template <int Rank, uint8_t WorldSize, uint8_t LocalRank, typename T, typename PackedType,
           int kELTS_PER_THREAD>
-inline __device__ bool pollOneshotRemoteRank(PackedVec<PackedType, T>* remoteValues,
-                                             T* stagePtrLocal, int token, int tokenDim,
-                                             int packedIdx) {
+__device__ __forceinline__ bool pollOneshotRemoteRank(PackedVec<PackedType, T>* remoteValues,
+                                                      T const* stagePtrLocal, int token,
+                                                      int tokenDim, int packedIdx) {
   if constexpr (Rank == LocalRank) {
     return true;
   } else {
@@ -494,9 +545,10 @@ inline __device__ bool pollOneshotRemoteRank(PackedVec<PackedType, T>* remoteVal
 
 template <uint8_t WorldSize, uint8_t LocalRank, typename T, typename PackedType,
           int kELTS_PER_THREAD, int... Ranks>
-inline __device__ bool pollOneshotRemoteRanks(PackedVec<PackedType, T>* remoteValues,
-                                              T* stagePtrLocal, int token, int tokenDim,
-                                              int packedIdx, std::integer_sequence<int, Ranks...>) {
+__device__ __forceinline__ bool pollOneshotRemoteRanks(PackedVec<PackedType, T>* remoteValues,
+                                                       T const* stagePtrLocal, int token,
+                                                       int tokenDim, int packedIdx,
+                                                       std::integer_sequence<int, Ranks...>) {
   bool valid = true;
   ((valid &= pollOneshotRemoteRank<Ranks, WorldSize, LocalRank, T, PackedType, kELTS_PER_THREAD>(
         remoteValues, stagePtrLocal, token, tokenDim, packedIdx)),
@@ -536,16 +588,14 @@ inline __device__ void accumulateOneshotRanks(float (&accum)[kELTS_PER_THREAD],
 
 template <uint8_t WorldSize, uint8_t LocalRank, typename T, typename PackedType,
           int kELTS_PER_THREAD>
-inline __device__ void waitOneshotRemoteRanks(PackedVec<PackedType, T>* remoteValues,
+inline __device__ void waitOneshotRemoteRanks(PackedVec<PackedType, T> (&remoteValues)[WorldSize],
                                               T* stagePtrLocal, int token, int tokenDim,
                                               int packedIdx) {
   static_assert(LocalRank < WorldSize);
-  while (1) {
-    bool const valid =
-        pollOneshotRemoteRanks<WorldSize, LocalRank, T, PackedType, kELTS_PER_THREAD>(
+  while (true) {
+    if (pollOneshotRemoteRanks<WorldSize, LocalRank, T, PackedType, kELTS_PER_THREAD>(
             remoteValues, stagePtrLocal, token, tokenDim, packedIdx,
-            std::make_integer_sequence<int, WorldSize>{});
-    if (valid) {
+            std::make_integer_sequence<int, WorldSize>{})) {
       break;
     }
   }
@@ -573,9 +623,9 @@ inline __device__ PackedVec<PackedType, T> reduceOneshotDeterministic(
 }
 
 template <uint8_t WorldSize, int kRankChunk, typename T, typename PackedType, int kELTS_PER_THREAD>
-inline __device__ PackedVec<PackedType, T> reduceLamportRanksChunked(T* buffer, int token,
-                                                                     int tokenDim,
-                                                                     int tokenOffset) {
+inline __device__ PackedVec<PackedType, T> reduceLamportRanksChunked(
+    T const* buffer, int token, int tokenDim, int tokenOffset, int localRank,
+    PackedVec<PackedType, T> const& localValue) {
   static_assert(kRankChunk > 0, "kRankChunk must be positive");
   static_assert(WorldSize % kRankChunk == 0, "WorldSize must be divisible by kRankChunk");
   // Chunk ranks for large world sizes to avoid register spills from keeping every rank payload
@@ -589,21 +639,25 @@ inline __device__ PackedVec<PackedType, T> reduceLamportRanksChunked(T* buffer, 
 #pragma unroll 1
   for (int rankBase = 0; rankBase < WorldSize; rankBase += kRankChunk) {
     float chunkAccum[kELTS_PER_THREAD];
-    while (1) {
+    int const local = localRank - rankBase;
+    T const* chunkBase = &buffer[(token * WorldSize + rankBase) * tokenDim + tokenOffset];
+    while (true) {
       bool valid = true;
 #pragma unroll
       for (int i = 0; i < kELTS_PER_THREAD; i++) {
         chunkAccum[i] = 0.f;
       }
 #pragma unroll
-      for (int rr = 0; rr < kRankChunk; rr++) {
-        int const r = rankBase + rr;
-        auto loaded = loadPackedVolatile<PackedType>(
-            &buffer[token * tokenDim * WorldSize + r * tokenDim + tokenOffset]);
-        PackedVec<PackedType, T> value;
-        value.packed = loaded.packed;
-        valid &= !isLamportDirty(loaded);
-        accumulatePacked<T, PackedType, kELTS_PER_THREAD>(chunkAccum, value);
+      for (int r = 0; r < kRankChunk; ++r) {
+        if (r == local) {
+          accumulatePacked<T, PackedType, kELTS_PER_THREAD>(chunkAccum, localValue);
+        } else {
+          auto loaded = loadPackedVolatile<PackedType>(&chunkBase[r * tokenDim]);
+          valid &= !isLamportDirty(loaded);
+          PackedVec<PackedType, T> vec;
+          vec.packed = loaded.packed;
+          accumulatePacked<T, PackedType, kELTS_PER_THREAD>(chunkAccum, vec);
+        }
       }
       if (valid) {
         break;
@@ -684,27 +738,51 @@ inline __device__ T warpReduceSumPartial(T val) {
   return val;
 }
 
+// SYNC:
+//  - True: share the reduced value across all threads (single barrier on full-warp blocks).
+//  - False: only thread 0 gets the reduced value; other threads' values are undefined.
 template <typename T, bool SYNC = false>
-inline __device__ T blockReduceMaxPartial(T val) {
+inline __device__ T blockReduceMax(T val) {
+  if (blockDim.x <= kWARP_SIZE) {
+    if (blockDim.x == kWARP_SIZE) {
+      return warpReduceMaxFull(val);
+    }
+    val = warpReduceMaxPartial(val);
+    if constexpr (SYNC) {
+      unsigned int active_mask = (1U << blockDim.x) - 1;
+      val = __shfl_sync(active_mask, val, 0, kWARP_SIZE);
+    }
+    return val;
+  }
   __shared__ T smem[kWARP_SIZE];
   int laneId = threadIdx.x & kLANE_ID_MASK;
   int warpId = threadIdx.x >> kLOG2_WARP_SIZE;
   int warpNum = (blockDim.x + kWARP_SIZE - 1) >> kLOG2_WARP_SIZE;
+  bool const hasPartial = (blockDim.x & kLANE_ID_MASK) != 0;
+  bool const partial = hasPartial && warpId == warpNum - 1;
 
-  val = (warpId == warpNum - 1) ? warpReduceMaxPartial(val) : warpReduceMaxFull(val);
+  val = partial ? warpReduceMaxPartial(val) : warpReduceMaxFull(val);
   if (laneId == 0) {
     smem[warpId] = val;
   }
   __syncthreads();
 
+  if constexpr (SYNC) {
+    if (!hasPartial) {
+      val = (laneId < warpNum) ? smem[laneId]
+                               : fromFloat<T>(-cuda::std::numeric_limits<float>::infinity());
+      return warpReduceMaxFull(val);
+    }
+  }
   if (warpId == 0) {
+    // blockDim.x > kWARP_SIZE guarantees warp 0 is a full 32-lane warp.
     val = (laneId < warpNum) ? smem[laneId]
                              : fromFloat<T>(-cuda::std::numeric_limits<float>::infinity());
-    val = (warpNum == 1) ? warpReduceMaxPartial(val) : warpReduceMaxFull(val);
+    val = warpReduceMaxFull(val);
 
     if constexpr (SYNC) {
       if (laneId == 0) {
-        smem[warpId] = val;
+        smem[0] = val;
       }
     }
   }
@@ -713,63 +791,51 @@ inline __device__ T blockReduceMaxPartial(T val) {
     val = smem[0];
   }
   return val;
-}
-
-template <typename T>
-inline __device__ T blockReduceMaxFull(T val) {
-  __shared__ T smem[kWARP_SIZE];
-  int lane_id = threadIdx.x & kLANE_ID_MASK;
-  int warp_id = threadIdx.x >> kLOG2_WARP_SIZE;
-  int warp_num = blockDim.x >> kLOG2_WARP_SIZE;
-
-  val = warpReduceMaxFull(val);
-  if (lane_id == 0) {
-    smem[warp_id] = val;
-  }
-  __syncthreads();
-
-  val = (lane_id < warp_num) ? smem[lane_id]
-                             : fromFloat<T>(-cuda::std::numeric_limits<float>::infinity());
-  val = warpReduceMaxFull(val);
-
-  return val;
-}
-
-template <typename T, bool SYNC = false>
-inline __device__ T blockReduceMax(T val) {
-  bool hasPartialWarp = (blockDim.x & kLANE_ID_MASK) != 0;
-  if (hasPartialWarp) {
-    return blockReduceMaxPartial<T, SYNC>(val);
-  } else {
-    return blockReduceMaxFull<T>(val);
-  }
 }
 
 // SYNC:
-//  - True: share the sum across all threads
-//  - False: only thread 0 get the sum; Other thread's value is undefined.
+//  - True: share the sum across all threads (single barrier on full-warp blocks).
+//  - False: only thread 0 gets the sum; other threads' values are undefined.
 template <typename T, bool SYNC = false>
-inline __device__ T blockReduceSumPartial(T val) {
+inline __device__ T blockReduceSum(T val) {
+  if (blockDim.x <= kWARP_SIZE) {
+    if (blockDim.x == kWARP_SIZE) {
+      return warpReduceSumFull(val);
+    }
+    val = warpReduceSumPartial(val);
+    if constexpr (SYNC) {
+      unsigned int active_mask = (1U << blockDim.x) - 1;
+      val = __shfl_sync(active_mask, val, 0, kWARP_SIZE);
+    }
+    return val;
+  }
   __shared__ T smem[kWARP_SIZE];
   int laneId = threadIdx.x & kLANE_ID_MASK;
   int warpId = threadIdx.x >> kLOG2_WARP_SIZE;
-  int warpNum = (blockDim.x + kWARP_SIZE - 1) >>
-                kLOG2_WARP_SIZE;  // Ceiling division to include partial warps
+  int warpNum = (blockDim.x + kWARP_SIZE - 1) >> kLOG2_WARP_SIZE;
+  bool const hasPartial = (blockDim.x & kLANE_ID_MASK) != 0;
+  bool const partial = hasPartial && warpId == warpNum - 1;
 
-  val = (warpId == warpNum - 1) ? warpReduceSumPartial(val) : warpReduceSumFull(val);
+  val = partial ? warpReduceSumPartial(val) : warpReduceSumFull(val);
   if (laneId == 0) {
     smem[warpId] = val;
   }
   __syncthreads();
 
+  if constexpr (SYNC) {
+    if (!hasPartial) {
+      val = (laneId < warpNum) ? smem[laneId] : (T)0.f;
+      return warpReduceSumFull(val);
+    }
+  }
   if (warpId == 0) {
+    // blockDim.x > kWARP_SIZE guarantees warp 0 is a full 32-lane warp.
     val = (laneId < warpNum) ? smem[laneId] : (T)0.f;
-    // Need to consider the corner case where we only have one warp and it is partial
-    val = (warpNum == 1) ? warpReduceSumPartial(val) : warpReduceSumFull(val);
+    val = warpReduceSumFull(val);
 
     if constexpr (SYNC) {
       if (laneId == 0) {
-        smem[warpId] = val;
+        smem[0] = val;
       }
     }
   }
@@ -780,34 +846,6 @@ inline __device__ T blockReduceSumPartial(T val) {
   return val;
 }
 
-template <typename T>
-inline __device__ T blockReduceSumFull(T val) {
-  __shared__ T smem[kWARP_SIZE];
-  int lane_id = threadIdx.x & kLANE_ID_MASK;
-  int warp_id = threadIdx.x >> kLOG2_WARP_SIZE;
-  int warp_num = blockDim.x >> kLOG2_WARP_SIZE;
-
-  val = warpReduceSumFull(val);
-  if (lane_id == 0) {
-    smem[warp_id] = val;
-  }
-  __syncthreads();
-
-  val = (lane_id < warp_num) ? smem[lane_id] : (T)0.f;
-  val = warpReduceSumFull(val);
-
-  return val;
-}
-
-template <typename T, bool SYNC = false>
-inline __device__ T blockReduceSum(T val) {
-  bool hasPartialWarp = (blockDim.x & kLANE_ID_MASK) != 0;
-  if (hasPartialWarp) {
-    return blockReduceSumPartial<T, SYNC>(val);
-  } else {
-    return blockReduceSumFull<T>(val);
-  }
-}
 // Tune the grid configuration for fused oneshot and RMSNorm kernels.
 // Return (block_size, cluster_size, loads_per_thread).
 std::tuple<int, int, int> adjustGridConfig(int numTokens, int dim, int eltsPerThread,
@@ -935,9 +973,9 @@ inline __device__ void quant_fp8(PackedVec<PackedType, T> packedAccum, void* qua
 
 template <int ELTS_PER_THREAD>
 inline __device__ void quant_per_token_group_fp8_packed(
-    float const* values, bool inBounds, uint32_t tokenIdx, uint32_t tokenDim, uint32_t tokenOffset,
-    uint32_t blockFirstElement, uint32_t blockValidElements, int groupSize, int tmaAlignedMn,
-    void* quantOutPtr, void* sfOutPtr, unsigned int* smemGroupAbsmax) {
+    float const* values, bool inBounds, uint32_t tokenIdx, uint32_t numTokens, uint32_t tokenDim,
+    uint32_t tokenOffset, uint32_t blockFirstElement, uint32_t blockValidElements, int groupSize,
+    int tmaAlignedMn, void* quantOutPtr, void* sfOutPtr, unsigned int* smemGroupAbsmax) {
   static_assert(ELTS_PER_THREAD == 8 || ELTS_PER_THREAD == 4, "ELTS_PER_THREAD must be 8 or 4");
   // Dispatch guarantees an exact row partition: every launched thread owns a full vector,
   // every CTA spans whole quantization groups, and warp-reduced groups use full warps with a
@@ -1000,7 +1038,7 @@ inline __device__ void quant_per_token_group_fp8_packed(
     int const vectorIdxInGroup = (tokenOffset / ELTS_PER_THREAD) % groupThreads;
     if (inBounds && vectorIdxInGroup == 0) {
       int const groupIdxInRow = tokenOffset / groupSize;
-      trtllm_allreduce_fusion::details::write_packed_ue8m0_scale(sfOutPtr, tokenIdx, gridDim.x,
+      trtllm_allreduce_fusion::details::write_packed_ue8m0_scale(sfOutPtr, tokenIdx, numTokens,
                                                                  tokenDim, groupSize, tmaAlignedMn,
                                                                  groupIdxInRow, localAbsmax);
     }
@@ -1009,7 +1047,7 @@ inline __device__ void quant_per_token_group_fp8_packed(
     for (int localGroup = threadIdx.x; localGroup < groupsInBlock; localGroup += blockDim.x) {
       int const groupIdxInRow = blockFirstElement / groupSize + localGroup;
       trtllm_allreduce_fusion::details::write_packed_ue8m0_scale(
-          sfOutPtr, tokenIdx, gridDim.x, tokenDim, groupSize, tmaAlignedMn, groupIdxInRow,
+          sfOutPtr, tokenIdx, numTokens, tokenDim, groupSize, tmaAlignedMn, groupIdxInRow,
           __uint_as_float(smemGroupAbsmax[localGroup]));
     }
   }
@@ -1082,9 +1120,9 @@ __global__ void __launch_bounds__(1024)
   val.packed = loadPacked<PackedType>(&params.shardPtr[threadOffset]);
   sanitizeLamportPayload<PackedType, T>(val);
 
-  reinterpret_cast<PackedType*>(
-      &stagePtrMcast[token * tokenDim * WorldSize + params.rank * tokenDim])[packedIdx] =
-      val.packed;
+  int const rankOffset = (token * WorldSize + params.rank) * tokenDim;
+  utils::storeMulticastPacked(&stagePtrMcast[rankOffset + packedIdx * kELTS_PER_THREAD],
+                              val.packed);
 
   flag.ctaArrive();
   // ======================= Lamport Sync and clear the output buffer from previous iteration
@@ -1125,7 +1163,7 @@ __global__ void __launch_bounds__(1024)
   } else {
     // Chunk large-world reductions to avoid register spills from a live values[WorldSize] array.
     packedAccum = utils::reduceLamportRanksChunked<WorldSize, 8, T, PackedType, kELTS_PER_THREAD>(
-        stagePtrLocal, token, tokenDim, packedIdx * kELTS_PER_THREAD);
+        stagePtrLocal, token, tokenDim, packedIdx * kELTS_PER_THREAD, params.rank, val);
   }
 
   cudaTriggerProgrammaticLaunchCompletion();
@@ -1202,9 +1240,9 @@ __global__ void __launch_bounds__(1024)
         remainingElements < blockElements ? remainingElements : blockElements;
     extern __shared__ unsigned int smemGroupAbsmax[];
     quant::quant_per_token_group_fp8_packed<kELTS_PER_THREAD>(
-        values, true, token, tokenDim, packedIdx * kELTS_PER_THREAD, blockFirstElement,
-        blockValidElements, params.blockQuantGroupSize, params.tmaAlignedMn, params.quantOutPtr,
-        params.scalingFactorOutPtr, smemGroupAbsmax);
+        values, true, token, params.numTokens, tokenDim, packedIdx * kELTS_PER_THREAD,
+        blockFirstElement, blockValidElements, params.blockQuantGroupSize, params.tmaAlignedMn,
+        params.quantOutPtr, params.scalingFactorOutPtr, smemGroupAbsmax);
   } else if constexpr (QType == QuantType::kMXFP8) {
     trtllm_allreduce_fusion::utils::mxfp8_quantize_store<T, kELTS_PER_THREAD>(
         packedAccum.elements, token, packedIdx * kELTS_PER_THREAD, tokenDim, params.sfLayout,
@@ -1519,26 +1557,26 @@ __global__ __launch_bounds__(128) void twoshotAllreduceKernel(AllReduceKernelPar
     val.packed = loadPacked<PackedType>(&params.shardPtr[threadOffset]);
     sanitizeLamportPayload<PackedType, T>(val);
 
-    reinterpret_cast<PackedType*>(&scatterBufDest[destTokenOffset * params.tokenDim * WorldSize +
-                                                  params.rank * params.tokenDim])[packedIdx] =
-        val.packed;
+    if (destRank != params.rank) {
+      utils::storePackedSys(&scatterBufDest[destTokenOffset * params.tokenDim * WorldSize +
+                                            params.rank * params.tokenDim + tokenOffset],
+                            val.packed);
+    }
   }
 
   cudaTriggerProgrammaticLaunchCompletion();
   flag.clearDirtyLamportBuf(params.inputPtrs[params.rank], MNNVLTwoShotStage::SCATTER);
 
+  PackedVec<PackedType, T> ownerResult;
   if (inBounds && destRank == params.rank) {
-    int const localToken = token / WorldSize;
-    // Fully deterministic: every rank uses the exact same reduction order. Chunking avoids
-    // register spills for large world sizes.
+    // The owner keeps its own shard in registers and polls only remote ranks.
     constexpr int kRankChunk = WorldSize < 16 ? WorldSize : 16;
-    PackedVec<PackedType, T> packedAccum =
+    ownerResult =
         utils::reduceLamportRanksChunked<WorldSize, kRankChunk, T, PackedType, kELTS_PER_THREAD>(
-            scatterBufLocal, localToken, params.tokenDim, tokenOffset);
+            scatterBufLocal, destTokenOffset, params.tokenDim, tokenOffset, params.rank, val);
     // Reduced values can round to the dirty sentinel; sanitize before broadcast polling.
-    sanitizeLamportPayload<PackedType, T>(packedAccum);
-    reinterpret_cast<PackedType*>(&broadcastBufW[token * params.tokenDim])[packedIdx] =
-        packedAccum.packed;
+    sanitizeLamportPayload<PackedType, T>(ownerResult);
+    utils::storeMulticastPacked(&broadcastBufW[threadOffset], ownerResult.packed);
   }
 
   flag.clearDirtyLamportBuf(params.inputPtrs[params.rank], MNNVLTwoShotStage::BROADCAST);
@@ -1548,11 +1586,15 @@ __global__ __launch_bounds__(128) void twoshotAllreduceKernel(AllReduceKernelPar
     flag.ctaArrive();
 
     if (inBounds) {
-      auto loaded = loadPackedVolatile<PackedType>(&broadcastBufR[threadOffset]);
-      while (isLamportDirty(loaded)) {
-        loaded = loadPackedVolatile<PackedType>(&broadcastBufR[threadOffset]);
+      if (destRank == params.rank) {
+        reinterpret_cast<PackedType*>(&params.outputPtr[threadOffset])[0] = ownerResult.packed;
+      } else {
+        auto loaded = loadPackedVolatile<PackedType>(&broadcastBufR[threadOffset]);
+        while (isLamportDirty(loaded)) {
+          loaded = loadPackedVolatile<PackedType>(&broadcastBufR[threadOffset]);
+        }
+        reinterpret_cast<PackedType*>(&params.outputPtr[threadOffset])[0] = loaded.packed;
       }
-      reinterpret_cast<PackedType*>(&params.outputPtr[threadOffset])[0] = loaded.packed;
     }
 
     flag.waitAndUpdate(
@@ -1571,29 +1613,19 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(AllReduceKernelParams<T> 
   uint32_t const blockSize = blockDim.x;
   uint32_t const threadOffset = threadIdx.x;
 
-  uint32_t numThreads = blockSize;
   uint32_t clusterSize = 1;
   uint32_t clusterBlockRank = 0;
   if constexpr (UseCGA) {
     namespace cg = cooperative_groups;
     cg::cluster_group cluster = cg::this_cluster();
-    numThreads = cluster.num_threads();
     clusterSize = cluster.num_blocks();
     clusterBlockRank = cluster.block_rank();
   }
 
-  uint32_t const dimPadded = round_up(params.tokenDim, kELTS_PER_LOAD * numThreads);
-  uint32_t const elemsPerThread = dimPadded / numThreads;
   uint32_t const loadStride = blockSize;
   uint32_t const blockChunkSize =
       ceil_div(params.tokenDim, clusterSize * kELTS_PER_LOAD) * kELTS_PER_LOAD;
   uint32_t const baseTokenOffset = clusterBlockRank * blockChunkSize;
-
-  extern __shared__ __align__(alignof(float4)) uint8_t smem[];
-  uint32_t const smemBufferSize = blockSize * elemsPerThread * sizeof(T);
-  T* smemInput = reinterpret_cast<T*>(&smem[0]);
-  T* smemResidual = reinterpret_cast<T*>(&smem[smemBufferSize]);
-  T* smemGamma = reinterpret_cast<T*>(&smem[2 * smemBufferSize]);
 
   cudaTriggerProgrammaticLaunchCompletion();
 
@@ -1601,25 +1633,45 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(AllReduceKernelParams<T> 
   T* input = reinterpret_cast<T*>(
       flag.getCurLamportBuf(params.localBufferPtr, MNNVLTwoShotStage::BROADCAST));
 
-#pragma unroll
-  for (uint32_t i = 0; i < LoadsPerThread; i++) {
-    uint32_t const chunkOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
-    uint32_t const tokenOffset = baseTokenOffset + chunkOffset;
+  PackedVec<PackedType, T> inp, res, gamma;
+  T *smemInput = nullptr, *smemResidual = nullptr, *smemGamma = nullptr;
+  if constexpr (LoadsPerThread == 1) {
+    // Issue both independent loads before waiting for the broadcast.
+    uint32_t const tokenOffset = baseTokenOffset + threadOffset * kELTS_PER_LOAD;
     if (tokenOffset < params.tokenDim) {
-      copyF4(&smemResidual[chunkOffset],
-             &params.residualInPtr[token * params.tokenDim + tokenOffset]);
+      res.packed =
+          loadPacked<PackedType>(&params.residualInPtr[token * params.tokenDim + tokenOffset]);
+      gamma.packed = loadPacked<PackedType>(&params.gammaPtr[tokenOffset]);
     }
-  }
-  __pipeline_commit();
+  } else {
+    extern __shared__ __align__(alignof(float4)) uint8_t smem[];
+    uint32_t const numThreads = blockSize * clusterSize;
+    uint32_t const dimPadded = round_up(params.tokenDim, kELTS_PER_LOAD * numThreads);
+    uint32_t const smemBufferSize = blockSize * (dimPadded / numThreads) * sizeof(T);
+    smemInput = reinterpret_cast<T*>(&smem[0]);
+    smemResidual = reinterpret_cast<T*>(&smem[smemBufferSize]);
+    smemGamma = reinterpret_cast<T*>(&smem[2 * smemBufferSize]);
+
 #pragma unroll
-  for (uint32_t i = 0; i < LoadsPerThread; i++) {
-    uint32_t const chunkOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
-    uint32_t const tokenOffset = baseTokenOffset + chunkOffset;
-    if (tokenOffset < params.tokenDim) {
-      copyF4(&smemGamma[chunkOffset], &params.gammaPtr[tokenOffset]);
+    for (uint32_t i = 0; i < LoadsPerThread; i++) {
+      uint32_t const chunkOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
+      uint32_t const tokenOffset = baseTokenOffset + chunkOffset;
+      if (tokenOffset < params.tokenDim) {
+        copyF4(&smemResidual[chunkOffset],
+               &params.residualInPtr[token * params.tokenDim + tokenOffset]);
+      }
     }
+    __pipeline_commit();
+#pragma unroll
+    for (uint32_t i = 0; i < LoadsPerThread; i++) {
+      uint32_t const chunkOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
+      uint32_t const tokenOffset = baseTokenOffset + chunkOffset;
+      if (tokenOffset < params.tokenDim) {
+        copyF4(&smemGamma[chunkOffset], &params.gammaPtr[tokenOffset]);
+      }
+    }
+    __pipeline_commit();
   }
-  __pipeline_commit();
 
   flag.ctaArrive();
 
@@ -1632,23 +1684,30 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(AllReduceKernelParams<T> 
       while (isLamportDirty(loaded)) {
         loaded = loadPackedVolatile<PackedType>(&input[token * params.tokenDim + tokenOffset]);
       }
-      reinterpret_cast<PackedType*>(&smemInput[chunkOffset])[0] = loaded.packed;
+      if constexpr (LoadsPerThread == 1) {
+        inp.packed = loaded.packed;
+      } else {
+        reinterpret_cast<PackedType*>(&smemInput[chunkOffset])[0] = loaded.packed;
+      }
     }
   }
 
   float rInput[LoadsPerThread * kELTS_PER_LOAD];
   float threadSum = 0.f;
 
-  // Residual and gamma staging use normal cp.async groups; residual is consumed first.
-  __pipeline_wait_prior(1);
+  if constexpr (LoadsPerThread > 1) {
+    __pipeline_wait_prior(1);
+  }
 
 #pragma unroll
   for (uint32_t i = 0; i < LoadsPerThread; i++) {
     uint32_t const chunkOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
     uint32_t const tokenOffset = baseTokenOffset + chunkOffset;
     if (tokenOffset < params.tokenDim) {
-      PackedVec<PackedType, T> inp{.packed = loadPacked<PackedType>(&smemInput[chunkOffset])};
-      PackedVec<PackedType, T> res{.packed = loadPacked<PackedType>(&smemResidual[chunkOffset])};
+      if constexpr (LoadsPerThread > 1) {
+        inp.packed = loadPacked<PackedType>(&smemInput[chunkOffset]);
+        res.packed = loadPacked<PackedType>(&smemResidual[chunkOffset]);
+      }
       PackedVec<PackedType, T> inpPlusRes = inp + res;
       if (params.prenormedPtr != nullptr) {
         reinterpret_cast<PackedType*>(
@@ -1664,7 +1723,9 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(AllReduceKernelParams<T> 
     }
   }
 
-  __pipeline_wait_prior(0);
+  if constexpr (LoadsPerThread > 1) {
+    __pipeline_wait_prior(0);
+  }
 
   float blockSum = blockReduceSum<float, true>(threadSum);
   float fullSum = blockSum;
@@ -1694,7 +1755,9 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(AllReduceKernelParams<T> 
     uint32_t const chunkOffset = (i * loadStride + threadOffset) * kELTS_PER_LOAD;
     uint32_t const tokenOffset = baseTokenOffset + chunkOffset;
     if (tokenOffset < params.tokenDim) {
-      PackedVec<PackedType, T> gamma{.packed = loadPacked<PackedType>(&smemGamma[chunkOffset])};
+      if constexpr (LoadsPerThread > 1) {
+        gamma.packed = loadPacked<PackedType>(&smemGamma[chunkOffset]);
+      }
       PackedVec<PackedType, T> out;
 #pragma unroll
       for (int j = 0; j < kELTS_PER_LOAD; j++) {
@@ -1735,18 +1798,16 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(AllReduceKernelParams<T> 
   if constexpr (QType == QuantType::kPerTokenGroupFP8Packed) {
     static_assert(LoadsPerThread == 1,
                   "Per-token-group FP8 quantization requires one load per thread");
-    static_assert((3 * kELTS_PER_LOAD * sizeof(T)) % alignof(unsigned int) == 0,
-                  "Group-FP8 scratch must be uint32-aligned");
     uint32_t const tokenOffset = baseTokenOffset + threadOffset * kELTS_PER_LOAD;
     bool const inBounds = tokenOffset < params.tokenDim;
     uint32_t const blockElements = blockDim.x * kELTS_PER_LOAD;
     uint32_t const remainingElements = params.tokenDim - baseTokenOffset;
     uint32_t const blockValidElements =
         remainingElements < blockElements ? remainingElements : blockElements;
-    auto* smemGroupAbsmax = reinterpret_cast<unsigned int*>(&smem[3 * smemBufferSize]);
+    extern __shared__ unsigned int smemGroupAbsmax[];
     quant::quant_per_token_group_fp8_packed<kELTS_PER_LOAD>(
-        rNorm, inBounds, token, params.tokenDim, tokenOffset, baseTokenOffset, blockValidElements,
-        params.blockQuantGroupSize, params.tmaAlignedMn, params.quantOutPtr,
+        rNorm, inBounds, token, params.numTokens, params.tokenDim, tokenOffset, baseTokenOffset,
+        blockValidElements, params.blockQuantGroupSize, params.tmaAlignedMn, params.quantOutPtr,
         params.scalingFactorOutPtr, smemGroupAbsmax);
   } else if constexpr (QType == QuantType::kDynamicFP8) {
     float tokenMax = blockReduceMax<float, true>(threadMax);
@@ -2017,14 +2078,14 @@ cudaError_t twoshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
     return cudaErrorInvalidValue;
   }
 
-  int const rnNumThreads = rnClusterSize * rnBlockSize;
-  int const dimPadded = round_up(tokenDim, numEltsPerThread * rnNumThreads);
-  int const iters = dimPadded / rnNumThreads;
-  size_t const groupSmemSize =
-      params.quantType == QuantType::kPerTokenGroupFP8Packed
-          ? utils::groupQuantSmemSize(rnBlockSize, params.blockQuantGroupSize, numEltsPerThread)
-          : 0;
-  size_t const smemSize = 3 * rnBlockSize * iters * sizeof(T) + groupSmemSize;
+  size_t smemSize = 0;
+  if (rnLoadsPerThread > 1) {
+    int const rnNumThreads = rnClusterSize * rnBlockSize;
+    int const dimPadded = round_up(tokenDim, numEltsPerThread * rnNumThreads);
+    smemSize = 3 * rnBlockSize * (dimPadded / rnNumThreads) * sizeof(T);
+  } else if (params.quantType == QuantType::kPerTokenGroupFP8Packed) {
+    smemSize = utils::groupQuantSmemSize(rnBlockSize, params.blockQuantGroupSize, numEltsPerThread);
+  }
 
   dim3 rnGrid(numTokens, rnClusterSize, 1);
   cudaLaunchConfig_t rnConfig;
@@ -2051,11 +2112,13 @@ cudaError_t twoshotAllreduceFusionDispatch(AllReduceFusionParams const& params) 
       numTokens, rnClusterSize, rnBlockSize, rnClusterSize, rnLoadsPerThread,
       ceil_div(tokenDim, numEltsPerThread));
 
-#define LAUNCH_RMSNORM_KERNEL(USE_CGA, LOADS_PER_THREAD, QTYPE)                                   \
-  FLASHINFER_CUDA_CALL(cudaFuncSetAttribute(&rmsNormLamport<T, QTYPE, USE_CGA, LOADS_PER_THREAD>, \
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize,          \
-                                            smemSize));                                           \
-  FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(                                                        \
+#define LAUNCH_RMSNORM_KERNEL(USE_CGA, LOADS_PER_THREAD, QTYPE)                       \
+  if (smemSize > 0) {                                                                 \
+    FLASHINFER_CUDA_CALL(                                                             \
+        cudaFuncSetAttribute(&rmsNormLamport<T, QTYPE, USE_CGA, LOADS_PER_THREAD>,    \
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smemSize)); \
+  }                                                                                   \
+  FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(                                            \
       &rnConfig, &rmsNormLamport<T, QTYPE, USE_CGA, LOADS_PER_THREAD>, kernelParams));
 
 #define DISPATCH_QUANT(USE_CGA, LOADS_PER_THREAD)                                  \
