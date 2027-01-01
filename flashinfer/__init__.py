@@ -37,6 +37,7 @@ from .attention import (
 )
 from .autotune_cache import MeasurementPolicy as MeasurementPolicy
 from .autotune_cache import ReplayCoverage as ReplayCoverage
+from .autotune_cache import attached_autotune_cache as attached_autotune_cache
 from .autotune_cache import autotune_v2 as autotune_v2
 from .autotune_cache import autotune_v2_reload as autotune_v2_reload
 from .autotuner import autotune as autotune
