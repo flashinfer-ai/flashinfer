@@ -5742,8 +5742,27 @@ class AutoTuner:
                         )
                 return list(hit_shortlist)
             ranked_cache.pop(cache_key, None)
-            preserve_winner = self._has_stronger_winner(cache_key, requested_policy)
-            if _tune_process_group is not None and not preserve_winner:
+            pre_candidates = _ProfilingCandidates.from_runners(
+                runners, inputs, [tactic_key], race_default=False
+            )
+            has_stronger, preserved_tactic = self._stronger_winner(
+                cache_key,
+                requested_policy,
+                runner,
+                inputs,
+                validation_profile=profile,
+                profiling_candidates=pre_candidates,
+            )
+            pre_preserve_winner = _all_ranks_hit_cache(
+                has_stronger,
+                (0, cache_key.runner_class_name, preserved_tactic)
+                if has_stronger
+                else None,
+                phase=("ranking_preserve", custom_op),
+                identity_runner=(runner, inputs) if has_stronger else None,
+                selection_kind="winner",
+            )
+            if _tune_process_group is not None and not pre_preserve_winner:
                 self._discard_profile_cache(
                     custom_op, runners, profile.get_opt_shapes(), tuning_config, inputs
                 )
@@ -5788,7 +5807,7 @@ class AutoTuner:
                 raise MemoryError("OOM during tactic-ranking input preparation")
 
             assert tensors is not None
-            if _tune_process_group is not None and not preserve_winner:
+            if _tune_process_group is not None and not pre_preserve_winner:
                 self._discard_profile_cache(
                     custom_op,
                     runners,
@@ -5887,9 +5906,36 @@ class AutoTuner:
                 tuning_config,
                 runner.get_cache_key_extras(tensors),
             )
-            preserve_winner = self._has_stronger_winner(cache_key, requested_policy)
+            # Publish coverage using the prepared runner's hash, the
+            # tactic-pool signature read before enumeration (matching
+            # choose_one), and whether default tactic -1 participated so
+            # v1->v1 warm reuse stays intact while autotune_v2() consumers
+            # still compare -1 when it was not ranked.
+            profiling_candidates = _ProfilingCandidates.from_runners(
+                runners,
+                inputs,
+                [tactic_key],
+                race_default=-1 in valid_tactics,
+            )
+            has_stronger, preserved_tactic = self._stronger_winner(
+                cache_key,
+                requested_policy,
+                runner,
+                inputs,
+                validation_profile=profile,
+                profiling_candidates=profiling_candidates,
+            )
+            preserve_winner = _all_ranks_hit_cache(
+                has_stronger,
+                (0, cache_key.runner_class_name, preserved_tactic)
+                if has_stronger
+                else None,
+                phase=("ranking_preserve_publish", custom_op),
+                identity_runner=(runner, inputs) if has_stronger else None,
+                selection_kind="winner",
+            )
             if not preserve_winner:
-                if _tune_process_group is None:
+                if _tune_process_group is None or pre_preserve_winner:
                     self._discard_profile_cache(
                         custom_op,
                         runners,
@@ -5899,17 +5945,6 @@ class AutoTuner:
                         profile_inputs=tensors,
                         republish_key=cache_key.file_key,
                     )
-                # Publish coverage using the prepared runner's hash, the
-                # tactic-pool signature read before enumeration (matching
-                # choose_one), and whether default tactic -1 participated so
-                # v1->v1 warm reuse stays intact while autotune_v2() consumers
-                # still compare -1 when it was not ranked.
-                profiling_candidates = _ProfilingCandidates.from_runners(
-                    runners,
-                    inputs,
-                    [tactic_key],
-                    race_default=-1 in valid_tactics,
-                )
                 self._cache_profile_result(
                     cache_key,
                     profile,
@@ -6727,14 +6762,50 @@ class AutoTuner:
             and stored_policy[-2:] == cls._FULL_CANDIDATE_SEARCH_POLICY
         )
 
-    def _has_stronger_winner(
+    def _stronger_winner(
         self,
         cache_key: ProfilingCacheKey,
         requested_policy: tuple,
-    ) -> bool:
-        """Return True if a non-blocked stronger-policy winner already exists."""
+        runner: TunableRunner,
+        inputs: list[Any],
+        *,
+        validation_profile: OptimizationProfile | None = None,
+        profiling_candidates: _ProfilingCandidates | None = None,
+    ) -> tuple[bool, Any]:
+        """Return ``(True, resolved_tactic)`` if a valid, non-blocked,
+        coverage-compatible stronger-policy winner already exists for serving.
+        """
         identity = self._winner_cache_identity()
         winners = self._winner_cache()
+        excluded_file_keys = self._excluded_file_keys.get(identity, set())
+        rejected_file_keys = self._rejected_file_keys.get(identity)
+
+        def _eligible_tactic(runner_name: str, stored_tactic: Any) -> tuple[bool, Any]:
+            if self._blocklist.is_blocked(
+                cache_key.custom_op, runner_name, stored_tactic
+            ):
+                return False, None
+            if not self._tactic_still_valid(
+                runner,
+                inputs,
+                stored_tactic,
+                cache_key.custom_op,
+                None,
+                validation_profile=validation_profile,
+            ):
+                return False, None
+            tactic = stored_tactic
+            if runner.can_resolve_tactic(inputs, stored_tactic):
+                try:
+                    tactic = runner.resolve_tactic_for_profile(
+                        inputs, stored_tactic, validation_profile
+                    )
+                except Exception:
+                    return False, None
+                if self._blocklist.is_blocked(cache_key.custom_op, runner_name, tactic):
+                    return False, None
+            return True, tactic
+
         if cache_key in winners:
             stored_tactic, _ = winners[cache_key]
             stored_policy = self._profiling_cache_policies.get(
@@ -6744,34 +6815,58 @@ class AutoTuner:
                 stored_policy is not None
                 and stored_policy != requested_policy
                 and self._policy_satisfies(stored_policy, requested_policy)
-                and not self._blocklist.is_blocked(
-                    cache_key.custom_op, cache_key.runner_class_name, stored_tactic
-                )
             ):
-                return True
+                ok, resolved = _eligible_tactic(
+                    cache_key.runner_class_name, stored_tactic
+                )
+                if ok:
+                    if profiling_candidates is not None:
+                        covered = self._profiling_cache_candidates.get(
+                            (identity, cache_key)
+                        )
+                        if covered is None or not covered.covers(profiling_candidates):
+                            return False, None
+                    return True, resolved
+
+        file_key = cache_key.file_key
+        is_excluded = file_key in excluded_file_keys or (
+            rejected_file_keys is not None and file_key in rejected_file_keys
+        )
         if (
-            identity is None
+            not is_excluded
+            and identity is None
             and not self._isolate_legacy_configs
-            and cache_key.file_key in self._file_configs
+            and file_key in self._file_configs
         ):
-            runner_name, stored_tactic = self._file_configs[cache_key.file_key]
-            stored_policy = self._file_config_policies.get(cache_key.file_key)
+            runner_name, stored_tactic = self._file_configs[file_key]
+            stored_policy = self._file_config_policies.get(file_key)
             if (
                 runner_name == cache_key.runner_class_name
                 and stored_policy is not None
                 and stored_policy != requested_policy
                 and self._policy_satisfies(stored_policy, requested_policy)
-                and not self._blocklist.is_blocked(
-                    cache_key.custom_op, runner_name, stored_tactic
-                )
             ):
-                return True
+                ok, resolved = _eligible_tactic(runner_name, stored_tactic)
+                if ok:
+                    if (
+                        profiling_candidates is not None
+                        and not profiling_candidates.covered_by_file(
+                            self._file_config_selections.get(file_key, {}).get(
+                                "candidate_keys"
+                            )
+                        )
+                    ):
+                        return False, None
+                    return True, resolved
+
         store = self._active_managed_store
-        if store is not None:
+        if store is not None and not (
+            rejected_file_keys is not None and file_key in rejected_file_keys
+        ):
             memo_key = (str(store.root), store.env_hash, cache_key.key_fields)
             hit = self._managed_decoded.get(memo_key)
             if hit is None:
-                entry = store._lookup_record(cache_key.file_key)
+                entry = store._lookup_record(file_key)
                 if entry is not None:
                     hit = entry._replace(tactic=_json_to_tactic(entry.tactic))
                     self._managed_decoded[memo_key] = hit
@@ -6781,12 +6876,16 @@ class AutoTuner:
                 and hit.profiling_policy is not None
                 and hit.profiling_policy != requested_policy
                 and self._policy_satisfies(hit.profiling_policy, requested_policy)
-                and not self._blocklist.is_blocked(
-                    cache_key.custom_op, hit.runner, hit.tactic
-                )
             ):
-                return True
-        return False
+                ok, resolved = _eligible_tactic(hit.runner, hit.tactic)
+                if ok:
+                    if (
+                        profiling_candidates is not None
+                        and not profiling_candidates.covered_by_file(hit.candidate_keys)
+                    ):
+                        return False, None
+                    return True, resolved
+        return False, None
 
     @staticmethod
     def _profiling_policy(tuning_config: TuningConfig) -> tuple:
