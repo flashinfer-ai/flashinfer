@@ -230,6 +230,21 @@ def test_batch_attention_with_shared_prefix_paged_kv_cache(
     torch.testing.assert_close(o_multi_level, o_two_level, rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.parametrize("head_dim", [64, 128, 256, 512])
+def test_merge_state_in_place_original_lse(head_dim):
+    # An odd head count also exercises partially populated warps for small heads.
+    v = torch.ones(16, 7, head_dim, dtype=torch.float16, device="cuda")
+    s = torch.arange(7, dtype=torch.float32, device="cuda").repeat(16, 1)
+    s_other = s.clone()
+
+    # Equal log weights give an exact average. A lane reading the updated LSE
+    # would give the original state twice the weight and produce 1/3 instead.
+    flashinfer.merge_state_in_place(v, s, -v, s_other)
+
+    torch.testing.assert_close(v, torch.zeros_like(v), atol=0, rtol=0)
+    torch.testing.assert_close(s, s_other + 1)
+
+
 @pytest.mark.parametrize("seed", [0])
 @pytest.mark.parametrize("num_tries", [50])
 def test_merge_state_in_place_with_mask(seed, num_tries):

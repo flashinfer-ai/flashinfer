@@ -99,6 +99,8 @@ __global__ void MergeStateInPlaceKernel(DType* __restrict__ v, float* __restrict
   uint32_t head_idx = ty;
 
   float s_val = s[pos * num_heads + head_idx];
+  // Each head fits within one warp. Finish reading its original LSE before tx == 0 updates it.
+  __syncwarp();
   float s_other_val = s_other[pos * num_heads + head_idx];
   float s_max = max(s_val, s_other_val);
   // max() drops the NaN from merging two empty states ((-inf) - (-inf)); the

@@ -1953,6 +1953,12 @@ class MlaDecodeTs(Nvfp4KVConfig):
 
             task_manager.run()
 
+        # The PV warp can still be issuing multicast empty arrivals after
+        # the output token is visible. Keep both CTAs live through its tail.
+        prims.barrier_cta_sync(0)
+        prims.barrier_cluster_arrive()
+        prims.barrier_cluster_wait()
+
         # TMEM deallocation (MMA warp)
         if warp_idx == cfg.mma_warp_id:
             cta_rank = cute.arch.make_warp_uniform(mma_tile_coord_v)

@@ -152,8 +152,6 @@ struct Sm100FmhaLoadTmaWarpspecialized {
 
     using X = Underscore;
 
-    // this one is only executed by one thread, no need to elect_one
-
     // Q1, K1, Q2, V1, K2, V2, K3, V3, ...
     // two pipes: Q and KV
     // from Memory (prod) to TensorCore (cons)
@@ -192,12 +190,15 @@ struct Sm100FmhaLoadTmaWarpspecialized {
     // (a,b,c): a -> 2*a (Q0) 2*a+1 (Q1)
     //          b -> 2*a (Ki i even) 2*a+1 (Ki i odd)
 
+    // All loader lanes must finish acquiring a stage before the elected lane issues TMA.
+    // Otherwise MMA can release it and flip the empty phase before a late lane observes it.
     uint32_t lane_predicate = cute::elect_one_sync();
 
     // Q1
     int q0_index = 2 * get<0>(blk_coord);
     int q1_index = 2 * get<0>(blk_coord) + 1;
     pipeline_q.producer_acquire(pipeline_q_producer_state);
+    __syncwarp();
     if (lane_predicate) {
       auto tma_barrier = pipeline_q.producer_get_barrier(pipeline_q_producer_state);
       copy(params.tma_load_Q.with(*tma_barrier, 0), tQgQ(_, q0_index),
@@ -208,6 +209,7 @@ struct Sm100FmhaLoadTmaWarpspecialized {
     // K1
     int k_index = 0;
     pipeline_k.producer_acquire(pipeline_k_producer_state);
+    __syncwarp();
     if (lane_predicate) {
       auto tma_barrier = pipeline_k.producer_get_barrier(pipeline_k_producer_state);
       copy(params.tma_load_K.with(*tma_barrier, 0), tKgK(_, k_index),
@@ -218,6 +220,7 @@ struct Sm100FmhaLoadTmaWarpspecialized {
 
     // Q2
     pipeline_q.producer_acquire(pipeline_q_producer_state);
+    __syncwarp();
     if (lane_predicate) {
       auto tma_barrier = pipeline_q.producer_get_barrier(pipeline_q_producer_state);
       copy(params.tma_load_Q.with(*tma_barrier, 0), tQgQ(_, q1_index),
@@ -228,6 +231,7 @@ struct Sm100FmhaLoadTmaWarpspecialized {
     // V1
     int v_index = 0;
     pipeline_v.producer_acquire(pipeline_v_producer_state);
+    __syncwarp();
     if (lane_predicate) {
       auto tma_barrier = pipeline_v.producer_get_barrier(pipeline_v_producer_state);
       copy(params.tma_load_V.with(*tma_barrier, 0), tVgV(_, v_index),
@@ -241,6 +245,7 @@ struct Sm100FmhaLoadTmaWarpspecialized {
     for (; mask_tile_count > 0; mask_tile_count -= 1) {
       // Ki
       pipeline_k.producer_acquire(pipeline_k_producer_state);
+      __syncwarp();
       if (lane_predicate) {
         auto tma_barrier = pipeline_k.producer_get_barrier(pipeline_k_producer_state);
         copy(params.tma_load_K.with(*tma_barrier, 0), tKgK(_, k_index),
@@ -251,6 +256,7 @@ struct Sm100FmhaLoadTmaWarpspecialized {
 
       // Vi
       pipeline_v.producer_acquire(pipeline_v_producer_state);
+      __syncwarp();
       if (lane_predicate) {
         auto tma_barrier = pipeline_v.producer_get_barrier(pipeline_v_producer_state);
         copy(params.tma_load_V.with(*tma_barrier, 0), tVgV(_, v_index),

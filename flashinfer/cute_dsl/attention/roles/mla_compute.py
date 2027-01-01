@@ -355,6 +355,8 @@ class MLAComputeRole:
                     (tidx + 64) % (self.num_compute_warps * self.threads_per_warp)
                 ],
             )
+            # Finish peer reads before the next tile overwrites the maxima.
+            self.softmax_exchange_sync_bar.arrive_and_wait()
 
         # correction factor
         correction_factor = cute.math.exp2(
