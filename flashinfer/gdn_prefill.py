@@ -2043,8 +2043,11 @@ def chunk_gated_delta_rule(
     - ``backend="sm120_cute"`` explicitly selects the experimental RTX 6000D
       SM120 D=128 CuTe implementation. Fast calls require native finite FP32
       log gates (``gate_domain="log"``), FP32 beta/state and matching immutable
-      ``cu_seqlens_cpu`` metadata. Unsupported calls, including checkpoints,
-      state pools, linear/raw gates and low-precision state, use FlashInfer's
+      ``cu_seqlens_cpu`` metadata. It supports FP32, BF16 and FP16
+      checkpoints at intervals divisible by 64 with or without CP.
+      It rejects ``prefix_lens``, ``checkpoint_state_indices`` and
+      ``output_state_indices``. State pools via ``state_indices``,
+      linear/raw gates and low-precision state use FlashInfer's
       official implementation. Stable automatic dispatch never selects it.
     - Supports GQA (``num_q_heads > num_k_heads = num_v_heads``) and GVA
       (``num_v_heads > num_q_heads = num_k_heads``).
@@ -2208,6 +2211,9 @@ def chunk_gated_delta_rule(
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
             use_cp=use_cp,
             state_indices=state_indices,
+            prefix_lens=prefix_lens,
+            checkpoint_state_indices=checkpoint_state_indices,
+            output_state_indices=output_state_indices,
             _cp_chunk_len=_cp_chunk_len,
             max_seqlen=max_seqlen,
             gate_domain=gate_domain,

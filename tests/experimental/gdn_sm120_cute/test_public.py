@@ -13,7 +13,10 @@ from .test_cute import _assert_relative
 
 @pytest.fixture(autouse=True)
 def sm120(request):
-    if request.node.name == "test_import_isolation":
+    if request.function.__name__ in (
+        "test_import_isolation",
+        "test_reject_pool_metadata",
+    ):
         return
     if not torch.cuda.is_available() or get_compute_capability(
         torch.device("cuda")
@@ -191,22 +194,47 @@ def test_public_plan_cache_overflow_preserves_capture(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "name", ["prefix_lens", "checkpoint_state_indices", "output_state_indices"]
+)
+def test_reject_pool_metadata(name):
+    x = torch.empty(1, 1, 128, dtype=torch.bfloat16, device="cpu")
+    with pytest.raises(ValueError, match=name):
+        fi.chunk_gated_delta_rule(
+            x, x, x, backend="sm120_cute", **{name: torch.tensor([0], device="cpu")}
+        )
+
+
+@pytest.mark.parametrize(
     "checkpoint_dtype", [torch.float32, torch.bfloat16, torch.float16]
 )
-@pytest.mark.parametrize("lengths", [(100,), (64, 32), (200, 200), (32,)])
+@pytest.mark.parametrize(
+    "lengths,every,use_cp,index_dtype",
+    [
+        (lengths, 64, False, torch.int64)
+        for lengths in ((100,), (64, 32), (200, 200), (32,))
+    ]
+    # Only the 2048-token sequence is long enough to be split into CP segments.
+    + [
+        (lengths, 192, cp, torch.int32)
+        for lengths in ((200, 450), (200, 2048))
+        for cp in ("auto", True)
+    ],
+)
 @torch.inference_mode()
-def test_public_checkpoint_remainders(lengths, checkpoint_dtype, monkeypatch):
+def test_public_checkpoint_remainders(
+    lengths, every, use_cp, index_dtype, checkpoint_dtype, monkeypatch
+):
     from flashinfer.experimental.gdn_sm120_cute import _api
 
     args, kwargs = inputs(lengths)
     kwargs["use_cp"] = False
-    counts = [n // 64 for n in lengths]
+    counts = [n // every for n in lengths]
     starts = [0]
     for n in counts:
         starts.append(starts[-1] + n)
     kwargs.update(
-        checkpoint_every_n_tokens=64,
-        checkpoint_cu_starts=torch.tensor(starts, device="cuda", dtype=torch.int64),
+        checkpoint_every_n_tokens=every,
+        checkpoint_cu_starts=torch.tensor(starts, device="cuda", dtype=index_dtype),
     )
     shape = (sum(counts), 6, 128, 128)
     reference_checkpoints = torch.full(
@@ -215,18 +243,38 @@ def test_public_checkpoint_remainders(lengths, checkpoint_dtype, monkeypatch):
     kwargs["state_checkpoints"] = reference_checkpoints
     expected = fi.chunk_gated_delta_rule(*args, backend="flashinfer", **kwargs)
 
-    def forbidden(*a, **kw):
-        raise AssertionError("checkpoints must use official implementation")
+    kwargs["use_cp"] = use_cp
+    calls = []
+    original = _api.chunk_gated_delta_rule
 
-    monkeypatch.setattr(_api, "chunk_gated_delta_rule", forbidden)
+    def capture(*a, **kw):
+        split = kw["plan"].segments.shape[0] > len(lengths)
+        calls.append((kw["checkpoint_every_n_tokens"], split))
+        return original(*a, **kw)
+
+    monkeypatch.setattr(_api, "chunk_gated_delta_rule", capture)
     actual_checkpoints = torch.full(
         shape, float("nan"), device="cuda", dtype=checkpoint_dtype
     )
     kwargs["state_checkpoints"] = actual_checkpoints
     actual = fi.chunk_gated_delta_rule(*args, backend="sm120_cute", **kwargs)
+    native = (
+        torch.cuda.get_device_properties(args[0].device).multi_processor_count == 156
+    )
+    split = max(lengths) >= 2048
+    assert calls == ([(every, split)] if native else [])
+    if native and split and checkpoint_dtype == torch.float32:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = fi.chunk_gated_delta_rule(*args, backend="sm120_cute", **kwargs)
+        actual_checkpoints.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
     for x, y in zip(actual, expected, strict=True):
-        torch.testing.assert_close(x, y)
-    torch.testing.assert_close(actual_checkpoints, reference_checkpoints)
+        _assert_relative(x, y.double())
+    if sum(counts) > 0:
+        assert torch.isfinite(actual_checkpoints).all()
+        _assert_relative(actual_checkpoints, reference_checkpoints.double())
 
 
 @pytest.mark.parametrize(

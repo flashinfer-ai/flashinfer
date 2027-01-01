@@ -30,6 +30,9 @@ class FusedForward32(KeyedCompileMixin):
         store_final,
         g_dtype,
         b_dtype,
+        store_checkpoints=False,
+        ckpt_dtype=cutlass.Float32,
+        ckpt_index_dtype=torch.int64,
     ):
         self.dtype, self.hk, self.heads, self.segments = dtype, hk, heads, segments
         self.index_dtype, self.initial_dtype, self.has_initial = (
@@ -43,6 +46,9 @@ class FusedForward32(KeyedCompileMixin):
             final_v_first,
             store_final,
         )
+        self.store_checkpoints = store_checkpoints
+        self.ckpt_dtype = ckpt_dtype
+        self.ckpt_index_dtype = ckpt_index_dtype
         self.manual_cache_key(
             "dtype",
             "hk",
@@ -55,6 +61,9 @@ class FusedForward32(KeyedCompileMixin):
             "store_final",
             "g_dtype",
             "b_dtype",
+            "store_checkpoints",
+            "ckpt_dtype",
+            "ckpt_index_dtype",
         )
 
     @cute.jit
@@ -73,6 +82,7 @@ class FusedForward32(KeyedCompileMixin):
         scale,
         nseg: int,
         stream,
+        *checkpoint_args,
     ):
         dtype = self.dtype
 
@@ -93,13 +103,40 @@ class FusedForward32(KeyedCompileMixin):
             bars: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 9], 8]
 
         self.storage = Storage
-        self.kernel(q, k, v, a, g, b, segments, initial, output, final, scale).launch(
-            grid=(2, self.heads, nseg), block=(512, 1, 1), stream=stream
-        )
+        self.kernel(
+            q,
+            k,
+            v,
+            a,
+            g,
+            b,
+            segments,
+            initial,
+            output,
+            final,
+            scale,
+            *checkpoint_args,
+        ).launch(grid=(2, self.heads, nseg), block=(512, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
-        self, q, k, v, a, g, b, segments, initial, output, final, scale: cutlass.Float32
+        self,
+        q,
+        k,
+        v,
+        a,
+        g,
+        b,
+        segments,
+        initial,
+        output,
+        final,
+        scale: cutlass.Float32,
+        checkpoints=None,
+        ckpt_cu_starts=None,
+        seq_starts=None,
+        ckpt_interval=None,
+        total_checkpoints=None,
     ):
         vb, head, seq = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -221,6 +258,11 @@ class FusedForward32(KeyedCompileMixin):
             cute.arch.setmaxregister_increase(128)
             state = _acc(self.dtype, 64, 128)
             xy = _coords(self.dtype, 64, 128)
+            seq_start = cutlass.Int32(0)
+            ckpt_base = cutlass.Int32(0)
+            if cutlass.const_expr(self.store_checkpoints):
+                seq_start = cutlass.Int32(seq_starts[raw])
+                ckpt_base = cutlass.Int32(ckpt_cu_starts[raw])
             if cutlass.const_expr(self.has_initial):
                 for i in cutlass.range_constexpr(cute.size(state)):
                     row, col = xy[i]
@@ -253,6 +295,28 @@ class FusedForward32(KeyedCompileMixin):
                     True,
                 )
                 cute.arch.mbarrier_arrive(bars + 2 + buf)
+                if cutlass.const_expr(self.store_checkpoints):
+                    chunk_end = start + (chunk + cutlass.Int32(1)) * cutlass.Int32(32)
+                    if chunk_end <= end:
+                        pos_in_seq = chunk_end - seq_start
+                        if pos_in_seq % ckpt_interval == cutlass.Int32(0):
+                            ckpt_idx = (
+                                ckpt_base
+                                + pos_in_seq // ckpt_interval
+                                - cutlass.Int32(1)
+                            )
+                            if (
+                                ckpt_idx >= cutlass.Int32(0)
+                                and ckpt_idx < total_checkpoints
+                            ):
+                                for i in cutlass.range_constexpr(cute.size(state)):
+                                    row, col = xy[i]
+                                    idx = (ckpt_idx * self.heads + head) * 16384
+                                    if cutlass.const_expr(self.final_v_first):
+                                        idx += (vb * 64 + row) * 128 + col
+                                    else:
+                                        idx += col * 128 + vb * 64 + row
+                                    checkpoints[idx] = self.ckpt_dtype(state[i])
             if cutlass.const_expr(self.store_final):
                 if last:
                     for i in cutlass.range_constexpr(cute.size(state)):
@@ -388,6 +452,10 @@ def fused_forward(
     initial_v_first=True,
     output_final_state=True,
     num_raw_sequences=1,
+    state_checkpoints=None,
+    checkpoint_cu_starts=None,
+    checkpoint_every_n_tokens: int = 0,
+    seq_starts=None,
 ):
     dtype = {torch.bfloat16: cutlass.BFloat16, torch.float16: cutlass.Float16}[k.dtype]
     output = torch.empty_like(v)
@@ -397,9 +465,30 @@ def fused_forward(
     has_initial = initial is not None
     if initial is None:
         initial = torch.empty((1,), device=k.device, dtype=torch.float32)
-    # Scale is a one-element device tensor here so the shared launch helper stays tensor-only.
-    # Main launch wraps scale as a native Float32 scalar separately.
+    store_checkpoints = (
+        checkpoint_every_n_tokens > 0
+        and state_checkpoints is not None
+        and state_checkpoints.shape[0] > 0
+    )
     from .preprocess import wrap
+
+    if store_checkpoints:
+        ckpt_cutlass_dtype = {
+            torch.float32: cutlass.Float32,
+            torch.bfloat16: cutlass.BFloat16,
+            torch.float16: cutlass.Float16,
+        }[state_checkpoints.dtype]
+        checkpoint_args: tuple = (
+            wrap(state_checkpoints),
+            wrap(checkpoint_cu_starts),
+            wrap(seq_starts),
+            cutlass.Int32(int(checkpoint_every_n_tokens)),
+            cutlass.Int32(int(state_checkpoints.shape[0])),
+        )
+    else:
+        # Keep the no-checkpoint launch signature unchanged.
+        ckpt_cutlass_dtype = cutlass.Float32
+        checkpoint_args = ()
     from flashinfer.gdn_kernels.delta_rule_dsl.custom_compile_cache import (
         cached_compile,
     )
@@ -418,11 +507,17 @@ def fused_forward(
         output_final_state,
         g.dtype,
         b.dtype,
+        store_checkpoints=store_checkpoints,
+        ckpt_dtype=ckpt_cutlass_dtype,
+        ckpt_index_dtype=checkpoint_cu_starts.dtype
+        if store_checkpoints
+        else segments.dtype,
     )
     args = tuple(map(wrap, (q, k, v, a, g, b, segments, initial, output, final))) + (
         cutlass.Float32(scale if scale is not None else 128**-0.5),
         segments.shape[0],
         driver.CUstream(torch.cuda.current_stream(k.device).cuda_stream),
+        *checkpoint_args,
     )
     fn = cached_compile(kernel, *args, compile_options=(cute.GPUArch("sm_120a"),))
     fn(*args)
