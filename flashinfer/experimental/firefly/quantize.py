@@ -1,5 +1,7 @@
-"""``RouteInput``: the direct path's (M <= 4) input copy and routing weights (pre-routed ids and weights). The direct
-path's intermediate is quantized by its GEMMs (``direct.py``)."""
+"""``RouteInput``: the direct path's (M <= 4) input copy and route weight conversion, used only where the gate/up
+cannot read the caller's row itself (H > 8192; otherwise ``DirectGemm(input_weights_dtype=)`` does both). The direct
+GEMMs quantize the intermediate (``direct.py``).
+"""
 
 import cutlass
 import cutlass.cute as cute
@@ -13,7 +15,7 @@ GMEM = cute.AddressSpace.gmem
 
 
 class RouteInput:
-    """Direct path (M <= 4): one warp per token copies the token's pre-quantized row to the direct GEMMs' input
+    """Direct path (M <= 4, H > 8192): one warp per token copies the token's pre-quantized row to the direct GEMMs' input
     buffers (FP4 row [M, K / 2], block scales packed per 1-row tile in the 128x4 layout, row scale) and copies the
     token's routing weights for the down GEMM and the reduction.
 
