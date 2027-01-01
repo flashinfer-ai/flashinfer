@@ -461,6 +461,10 @@ def generate_ninja_build_for_op(
     else:
         ldflags = [
             "-shared",
+            # Bind each module to its own symbols: other libraries in the process
+            # (e.g. TensorRT-LLM) export the same trtllm-gen C++ names globally.
+            # -Xlinker, not -Wl: nvcc links the needs_device_linking modules.
+            "-Xlinker -Bsymbolic",
             "-L$cuda_home/lib64",
             "-L$cuda_home/lib64/stubs",
             "-lcudart",
