@@ -22,17 +22,25 @@ def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeat", type=int, default=100)
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--hidden-size", type=int, default=2048)
     args = parser.parse_args()
+    if args.hidden_size <= 0 or args.hidden_size % 8:
+        parser.error("hidden size must be a positive multiple of eight")
     if torch.cuda.get_device_capability() != (9, 0):
         parser.error("This benchmark targets SM90.")
     if args.repeat < 1:
         parser.error("repeat must be positive")
     gen = torch.Generator(device="cuda").manual_seed(args.seed)
     writer = csv.writer(sys.stdout)
-    writer.writerow(["tokens", "pdl", "method", "cold_l2", "repeats", "median_us"])
+    writer.writerow(
+        ["hidden_size", "tokens", "pdl", "method", "cold_l2", "repeats", "median_us"]
+    )
     for t in [*range(1, 10), 16, 64]:
         x = torch.randn(
-            (t * 8, 2048), generator=gen, device="cuda", dtype=torch.bfloat16
+            (t * 8, args.hidden_size),
+            generator=gen,
+            device="cuda",
+            dtype=torch.bfloat16,
         )
         y = torch.empty_like(x[:t])
         ids = torch.randperm(
@@ -55,7 +63,17 @@ def run():
                 complete.append((time.perf_counter_ns() - start) / 32000)
                 submit.append((queued - start) / 32000)
             for label, samples in (("submit", submit), ("complete", complete)):
-                writer.writerow([t, pdl, label, False, len(samples), median(samples)])
+                writer.writerow(
+                    [
+                        args.hidden_size,
+                        t,
+                        pdl,
+                        label,
+                        False,
+                        len(samples),
+                        median(samples),
+                    ]
+                )
             for graph, cold in [(True, False), (False, False), (False, True)]:
                 with warnings.catch_warnings(record=True) as seen:
                     warnings.simplefilter("always")
@@ -76,7 +94,15 @@ def run():
                     print(item.message, file=sys.stderr)
                 method = "events" if fallback else ("graph" if graph else "cupti")
                 writer.writerow(
-                    [t, pdl, method, cold, len(times), 1000 * median(times)]
+                    [
+                        args.hidden_size,
+                        t,
+                        pdl,
+                        method,
+                        cold,
+                        len(times),
+                        1000 * median(times),
+                    ]
                 )
 
 

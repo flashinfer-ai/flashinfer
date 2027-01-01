@@ -43,6 +43,25 @@ def cases():
             "weight_special",
         )
     ]
+    for h in range(3072, 8193, 512):
+        rows += [(t, h, 8, "partial") for t in (1, 8, 9)]
+        rows.append((2, h, 8, "dense"))
+    rows += [
+        (3, 4096, 8, kind)
+        for kind in (
+            "one_valid",
+            "empty",
+            "signed_zero",
+            "extreme",
+            "nonfinite",
+            "offset_ids",
+            "offset_scales",
+            "permuted",
+            "bf16_scales",
+            "half",
+        )
+    ]
+    rows += [(1, h, 8, "dense") for h in (2056, 2560, 8704)]
     # Changing a singleton stride is legal and preserves contiguity.
     rows.append((1, 2048, 8, "singleton_stride"))
     return [(*case, pdl) for case in rows for pdl in (False, True)]
