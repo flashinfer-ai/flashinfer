@@ -112,6 +112,7 @@ class Caps(_impl.TPMoEScratchCaps):
                 controls=_control_snapshot(),
                 prq_w2s=bool(getattr(weight, "prq_w2s", False)),
                 prq_static_input=bool(getattr(weight, "prq_static_input", False)),
+                nvfp4_inline_scales=weight.nvfp4_inline_scales,
             )
             if self.deterministic_output is None and (
                 query.prq_w2s or query.prq_static_input
