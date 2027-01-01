@@ -573,20 +573,44 @@ __global__ void meta_fused_layernorm(FwdParam<T> param) {
   }
 
   if constexpr (kUseGate) {
-    float2_4 tmp_gate_bias = reinterpret_cast<const float2_4*>(&gate_bias_ptr[i])[0];
+    if (gate_bias_ptr != nullptr) {
+      float2_4 tmp_gate_bias = reinterpret_cast<const float2_4*>(&gate_bias_ptr[i])[0];
 #pragma unroll
-    for (int k = 0; k < 4; k++) {
-      gate_bias[k] = tmp_gate_bias.data[k];
+      for (int k = 0; k < 4; k++) {
+        gate_bias[k] = tmp_gate_bias.data[k];
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        gate_bias[k] = make_float2(0.0f, 0.0f);
+      }
     }
   }
 
   if constexpr (kUseScaleShift) {
-    float2_4 tmp_scale_bias = reinterpret_cast<const float2_4*>(&scale_bias_ptr[i])[0];
-    float2_4 tmp_shift_bias = reinterpret_cast<const float2_4*>(&shift_bias_ptr[i])[0];
+    if (scale_bias_ptr != nullptr) {
+      float2_4 tmp_scale_bias = reinterpret_cast<const float2_4*>(&scale_bias_ptr[i])[0];
 #pragma unroll
-    for (int k = 0; k < 4; k++) {
-      scale_bias[k] = tmp_scale_bias.data[k];
-      shift_bias[k] = tmp_shift_bias.data[k];
+      for (int k = 0; k < 4; k++) {
+        scale_bias[k] = tmp_scale_bias.data[k];
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        scale_bias[k] = make_float2(0.0f, 0.0f);
+      }
+    }
+    if (shift_bias_ptr != nullptr) {
+      float2_4 tmp_shift_bias = reinterpret_cast<const float2_4*>(&shift_bias_ptr[i])[0];
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        shift_bias[k] = tmp_shift_bias.data[k];
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        shift_bias[k] = make_float2(0.0f, 0.0f);
+      }
     }
   }
 
