@@ -1674,3 +1674,68 @@ def test_family_provider_validation_rejects_other_cute_dsl_targets(
     )
     with pytest.raises(ValueError, match=match):
         validation.validate_provider(wheel, provider, "0.7.8+cu130")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("fi_version", "provider_version", "expected_fix"),
+    [
+        (
+            "0.7.8",
+            "0.7.8+cu130",
+            "-m pip install --no-deps 'flashinfer-jit-cache==0.7.8+cu130' "
+            "--index-url https://flashinfer.ai/whl/cu130",
+        ),
+        (
+            "0.7.8.dev20261227",
+            "0.7.8.dev20261227+cu130",
+            "-m pip install --no-deps --pre "
+            "'flashinfer-jit-cache==0.7.8.dev20261227+cu130' "
+            "--index-url https://flashinfer.ai/whl/nightly/cu130",
+        ),
+        ("0.7.8", "0.7.8+local.dev", None),  # no published index: no command
+        ("0.7.8", "0.7.6+cu130", None),  # stale provider: nothing to name
+    ],
+)
+def test_stale_shim_warning_names_matching_providers(
+    monkeypatch, caplog, fi_version, provider_version, expected_fix
+):
+    import importlib.metadata
+    import shlex
+
+    monkeypatch.delenv("FLASHINFER_DISABLE_VERSION_CHECK", raising=False)
+    monkeypatch.setattr(jit_env, "flashinfer_version", fi_version)
+    monkeypatch.setattr(jit_env, "has_flashinfer_jit_cache", lambda: True)
+
+    def get_jit_cache_providers():
+        pytest.fail("provider discovery queried a stale shim")
+
+    shim = SimpleNamespace(
+        __version__="0.7.6+cu130", get_jit_cache_providers=get_jit_cache_providers
+    )
+    monkeypatch.setitem(sys.modules, "flashinfer_jit_cache", shim)
+    entry_point = SimpleNamespace(
+        dist=SimpleNamespace(
+            name="flashinfer-jit-cache-sm90a", version=provider_version
+        )
+    )
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group: [entry_point]
+        if group == "flashinfer.jit_cache.providers"
+        else [],
+    )
+
+    assert jit_env._get_aot_providers() == ()
+    assert "Ignoring incompatible flashinfer-jit-cache package" in caplog.text
+    matches = provider_version.startswith(fi_version)
+    assert (
+        f"flashinfer-jit-cache-sm90a {provider_version} match but are unused"
+        in caplog.text
+    ) == matches
+    if expected_fix is None:
+        assert "Fix:" not in caplog.text
+    else:
+        # The command targets the interpreter running FlashInfer.
+        assert f"Fix: {shlex.quote(sys.executable)} {expected_fix}" in caplog.text
