@@ -495,7 +495,7 @@ class TestSelectiveStateUpdateMTPWithIntermediateStates(TestSelectiveStateUpdate
             dt_bias=inputs["dt_bias"],
             dt_softplus=True,
             state_batch_indices=inputs["slot_idx"],
-            pad_slot_id=-1,
+            pad_slot_id=inputs.get("pad_slot_id", -1),
             out=out,
             disable_state_update=True,
             intermediate_states_buffer=inputs["intermediate_states_buffer"],
@@ -577,6 +577,43 @@ class TestSelectiveStateUpdateMTPWithIntermediateStates(TestSelectiveStateUpdate
                 )
 
             assert states_match, f"Intermediate state at step {t} mismatch"
+
+    @pytest.mark.parametrize("pad_slot_id", [-1, 4])
+    def test_padded_intermediate_slot_is_not_written(self, pad_slot_id):
+        """A row with a valid state slot but a padded intermediate slot is not cached."""
+        batch, pad_row, sentinel = 4, 1, 7
+        inputs = self.make_inputs(batch, 8, 64, 128, 4, torch.bfloat16, torch.float32)
+        if inputs["state_scale"] is not None and self._algo != "simple":
+            pytest.skip(f"{self._algo} kernel does not support scaled state")
+
+        inputs["pad_slot_id"] = pad_slot_id
+        # Keep every state slot valid for both pad values
+        inputs["slot_idx"] = torch.arange(batch, dtype=torch.int64, device="cuda")
+
+        # Rows -1 and batch of each buffer are guard rows, so an unchecked write to
+        # either pad slot lands in memory owned by this test.
+        def run(intermediate_slot_idx):
+            run_inputs = {**inputs, "intermediate_slot_idx": intermediate_slot_idx}
+            backings = {}
+            for key in ("intermediate_states_buffer", "intermediate_state_scales"):
+                if key in inputs:
+                    buf = inputs[key]
+                    backings[key] = buf.new_full((batch + 2, *buf.shape[1:]), sentinel)
+                    run_inputs[key] = backings[key][1:-1]
+            return self.run_kernel_with_intermediate_states(run_inputs), backings
+
+        valid_idx = inputs["intermediate_slot_idx"]
+        padded_idx = valid_idx.clone()
+        padded_idx[pad_row] = pad_slot_id
+
+        y_ref, expected = run(valid_idx)
+        y_test, actual = run(padded_idx)
+
+        assert torch.equal(y_ref, y_test)
+        for key in expected:
+            assert (expected[key][pad_row + 1] != sentinel).any()
+            expected[key][pad_row + 1] = sentinel
+            assert torch.equal(expected[key], actual[key]), f"{key} mismatch"
 
 
 class TestSelectiveStateUpdateMTPNonContiguous(TestSelectiveStateUpdateMTP):
@@ -1046,7 +1083,7 @@ class TestSelectiveStateUpdateMTPInt16IntermediateStates(
             dt_bias=inputs["dt_bias"],
             dt_softplus=True,
             state_batch_indices=inputs["slot_idx"],
-            pad_slot_id=-1,
+            pad_slot_id=inputs.get("pad_slot_id", -1),
             out=out,
             disable_state_update=True,
             intermediate_states_buffer=inputs["intermediate_states_buffer"],
@@ -1418,7 +1455,7 @@ class TestSelectiveStateUpdateMTPStochasticRoundingWithIntermediateStates(
             dt_bias=inputs["dt_bias"],
             dt_softplus=True,
             state_batch_indices=inputs["slot_idx"],
-            pad_slot_id=-1,
+            pad_slot_id=inputs.get("pad_slot_id", -1),
             out=out,
             disable_state_update=True,
             intermediate_states_buffer=inputs["intermediate_states_buffer"],

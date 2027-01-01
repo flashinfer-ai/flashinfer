@@ -212,6 +212,8 @@ __device__ __forceinline__ void role_update_state(SramT& sram, int lane, int com
       reinterpret_cast<stateIndex_t const*>(params.intermediate_state_indices);
   auto const icache_idx =
       intermediate_state_indices ? (int64_t)intermediate_state_indices[batch] : state_batch;
+  // Padded intermediate slot: don't cache intermediate states for this row
+  if (icache_idx == params.pad_slot_id) istate_ptr = nullptr;
   auto const state_ptr_offset = state_batch * params.state_stride_batch + head * DIM * DSTATE;
 
   // Issue scalar gmem loads early so their latency overlaps with barrier waits below.
