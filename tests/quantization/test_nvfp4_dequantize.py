@@ -164,3 +164,95 @@ def test_fp4_dequantize_sm80_swizzled_global_scale(monkeypatch):
     assert out.eq(2.0).all()
     with pytest.raises(RuntimeError):
         e2m1_and_ufp8sf_scale_to_float(packed, scales, torch.empty(0))
+
+
+@pytest.mark.cpu_only
+def test_fp4_dequantize_sm100_global_scale_handling(monkeypatch):
+    # SM90/SM100+ path must handle default global_scale_tensor=None, convert
+    # non-float32 scalar global scales by value rather than reinterpreting raw
+    # bytes, and reject empty/multi-element global_scale_tensor before C++.
+    from unittest.mock import MagicMock
+
+    import flashinfer.quantization.fp4_quantization as fp4
+
+    captured = {}
+
+    def _fake_native(e2m1, sf, gs, out, sf_vec_size, sf_type, swizzled, is_8x4):
+        captured["gs"] = gs
+        if sf_type == 1:
+            assert gs is not None
+            assert gs.device.type == "cpu"
+            assert gs.dtype == torch.float32
+            assert gs.is_contiguous()
+            assert gs.numel() == 1
+        out.copy_(
+            _e2m1_and_ufp8sf_scale_to_float_cpu(
+                e2m1,
+                sf,
+                gs if sf_type == 1 else None,
+                sf_vec_size=sf_vec_size,
+                ufp8_type=sf_type,
+                is_sf_swizzled_layout=False,
+            )
+        )
+
+    fake_jit = MagicMock()
+    native_mod = MagicMock()
+    native_mod.e2m1_and_ufp8sf_scale_to_float_sm100.side_effect = _fake_native
+    fake_jit.build_and_load.return_value = native_mod
+
+    fp4.get_fp4_quantization_module.cache_clear()
+    monkeypatch.setattr(_SM80, lambda device: (10, 0))
+    monkeypatch.setattr(fp4, "gen_fp4_quantization_sm100_module", lambda: fake_jit)
+
+    try:
+        # 1. MXFP4 (ufp8_type=0) with default global_scale_tensor=None
+        packed_mxfp4 = torch.full((1, 16), 0x22, dtype=torch.uint8)
+        scales_ue8m0 = torch.tensor([[127]], dtype=torch.uint8)
+        out_mxfp4 = e2m1_and_ufp8sf_scale_to_float(
+            packed_mxfp4,
+            scales_ue8m0,
+            None,
+            sf_vec_size=32,
+            ufp8_type=0,
+            is_sf_swizzled_layout=False,
+        )
+        assert captured["gs"] is None
+        assert out_mxfp4.eq(1.0).all()
+
+        # 2. NVFP4 (ufp8_type=1) with default global_scale_tensor=None -> 1.0
+        packed_nvfp4 = torch.full((1, 8), 0x22, dtype=torch.uint8)
+        scales_e4m3 = torch.tensor([[0x38]], dtype=torch.uint8)
+        out_nvfp4_default = e2m1_and_ufp8sf_scale_to_float(
+            packed_nvfp4,
+            scales_e4m3,
+            None,
+            sf_vec_size=16,
+            ufp8_type=1,
+            is_sf_swizzled_layout=False,
+        )
+        assert out_nvfp4_default.eq(1.0).all()
+
+        # 3. NVFP4 (ufp8_type=1) with float64 global scale -> converted to fp32 2.0
+        out_nvfp4_fp64 = e2m1_and_ufp8sf_scale_to_float(
+            packed_nvfp4,
+            scales_e4m3,
+            torch.tensor([2.0], dtype=torch.float64),
+            sf_vec_size=16,
+            ufp8_type=1,
+            is_sf_swizzled_layout=False,
+        )
+        assert out_nvfp4_fp64.eq(2.0).all()
+
+        # 4. Empty or multi-element global_scale_tensor rejected cleanly
+        with pytest.raises(RuntimeError):
+            e2m1_and_ufp8sf_scale_to_float(
+                packed_nvfp4,
+                scales_e4m3,
+                torch.empty(0, dtype=torch.float32),
+                sf_vec_size=16,
+                ufp8_type=1,
+                is_sf_swizzled_layout=False,
+            )
+    finally:
+        fp4.get_fp4_quantization_module.cache_clear()
