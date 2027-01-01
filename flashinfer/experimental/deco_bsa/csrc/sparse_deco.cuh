@@ -452,9 +452,10 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
   const unsigned base = sm.base;
   unsigned row = base + ((r / 32) << 21);
   // The two producer warps load KV and issue MMAs. The other eight
-  // warps process even and odd KV blocks for one query block.
+  // warps process even and odd KV blocks for one query block. Unroll
+  // the default path over a full batch of eight mean corrections.
   if (t == 256) {
-#pragma unroll(SkipMass ? 1 : 4)
+#pragma unroll(SkipMass ? 1 : 8)
     for (int i = 0; i < p.keep; ++i) {
       int id = i < kCachedIds ? sm.idx[i] : ids[i];
       if (id < 0 || id >= p.blocks) id = 0;
@@ -480,7 +481,7 @@ __global__ __launch_bounds__(kThreads, 1) void sparse_kernel(const __grid_consta
     wait_stage(sm.ready, 0);
     issue_qk(base, sm.q, sm.stages[0].k, 0);
     ptx::tcgen05_commit(ptx::cta_group_1, sm.qk_ready);
-#pragma unroll(SkipMass ? 1 : 4)
+#pragma unroll(SkipMass ? 1 : 8)
     for (int i = 0; i < p.keep; i++) {
       if (i + 1 < p.keep) {
         int next = (i + 1) % kStages;
