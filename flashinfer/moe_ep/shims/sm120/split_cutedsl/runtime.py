@@ -186,6 +186,7 @@ class MegaMoESm120W4A8Workspace:
     _control_group: Any = None
     _storages: dict[int, _ExecutionStorage] = field(default_factory=dict)
     _execution_plans: dict[int, tuple[Any, Any]] = field(default_factory=dict)
+    _green_resources: dict[tuple[int, int, int], Any] = field(default_factory=dict)
     _compiled_k12: dict[int, tuple[Any, Any]] = field(default_factory=dict)
     _executions: dict[int, _ExecutionBuffers] = field(default_factory=dict)
     _compile_bucket: int = 0
@@ -206,12 +207,34 @@ class MegaMoESm120W4A8Workspace:
         frontend = self._frontends.get(key)
         return frontend is not None and frontend._compiled is not None
 
+    def _green_resources_for(self, k1_sms: int, k2_sms: int):
+        from moe_sm120_mxfp4mxfp8_split.runtime.green_context import (
+            NativeGreenContextPair,
+        )
+
+        device = torch.cuda.current_device()
+        key = (device, k1_sms, k2_sms)
+        pair = self._green_resources.get(key)
+        if pair is None:
+            pair = NativeGreenContextPair.create(k1_sm_count=k1_sms, device=device)
+            if (pair.k1_sm_count, pair.k2_sm_count) != (k1_sms, k2_sms):
+                pair.close()
+                raise RuntimeError(
+                    "Green Context partition differs from the kernel spec"
+                )
+            self._green_resources[key] = pair
+        return pair
+
     def destroy(self) -> None:
         if self._destroyed:
             return
         for frontend in self._frontends.values():
             frontend.release()
         self._frontends.clear()
+        # Every layer graph must release its executable before its contexts.
+        for pair in self._green_resources.values():
+            pair.close()
+        self._green_resources.clear()
         self._executions.clear()
         self._compiled_k12.clear()
         self._execution_plans.clear()
@@ -683,6 +706,9 @@ class MegaMoESm120W4A8Frontend:
         )
         all_kernels_ready = time.monotonic()
         graph = NativeGreenContextGraph.capture(
+            green_resources=self.workspace._green_resources_for(
+                spec.kernel.k1_sms, spec.kernel.k2_sms
+            ),
             root_stream=root_stream,
             k1_stream=k1_stream,
             k2_stream=k2_stream,
@@ -718,37 +744,42 @@ class MegaMoESm120W4A8Frontend:
             k1_grid_blocks=tuple(k1_graph_grid_blocks),
             k2_grid_blocks=k2_launch_clusters,
         )
-        graph_captured = time.monotonic()
-        if os.environ.get("FLASHINFER_MEGAMOE_LOG_COMPILE_SPEC") == "1":
-            print(
-                "[FlashInfer MegaMoE frontend] "
-                f"rank={self.config.rank} "
-                f"bucket={self.compile_bucket} "
-                f"k2_launch_ctas={k2_launch_clusters} "
-                f"k2_drain_launch_ctas={k2_drain_launch_clusters} "
-                f"layer={len(self.workspace._frontends)} "
-                f"k12_compile={kernels_compiled - profile_start:.3f}s "
-                f"k3_compile={all_kernels_ready - kernels_compiled:.3f}s "
-                f"graph={graph_captured - all_kernels_ready:.3f}s "
-                f"total={graph_captured - profile_start:.3f}s",
-                flush=True,
+        # release() can only close graphs registered in self._compiled.
+        try:
+            graph_captured = time.monotonic()
+            if os.environ.get("FLASHINFER_MEGAMOE_LOG_COMPILE_SPEC") == "1":
+                print(
+                    "[FlashInfer MegaMoE frontend] "
+                    f"rank={self.config.rank} "
+                    f"bucket={self.compile_bucket} "
+                    f"k2_launch_ctas={k2_launch_clusters} "
+                    f"k2_drain_launch_ctas={k2_drain_launch_clusters} "
+                    f"layer={len(self.workspace._frontends)} "
+                    f"k12_compile={kernels_compiled - profile_start:.3f}s "
+                    f"k3_compile={all_kernels_ready - kernels_compiled:.3f}s "
+                    f"graph={graph_captured - all_kernels_ready:.3f}s "
+                    f"total={graph_captured - profile_start:.3f}s",
+                    flush=True,
+                )
+            self._barrier()
+            self._compiled = _CompiledSplit(
+                execution=execution,
+                k1=compiled_k1,
+                k2=compiled_k2,
+                k2_drain=compiled_drain,
+                k2_finalizer=compiled_finalizer,
+                k3=compiled_k3,
+                streams=(root_stream, k1_stream, k2_stream),
+                graph=graph,
+                runtime_k1=runtime_k1,
+                runtime_k2=runtime_k2,
+                runtime_k2_drain=runtime_drain,
+                runtime_k2_finalizer=runtime_finalizer,
+                graph_owns_epoch_reset=graph_owns_epoch_reset,
             )
-        self._barrier()
-        self._compiled = _CompiledSplit(
-            execution=execution,
-            k1=compiled_k1,
-            k2=compiled_k2,
-            k2_drain=compiled_drain,
-            k2_finalizer=compiled_finalizer,
-            k3=compiled_k3,
-            streams=(root_stream, k1_stream, k2_stream),
-            graph=graph,
-            runtime_k1=runtime_k1,
-            runtime_k2=runtime_k2,
-            runtime_k2_drain=runtime_drain,
-            runtime_k2_finalizer=runtime_finalizer,
-            graph_owns_epoch_reset=graph_owns_epoch_reset,
-        )
+        except BaseException:
+            graph.close()
+            raise
         return self._compiled
 
     def _reset_execution(
