@@ -280,14 +280,19 @@ def get_alibi_slopes(
 ) -> torch.Tensor:
     n = 2 ** math.floor(math.log2(n_heads))
     m_0 = 2.0 ** (-8.0 / n)
-    m = torch.pow(m_0, torch.arange(1, 1 + n, device=device))
+    # Integer exponents promote the Python float base to torch's default dtype,
+    # causing precision loss under fp16/bf16 defaults (and poisoning the cache).
+    m = torch.pow(m_0, torch.arange(1, 1 + n, dtype=torch.float32, device=device))
     if n < n_heads:
         m_hat_0 = 2.0 ** (-4.0 / n)
         m_hat = torch.pow(
-            m_hat_0, torch.arange(1, 1 + 2 * (n_heads - n), 2, device=device)
+            m_hat_0,
+            torch.arange(
+                1, 1 + 2 * (n_heads - n), 2, dtype=torch.float32, device=device
+            ),
         )
         m = torch.cat([m, m_hat])
-    return m.float()
+    return m
 
 
 SINGLE_KERNEL_TMP_SIZE = 32 * 1024 * 1024
