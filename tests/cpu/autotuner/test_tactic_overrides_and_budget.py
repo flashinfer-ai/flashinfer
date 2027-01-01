@@ -1245,3 +1245,739 @@ def test_distributed_oom_retirement_and_rank_override_identity_error(tmp_path):
             [(rank, 2, init_method, str(tmp_path)) for rank in range(2)],
             timeout=120,
         )
+
+
+# ---------------------------------------------------------------------------
+# Exhaustive max_candidates=0 policy satisfaction
+# ---------------------------------------------------------------------------
+
+
+def test_policy_satisfies_asymmetric_exhaustive_search():
+    base = (
+        "cuda_graph_profile_replays",
+        1,
+        "l2_cache_policy",
+        "hot",
+    )
+    full = base + ("candidate_search", "full")
+    other_l2 = (
+        "cuda_graph_profile_replays",
+        1,
+        "l2_cache_policy",
+        "cold",
+    )
+    other_full = other_l2 + ("candidate_search", "full")
+    individual = base + ("cuda_graph_timing_mode", "individual")
+    individual_full = individual + ("candidate_search", "full")
+
+    assert AutoTuner._policy_satisfies(base, base)
+    assert AutoTuner._policy_satisfies(full, full)
+    assert AutoTuner._policy_satisfies(full, base)
+    assert AutoTuner._policy_satisfies(individual_full, individual)
+
+    assert not AutoTuner._policy_satisfies(None, base)
+    assert not AutoTuner._policy_satisfies(base, full)
+    assert not AutoTuner._policy_satisfies(other_full, base)
+    assert not AutoTuner._policy_satisfies(full, other_l2)
+    assert not AutoTuner._policy_satisfies(individual_full, base)
+    assert not AutoTuner._policy_satisfies(full, individual)
+    assert not AutoTuner._policy_satisfies(full + ("candidate_search", "full"), full)
+
+
+def test_exhaustive_cache_satisfies_strict_replay_and_default_budget(
+    tuner_env, tmp_path, monkeypatch
+):
+    tuner, profiled = tuner_env
+    runner = _RankedRunner(list(range(30)), ranked=list(range(29, -1, -1)))
+    cfg = TuningConfig()
+    inp = [torch.zeros(4, 8)]
+    cache_root = tmp_path / "v2_cache"
+
+    # Offline exhaustive tune finds true global best (0), not heuristic top-16.
+    with autotune_v2(
+        mode="tune", cache_root=cache_root, cache_scope="context", max_candidates=0
+    ):
+        assert tuner.choose_one("full_replay_op", [runner], cfg, inp) == (runner, 0)
+        full_policy = AutoTuner._profiling_policy(cfg)
+    assert full_policy[-2:] == ("candidate_search", "full")
+    assert len(profiled) == 31
+    assert {t for _, t in profiled} == {-1, *range(30)}
+
+    # Warm in-memory strict replay (default max_candidates=None -> 16) hits.
+    profiled.clear()
+    with autotune_v2(
+        mode="replay", cache_root=cache_root, cache_scope="context", strict_replay=True
+    ):
+        assert tuner.choose_one("full_replay_op", [runner], cfg, inp) == (runner, 0)
+    assert profiled == []
+
+    # Cold disk reload strict replay hits and preserves exhaustive provenance.
+    fresh = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", fresh)
+    with autotune_v2(
+        mode="replay", cache_root=cache_root, cache_scope="context", strict_replay=True
+    ):
+        assert fresh.choose_one("full_replay_op", [runner], cfg, inp) == (runner, 0)
+        assert list(fresh._profiling_cache_policies.values()) == [full_policy]
+    assert profiled == []
+
+    # Default-budget incremental tune reuses exhaustive winner without overwriting.
+    with autotune_v2(mode="tune", cache_root=cache_root, cache_scope="context"):
+        assert fresh.choose_one("full_replay_op", [runner], cfg, inp) == (runner, 0)
+    assert profiled == []
+    entry_files = list(cache_root.rglob("*.json"))
+    entries = [json.loads(f.read_text()) for f in entry_files]
+    matched = [e for e in entries if isinstance(e, dict) and "profiling_policy" in e]
+    assert matched
+    assert tuple(matched[0]["profiling_policy"]) == full_policy
+
+    # Different timing objective (cold L2) still misses strict replay and retunes.
+    cold_cfg = TuningConfig(use_cold_l2_cache=True)
+    with (
+        pytest.raises(RuntimeError, match="policy_mismatch"),
+        autotune_v2(
+            mode="replay",
+            cache_root=cache_root,
+            cache_scope="context",
+            strict_replay=True,
+        ),
+    ):
+        fresh.choose_one("full_replay_op", [runner], cold_cfg, inp)
+
+
+def test_exhaustive_v1_saved_config_satisfies_bounded_tune(
+    tuner_env, tmp_path, monkeypatch
+):
+    tuner, profiled = tuner_env
+    runner = _RankedRunner(list(range(30)), ranked=list(range(29, -1, -1)))
+    cfg = TuningConfig()
+    inp = [torch.zeros(4, 8)]
+    cache_path = str(tmp_path / "v1_cache.json")
+
+    with autotune(True, cache=cache_path, max_candidates=0):
+        full_policy = AutoTuner._profiling_policy(cfg)
+        assert tuner.choose_one("v1_full_op", [runner], cfg, inp) == (runner, 0)
+    assert len(profiled) == 30
+
+    # Fresh tuner loading v1 file reuses exhaustive winner under bounded budget.
+    fresh = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", fresh)
+    profiled.clear()
+    with autotune(True, cache=cache_path, max_candidates=4):
+        assert fresh.choose_one("v1_full_op", [runner], cfg, inp) == (runner, 0)
+        assert list(fresh._file_config_policies.values()) == [full_policy]
+    assert profiled == []
+
+    # Different timing objective still retunes.
+    cold_cfg = TuningConfig(use_cold_l2_cache=True)
+    with autotune(True, cache=cache_path, max_candidates=4):
+        assert fresh.choose_one("v1_full_op", [runner], cold_cfg, inp) == (runner, 26)
+    assert len(profiled) == 4
+
+
+def test_rank_tactics_exhaustive_reuse_and_winner_preservation(
+    tuner_env, tmp_path, monkeypatch
+):
+    tuner, profiled = tuner_env
+    runner = _RankedRunner(list(range(30)), ranked=list(range(29, -1, -1)))
+    cfg = TuningConfig()
+    inp = [torch.zeros(4, 8)]
+
+    # 1. Exhaustive rank_tactics satisfies later bounded rank_tactics with 0 profiling.
+    with autotune(True, max_candidates=0):
+        full_policy = AutoTuner._profiling_policy(cfg)
+        assert tuner.rank_tactics("rank_full_op", [runner], cfg, inp, k=3) == [0, 1, 2]
+    assert len(profiled) == 30
+
+    profiled.clear()
+    with autotune(True, max_candidates=5):
+        assert tuner.rank_tactics("rank_full_op", [runner], cfg, inp, k=2) == [0, 1]
+    assert profiled == []
+    cached_entry = next(iter(tuner._ranked_cache().values()))
+    assert cached_entry[0][0] == full_policy
+
+    # 2. Loading blocklist invalidates cached exhaustive ranking on bounded lookup.
+    bl_path = str(tmp_path / "rank_bl.json")
+    TacticsBlocklist.save(bl_path, {"rank_full_op::_RankedRunner": [2]})
+    tuner._blocklist.load(bl_path)
+    profiled.clear()
+    with autotune(True, max_candidates=5):
+        ranked_after_bl = tuner.rank_tactics("rank_full_op", [runner], cfg, inp, k=2)
+    assert 2 not in ranked_after_bl
+    assert len(profiled) == 5
+    # Non-winner tactic 2 was blocked, so exhaustive winner (0) and policy stay intact.
+    assert list(tuner._profiling_cache_policies.values()) == [full_policy]
+    assert next(iter(tuner._winner_cache().values()))[0] == 0
+
+    # Blocking winner tactic 0 itself allows bounded rank_tactics to replace it.
+    winner_tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", winner_tuner)
+    profiled.clear()
+    with autotune(True, max_candidates=0):
+        assert winner_tuner.rank_tactics("rank_bl_win_op", [runner], cfg, inp, k=3) == [
+            0,
+            1,
+            2,
+        ]
+    assert len(profiled) == 30
+    TacticsBlocklist.save(bl_path, {"rank_bl_win_op::_RankedRunner": [0]})
+    winner_tuner._blocklist.load(bl_path)
+    profiled.clear()
+    with autotune(True, max_candidates=5):
+        ranked_after_winner_bl = winner_tuner.rank_tactics(
+            "rank_bl_win_op", [runner], cfg, inp, k=2
+        )
+    assert 0 not in ranked_after_winner_bl
+    assert len(profiled) == 5
+    assert (
+        next(iter(winner_tuner._winner_cache().values()))[0]
+        == ranked_after_winner_bl[0]
+    )
+
+    # 3. Bounded rank_tactics after exhaustive choose_one keeps exhaustive winner
+    #    in memory and in managed v2 store, while still returning top-k ranked tactics.
+    cache_root = tmp_path / "rank_preserve_v2"
+    fresh = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", fresh)
+    profiled.clear()
+    with autotune_v2(
+        mode="tune", cache_root=cache_root, cache_scope="context", max_candidates=0
+    ):
+        assert fresh.choose_one("preserve_op", [runner], cfg, inp) == (runner, 0)
+    assert len(profiled) == 31
+
+    profiled.clear()
+    with autotune_v2(
+        mode="tune", cache_root=cache_root, cache_scope="context", max_candidates=5
+    ):
+        assert fresh.rank_tactics("preserve_op", [runner], cfg, inp, k=2) == [25, 26]
+        assert list(fresh._profiling_cache_policies.values()) == [full_policy]
+        assert next(iter(fresh._winner_cache().values()))[0] == 0
+    assert len(profiled) == 5
+
+    # Cold replay under exhaustive policy still hits winner 0 without retuning.
+    reloaded = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", reloaded)
+    profiled.clear()
+    with autotune_v2(
+        mode="replay",
+        cache_root=cache_root,
+        cache_scope="context",
+        strict_replay=True,
+        max_candidates=0,
+    ):
+        assert reloaded.choose_one("preserve_op", [runner], cfg, inp) == (runner, 0)
+    assert profiled == []
+
+    # Cold bounded rank_tactics against managed store also preserves on-disk winner.
+    with autotune_v2(
+        mode="tune", cache_root=cache_root, cache_scope="context", max_candidates=5
+    ):
+        assert reloaded.rank_tactics("preserve_op", [runner], cfg, inp, k=2) == [25, 26]
+    assert profiled[-1][1] in range(25, 30)
+    cold_check = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", cold_check)
+    profiled.clear()
+    with autotune_v2(
+        mode="replay",
+        cache_root=cache_root,
+        cache_scope="context",
+        strict_replay=True,
+        max_candidates=0,
+    ):
+        assert cold_check.choose_one("preserve_op", [runner], cfg, inp) == (runner, 0)
+    assert profiled == []
+
+
+def _dist_preserve_worker(
+    rank: int, world: int, init_method: str, root_str: str, mode: str
+) -> None:
+    import datetime
+    from pathlib import Path as _Path
+
+    import torch.distributed as dist
+
+    from flashinfer.autotuner import (
+        AutoTuner,
+        TunableRunner,
+        TuningConfig,
+        autotune,
+    )
+    from flashinfer.autotuner.autotuner import set_autotune_process_group
+
+    class _DistPoolRunner(TunableRunner):
+        def get_valid_tactics(self, inputs, profile):
+            # Bounded max_candidates=2 selects [2, 3], while exhaustive covers 0 and 1.
+            return [2, 3, 0, 1]
+
+        def rank_tactics_heuristic(self, inputs, profile, tactics):
+            return [2, 3, 0, 1]
+
+        def get_tactic_cache_key(self, inputs):
+            return ("pool", (0, 1, 2, 3))
+
+        def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+            return inputs[0]
+
+    torch.cuda.is_current_stream_capturing = lambda: False
+
+    def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+        # Tactic 0 is fastest overall (exhaustive); tactic 2 is fastest in [2, 3].
+        order = {0: 0.5, 1: 3.0, 2: 1.0, 3: 2.0, -1: 9.0}
+        return order.get(tactic, 9.0)
+
+    AutoTuner._profile_single_kernel = profile
+
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=world,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        tuner = AutoTuner()
+        AutoTuner._instance = tuner
+        runner = _DistPoolRunner()
+        cfg = TuningConfig(use_cold_l2_cache=False)
+        inp = [torch.zeros(4, 8)]
+        root = _Path(root_str)
+        set_autotune_process_group(dist.group.WORLD)
+
+        if mode == "one_missing":
+            # Rank 0 has exhaustive winner 0; rank 1 has no cached winner.
+            if rank == 0:
+                set_autotune_process_group(None)
+                with autotune(True, max_candidates=0):
+                    assert tuner.choose_one("dp_op", [runner], cfg, inp) == (runner, 0)
+                set_autotune_process_group(dist.group.WORLD)
+            dist.barrier()
+            # Force bounded ranking shortlist to miss by using a narrower shortlist
+            # via tactic budget helper override that returns [2, 3] for bounded calls.
+            with autotune(True, max_candidates=2):
+                ranked = tuner.rank_tactics("dp_op", [runner], cfg, inp, k=2)
+            assert ranked == [2, 3]
+            dist.barrier()
+            with autotune(False):
+                served = tuner.choose_one("dp_op", [runner], cfg, inp)
+            assert served == (runner, 2), f"rank {rank} served {served}"
+        elif mode == "different_winners":
+            # Rank 0 has exhaustive winner 0; rank 1 has exhaustive winner 1.
+            desired = 0 if rank == 0 else 1
+
+            def profile_local(self, r, inputs, tactic, tc, **kw):
+                return 0.5 if tactic == desired else 5.0
+
+            AutoTuner._profile_single_kernel = profile_local
+            set_autotune_process_group(None)
+            with autotune(True, max_candidates=0):
+                assert tuner.choose_one("dp_op", [runner], cfg, inp) == (
+                    runner,
+                    desired,
+                )
+            set_autotune_process_group(dist.group.WORLD)
+            AutoTuner._profile_single_kernel = profile
+            dist.barrier()
+            with autotune(True, max_candidates=2):
+                ranked = tuner.rank_tactics("dp_op", [runner], cfg, inp, k=2)
+            assert ranked == [2, 3]
+            dist.barrier()
+            with autotune(False):
+                served = tuner.choose_one("dp_op", [runner], cfg, inp)
+            assert served == (runner, 2), f"rank {rank} served {served}"
+        elif mode == "same_winner":
+            with autotune(True, max_candidates=0):
+                assert tuner.choose_one("dp_op", [runner], cfg, inp) == (runner, 0)
+            full_policy = next(iter(tuner._profiling_cache_policies.values()))
+            dist.barrier()
+            with autotune(True, max_candidates=2):
+                ranked = tuner.rank_tactics("dp_op", [runner], cfg, inp, k=2)
+            assert ranked == [2, 3]
+            assert next(iter(tuner._profiling_cache_policies.values())) == full_policy
+            dist.barrier()
+            with autotune(False):
+                served = tuner.choose_one("dp_op", [runner], cfg, inp)
+            assert served == (runner, 0), f"rank {rank} served {served}"
+        elif mode == "warm_hit_different_winners":
+            # Each rank independently preserves a different exhaustive winner (0 vs 1)
+            # AND populates the exact same warm bounded shortlist [2, 3].
+            desired = 0 if rank == 0 else 1
+
+            def profile_local(self, r, inputs, tactic, tc, **kw):
+                return 0.5 if tactic == desired else 5.0
+
+            AutoTuner._profile_single_kernel = profile_local
+            set_autotune_process_group(None)
+            with autotune(True, max_candidates=0):
+                assert tuner.choose_one("dp_op", [runner], cfg, inp) == (
+                    runner,
+                    desired,
+                )
+            AutoTuner._profile_single_kernel = profile
+            with autotune(True, max_candidates=2):
+                assert tuner.rank_tactics("dp_op", [runner], cfg, inp, k=2) == [2, 3]
+            with autotune(False):
+                assert tuner.choose_one("dp_op", [runner], cfg, inp) == (
+                    runner,
+                    desired,
+                )
+            set_autotune_process_group(dist.group.WORLD)
+            dist.barrier()
+            # Repeating bounded rank_tactics under a tuning group hits the warm
+            # shortlist locally, but must detect divergent serving winners and
+            # publish the shared winner 2 on both ranks.
+            with autotune(True, max_candidates=2):
+                ranked = tuner.rank_tactics("dp_op", [runner], cfg, inp, k=2)
+            assert ranked == [2, 3]
+            dist.barrier()
+            with autotune(False):
+                served = tuner.choose_one("dp_op", [runner], cfg, inp)
+            assert served == (runner, 2), f"rank {rank} served {served}"
+        elif mode == "shadowed_file":
+            # Both ranks load the same exhaustive v1 file winner (0), shadowed by
+            # different valid bounded in-memory winners (rank 0 -> 2, rank 1 -> 3).
+            # Preservation must follow serving precedence (memory first) rather
+            # than agreeing on the shadowed file winner and leaving divergent serving.
+            v1_path = str(root / "shared_exhaustive_v1.json")
+            root.mkdir(parents=True, exist_ok=True)
+            if rank == 0:
+                seed_tuner = AutoTuner()
+                AutoTuner._instance = seed_tuner
+                set_autotune_process_group(None)
+                with autotune(True, max_candidates=0):
+                    assert seed_tuner.choose_one("dp_op", [runner], cfg, inp) == (
+                        runner,
+                        0,
+                    )
+                seed_tuner.save_configs(v1_path)
+                AutoTuner._instance = tuner
+            dist.barrier()
+
+            desired_mem = 2 if rank == 0 else 3
+
+            def profile_mem(self, r, inputs, tactic, tc, **kw):
+                return 0.5 if tactic == desired_mem else 5.0
+
+            AutoTuner._profile_single_kernel = profile_mem
+            set_autotune_process_group(None)
+            with autotune(True, max_candidates=2):
+                assert tuner.choose_one("dp_op", [runner], cfg, inp) == (
+                    runner,
+                    desired_mem,
+                )
+            tuner.load_configs(v1_path)
+            assert tuner._file_configs
+            with autotune(False):
+                assert tuner.choose_one("dp_op", [runner], cfg, inp) == (
+                    runner,
+                    desired_mem,
+                )
+
+            AutoTuner._profile_single_kernel = profile
+            set_autotune_process_group(dist.group.WORLD)
+            dist.barrier()
+            with autotune(True, max_candidates=2):
+                ranked = tuner.rank_tactics("dp_op", [runner], cfg, inp, k=2)
+            assert ranked == [2, 3]
+            dist.barrier()
+            with autotune(False):
+                served = tuner.choose_one("dp_op", [runner], cfg, inp)
+            assert served == (runner, 2), f"rank {rank} served {served}"
+        del root
+    finally:
+        set_autotune_process_group(None)
+        dist.destroy_process_group()
+
+
+def test_stronger_winner_preservation_requires_coverage_validity_and_group_agreement(
+    tmp_path, monkeypatch
+):
+    from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    # 1. Stale tactic-pool coverage must NOT block publishing the new winner
+    #    (in memory, v1 config file, and managed v2 store).
+    class _ExpandingPoolRunner(TunableRunner):
+        def __init__(self):
+            self.pool = (0, 1, 2)
+
+        def __hash__(self):
+            return object.__hash__(self)
+
+        def __eq__(self, other):
+            return self is other
+
+        def get_valid_tactics(self, inputs, profile):
+            return list(self.pool)
+
+        def get_tactic_cache_key(self, inputs):
+            return ("pool", self.pool)
+
+        def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+            return inputs[0]
+
+    times = {0: 1.0, 1: 2.0, 2: 3.0, 3: 0.25, -1: 9.0}
+    monkeypatch.setattr(
+        AutoTuner,
+        "_profile_single_kernel",
+        lambda self, runner, inputs, tactic, cfg, **kw: times[tactic],
+    )
+    cfg = TuningConfig(use_cold_l2_cache=False)
+    inp = [torch.zeros(4, 8)]
+
+    for source in ("memory", "v1_file", "managed_v2"):
+        runner = _ExpandingPoolRunner()
+        tuner = AutoTuner()
+        monkeypatch.setattr(AutoTuner, "_instance", tuner)
+        cache_root = tmp_path / f"cov_{source}"
+        if source == "managed_v2":
+            with autotune_v2(
+                mode="tune",
+                cache_root=cache_root,
+                cache_scope="context",
+                max_candidates=0,
+            ):
+                assert tuner.choose_one("cov_op", [runner], cfg, inp) == (runner, 0)
+        else:
+            with autotune(True, max_candidates=0):
+                assert tuner.choose_one("cov_op", [runner], cfg, inp) == (runner, 0)
+            if source == "v1_file":
+                v1_path = str(cache_root / "v1.json")
+                cache_root.mkdir(parents=True, exist_ok=True)
+                tuner.save_configs(v1_path)
+                tuner = AutoTuner()
+                monkeypatch.setattr(AutoTuner, "_instance", tuner)
+                tuner.load_configs(v1_path)
+
+        original_mem_key = (
+            next(iter(tuner._winner_cache().keys())) if source == "memory" else None
+        )
+        runner.pool = (0, 1, 2, 3)
+        if source == "memory":
+            assert original_mem_key is not None
+            current_key = AutoTuner._get_cache_key(
+                "cov_op",
+                runner,
+                tuple(tuple(t.shape) for t in inp),
+                cfg,
+                runner.get_cache_key_extras(inp),
+            )
+            assert current_key == original_mem_key
+            assert current_key in tuner._winner_cache()
+        if source == "managed_v2":
+            with autotune_v2(
+                mode="tune",
+                cache_root=cache_root,
+                cache_scope="context",
+                max_candidates=4,
+            ):
+                assert tuner.rank_tactics("cov_op", [runner], cfg, inp, k=2) == [3, 0]
+            with autotune_v2(
+                mode="replay", cache_root=cache_root, cache_scope="context"
+            ):
+                assert tuner.choose_one("cov_op", [runner], cfg, inp) == (runner, 3)
+        else:
+            with autotune(True, max_candidates=4):
+                assert tuner.rank_tactics("cov_op", [runner], cfg, inp, k=2) == [3, 0]
+            with autotune(False):
+                assert tuner.choose_one("cov_op", [runner], cfg, inp) == (runner, 3)
+
+    # 2. Invalid or unresolvable exhaustive winner must NOT block publishing a
+    #    valid replacement across all three cache sources.
+    class _ValidatingRunner(TunableRunner):
+        def __init__(self, allowed, *, fail_resolve=False):
+            self.allowed = set(allowed)
+            self.fail_resolve = fail_resolve
+
+        def __hash__(self):
+            return object.__hash__(self)
+
+        def __eq__(self, other):
+            return self is other
+
+        def get_valid_tactics(self, inputs, profile):
+            return sorted(self.allowed)
+
+        def validate_tactic(self, inputs, tactic):
+            return True if self.fail_resolve else (tactic in self.allowed)
+
+        def can_resolve_tactic(self, inputs, tactic):
+            return self.fail_resolve
+
+        def resolve_tactic(self, inputs, tactic):
+            if self.fail_resolve and tactic == 0:
+                raise RuntimeError("cannot resolve tactic 0")
+            return tactic
+
+        def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+            return inputs[0]
+
+    for source in ("memory", "v1_file", "managed_v2"):
+        for mode in ("invalid", "resolve_error"):
+            runner = _ValidatingRunner([0, 1, 2])
+            tuner = AutoTuner()
+            monkeypatch.setattr(AutoTuner, "_instance", tuner)
+            cache_root = tmp_path / f"val_{source}_{mode}"
+            if source == "managed_v2":
+                with autotune_v2(
+                    mode="tune",
+                    cache_root=cache_root,
+                    cache_scope="context",
+                    max_candidates=0,
+                ):
+                    assert tuner.choose_one("val_op", [runner], cfg, inp) == (runner, 0)
+            else:
+                with autotune(True, max_candidates=0):
+                    assert tuner.choose_one("val_op", [runner], cfg, inp) == (runner, 0)
+                if source == "v1_file":
+                    v1_path = str(cache_root / "v1.json")
+                    cache_root.mkdir(parents=True, exist_ok=True)
+                    tuner.save_configs(v1_path)
+                    tuner = AutoTuner()
+                    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+                    tuner.load_configs(v1_path)
+
+            original_mem_key = (
+                next(iter(tuner._winner_cache().keys())) if source == "memory" else None
+            )
+            runner.allowed = {1, 2}
+            if mode == "resolve_error":
+                runner.fail_resolve = True
+            if source == "memory":
+                assert original_mem_key is not None
+                current_key = AutoTuner._get_cache_key(
+                    "val_op",
+                    runner,
+                    tuple(tuple(t.shape) for t in inp),
+                    cfg,
+                    runner.get_cache_key_extras(inp),
+                )
+                assert current_key == original_mem_key
+                assert current_key in tuner._winner_cache()
+            if source == "managed_v2":
+                with autotune_v2(
+                    mode="tune",
+                    cache_root=cache_root,
+                    cache_scope="context",
+                    max_candidates=2,
+                ):
+                    assert tuner.rank_tactics("val_op", [runner], cfg, inp, k=2) == [
+                        1,
+                        2,
+                    ]
+                with autotune_v2(
+                    mode="replay", cache_root=cache_root, cache_scope="context"
+                ):
+                    assert tuner.choose_one("val_op", [runner], cfg, inp) == (runner, 1)
+            else:
+                with autotune(True, max_candidates=2):
+                    assert tuner.rank_tactics("val_op", [runner], cfg, inp, k=2) == [
+                        1,
+                        2,
+                    ]
+                with autotune(False):
+                    assert tuner.choose_one("val_op", [runner], cfg, inp) == (runner, 1)
+
+    # 3. Serving-source precedence: an incompatible in-memory entry shadows an
+    #    exhaustive v1 file entry during ordinary serving, so bounded ranking
+    #    must replace it rather than treating the shadowed file entry as preserved.
+    shadow_tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", shadow_tuner)
+    shadow_runner = _RankedRunner([0, 1, 2], ranked=[1, 2, 0])
+    shadow_v1 = str(tmp_path / "shadow_v1.json")
+    hot_cfg = TuningConfig(use_cold_l2_cache=False)
+    cold_cfg = TuningConfig(use_cold_l2_cache=True)
+    with autotune(True, max_candidates=0):
+        assert shadow_tuner.choose_one("shadow_op", [shadow_runner], hot_cfg, inp) == (
+            shadow_runner,
+            0,
+        )
+    shadow_tuner.save_configs(shadow_v1)
+
+    shadow_tuner2 = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", shadow_tuner2)
+    # Seed cold-L2 winner 2 into memory first, then load hot-L2 exhaustive winner 0
+    # from the v1 file so memory shadows the file entry during ordinary serving.
+    monkeypatch.setattr(
+        AutoTuner,
+        "_profile_single_kernel",
+        lambda self, runner, inputs, tactic, tc, **kw: 0.1 if tactic == 2 else 5.0,
+    )
+    with autotune(True, max_candidates=2):
+        assert shadow_tuner2.choose_one(
+            "shadow_op", [shadow_runner], cold_cfg, inp
+        ) == (shadow_runner, 2)
+    shadow_tuner2.load_configs(shadow_v1)
+    assert shadow_tuner2._file_configs  # ensure file entry is present alongside memory
+    # Now hot-L2 bounded ranking prefers [1, 2]; it must publish 1 so serving
+    # selects 1 rather than keeping the shadowed cold-L2 winner 2.
+    monkeypatch.setattr(
+        AutoTuner,
+        "_profile_single_kernel",
+        lambda self, runner, inputs, tactic, tc, **kw: times[tactic],
+    )
+    with autotune(True, max_candidates=2):
+        assert shadow_tuner2.rank_tactics(
+            "shadow_op", [shadow_runner], hot_cfg, inp, k=2
+        ) == [1, 2]
+    with autotune(False):
+        assert shadow_tuner2.choose_one("shadow_op", [shadow_runner], hot_cfg, inp) == (
+            shadow_runner,
+            1,
+        )
+
+    # 4. v1 fallback coverage: a runner with a tactic-pool signature that
+    #    explicitly enumerates -1 records race_default=False during exhaustive
+    #    v1 choose_one; bounded rank_tactics must still preserve winner 0.
+    class _V1DefaultPoolRunner(TunableRunner):
+        def get_valid_tactics(self, inputs, profile):
+            return [-1, 1, 2, 0]
+
+        def rank_tactics_heuristic(self, inputs, profile, tactics):
+            return [-1, 1, 2, 0]
+
+        def get_tactic_cache_key(self, inputs):
+            return ("v1_default_pool", (-1, 0, 1, 2))
+
+        def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+            return inputs[0]
+
+    v1_def_tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", v1_def_tuner)
+    v1_def_runner = _V1DefaultPoolRunner()
+    with autotune(True, max_candidates=0):
+        assert v1_def_tuner.choose_one("v1_def_op", [v1_def_runner], hot_cfg, inp) == (
+            v1_def_runner,
+            0,
+        )
+    with autotune(True, max_candidates=3):
+        assert v1_def_tuner.rank_tactics(
+            "v1_def_op", [v1_def_runner], hot_cfg, inp, k=2
+        ) == [1, 2]
+    with autotune(False):
+        assert v1_def_tuner.choose_one("v1_def_op", [v1_def_runner], hot_cfg, inp) == (
+            v1_def_runner,
+            0,
+        )
+
+    # 5. Distributed gloo check: different rank-local exhaustive winners (or one
+    #    missing, or warm shortlist hit with different winners) must retire and
+    #    publish the newly ranked winner on ALL ranks, while matching eligible
+    #    exhaustive winners stay preserved.
+    for mode in (
+        "one_missing",
+        "different_winners",
+        "same_winner",
+        "warm_hit_different_winners",
+        "shadowed_file",
+    ):
+        with file_rendezvous() as init_method:
+            run_processes(
+                _dist_preserve_worker,
+                [
+                    (rank, 2, init_method, str(tmp_path / f"dist_{mode}"), mode)
+                    for rank in range(2)
+                ],
+                timeout=60,
+            )
