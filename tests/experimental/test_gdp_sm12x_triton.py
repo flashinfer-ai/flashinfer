@@ -651,6 +651,24 @@ def test_zero_width_key_rejected():
         )
 
 
+@pytest.mark.parametrize("pool", [False, True])
+def test_output_and_final_state_must_be_disjoint(pool):
+    c = _make((4,), 3, 1, torch.bfloat16, with_state=False)
+    state = torch.zeros(3, 1, V, K, device=c["q"].device, dtype=c["dtype"])
+    kwargs = {}
+    if pool:
+        # The second slot starts beyond the packed size of this padded view.
+        state = state[::2]
+        kwargs["initial_state"] = torch.zeros_like(state)
+        kwargs["state_indices"] = torch.tensor([1], device=state.device)
+    else:
+        state = state[:1]
+    output = state[-1].view(-1)[: 4 * V].view(4, 1, V)
+    with pytest.raises(ValueError, match="output and output_state"):
+        _run_case(c, output=output, output_state=state, **kwargs)
+    assert state.count_nonzero() == 0
+
+
 def test_output_aliasing_query_is_staged():
     # K == V so the output buffer can alias q.
     device = torch.device("cuda:0")
