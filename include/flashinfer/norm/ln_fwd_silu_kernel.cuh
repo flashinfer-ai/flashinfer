@@ -37,6 +37,7 @@ struct LnFwdShared {
   __align__(16) float smem_mxfp8[SMEM_MXFP8_ELEMENTS];
 };
 
+template <bool ALIGNED = true>
 __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void ln_fwd_kernel(
     PersistentLnFwdParams params,
     reduced_divisor
@@ -61,6 +62,7 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
   enum { isAdaLN = Ktraits::isAdaLN };
   enum { isBatchFirst = Ktraits::isBatchFirst };
 
+  using input_t = typename Ktraits::input_t;
   using output_t = typename Ktraits::output_t;
   using weight_t = typename Ktraits::weight_t;
   using index_t = typename Ktraits::index_t;
@@ -180,7 +182,11 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
                                                   warp_n * THREADS_PER_WARP * NUM_ELTS + lane;
           if constexpr (Ktraits::hasGamma) {
             Wvec cur_gamma_vec;
-            cur_gamma_vec.load_from(params.gamma, idx);
+            if constexpr (ALIGNED) {
+              cur_gamma_vec.load_from(params.gamma, idx);
+            } else {
+              cur_gamma_vec.load_from_unaligned(params.gamma, idx);
+            }
 #pragma unroll
             for (int jt = 0; jt < NUM_ELTS; jt++) {
               const index_t cur_gamma_smem_idx = cur_gamma_smem_base_idx + jt * THREADS_PER_WARP;
@@ -189,7 +195,11 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
           }
           if constexpr (Ktraits::hasBeta) {
             Wvec cur_beta_vec;
-            cur_beta_vec.load_from(params.beta, idx);
+            if constexpr (ALIGNED) {
+              cur_beta_vec.load_from(params.beta, idx);
+            } else {
+              cur_beta_vec.load_from_unaligned(params.beta, idx);
+            }
 #pragma unroll
             for (int jt = 0; jt < NUM_ELTS; jt++) {
               const index_t cur_beta_smem_idx = cur_gamma_smem_base_idx + jt * THREADS_PER_WARP;
@@ -200,10 +210,18 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
       } else if constexpr (!GAMMA_ON_DEMAND) {
         if (iter_valid) {
           if constexpr (Ktraits::hasGamma) {
-            gamma_regs[b][it].load_from(params.gamma, idx);
+            if constexpr (ALIGNED) {
+              gamma_regs[b][it].load_from(params.gamma, idx);
+            } else {
+              gamma_regs[b][it].load_from_unaligned(params.gamma, idx);
+            }
           }
           if constexpr (Ktraits::hasBeta) {
-            beta_regs[b][it].load_from(params.beta, idx);
+            if constexpr (ALIGNED) {
+              beta_regs[b][it].load_from(params.beta, idx);
+            } else {
+              beta_regs[b][it].load_from_unaligned(params.beta, idx);
+            }
           }
         }
       }
@@ -244,7 +262,9 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
 
   for (int row = r; row < params.rows;
        row += row_increment_step, batch_idx += batch_increment_step, remainder += step_remainder) {
-    index_t idx = static_cast<index_t>(row) * VEC_COLS + c;
+    const input_t* row_x = static_cast<const input_t*>(params.x) +
+                           static_cast<int64_t>(row) * (ALIGNED ? COLS : params.x_row_stride);
+    index_t idx = c;
 
     // Load x and convert to compute type per row per thread.
     // For partial tail LDG, OOB lanes skip the load and write zero into xf,
@@ -259,7 +279,11 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
       }
       if (iter_valid) {
         Ivec x_it;
-        x_it.load_from(params.x, idx);
+        if constexpr (ALIGNED) {
+          x_it.load_from(row_x, idx);
+        } else {
+          x_it.load_from_unaligned(row_x, idx);
+        }
 #pragma unroll
         for (int jt = 0; jt < NUM_ELTS; jt++) {
           xf[it * NUM_ELTS + jt] = compute_t(x_it.data.elt[jt]);
@@ -291,7 +315,18 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
       rs_ptr[row] = rs;
     }
 
-    idx = row * VEC_COLS + c;
+    idx = c;
+    [[maybe_unused]] output_t* row_z =
+        static_cast<output_t*>(params.z) +
+        static_cast<int64_t>(row) * (ALIGNED ? COLS : params.z_row_stride);
+    [[maybe_unused]] uint8_t* row_z_bytes =
+        static_cast<uint8_t*>(params.z) +
+        static_cast<int64_t>(row) * (ALIGNED ? (isFP4Out ? COLS / 2 : COLS) : params.z_row_stride);
+    [[maybe_unused]] uint8_t* row_sf_bytes = static_cast<uint8_t*>(params.scale_row);
+    if constexpr (isBlockScaleOut) {
+      row_sf_bytes +=
+          static_cast<int64_t>(row) * (ALIGNED ? COLS / block_scale_size : params.scale_row_stride);
+    }
 
     if constexpr (isAdaLN) {
       if constexpr (isBatchFirst) {
@@ -317,10 +352,18 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
       [[maybe_unused]] Wvec b_wt;
       if constexpr (GAMMA_ON_DEMAND && Ktraits::hasGamma && !USE_GAMMA_SMEM) {
         if (iter_valid) {
-          g_wt.load_from(params.gamma, gamma_idx);
+          if constexpr (ALIGNED) {
+            g_wt.load_from(params.gamma, gamma_idx);
+          } else {
+            g_wt.load_from_unaligned(params.gamma, gamma_idx);
+          }
 
           if constexpr (Ktraits::hasBeta) {
-            b_wt.load_from(params.beta, gamma_idx);
+            if constexpr (ALIGNED) {
+              b_wt.load_from(params.beta, gamma_idx);
+            } else {
+              b_wt.load_from_unaligned(params.beta, gamma_idx);
+            }
           }
         }
       }
@@ -391,21 +434,22 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
         index_t sf_row_idx = idx / mxfp8_block_size;
         [[maybe_unused]] NormOvec z_intermediate;
         if constexpr (std::is_same<compute_t, norm_output_t>::value) {
-          rowwise_scale_helper.blockQuantizeStore(z_math, params.scale_row, sf_row_idx, params.z,
-                                                  idx);
+          rowwise_scale_helper.template blockQuantizeStore<ALIGNED>(z_math, row_sf_bytes,
+                                                                    sf_row_idx, row_z_bytes, idx);
         } else {
           z_math.to(z_intermediate);
-          rowwise_scale_helper.blockQuantizeStore(z_intermediate, params.scale_row, sf_row_idx,
-                                                  params.z, idx);
+          rowwise_scale_helper.template blockQuantizeStore<ALIGNED>(z_intermediate, row_sf_bytes,
+                                                                    sf_row_idx, row_z_bytes, idx);
         }
         if constexpr (isBlockScale_1D2X2X) {
+          index_t flat_idx = static_cast<index_t>(row) * VEC_COLS + idx;
           if constexpr (useBlockScaleColwiseKernel) {
             // Store the temporary z_math values in workspace and launch a separate kernel to
             // compute the colwise scaling results
             if constexpr (std::is_same<compute_t, norm_output_t>::value) {
-              z_math.store_to(params.z_math, idx);
+              z_math.store_to(params.z_math, flat_idx);
             } else {
-              z_intermediate.store_to(params.z_math, idx);
+              z_intermediate.store_to(params.z_math, flat_idx);
             }
           } else {
             if constexpr (std::is_same<compute_t, norm_output_t>::value) {
@@ -447,7 +491,11 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
         if (iter_valid) {
           Ovec z;
           z_math.to(z);
-          z.store_to(params.z, idx);
+          if constexpr (ALIGNED) {
+            z.store_to(row_z, idx);
+          } else {
+            z.store_to_unaligned(row_z, idx);
+          }
         }
       }
       idx += VEC_COLS_PER_LDG;

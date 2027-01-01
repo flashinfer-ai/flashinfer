@@ -128,11 +128,23 @@ def dequantize_nvfp4(packed_bytes, scale_row_fp8, num_tokens, C):
 
 
 @pytest.fixture(autouse=True)
-def skip_if_not_sm100():
+def skip_if_not_sm80():
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
+    if get_cc() < 80:
+        pytest.skip("Fused RMSNorm+SiLU requires SM80+")
+
+
+@pytest.fixture
+def require_sm89():
+    if get_cc() < 89:
+        pytest.skip("FP8 output requires SM89+")
+
+
+@pytest.fixture
+def require_sm100():
     if get_cc() < 100:
-        pytest.skip("Fused RMSNorm+SiLU requires SM100+")
+        pytest.skip("Fused RMSNorm+SiLU SM100+ test")
 
 
 SUPPORTED_C = [64, 128, 160, 256, 320, 512, 640, 1024]
@@ -147,6 +159,7 @@ ALL_LUT_SHAPES = [(tokens, C) for C in SUPPORTED_C for tokens in SUPPORTED_TOKEN
 # ============================================================
 
 
+@pytest.mark.usefixtures("require_sm100")
 @pytest.mark.parametrize(
     "num_tokens,hidden_size",
     ALL_LUT_SHAPES,
@@ -182,6 +195,7 @@ def test_lut_bf16(num_tokens, hidden_size):
 # ============================================================
 
 
+@pytest.mark.usefixtures("require_sm100")
 @pytest.mark.parametrize(
     "num_tokens,hidden_size",
     ALL_LUT_SHAPES,
@@ -223,6 +237,7 @@ def test_lut_fp8(num_tokens, hidden_size):
 has_fp4_dtype = hasattr(torch, "float4_e2m1fn_x2")
 
 
+@pytest.mark.usefixtures("require_sm100")
 @pytest.mark.skipif(not has_fp4_dtype, reason="torch.float4_e2m1fn_x2 not available")
 @pytest.mark.parametrize(
     "num_tokens,hidden_size",
@@ -295,6 +310,7 @@ RANDOM_SHAPES = [
 ]
 
 
+@pytest.mark.usefixtures("require_sm100")
 @pytest.mark.parametrize(
     "num_tokens,hidden_size",
     RANDOM_SHAPES,
@@ -339,6 +355,7 @@ RANDOM_SHAPES_FP8 = [
 ]
 
 
+@pytest.mark.usefixtures("require_sm100")
 @pytest.mark.parametrize(
     "num_tokens,hidden_size",
     RANDOM_SHAPES_FP8,
@@ -384,6 +401,7 @@ RANDOM_SHAPES_NVFP4 = [
 ]
 
 
+@pytest.mark.usefixtures("require_sm100")
 @pytest.mark.skipif(not has_fp4_dtype, reason="torch.float4_e2m1fn_x2 not available")
 @pytest.mark.parametrize(
     "num_tokens,hidden_size",
@@ -425,6 +443,7 @@ def test_fallback_knobs_nvfp4(num_tokens, hidden_size):
 # ============================================================
 
 
+@pytest.mark.usefixtures("require_sm100")
 def test_preallocated_output_bf16():
     import flashinfer
 
@@ -445,6 +464,7 @@ def test_preallocated_output_bf16():
     assert mismatches.sum().item() == 0
 
 
+@pytest.mark.usefixtures("require_sm100")
 def test_preallocated_output_fp8():
     import flashinfer
 
@@ -466,6 +486,7 @@ def test_preallocated_output_fp8():
     assert mismatches.sum().item() == 0
 
 
+@pytest.mark.usefixtures("require_sm100")
 @pytest.mark.skipif(not has_fp4_dtype, reason="torch.float4_e2m1fn_x2 not available")
 def test_preallocated_output_nvfp4():
     """Pre-allocated out AND block_scale for NVFP4."""
@@ -499,6 +520,7 @@ def test_preallocated_output_nvfp4():
     assert (nibble_diff > 1).sum().item() == 0
 
 
+@pytest.mark.usefixtures("require_sm100")
 @pytest.mark.skipif(not has_fp4_dtype, reason="torch.float4_e2m1fn_x2 not available")
 def test_preallocated_block_scale_wrong_shape():
     """block_scale with wrong shape should raise ValueError."""
@@ -516,6 +538,7 @@ def test_preallocated_block_scale_wrong_shape():
         )
 
 
+@pytest.mark.usefixtures("require_sm100")
 @pytest.mark.skipif(not has_fp4_dtype, reason="torch.float4_e2m1fn_x2 not available")
 def test_preallocated_block_scale_wrong_dtype():
     """block_scale with wrong dtype should raise ValueError."""
@@ -538,6 +561,7 @@ def test_preallocated_block_scale_wrong_dtype():
 # ============================================================
 
 
+@pytest.mark.usefixtures("require_sm100")
 def test_epsilon_sensitivity():
     import flashinfer
 
@@ -558,6 +582,7 @@ def test_epsilon_sensitivity():
         )
 
 
+@pytest.mark.usefixtures("require_sm100")
 def test_uniform_weight():
     """RMSNorm+SiLU on bf16 with uniform (all-ones) gamma."""
     import flashinfer
@@ -588,6 +613,7 @@ def test_uniform_weight():
 # cooperation that cannot tolerate inactive lanes).
 
 
+@pytest.mark.usefixtures("require_sm100")
 @pytest.mark.skipif(not has_fp4_dtype, reason="torch.float4_e2m1fn_x2 not available")
 def test_c48_nvfp4_unsupported():
     """C=48 must be rejected for NVFP4 (C % 32 != 0)."""
@@ -613,6 +639,7 @@ ROUNDTRIP_SHAPES = [
 ]
 
 
+@pytest.mark.usefixtures("require_sm100")
 @pytest.mark.skipif(not has_fp4_dtype, reason="torch.float4_e2m1fn_x2 not available")
 @pytest.mark.parametrize(
     "num_tokens,hidden_size",
@@ -650,3 +677,341 @@ def test_nvfp4_roundtrip_dequantize(num_tokens, hidden_size):
     assert max_rel_err < 2.0, (
         f"NVFP4 round-trip max relative error too large: {max_rel_err:.4f}"
     )
+
+
+# ============================================================
+# Layout, row-stride, and alignment tests (SM80+ / SM89+ / SM100+)
+# ============================================================
+
+
+@pytest.mark.parametrize(
+    "rows,cols,pad",
+    [
+        (17, 160, 13),  # odd row stride (173), partial/default bpl=4
+        (17, 160, 16),  # aligned row stride (176)
+        (17, 48, 13),  # partial tail LDG + odd row stride
+        (33, 192, 11),  # SM90 LUT shape + odd row stride
+        (33, 256, 13),  # wider hidden size + odd row stride
+        (33, 384, 16),  # SM90 LUT shape + aligned row stride
+        (3000, 192, 7),  # SM90 LUT cfg=2 (GAMMA_ON_DEMAND) + odd row stride
+        (6000, 192, 7),  # SM90 LUT cfg=0 + odd row stride
+    ],
+)
+def test_row_strided_input_bf16(rows, cols, pad):
+    """Row-strided input with sentinel-filled padding gap must not leak gap values."""
+    import flashinfer
+
+    torch.manual_seed(0)
+    backing = torch.full((rows, cols + pad), 7.0, device="cuda", dtype=torch.bfloat16)
+    backing[:, :cols] = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16)
+    x_strided = backing[:, :cols]
+    x_contig = x_strided.contiguous()
+    w = torch.randn(cols, device="cuda", dtype=torch.bfloat16)
+
+    out_contig = flashinfer.fused_rmsnorm_silu(x_contig, w, eps=1e-6)
+    out_strided = flashinfer.fused_rmsnorm_silu(x_strided, w, eps=1e-6)
+    torch.cuda.synchronize()
+
+    assert out_strided.is_contiguous()
+    assert out_strided.stride() == (cols, 1)
+    assert torch.equal(out_strided, out_contig)
+
+    ref = rmsnorm_silu_reference(x_contig, w, eps=1e-6)
+    mismatches = ~torch.isclose(out_strided.float(), ref.float(), atol=2e-2, rtol=2e-2)
+    assert mismatches.sum().item() == 0
+
+
+def test_broadcasted_row_strided_input_bf16():
+    """Broadcasted (stride(0) == 0) input view reads row 0 cleanly."""
+    import flashinfer
+
+    torch.manual_seed(1)
+    rows, cols = 17, 160
+    row0 = torch.randn(1, cols, device="cuda", dtype=torch.bfloat16)
+    x_bcast = row0.expand(rows, cols)
+    assert x_bcast.stride() == (0, 1)
+    w = torch.randn(cols, device="cuda", dtype=torch.bfloat16)
+
+    out_bcast = flashinfer.fused_rmsnorm_silu(x_bcast, w, eps=1e-6)
+    out_contig = flashinfer.fused_rmsnorm_silu(x_bcast.contiguous(), w, eps=1e-6)
+    torch.cuda.synchronize()
+    assert torch.equal(out_bcast, out_contig)
+
+
+@pytest.mark.parametrize(
+    "rows,cols,pad,strided_input",
+    [
+        (17, 160, 13, False),
+        (17, 160, 13, True),
+        (17, 160, 16, False),
+        (17, 48, 13, True),
+        (33, 256, 13, True),
+        (33, 384, 15, True),
+    ],
+)
+def test_row_strided_out_preserves_gap_bf16(rows, cols, pad, strided_input):
+    """Row-strided out= must match reference and leave padding gap untouched."""
+    import flashinfer
+
+    torch.manual_seed(0)
+    if strided_input:
+        in_backing = torch.full(
+            (rows, cols + pad), 7.0, device="cuda", dtype=torch.bfloat16
+        )
+        in_backing[:, :cols] = torch.randn(
+            rows, cols, device="cuda", dtype=torch.bfloat16
+        )
+        x = in_backing[:, :cols]
+    else:
+        x = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16)
+    x_contig = x.contiguous()
+    w = torch.randn(cols, device="cuda", dtype=torch.bfloat16)
+
+    out_contig = flashinfer.fused_rmsnorm_silu(x_contig, w, eps=1e-6)
+
+    sentinel = 42.0
+    out_backing = torch.full(
+        (rows, cols + pad), sentinel, device="cuda", dtype=torch.bfloat16
+    )
+    out_view = out_backing[:, :cols]
+    res = flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out_view)
+    torch.cuda.synchronize()
+
+    assert res.data_ptr() == out_view.data_ptr()
+    assert torch.equal(out_view, out_contig)
+    assert (out_backing[:, cols:] == sentinel).all()
+
+
+@pytest.mark.usefixtures("require_sm89")
+@pytest.mark.parametrize(
+    "rows,cols,pad",
+    [
+        (17, 160, 13),
+        (17, 160, 16),
+        (17, 48, 13),
+        (33, 256, 15),
+    ],
+)
+def test_row_strided_fp8(rows, cols, pad):
+    """Row-strided input and row-strided FP8 out= preserve padding gaps."""
+    import flashinfer
+
+    torch.manual_seed(0)
+    in_backing = torch.full(
+        (rows, cols + pad), 7.0, device="cuda", dtype=torch.bfloat16
+    )
+    in_backing[:, :cols] = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16)
+    x_strided = in_backing[:, :cols]
+    x_contig = x_strided.contiguous()
+    w = torch.randn(cols, device="cuda", dtype=torch.bfloat16)
+
+    out_ctrl = torch.empty(rows, cols, device="cuda", dtype=torch.float8_e4m3fn)
+    flashinfer.fused_rmsnorm_silu(x_contig, w, eps=1e-6, out=out_ctrl)
+
+    sentinel_fp8 = torch.tensor(42.0, device="cuda", dtype=torch.float8_e4m3fn)
+    out_backing = torch.empty(
+        rows, cols + pad, device="cuda", dtype=torch.float8_e4m3fn
+    )
+    out_backing.fill_(sentinel_fp8)
+    out_view = out_backing[:, :cols]
+
+    res = flashinfer.fused_rmsnorm_silu(x_strided, w, eps=1e-6, out=out_view)
+    torch.cuda.synchronize()
+
+    assert res.data_ptr() == out_view.data_ptr()
+    assert torch.equal(out_view.view(torch.uint8), out_ctrl.view(torch.uint8))
+    assert (
+        out_backing[:, cols:].view(torch.uint8) == sentinel_fp8.view(torch.uint8)
+    ).all()
+
+
+@pytest.mark.parametrize("cols", [48, 160, 256, 384])
+@pytest.mark.parametrize("offset", [1, 2, 3, 4])
+def test_unaligned_contiguous_bf16(cols, offset):
+    """Unaligned contiguous bf16 views for input, weight, and out= must not fault."""
+    import flashinfer
+
+    torch.manual_seed(0)
+    rows = 17
+    x_contig = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16)
+    w_contig = torch.randn(cols, device="cuda", dtype=torch.bfloat16)
+    out_contig = flashinfer.fused_rmsnorm_silu(x_contig, w_contig, eps=1e-6)
+
+    in_buf = torch.empty(rows * cols + offset, device="cuda", dtype=torch.bfloat16)
+    in_buf[offset:].copy_(x_contig.reshape(-1))
+    x_unaligned = in_buf[offset:].view(rows, cols)
+    assert x_unaligned.is_contiguous()
+
+    w_buf = torch.empty(cols + offset, device="cuda", dtype=torch.bfloat16)
+    w_buf[offset:].copy_(w_contig)
+    w_unaligned = w_buf[offset:]
+    assert w_unaligned.is_contiguous()
+
+    out_buf = torch.empty(rows * cols + offset, device="cuda", dtype=torch.bfloat16)
+    out_unaligned = out_buf[offset:].view(rows, cols)
+    assert out_unaligned.is_contiguous()
+
+    # Unaligned input only
+    res_in = flashinfer.fused_rmsnorm_silu(x_unaligned, w_contig, eps=1e-6)
+    torch.cuda.synchronize()
+    assert torch.equal(res_in, out_contig)
+
+    # Unaligned weight only
+    res_weight = flashinfer.fused_rmsnorm_silu(x_contig, w_unaligned, eps=1e-6)
+    assert torch.equal(res_weight, out_contig)
+
+    # Unaligned input + unaligned weight + unaligned out=
+    res_all = flashinfer.fused_rmsnorm_silu(
+        x_unaligned, w_unaligned, eps=1e-6, out=out_unaligned
+    )
+    torch.cuda.synchronize()
+    assert res_all.data_ptr() == out_unaligned.data_ptr()
+    assert torch.equal(out_unaligned, out_contig)
+
+
+@pytest.mark.usefixtures("require_sm89")
+@pytest.mark.parametrize("cols", [48, 160, 256])
+@pytest.mark.parametrize("fp8_offset", [1, 2, 3])
+def test_unaligned_contiguous_fp8(cols, fp8_offset):
+    """Unaligned contiguous FP8 out= (including odd-byte pointers) must not fault."""
+    import flashinfer
+
+    torch.manual_seed(0)
+    rows = 17
+    x = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(cols, device="cuda", dtype=torch.bfloat16)
+    out_ctrl = torch.empty(rows, cols, device="cuda", dtype=torch.float8_e4m3fn)
+    flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out_ctrl)
+
+    in_buf = torch.empty(rows * cols + 1, device="cuda", dtype=torch.bfloat16)
+    in_buf[1:].copy_(x.reshape(-1))
+    x_unaligned = in_buf[1:].view(rows, cols)
+
+    out_buf = torch.empty(rows * cols + fp8_offset, device="cuda", dtype=torch.uint8)
+    out_unaligned = out_buf[fp8_offset:].view(torch.float8_e4m3fn).view(rows, cols)
+    assert out_unaligned.is_contiguous()
+
+    res = flashinfer.fused_rmsnorm_silu(x_unaligned, w, eps=1e-6, out=out_unaligned)
+    torch.cuda.synchronize()
+    assert res.data_ptr() == out_unaligned.data_ptr()
+    assert torch.equal(out_unaligned.view(torch.uint8), out_ctrl.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "num_tokens,hidden_size",
+    [
+        (16, 48),
+        (32, 96),
+        (32, 192),
+        (3000, 192),  # SM90 LUT cfg=2
+        (10000, 192),  # SM90 LUT cfg=1 (USE_GAMMA_SMEM)
+        (16, 384),  # SM90 LUT cfg=1
+        (4000, 384),  # SM90 LUT cfg=2
+        (17, 160),
+        (64, 256),
+        (64, 512),
+    ],
+)
+def test_aligned_fast_path_matches_reference(num_tokens, hidden_size):
+    """Aligned contiguous tensors match PyTorch reference across SM90 LUT and fallback shapes."""
+    import flashinfer
+
+    torch.manual_seed(42)
+    x = (
+        torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda") * 5.0
+        + 5.0
+    )
+    weight = torch.rand(hidden_size, dtype=torch.bfloat16, device="cuda") * 1.5 + 0.5
+
+    out = flashinfer.fused_rmsnorm_silu(x, weight, eps=1e-6)
+    ref = rmsnorm_silu_reference(x, weight, eps=1e-6)
+
+    mismatches = ~torch.isclose(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
+    assert mismatches.sum().item() == 0
+
+
+@pytest.mark.usefixtures("require_sm100")
+@pytest.mark.skipif(not has_fp4_dtype, reason="torch.float4_e2m1fn_x2 not available")
+def test_row_strided_and_unaligned_nvfp4():
+    """NVFP4 supports row-strided/unaligned input, out=, and block_scale= without gap corruption."""
+    import flashinfer
+
+    torch.manual_seed(0)
+    rows, cols, pad = 17, 256, 7
+    in_backing = torch.full(
+        (rows, cols + pad), 7.0, device="cuda", dtype=torch.bfloat16
+    )
+    in_backing[:, :cols] = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16)
+    x_strided = in_backing[:, :cols]
+    x_contig = x_strided.contiguous()
+    w = torch.rand(cols, device="cuda", dtype=torch.bfloat16) * 1.5 + 0.5
+
+    out_ctrl, bs_ctrl = flashinfer.fused_rmsnorm_silu(
+        x_contig,
+        w,
+        eps=1e-6,
+        out=torch.empty(rows, cols // 2, device="cuda", dtype=torch.float4_e2m1fn_x2),
+    )
+
+    out_backing = torch.full(
+        (rows, cols // 2 + pad), 0x5A, device="cuda", dtype=torch.uint8
+    )
+    out_view = out_backing[:, : cols // 2].view(torch.float4_e2m1fn_x2)
+    bs_backing = torch.full(
+        (rows, cols // 16 + pad), 0x3C, device="cuda", dtype=torch.uint8
+    )
+    bs_view = bs_backing[:, : cols // 16].view(torch.float8_e4m3fn)
+
+    # Only the scale rows have an odd stride.
+    y, _ = flashinfer.fused_rmsnorm_silu(
+        x_contig, w, eps=1e-6, out=torch.empty_like(out_ctrl), block_scale=bs_view
+    )
+    assert torch.equal(y.view(torch.uint8), out_ctrl.view(torch.uint8))
+    assert torch.equal(bs_view.view(torch.uint8), bs_ctrl.view(torch.uint8))
+    assert (bs_backing[:, cols // 16 :] == 0x3C).all()
+    bs_backing.fill_(0x3C)
+
+    with pytest.raises(ValueError, match="block_scale rows must not overlap"):
+        flashinfer.fused_rmsnorm_silu(
+            x_contig, w, out=out_view, block_scale=bs_view[:1].expand_as(bs_view)
+        )
+
+    y_fp4, bs = flashinfer.fused_rmsnorm_silu(
+        x_strided, w, eps=1e-6, out=out_view, block_scale=bs_view
+    )
+    torch.cuda.synchronize()
+    assert y_fp4.data_ptr() == out_view.data_ptr()
+    assert bs.data_ptr() == bs_view.data_ptr()
+    assert torch.equal(out_view.view(torch.uint8), out_ctrl.view(torch.uint8))
+    assert torch.equal(bs_view.view(torch.uint8), bs_ctrl.view(torch.uint8))
+    assert (out_backing[:, cols // 2 :] == 0x5A).all()
+    assert (bs_backing[:, cols // 16 :] == 0x3C).all()
+
+
+def test_empty_batch_and_invalid_last_dim_strides():
+    """Empty 0-row tensors succeed and non-unit last-dim strides raise ValueError."""
+    import flashinfer
+
+    cols = 160
+    x_empty = torch.empty(0, cols, device="cuda", dtype=torch.bfloat16)
+    w = torch.ones(cols, device="cuda", dtype=torch.bfloat16)
+    out_empty = flashinfer.fused_rmsnorm_silu(x_empty, w, eps=1e-6)
+    assert out_empty.shape == (0, cols)
+
+    x_bad = torch.randn(cols, 17, device="cuda", dtype=torch.bfloat16).t()
+    with pytest.raises(ValueError, match="last dimension"):
+        flashinfer.fused_rmsnorm_silu(x_bad, w, eps=1e-6)
+
+    x_ok = torch.randn(17, cols, device="cuda", dtype=torch.bfloat16)
+    w_bad = torch.randn(cols, 2, device="cuda", dtype=torch.bfloat16)[:, 0]
+    with pytest.raises(ValueError, match="weight must be contiguous"):
+        flashinfer.fused_rmsnorm_silu(x_ok, w_bad, eps=1e-6)
+
+    out_bad = torch.empty(cols, 17, device="cuda", dtype=torch.bfloat16).t()
+    with pytest.raises(ValueError, match="last dimension"):
+        flashinfer.fused_rmsnorm_silu(x_ok, w, eps=1e-6, out=out_bad)
+
+    for stride in (0, cols - 1):
+        overlapping = torch.empty_like(x_ok).as_strided(x_ok.shape, (stride, 1))
+        with pytest.raises(ValueError, match="out rows must not overlap"):
+            flashinfer.fused_rmsnorm_silu(x_ok, w, out=overlapping)

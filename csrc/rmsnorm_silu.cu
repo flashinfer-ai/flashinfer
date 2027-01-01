@@ -17,6 +17,7 @@
 // clang-format off
 // Include order matters: headers → config (defines Ktraits) → kernel (uses Ktraits)
 #include <algorithm>
+#include <cstdint>
 #include <flashinfer/norm/ln_silu_headers.cuh>
 #include "rmsnorm_silu_config.inc"
 #include <flashinfer/norm/ln_fwd_silu_kernel.cuh>
@@ -30,6 +31,7 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(output);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(weight);
   CHECK_DEVICE(input, weight);
+  CHECK_DEVICE(input, output);
   CHECK_DIM(2, input);
   CHECK_DIM(2, output);
   CHECK_DIM(1, weight);
@@ -37,7 +39,19 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
   int rows = input.size(0);
   int cols = input.size(1);
   TVM_FFI_ICHECK_EQ(cols, HIDDEN_SIZE) << "Input cols must match compiled HIDDEN_SIZE";
+  TVM_FFI_ICHECK_EQ(weight.size(0), cols);
   TVM_FFI_ICHECK_EQ(output.size(0), rows);
+  TVM_FFI_ICHECK_EQ(output.size(1), isFP4Out ? (cols / 2) : cols);
+  if constexpr (isFP4Out) {
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(scale_row_out);
+    CHECK_DEVICE(input, scale_row_out);
+    CHECK_DIM(2, scale_row_out);
+    TVM_FFI_ICHECK_EQ(scale_row_out.size(0), rows);
+    TVM_FFI_ICHECK_EQ(scale_row_out.size(1), cols / 16);
+  }
+  if (rows == 0) {
+    return;
+  }
 
   ffi::CUDADeviceGuard device_guard(input.device().device_id);
   const cudaStream_t stream = get_stream(input.device());
@@ -69,7 +83,9 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
   params.seqLen = rows;
   params.epsilon = static_cast<float>(eps);
   params.x = input.data_ptr();
+  params.x_row_stride = input.stride(0);
   params.z = output.data_ptr();
+  params.z_row_stride = output.stride(0);
   params.gamma = weight.data_ptr();
 
   // Workspace layout (128-byte aligned segments)
@@ -95,6 +111,7 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
   // scale_row: passed as separate output tensor (NVFP4 only)
   if (isFP4Out) {
     params.scale_row = scale_row_out.data_ptr();
+    params.scale_row_stride = scale_row_out.stride(0);
   }
 
   // [aligned] cooperative workspace + barriers (multi-CTA only)
@@ -111,5 +128,44 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
 
   reduced_divisor divisor(rows);
 
-  ln_fwd_kernel<<<grid, block, 0, stream>>>(params, divisor);
+  auto is_aligned = [rows](const void* ptr, int64_t row_stride_elts, size_t elt_bytes,
+                           size_t req_align) -> bool {
+    if (reinterpret_cast<uintptr_t>(ptr) % req_align != 0) {
+      return false;
+    }
+    if (rows > 1 && ((row_stride_elts * static_cast<int64_t>(elt_bytes)) %
+                     static_cast<int64_t>(req_align)) != 0) {
+      return false;
+    }
+    return true;
+  };
+
+  bool all_aligned =
+      is_aligned(input.data_ptr(), input.stride(0), sizeof(typename Ktraits::input_t),
+                 alignof(typename Ktraits::Ivec::Vec_type)) &&
+      is_aligned(weight.data_ptr(), 0, sizeof(typename Ktraits::weight_t),
+                 alignof(typename Ktraits::Wvec::Vec_type));
+
+  if constexpr (isBlockScaleOut) {
+    using Fp4ZVec = Vec<uint8_t, Ktraits::NUM_ELTS>;
+    using Fp4SfVec = Vec<nv_fp8_e4m3, 2 * Ktraits::NUM_ELTS>;
+    all_aligned =
+        all_aligned &&
+        is_aligned(output.data_ptr(), output.stride(0), 1, alignof(typename Fp4ZVec::Vec_type)) &&
+        is_aligned(scale_row_out.data_ptr(), scale_row_out.stride(0), 1,
+                   alignof(typename Fp4SfVec::Vec_type));
+  } else {
+    all_aligned = all_aligned && is_aligned(output.data_ptr(), output.stride(0),
+                                            sizeof(typename Ktraits::output_t),
+                                            alignof(typename Ktraits::Ovec::Vec_type));
+  }
+
+  // The vectorized kernel uses compile-time row widths, so aligned padding also needs the fallback.
+  const bool compact = input.stride(0) == cols && output.stride(0) == output.size(1) &&
+                       (!isBlockScaleOut || scale_row_out.stride(0) == scale_row_out.size(1));
+  if (all_aligned && compact) {
+    ln_fwd_kernel<true><<<grid, block, 0, stream>>>(params, divisor);
+  } else {
+    ln_fwd_kernel<false><<<grid, block, 0, stream>>>(params, divisor);
+  }
 }
