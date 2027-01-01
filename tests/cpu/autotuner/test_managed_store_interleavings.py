@@ -116,6 +116,19 @@ class Publish(Op):
         return self.tactic, ANY
 
 
+class Install(Op):
+    """A transferred winner may fill a hole but never replace a local one."""
+
+    def __call__(self, actor):
+        actor.store._ensure_dirs()
+        return actor.store._install_entry(
+            {"key": actor.key, "runner": "Runner", "tactic": 3}
+        )
+
+    def apply(self, record):
+        return (3, True) if record is None else (record, False)
+
+
 class Retire(Op):
     """``discard(keep=...)`` that keeps a record whose tactic is in *kept*."""
 
@@ -592,6 +605,10 @@ def store_actors(programs):
 
 
 STORE_SCENARIOS = {
+    "seed_during_local_tuning": (
+        None,
+        {"A": [Install()], "B": [Publish(ALLOWED), Read()]},
+    ),
     # From review on #10016: retirements that keep different winners while
     # another process publishes both.
     "two_retirements_keep_different_winners": (
