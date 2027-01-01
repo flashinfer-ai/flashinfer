@@ -462,7 +462,8 @@ __global__ void allToAllMetadataDevice(int* sendExperts, int* recvExperts, float
 
       indexBase += UNIT_PER_ITER;
       staticCopyBase += STATIC_COPY_PER_ITER * 4;
-      acquireNewStep = indexBase < unitCount || staticCopyBase < expertCount;
+      acquireNewStep =
+          indexBase < unitCount || (localExpertStatics != nullptr && staticCopyBase < expertCount);
       packPtr = pipeline.finishSendPacket(acquireNewStep);
     }
 
