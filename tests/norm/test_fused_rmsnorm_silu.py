@@ -650,3 +650,90 @@ def test_nvfp4_roundtrip_dequantize(num_tokens, hidden_size):
     assert max_rel_err < 2.0, (
         f"NVFP4 round-trip max relative error too large: {max_rel_err:.4f}"
     )
+
+
+@pytest.mark.parametrize("width,multi_cta", [(512, False), (2048, True)])
+@pytest.mark.parametrize("weight_scale", [1.0, 0.125])
+def test_nvfp4_graph_replay_caller_buffers(monkeypatch, width, multi_cta, weight_scale):
+    """Replay must reset cooperative barriers and refresh caller-owned outputs."""
+    import importlib
+
+    from flashinfer.jit.rmsnorm_silu import _estimate_ctas_per_row
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("NVFP4 requires SM100+")
+    if not hasattr(torch, "float4_e2m1fn_x2"):
+        pytest.skip("Packed FP4 dtype required")
+
+    norm = importlib.import_module("flashinfer.norm")
+    if multi_cta:
+        # Current NVFP4 LUT/fallback shapes select one CTA. Exercise the real
+        # cooperative kernel explicitly, without changing its implementation.
+        knobs = (4, 4, 0, 2, 16)
+        assert _estimate_ctas_per_row(width, knobs[1], knobs[2], knobs[4]) == 2
+        monkeypatch.setattr(norm, "select_knobs", lambda *args: knobs)
+
+    original_module = norm._get_rmsnorm_silu_module
+    observed_ctas = []
+
+    def observe_module(*args):
+        observed_ctas.append(args[3])
+        return original_module(*args)
+
+    monkeypatch.setattr(norm, "_get_rmsnorm_silu_module", observe_module)
+    rows, guard = 1560, 128
+    torch.manual_seed(42)
+    x = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+    weight = torch.full((width,), weight_scale, device="cuda", dtype=x.dtype)
+    packed_store = torch.full(
+        (rows * width // 2 + 2 * guard,), 0x6A, device="cuda", dtype=torch.uint8
+    )
+    scale_store = torch.full(
+        (rows * width // 16 + 2 * guard,), 0x6A, device="cuda", dtype=torch.uint8
+    )
+    out = packed_store[guard:-guard].view(rows, width // 2)
+    out = out.view(torch.float4_e2m1fn_x2)
+    scales = scale_store[guard:-guard].view(rows, width // 16)
+    scales = scales.view(torch.float8_e4m3fn)
+
+    def run():
+        return norm.fused_rmsnorm_silu(x, weight, eps=1e-6, out=out, block_scale=scales)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result, result_scales = run()
+    assert result.data_ptr() == out.data_ptr()
+    assert result_scales.data_ptr() == scales.data_ptr()
+    assert observed_ctas and set(observed_ctas) == {2 if multi_cta else 1}
+
+    previous = None
+    for seed in range(73, 81):
+        torch.manual_seed(seed)
+        x.copy_(torch.randn_like(x) * 2 + 1)
+        weight.copy_((torch.rand_like(weight) + 0.5) * weight_scale)
+        ref_out = torch.empty_like(out)
+        ref_scales = torch.empty_like(scales)
+        norm.fused_rmsnorm_silu(
+            x, weight, eps=1e-6, out=ref_out, block_scale=ref_scales
+        )
+        packed_store.fill_(0x6A)
+        scale_store.fill_(0x6A)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        actual = out.view(torch.uint8)
+        assert torch.equal(actual, ref_out.view(torch.uint8))
+        assert torch.equal(scales.view(torch.uint8), ref_scales.view(torch.uint8))
+        for storage in (packed_store, scale_store):
+            assert (storage[:guard] == 0x6A).all()
+            assert (storage[-guard:] == 0x6A).all()
+        if previous is not None:
+            assert not torch.equal(actual, previous)
+        previous = actual.clone()
