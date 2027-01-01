@@ -272,9 +272,11 @@ struct Bt16TensorMapWords {
 };
 
 static __global__ void PublishBt16TensorMaps(uint64_t* destination, Bt16TensorMapWords source) {
-  const uint32_t index = threadIdx.x;
-  if (index < Bt16TensorMapWords::kWordCount) {
-    destination[index] = source.words[index];
+  if (threadIdx.x == 0) {
+    for (uint32_t index = 0; index < Bt16TensorMapWords::kWordCount; ++index) {
+      destination[index] = source.words[index];
+    }
+    asm volatile("fence.proxy.tensormap::generic.release.sys;" ::: "memory");
   }
 }
 
@@ -293,7 +295,7 @@ inline void PublishBt16Maps(const std::array<CUtensorMap, kBt16TensorMapCount>& 
   Bt16TensorMapWords words{};
   static_assert(sizeof(words) == sizeof(host_maps));
   std::memcpy(words.words, host_maps.data(), sizeof(host_maps));
-  PublishBt16TensorMaps<<<1, 128, 0, stream>>>(
+  PublishBt16TensorMaps<<<1, 1, 0, stream>>>(
       reinterpret_cast<uint64_t*>(descriptor_storage.data_ptr()), words);
   CheckCuda(cudaGetLastError(), "PublishBt16TensorMaps launch");
 }

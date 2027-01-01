@@ -44,8 +44,11 @@ struct GeneratedCheckpointMapWords {
 
 static __global__ void PublishGeneratedCheckpointMap(
     uint64_t* destination, GeneratedCheckpointMapWords source) {
-  if (threadIdx.x < sizeof(CUtensorMap) / sizeof(uint64_t)) {
-    destination[threadIdx.x] = source.words[threadIdx.x];
+  if (threadIdx.x == 0) {
+    for (uint32_t index = 0; index < sizeof(CUtensorMap) / sizeof(uint64_t); ++index) {
+      destination[index] = source.words[index];
+    }
+    asm volatile("fence.proxy.tensormap::generic.release.sys;" ::: "memory");
   }
 }
 
@@ -444,8 +447,7 @@ inline int64_t PrepareDirectM128(
       const CUtensorMap value_map = EncodeGeneratedCheckpointValueTma(v);
       GeneratedCheckpointMapWords value_words{};
       std::memcpy(value_words.words, &value_map, sizeof(value_map));
-      PublishGeneratedCheckpointMap<<<
-          1, sizeof(CUtensorMap) / sizeof(uint64_t), 0, prepared.stream>>>(
+      PublishGeneratedCheckpointMap<<<1, 1, 0, prepared.stream>>>(
           reinterpret_cast<uint64_t*>(descriptor_bytes +
                                       2 * sizeof(CUtensorMap)),
           value_words);
@@ -457,8 +459,7 @@ inline int64_t PrepareDirectM128(
       GeneratedCheckpointMapWords checkpoint_words{};
       std::memcpy(checkpoint_words.words, &checkpoint_map,
                   sizeof(checkpoint_map));
-      PublishGeneratedCheckpointMap<<<
-          1, sizeof(CUtensorMap) / sizeof(uint64_t), 0, prepared.stream>>>(
+      PublishGeneratedCheckpointMap<<<1, 1, 0, prepared.stream>>>(
           reinterpret_cast<uint64_t*>(args.state_checkpoints_tma),
           checkpoint_words);
       CheckCuda(cudaGetLastError(),
