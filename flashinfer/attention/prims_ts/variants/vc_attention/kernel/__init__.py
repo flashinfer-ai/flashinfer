@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CuTe DSL kernels that prepare VC-Attention operands."""
+"""CuTe DSL preparation and SM90/SM120 attention kernels for VC-Attention."""

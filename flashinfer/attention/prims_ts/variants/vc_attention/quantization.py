@@ -12,36 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""VC-Attention quantization of Q, K and V for the prims_ts context kernel.
+"""VC-Attention operand quantization and V-Smooth permutation scheduling.
 
-VC-Attention (arXiv 2609.15810) adds two changes on the value side of
-attention: a token permutation that groups similar value rows into the same
-128-token K/V tile, and per-tile value smoothing. Each V tile is stored as E4M3
-residuals around its tile mean and the kernel restores the mean inside the
-online softmax, so the residual quantization error no longer carries the value
-DC component. P is E4M3 through the ExpCast path in both recipes of the Q/K
-side. VC-Attention-QK16 keeps Q and K in bf16. VC-Attention-QK8 centres K by
-its per-head channel mean, rotates Q and K by the normalised 128-point Hadamard
-matrix and quantizes them to E4M3 with one scale per 128-token Q block and per
-128-token K tile, as the paper does.
+VC-Attention (arXiv 2609.15810) groups similar value rows into 128-token K/V
+tiles and stores E4M3 residuals around each tile's mean; the kernel restores
+the means inside online softmax with ExpCast E4M3 probabilities.
 
-* ``vc_token_permutation`` runs an online k-means over value rows, one
-  permutation per batch and head, applied to K and V. Attention is invariant
-  to a common key and value permutation.
-* ``vc_quantize`` permutes K, subtracts the V tile means, quantizes the
-  residuals per channel to E4M3 and packs the kernel operands with the CuTe
-  DSL kernels of ``prepare``.
-* ``vc_quantize_fp8`` does the same plus the E4M3 Q/K operands and scales;
-  ``vc_quantize_int8`` writes INT8 Q/K codes instead, for the INT8 tensor core
-  of SM100 (B200).
-* ``vc_quantize_repair`` writes V repair rows instead of tile means, for
-  either recipe; ``vc_quantize_repair_int8`` with INT8 Q/K codes.
-* ``VCAttentionPreprocessor`` applies the paper's V-Smooth schedule over the
-  denoising steps on top of them, with the Q/K code type of the device
-  (``vc_qk8_dtype``: INT8 on B200, E4M3 elsewhere, as the paper configures).
-
-The operand contract the kernel consumes is defined in
-``flashinfer.attention.prims_ts.variants.vc_attention``.
+* ``vc_token_permutation`` runs online k-means over value rows per batch and
+  head and returns the token permutation and centroids.
+* ``vc_quantize`` is the single preparation entry point for every recipe:
+  QK16 (``qk_dtype=None`` / bf16/fp16), QK8 (``qk_dtype=torch.int8`` or
+  ``torch.float8_e4m3fn``), tile means (``v_smoothing=True``), plain E4M3 V
+  (``v_smoothing=False``), and V repair (``repair_tokens > 0``).
+* ``VCAttentionPreprocessor`` tracks the paper's V-Smooth schedule and cached
+  k-means permutations across denoising steps (``step()`` returns
+  ``(v_smoothing, perm)`` for ``BatchPrefillTSWrapper.prepare_vc``).
 """
 
 from __future__ import annotations
@@ -54,42 +39,36 @@ from typing import Any, Optional
 import torch
 
 from . import (
-    VC_HEAD_DIM,
-    VC_K_BLOCK_SIZE,
+    VCAttentionConfig,
     VCAttentionParams,
-    vc_qk8_dtype,
-    vc_repair_tiles,
+)
+from .constants import (
+    VC_HEAD_DIM,
+    VC_KMEANS_CLUSTERS,
+    VC_KMEANS_ITERS,
+    VC_KMEANS_SEED,
+    VC_K_BLOCK_SIZE,
+    VC_PERM_REFRESH_EVERY,
+    VC_QK8_DTYPES,
+    VC_SMOOTH_STEP_FRACTION,
 )
 
-# V-Smooth schedule. The paper groups and demeans on the first quarter of the
-# denoising steps and keeps the permutation afterwards. The refresh cadence
-# inside that window and the k-means size are not fixed by the paper. 64
-# clusters sort the values into 128-token tiles of similar rows while keeping
-# the online k-means a small fraction of the attention call, and 3 iterations
-# are enough because every refresh warm-starts from the previous centroids.
-VC_SMOOTH_STEP_FRACTION = 0.25
-VC_PERM_REFRESH_EVERY = 4
-VC_KMEANS_CLUSTERS = 64
-VC_KMEANS_ITERS = 3
-# Host seed of the k-means rows a cold start begins from.
-VC_KMEANS_SEED = 0
+_DEFAULT_VC_CONFIG = VCAttentionConfig()
 
 
 @dataclass(frozen=True)
 class VCAttentionOperands:
     """Everything one VC-Attention forward needs, in kernel layout.
 
-    ``k`` is the input in permuted token order; ``v`` is E4M3 ``[B, S, H, D]``
-    in the same order holding the tile residuals ``(V[perm] - mean) / v_scale``.
-    Under VC-Attention-QK8 ``q`` and ``k`` are the rotated E4M3 operands and
-    ``q_scale`` and ``k_scale`` their per-block scales; under QK16 those
-    three are ``None`` and the caller's bf16 ``q`` is used as is. With
-    ``repair_tiles`` the token order is the input order, ``mean``, ``mu`` and
-    ``perm`` are ``None`` and the K/V rows are the whole 128-token tiles, the
-    repair tiles of key copies and E4M3 value residuals, then the zero-padded
-    partial last tile.
+    ``q`` is always populated: the caller's bf16/fp16 tensor under QK16, or the
+    rotated E4M3/INT8 tensor under QK8. ``k`` is permuted (QK16) or rotated and
+    quantized (QK8); ``v`` holds E4M3 residuals ``(V[perm] - mean) / v_scale``.
+    With ``repair_tokens > 0`` the token order is the input order, ``mean``,
+    ``mu`` and ``perm`` are ``None`` and K/V hold whole 128-token tiles, repair
+    tiles, then the zero-padded partial last tile.
     """
 
+    q: torch.Tensor
     k: torch.Tensor
     v: torch.Tensor
     v_scale: (
@@ -102,12 +81,23 @@ class VCAttentionOperands:
         torch.Tensor | None
     )  # [B, H, ceil(num_kv_tiles / 16), 16, 256] bf16 packed kernel operands
     perm: torch.Tensor | None  # [B, H, S_k] int32/int64 token permutation
-    demean: bool = True  # whether the means were subtracted (else zero)
-    repair_tiles: int = 0
+    vc_config: VCAttentionConfig = _DEFAULT_VC_CONFIG
     seq_len_kv: int | None = None  # K/V tokens before the repair tiles and padding
-    q: torch.Tensor | None = None  # [B, S_q, H, D] E4M3 rotated Q (QK8)
     q_scale: torch.Tensor | None = None  # [H, B, ceil(S_q / 128)] fp32
     k_scale: torch.Tensor | None = None  # [H, B, ceil(S_k / 128)] fp32
+
+    @property
+    def v_smoothing(self) -> bool:
+        return bool(self.vc_config.v_smoothing)
+
+    @property
+    def repair_tokens(self) -> int:
+        return self.vc_config.repair_tokens
+
+    @property
+    def repair_tiles(self) -> int:
+        """Number of 128-row repair tiles holding ``repair_tokens``."""
+        return self.vc_config.repair_tiles
 
     @property
     def params(self) -> "VCAttentionParams":
@@ -123,7 +113,7 @@ class VCAttentionOperands:
 class VCAttentionPreprocessor:
     """Caller-owned preparation of bf16 K/V with the paper's V-Smooth schedule.
 
-    Value grouping and demeaning run on the first ``smooth_step_fraction`` of
+    Value grouping and V-smoothing run on the first ``smooth_step_fraction`` of
     the denoising steps. Inside that window the token permutation is
     recomputed every ``perm_refresh_every`` steps (k-means warm-started from
     the previous centroids) and kept afterwards, when the plain per-channel
@@ -167,47 +157,35 @@ class VCAttentionPreprocessor:
 
     @torch.no_grad()
     @torch.compiler.disable
-    def prepare(
+    def step(
         self,
-        k: torch.Tensor,
         v: torch.Tensor,
         *,
-        q: torch.Tensor | None = None,
         denoise_step: tuple[int, int] | None = None,
         grouped_tokens: tuple[int, int] | None = None,
         mode: str | None = None,
-        enable_pdl: Optional[bool] = None,
-    ) -> VCAttentionOperands:
-        """Return the operands of one run for ``[B, S, H, D]`` bf16 K/V, and Q
-        under VC-Attention-QK8.
+    ) -> tuple[bool, torch.Tensor]:
+        """Advance the V-Smooth schedule and return ``(v_smoothing, perm)`` for ``v``.
 
         ``denoise_step`` is the sampler's ``(step_index, num_steps)``. Kept
         out of torch.compile so the step index and the k-means refresh do not
         recompile the caller per step. ``grouped_tokens=(start, stop)`` groups
         only that token range. In a joint sequence the range holds the video
         tokens. The other tokens follow in input order. ``None`` groups the
-        whole sequence. Outside the smooth window no tile means are subtracted.
-        A shape with no grouping yet keeps the input order there.
+        whole sequence. Outside the smooth window ``v_smoothing`` is ``False``.
         ``mode`` names the step kind outright for a CUDA graph runner that
-        replays one graph per kind. ``cold`` regroups from the seed rows,
-        ``warm`` refreshes from the current centroids, ``keep`` demeans on the
-        current grouping and ``plain`` runs without tile means. A mode replaces
-        the step in the bookkeeping. A missing grouping starts cold in every
-        mode.
-
-        ``enable_pdl`` launches the preparation kernels with programmatic
-        dependent launch (PDL); each kernel waits in-kernel for the preceding
-        grid before it reads its inputs. ``None`` (default) enables it on
-        devices that support PDL.
+        replays one graph per kind: ``cold`` regroups from the seed rows,
+        ``warm`` refreshes from the current centroids, ``keep`` applies V-smoothing
+        on the current grouping and ``plain`` runs without tile means.
         """
         if grouped_tokens is not None:
             start, stop = grouped_tokens
-            if not 0 <= start < stop <= k.shape[1]:
+            if not 0 <= start < stop <= v.shape[1]:
                 raise ValueError(
                     "grouped_tokens must be a non-empty range within the sequence"
                 )
             grouped_tokens = (int(start), int(stop))
-        key = (k.shape[0], k.shape[1], k.shape[2], grouped_tokens)
+        key = (v.shape[0], v.shape[1], v.shape[2], grouped_tokens)
         entry = self.groupings.get(key)
         smooth = True
         cold = refresh = entry is None
@@ -271,17 +249,40 @@ class VCAttentionPreprocessor:
             # permutation of this generation with zero tile means.
             perm = entry["perm"]
         else:
-            perm = torch.arange(k.shape[1], device=k.device, dtype=torch.int32)
-            perm = perm.view(1, 1, -1).expand(k.shape[0], k.shape[2], -1).contiguous()
-        if q is not None:
-            # The paper's Q/K code type of the device: INT8 on B200, E4M3 elsewhere.
-            quantize = (
-                vc_quantize_int8
-                if vc_qk8_dtype(k.device) is torch.int8
-                else vc_quantize_fp8
-            )
-            return quantize(q, k, v, perm=perm, demean=smooth, enable_pdl=enable_pdl)
-        return vc_quantize(k, v, perm=perm, demean=smooth, enable_pdl=enable_pdl)
+            perm = torch.arange(v.shape[1], device=v.device, dtype=torch.int32)
+            perm = perm.view(1, 1, -1).expand(v.shape[0], v.shape[2], -1).contiguous()
+        return smooth, perm
+
+    @torch.no_grad()
+    @torch.compiler.disable
+    def prepare(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        qk_dtype: torch.dtype | None = None,
+        denoise_step: tuple[int, int] | None = None,
+        grouped_tokens: tuple[int, int] | None = None,
+        mode: str | None = None,
+        enable_pdl: Optional[bool] = None,
+    ) -> VCAttentionOperands:
+        """Advance the V-Smooth schedule and quantize ``(q, k, v)`` via ``vc_quantize``."""
+        v_smoothing, perm = self.step(
+            v,
+            denoise_step=denoise_step,
+            grouped_tokens=grouped_tokens,
+            mode=mode,
+        )
+        return vc_quantize(
+            q,
+            k,
+            v,
+            qk_dtype=qk_dtype,
+            vc_config=VCAttentionConfig(v_smoothing=v_smoothing),
+            perm=perm,
+            enable_pdl=enable_pdl,
+        )
 
 
 def hadamard_matrix(d: int, device: torch.device) -> torch.Tensor:
@@ -311,34 +312,32 @@ def make_seed_rows(
 
 
 @torch.no_grad()
-def quantize_qk8(
+def vc_quantize(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     *,
-    prepare_fn,
-    perm: torch.Tensor | None,
-    kmeans_iters: int,
-    generator: torch.Generator | None,
-    demean: bool,
-    enable_pdl: Optional[bool],
+    qk_dtype: torch.dtype | None = None,
+    vc_config: VCAttentionConfig = _DEFAULT_VC_CONFIG,
+    perm: torch.Tensor | None = None,
+    kmeans_iters: int = VC_KMEANS_ITERS,
+    generator: torch.Generator | None = None,
+    enable_pdl: Optional[bool] = None,
 ) -> VCAttentionOperands:
-    """Turn ``[B, S, H, D]`` bf16/fp16 Q/K/V into VC-Attention-QK8 kernel
-    operands with four CuTe DSL kernels (``prepare_fn``, the E4M3 or INT8
-    ``vc_prepare_*`` of ``prepare``).
+    """Turn ``[B, S, H, D]`` bf16/fp16 Q, K, V into VC-Attention kernel operands.
 
-    Keys are centred by their per-(batch, head) channel mean over tokens
-    (softmax-invariant), permuted with the values, rotated with Q by the
-    normalised Hadamard matrix and quantized to E4M3 with one scale per
-    128-token tile; queries take one E4M3 scale per 128-token block. Values
-    are prepared as in ``vc_quantize``. Requires CUDA bf16/fp16 inputs with
-    head_dim 128.
-
-    ``enable_pdl`` launches the preparation kernels with programmatic
-    dependent launch (PDL); each kernel waits in-kernel for the preceding
-    grid before it reads its inputs. ``None`` (default) enables it on
-    devices that support PDL.
+    * ``qk_dtype`` selects the Q/K representation: ``None`` (or ``q.dtype``)
+      keeps Q and K in bf16/fp16 (QK16), while ``torch.float8_e4m3fn`` or
+      ``torch.int8`` centres K, applies the 128-point Hadamard rotation, and
+      quantizes Q and K with per-128-token block scales (QK8).
+    * ``vc_config`` selects tile means (default), plain E4M3 V
+      (``VCAttentionConfig(v_smoothing=False)``), or V repair
+      (``VCAttentionConfig(repair_tokens=...)``).
+    * ``enable_pdl`` (``None``: where supported) launches the preparation passes
+      with programmatic dependent launch.
     """
+    if not isinstance(vc_config, VCAttentionConfig):
+        raise TypeError("vc_config must be a VCAttentionConfig instance")
     if (
         q.dim() != 4
         or k.shape != v.shape
@@ -351,87 +350,42 @@ def quantize_qk8(
             "q, k, v must be [B, S, H, D] with matching batch, heads, head_dim and dtype"
         )
     validate_prepare_inputs(q)
-    if perm is None:
+    if vc_config.repair_tokens > k.shape[1]:
+        raise ValueError(
+            f"repair_tokens must be <= {k.shape[1]}, got {vc_config.repair_tokens}"
+        )
+    repair = vc_config.repair_tokens > 0
+    resolved_qk_dtype = q.dtype if qk_dtype is None else qk_dtype
+    if resolved_qk_dtype not in (q.dtype, *VC_QK8_DTYPES):
+        raise ValueError(
+            f"qk_dtype must be {q.dtype}, torch.float8_e4m3fn, or torch.int8; "
+            f"got {resolved_qk_dtype}"
+        )
+    from .kernel.prepare import vc_prepare
+
+    if repair:
+        perm = None
+    elif perm is None:
         perm = vc_token_permutation(v, iters=kmeans_iters, generator=generator)[0]
-    q8, k8, v8, q_scale, k_scale, v_scale, mean, mu = prepare_fn(
+    q_out, k_out, v8, q_scale, k_scale, v_scale, mean, mu = vc_prepare(
         q.contiguous(),
         k.contiguous(),
         v.contiguous(),
-        perm,
-        demean=demean,
+        qk_dtype=resolved_qk_dtype,
+        vc_config=vc_config,
+        perm=perm,
         enable_pdl=enable_pdl,
     )
     return VCAttentionOperands(
-        k=k8,
+        q=q_out,
+        k=k_out,
         v=v8,
         v_scale=v_scale,
         mean=mean,
-        mu=mu if demean else None,
+        mu=mu if vc_config.v_smoothing else None,
         perm=perm,
-        demean=demean,
-        q=q8,
-        q_scale=q_scale,
-        k_scale=k_scale,
-    )
-
-
-def quantize_repair(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    prepare_fn,
-    budget: float,
-    q: torch.Tensor | None,
-    enable_pdl: Optional[bool],
-) -> VCAttentionOperands:
-    """Turn ``[B, S, H, D]`` K/V into V repair operands, of VC-Attention-QK8
-    with ``q`` (``prepare_fn``: the E4M3 or INT8 ``vc_prepare_repair*``).
-
-    Values are quantized to E4M3 in input order with one scale per batch,
-    head and channel. The ``budget`` fraction of tokens with the largest
-    residual energy per batch and head gets a repair row, a copy of the key
-    (under QK8 re-centred, rotated and quantized with the repair tile's own
-    scale) with the E4M3 residual of the value.
-
-    ``enable_pdl`` launches the preparation kernels with programmatic
-    dependent launch (PDL); each kernel waits in-kernel for the preceding
-    grid before it reads its inputs. ``None`` (default) enables it on
-    devices that support PDL.
-    """
-    if k.dim() != 4 or k.shape != v.shape or k.dtype != v.dtype:
-        raise ValueError("k and v must be [B, S, H, D] with matching shapes and dtype")
-    if q is not None and (
-        q.dim() != 4
-        or q.shape[0] != k.shape[0]
-        or q.shape[2:] != k.shape[2:]
-        or q.dtype != k.dtype
-    ):
-        raise ValueError(
-            "q must be [B, S, H, D] with the batch, heads, head_dim and dtype of k"
-        )
-    validate_prepare_inputs(k)
-    s_k = k.shape[1]
-    repair_tiles = vc_repair_tiles(s_k, budget)
-    repair_tokens = max(1, round(budget * s_k))
-    q8, k_all, v_all, q_scale, k_scale, v_scale = prepare_fn(
-        None if q is None else q.contiguous(),
-        k.contiguous(),
-        v.contiguous(),
-        repair_tiles=repair_tiles,
-        repair_tokens=repair_tokens,
-        enable_pdl=enable_pdl,
-    )
-    return VCAttentionOperands(
-        k=k_all,
-        v=v_all,
-        v_scale=v_scale,
-        mean=None,
-        mu=None,
-        perm=None,
-        demean=False,
-        repair_tiles=repair_tiles,
-        seq_len_kv=s_k,
-        q=q8,
+        vc_config=vc_config,
+        seq_len_kv=k.shape[1] if repair else None,
         q_scale=q_scale,
         k_scale=k_scale,
     )
@@ -447,151 +401,6 @@ def validate_prepare_inputs(x: torch.Tensor) -> None:
             f"VC-Attention preparation needs CUDA bf16/fp16 inputs with head_dim {VC_HEAD_DIM}, "
             f"got {x.dtype} {tuple(x.shape)} on {x.device}"
         )
-
-
-@torch.no_grad()
-def vc_quantize(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    perm: torch.Tensor | None = None,
-    kmeans_iters: int = VC_KMEANS_ITERS,
-    generator: torch.Generator | None = None,
-    demean: bool = True,
-    enable_pdl: Optional[bool] = None,
-) -> VCAttentionOperands:
-    """Turn ``[B, S, H, D]`` bf16/fp16 K/V into VC-Attention-QK16 kernel
-    operands with two CuTe DSL kernels (``prepare``).
-
-    Keys are permuted with the values and kept in their dtype. Values are
-    permuted, split into 128-token tile means and residuals (``demean=False``
-    keeps the means at zero), and the residuals are quantized to E4M3 with one
-    scale per (batch, head, channel), returned as ``v_scale`` for the run's
-    ``vc`` operands. Pass 1 gathers each permuted tile once, writes the
-    permuted K rows, the V tile mean and residual amax; pass 2 writes the E4M3
-    residuals and the packed bf16 mean operand. Requires CUDA bf16/fp16 inputs
-    with head_dim 128.
-
-    ``enable_pdl`` launches the preparation kernels with programmatic
-    dependent launch (PDL); each kernel waits in-kernel for the preceding
-    grid before it reads its inputs. ``None`` (default) enables it on
-    devices that support PDL.
-    """
-    if k.dim() != 4 or k.shape != v.shape or k.dtype != v.dtype:
-        raise ValueError("k and v must be [B, S, H, D] with matching shapes and dtype")
-    validate_prepare_inputs(k)
-    from .kernel.prepare import vc_prepare
-
-    if perm is None:
-        perm = vc_token_permutation(v, iters=kmeans_iters, generator=generator)[0]
-    k_p, v8, v_scale, mean, mu = vc_prepare(
-        k.contiguous(),
-        v.contiguous(),
-        perm,
-        demean=demean,
-        enable_pdl=enable_pdl,
-    )
-    return VCAttentionOperands(
-        k=k_p,
-        v=v8,
-        v_scale=v_scale,
-        mean=mean,
-        mu=mu if demean else None,
-        perm=perm,
-        demean=demean,
-    )
-
-
-@torch.no_grad()
-def vc_quantize_fp8(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    perm: torch.Tensor | None = None,
-    kmeans_iters: int = VC_KMEANS_ITERS,
-    generator: torch.Generator | None = None,
-    demean: bool = True,
-    enable_pdl: Optional[bool] = None,
-) -> VCAttentionOperands:
-    """``quantize_qk8`` with E4M3 Q/K codes."""
-    from .kernel.prepare import vc_prepare_fp8
-
-    return quantize_qk8(
-        q,
-        k,
-        v,
-        prepare_fn=vc_prepare_fp8,
-        perm=perm,
-        kmeans_iters=kmeans_iters,
-        generator=generator,
-        demean=demean,
-        enable_pdl=enable_pdl,
-    )
-
-
-def vc_quantize_int8(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    perm: torch.Tensor | None = None,
-    kmeans_iters: int = VC_KMEANS_ITERS,
-    generator: torch.Generator | None = None,
-    demean: bool = True,
-    enable_pdl: Optional[bool] = None,
-) -> VCAttentionOperands:
-    """``quantize_qk8`` with INT8 Q/K codes, for the INT8 tensor core of SM100."""
-    from .kernel.prepare import vc_prepare_int8
-
-    return quantize_qk8(
-        q,
-        k,
-        v,
-        prepare_fn=vc_prepare_int8,
-        perm=perm,
-        kmeans_iters=kmeans_iters,
-        generator=generator,
-        demean=demean,
-        enable_pdl=enable_pdl,
-    )
-
-
-def vc_quantize_repair(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    budget: float,
-    q: torch.Tensor | None = None,
-    enable_pdl: Optional[bool] = None,
-) -> VCAttentionOperands:
-    """``quantize_repair`` with E4M3 Q/K codes under QK8."""
-    from .kernel.prepare import vc_prepare_repair
-
-    return quantize_repair(
-        k, v, prepare_fn=vc_prepare_repair, budget=budget, q=q, enable_pdl=enable_pdl
-    )
-
-
-def vc_quantize_repair_int8(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    budget: float,
-    q: torch.Tensor,
-    enable_pdl: Optional[bool] = None,
-) -> VCAttentionOperands:
-    """``quantize_repair`` with INT8 Q/K codes, for the INT8 tensor core of SM100."""
-    from .kernel.prepare import vc_prepare_repair_int8
-
-    return quantize_repair(
-        k,
-        v,
-        prepare_fn=vc_prepare_repair_int8,
-        budget=budget,
-        q=q,
-        enable_pdl=enable_pdl,
-    )
 
 
 @torch.no_grad()
@@ -744,9 +553,5 @@ __all__ = [
     "VCAttentionPreprocessor",
     "hadamard_matrix",
     "vc_quantize",
-    "vc_quantize_fp8",
-    "vc_quantize_int8",
-    "vc_quantize_repair",
-    "vc_quantize_repair_int8",
     "vc_token_permutation",
 ]

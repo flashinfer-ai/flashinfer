@@ -51,11 +51,14 @@ from ...common.tuning import (
 )
 
 from ..vc_attention import (
+    VC_QK8_DTYPES,
     VCAttentionConfig,
     VCAttentionParams,
     validate_vc_params,
     vc_scale_shapes,
 )
+from ..vc_attention.constants import VC_KMEANS_ITERS
+from ..vc_attention.quantization import VCAttentionOperands, vc_quantize
 from flashinfer.utils import resolve_enable_pdl
 
 from flashinfer.api_logging import flashinfer_experimental_api
@@ -141,6 +144,7 @@ class ContextPlanState:
     use_attention_sinks: bool = False
     sage: Optional[SagePreparedScales] = None
     softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+    enable_pdl: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -410,19 +414,13 @@ class BatchPrefillTSWrapper:
             window_left=window_left,
             out_dtype=resolved_out_dtype,
             sage=sage,
+            vc=vc_config,
             has_q_offset=has_q_offset,
         )
         enable_pdl = resolve_enable_pdl(enable_pdl, geometry.device)
         if sage is not None and sage.v_mean and use_attention_sinks:
             raise NotImplementedError(
                 "Sage V-mean restoration does not support attention sinks"
-            )
-        if vc_config is not None and not isinstance(vc_config, VCAttentionConfig):
-            raise TypeError("vc_config must be a VCAttentionConfig instance")
-        if vc_config is not None and (packed_query or mask_type != "dense"):
-            raise ValueError(
-                "vc_config requires a dense contiguous fixed-length plan; VC-Attention "
-                "has no packed, causal or variable-window kernel"
             )
         if vc_config is not None and (lse_mode != "none" or use_attention_sinks):
             # VC uses quantized P sums; ordinary context LSE/sink math does not apply.
@@ -439,7 +437,7 @@ class BatchPrefillTSWrapper:
             raise ValueError(
                 "VC-Attention requires softmax_rescale_threshold_log2 == 0.0"
             )
-        geometry = replace(geometry, vc=vc_config, out_scale_dtype=out_scale_dtype)
+        geometry = replace(geometry, out_scale_dtype=out_scale_dtype)
         if softmax_scale is None:
             softmax_scale = geometry.head_dim**-0.5
         softmax_scale = normalize_scale(softmax_scale, "softmax_scale", geometry.device)
@@ -527,7 +525,7 @@ class BatchPrefillTSWrapper:
                 head_dim=geometry.head_dim_vo or geometry.head_dim,
                 seq_len_q=geometry.max_q_len,
                 num_qo_heads=geometry.num_qo_heads,
-                qk_quant=geometry.qk_dtype in (torch.float8_e4m3fn, torch.int8),
+                qk_quant=geometry.qk_dtype in VC_QK8_DTYPES,
             )
         sage_state = (
             build_context_sage_state(
@@ -563,6 +561,42 @@ class BatchPrefillTSWrapper:
             use_attention_sinks=use_attention_sinks,
             sage=sage_state,
             softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+            enable_pdl=enable_pdl,
+        )
+
+    @flashinfer_experimental_api
+    def prepare_vc(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        perm: Optional[torch.Tensor] = None,
+        kmeans_iters: int = VC_KMEANS_ITERS,
+        generator: Optional[torch.Generator] = None,
+    ) -> VCAttentionOperands:
+        """Prepare VC-Attention operands matching this wrapper's active plan.
+
+        Derives ``qk_dtype``, ``v_smoothing``, ``repair_tokens``, and ``enable_pdl``
+        directly from ``plan()`` so operand preparation stays aligned with the
+        compiled attention kernel.
+        """
+        state = self.plan_state
+        if state is None:
+            raise RuntimeError("plan() must be called before prepare_vc()")
+        vc = state.geometry.vc
+        if vc is None:
+            raise ValueError("prepare_vc() requires a plan built with vc_config")
+        return vc_quantize(
+            q,
+            k,
+            v,
+            qk_dtype=state.geometry.qk_dtype,
+            vc_config=vc,
+            perm=perm,
+            kmeans_iters=kmeans_iters,
+            generator=generator,
+            enable_pdl=state.enable_pdl,
         )
 
     @flashinfer_experimental_api(trace=prims_ts_context_wrapper_trace_dispatch)
@@ -1363,11 +1397,11 @@ def batch_prefill(
         # config, operands with no tile means may be repair operands.
         raise NotImplementedError(
             "batch_prefill does not run V repair operands; plan "
-            "BatchPrefillTSWrapper with VCAttentionConfig(repair_tiles=...), or "
-            "pass vc_config=VCAttentionConfig(demean=False) for plain operands"
+            "BatchPrefillTSWrapper with VCAttentionConfig(repair_tokens=...), or "
+            "pass vc_config=VCAttentionConfig(v_smoothing=False) for plain operands"
         )
     if vc is not None and vc_config is None:
-        vc_config = VCAttentionConfig(demean=vc.tile_means is not None)
+        vc_config = VCAttentionConfig(v_smoothing=vc.tile_means is not None)
     geometry = resolve_geometry(
         q,
         k,
@@ -1377,6 +1411,7 @@ def batch_prefill(
         mask_type=mask_type,
         window_left=window_left,
         out_dtype=resolved_out_dtype,
+        vc=vc_config,
     )
     wrapper = BatchPrefillTSWrapper()
     wrapper.plan(
@@ -1687,16 +1722,9 @@ def get_prims_ts_batch_prefill_workspace_size(
         window_left=window_left,
         out_dtype=resolved_out_dtype,
         sage=sage,
+        vc=vc_config,
         has_q_offset=has_q_offset,
     )
-    if vc_config is not None and not isinstance(vc_config, VCAttentionConfig):
-        raise TypeError("vc_config must be a VCAttentionConfig instance")
-    if vc_config is not None and (packed_query or mask_type != "dense"):
-        raise ValueError(
-            "vc_config requires a dense contiguous fixed-length plan; VC-Attention "
-            "has no packed, causal or variable-window kernel"
-        )
-    geometry = replace(geometry, vc=vc_config)
     _, _, _, _, total_bytes = resolve_context_workspace_layout(geometry)
     return total_bytes
 

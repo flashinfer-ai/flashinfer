@@ -727,7 +727,7 @@ class FmhaTs:
         vc_mu: cute.Tensor | None = None,
         vc_q_scale: cute.Tensor | None = None,
         vc_k_scale: cute.Tensor | None = None,
-        vc_repair_tiles: int = 0,
+        vc_repair_tokens: int = 0,
         sage_scales: cute.Tensor | None = None,
         lse_output: cute.Tensor | None = None,
         attention_sinks: cute.Tensor | None = None,
@@ -1155,7 +1155,7 @@ class FmhaTs:
                 Int32(s_q),
                 sage_scales_iter,
                 Int32(h_kv),
-                vc_repair_tiles,
+                vc_repair_tokens,
                 self.is_persistent,
                 self.is_clc_dynamic,
                 lse_output,
@@ -1220,7 +1220,7 @@ class FmhaTs:
         variable_window_q_stride: Int32,
         sage_scales: cute.Pointer | None,
         num_kv_heads: Int32,
-        vc_repair_tiles: cutlass.Constexpr[int] = 0,
+        vc_repair_tokens: cutlass.Constexpr[int] = 0,
         is_persistent: cutlass.Constexpr[bool] = True,
         is_clc_dynamic: cutlass.Constexpr[bool] = False,
         lse_output: cute.Tensor | None = None,
@@ -1326,7 +1326,7 @@ class FmhaTs:
             tma_mu_desc=tma_mu_desc.get_ptr() if cfg.vc_restores_means else None,
             vc_q_scale=vc_q_scale if cfg.vc_qk8 else None,
             vc_k_scale=vc_k_scale if cfg.vc_qk8 else None,
-            vc_repair_tiles=vc_repair_tiles,
+            vc_repair_tokens=vc_repair_tokens,
             is_persistent=is_persistent,
             is_clc_dynamic=is_clc_dynamic,
             clc_response_ptr=clc_response_ptr,
@@ -1515,7 +1515,7 @@ def build_context_task_manager(
     q_scales: cute.Tensor | None = None,
     k_scales: cute.Tensor | None = None,
     v_scales: cute.Tensor | None = None,
-    vc_repair_tiles: int = 0,
+    vc_repair_tokens: int = 0,
     cum_seqlen_q: cute.Tensor | None,
     cum_seqlen_k: cute.Tensor | None,
     variable_window_token_starts: cute.Tensor | None = None,
@@ -1592,9 +1592,9 @@ def build_context_task_manager(
         VC-Attention-QK8 dequantization scales, one per 128-token Q block and
         per K/V tile, in the flat per-sequence slot order of ``vc_scales``.
         None under QK16.
-    vc_repair_tiles : int
-        VC-Attention repair tiles appended to the K/V sequence, kept out of
-        the softmax denominator. Zero without V repair.
+    vc_repair_tokens : int
+        Valid VC-Attention repair tokens appended to the K/V sequence, kept out
+        of the softmax denominator. Zero without V repair.
     num_kv_tiles : int or Int32
         Number of KV tiles in the loop domain.
     q_offset : int or Int32
@@ -2139,7 +2139,7 @@ def build_context_task_manager(
         smem_p=smem_p0,
         vc_q_scale=vc_q_scale,
         vc_k_scale=vc_k_scale,
-        vc_repair_tiles=vc_repair_tiles,
+        vc_repair_tokens=vc_repair_tokens,
         sage_scales=sage_scales,
         num_kv_heads=num_kv_heads,
         smem_k=smem_kv,
@@ -2249,7 +2249,7 @@ def build_context_task_manager(
             smem_p=smem_p1,
             vc_q_scale=vc_q_scale,
             vc_k_scale=vc_k_scale,
-            vc_repair_tiles=vc_repair_tiles,
+            vc_repair_tokens=vc_repair_tokens,
             sage_scales=sage_scales,
             num_kv_heads=num_kv_heads,
             score_seed_owner=tmem_sp0,
@@ -2810,7 +2810,7 @@ def build_fmha_task_manager(
     tma_mu_desc: cutlass.Pointer | None = None,
     vc_q_scale: cute.Tensor | None = None,
     vc_k_scale: cute.Tensor | None = None,
-    vc_repair_tiles: int = 0,
+    vc_repair_tokens: int = 0,
     sage_scales: cute.Pointer | None = None,
     num_kv_heads: int | Int32 = 0,
     is_persistent: bool = True,
@@ -2899,7 +2899,7 @@ def build_fmha_task_manager(
         q_scales=q_scales,
         k_scales=k_scales,
         v_scales=v_scales,
-        vc_repair_tiles=vc_repair_tiles,
+        vc_repair_tokens=vc_repair_tokens,
         cum_seqlen_q=cum_seqlen_q,
         cum_seqlen_k=cum_seqlen_k,
         variable_window_token_starts=variable_window_token_starts,

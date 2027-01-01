@@ -26,8 +26,8 @@ E4M3 through the ExpCast path in both recipes of the Q/K side:
 * VC-Attention-QK8 (plan ``q_dtype`` E4M3 or INT8) centres K by its per-head
   channel mean, rotates Q and K by the normalised 128-point Hadamard matrix and
   quantizes them with one scale per 128-token Q block and per 128-token K tile.
-  INT8 Q/K is the paper's B200 configuration and needs the INT8 tensor core
-  of SM100; E4M3 Q/K is its B300 configuration.
+  INT8 Q/K uses INT8 tensor cores on SM90, SM100, and SM120; E4M3 Q/K runs on
+  SM103 and other supported architectures.
 
 This module holds what the kernel and the plan need: the tile constants, the
 mean operand shapes, ``VCAttentionConfig`` and ``VCAttentionParams`` with
@@ -44,69 +44,82 @@ scale into ``output_scale``.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import torch
 
+from .constants import (
+    E4M3_MAX,
+    INT8_QK_MAX,
+    VC_COMPUTE_CAPABILITIES,
+    VC_HEAD_DIM,
+    VC_INT8_QK_COMPUTE_CAPABILITIES,
+    VC_K_BLOCK_SIZE,
+    VC_MEAN_GROUP_TILES,
+    VC_MEAN_MMA_K,
+    VC_MEAN_OPERANDS,
+    VC_NON_TCGEN05_COMPUTE_CAPABILITIES,
+    VC_PARAM_DTYPES,
+    VC_QK8_DTYPES,
+)
+
 if TYPE_CHECKING:
     from .quantization import VCAttentionOperands
-
-
-# The head dimension the preparation kernels and the attention plans support.
-VC_HEAD_DIM = 128
-# The K/V tile whose value mean the kernel restores, its only supported size.
-VC_K_BLOCK_SIZE = 128
-# Q tokens per E4M3 Q scale of VC-Attention-QK8, powers of two up to the Q tile.
-# K of the bf16 UMMA mean step, one kind::f16 K step.
-VC_MEAN_MMA_K = 16
-# Mean UMMA steps issued back to back per group of tiles; each tile takes two of a
-# step's 16 K slots (bf16 hi/lo row sum).
-VC_MEAN_OPERANDS = 2
-VC_MEAN_GROUP_TILES = VC_MEAN_OPERANDS * VC_MEAN_MMA_K // 2
-E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
-# Largest magnitude of the symmetric INT8 Q/K code of VC-Attention-QK8 on B200.
-INT8_QK_MAX = float(torch.iinfo(torch.int8).max)
-
-
-VC_PARAM_DTYPES = {
-    "q_scale": torch.float32,
-    "k_scale": torch.float32,
-    "v_scale": torch.float32,
-    "tile_means": torch.bfloat16,
-}
 
 
 @dataclass(frozen=True)
 class VCAttentionConfig:
     """Compile-time VC-Attention recipe of one plan.
 
-    With demean on, the default, the kernel restores the tile means. Each
-    128-token K/V tile stores E4M3 residuals around its bf16 mean and the
-    kernel adds the mean back. With demean off the means are zero and the
-    kernel skips that step. This is the plan for the steps after the V-Smooth
-    window. The demean flag changes per denoising step while a plan is
-    compiled once, so a caller holds one plan of each kind.
+    With ``v_smoothing`` on (the default), the kernel restores the tile means.
+    Each 128-token K/V tile stores E4M3 residuals around its bf16 mean and the
+    kernel adds the mean back. With ``v_smoothing`` off the means are zero and
+    the kernel skips that step. This is the plan for the steps after the
+    V-Smooth window. The ``v_smoothing`` flag changes per denoising step while a
+    plan is compiled once, so a caller holds one plan of each kind.
 
-    A positive repair tile count selects V repair and needs demean off. The
-    preprocessor appends that many 128-row tiles of the largest quantization
-    residuals after the sequence and the kernel adds them to the output. Each
-    repair tile costs one extra K/V tile of attention work. Budgets of two to
-    five percent of the sequence were used so far and the count cannot exceed
-    the number of sequence tiles.
+    A positive ``repair_tokens`` selects V repair and implies
+    ``v_smoothing=False``. The preprocessor appends
+    ``repair_tiles = ceil(repair_tokens / 128)`` 128-row
+    tiles of the largest quantization residuals after the sequence and the
+    kernel adds them to the output. Each repair tile costs one extra K/V tile
+    of attention work. Budgets of two to five percent of the sequence were used
+    so far and ``repair_tiles`` cannot exceed the number of sequence tiles.
+    Slots past ``repair_tokens`` in the final repair tile are masked before
+    softmax max reduction and probability packing so zero-filled unused repair
+    keys cannot affect the row maximum.
 
     Under VC-Attention-QK8, the plan with E4M3 Q and K, every 128-token Q
     block shares one E4M3 Q scale and every 128-token K/V tile one K scale.
     """
 
-    demean: bool = True
-    repair_tiles: int = 0
+    v_smoothing: bool | None = None
+    repair_tokens: int = field(default=0, kw_only=True)
 
     def __post_init__(self) -> None:
-        if self.repair_tiles < 0:
-            raise ValueError(f"repair_tiles must be >= 0, got {self.repair_tiles}")
-        if self.repair_tiles and self.demean:
-            raise ValueError("repair_tiles requires demean=False")
+        if isinstance(self.repair_tokens, bool) or not isinstance(
+            self.repair_tokens, int
+        ):
+            raise TypeError("repair_tokens must be an integer")
+        if self.repair_tokens < 0:
+            raise ValueError(f"repair_tokens must be >= 0, got {self.repair_tokens}")
+        if self.v_smoothing is None:
+            object.__setattr__(self, "v_smoothing", self.repair_tokens == 0)
+        elif not isinstance(self.v_smoothing, bool):
+            raise TypeError("v_smoothing must be a bool or None")
+        if self.repair_tokens and self.v_smoothing:
+            raise ValueError("repair_tokens requires v_smoothing=False")
+
+    @property
+    def repair_tiles(self) -> int:
+        """Number of 128-row repair tiles holding ``repair_tokens``."""
+        return blocks(self.repair_tokens, VC_K_BLOCK_SIZE)
+
+    @property
+    def repair_tail_len(self) -> int:
+        """Valid rows in the last repair tile, or 0 when no repair tile is partial."""
+        return self.repair_tokens % VC_K_BLOCK_SIZE
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -120,8 +133,8 @@ class VCAttentionParams:
     per-channel E4M3 residual scale. ``tile_means`` is the packed bf16 mean
     operand ``[B, Hkv, ceil(num_kv_tiles / 16), 16, 256]`` the preparation
     writes, the means already divided by ``v_scale``. The scale must be positive
-    and finite. The kernel does not check it. A plan with demean off takes no
-    ``tile_means``.
+    and finite. The kernel does not check it. A plan with ``v_smoothing`` off
+    takes no ``tile_means``.
     """
 
     k_scale: torch.Tensor | None = None
@@ -152,7 +165,7 @@ def validate_vc_params(
     if not isinstance(params, VCAttentionParams):
         raise TypeError("vc must be a VCAttentionParams instance")
     if "tile_means" not in expected_shapes and params.tile_means is not None:
-        raise ValueError("tile_means must be None on a plan with demean off")
+        raise ValueError("tile_means must be None on a plan with v_smoothing off")
     for name, expected_shape in expected_shapes.items():
         tensor = getattr(params, name)
         if not isinstance(tensor, torch.Tensor):
@@ -187,23 +200,21 @@ def vc_mean_operand_shape(head_dim: int) -> tuple[int, int]:
 
 
 def vc_qk8_dtype(device: torch.device | int | str) -> torch.dtype:
-    """The Q/K code type of VC-Attention-QK8 on ``device``: INT8 on SM100 (B200),
-    whose tensor core multiplies INT8 codes, and E4M3 on every other Blackwell,
-    as the paper configures B200 and B300. VC plans reject SM107, so the E4M3
-    answer there only names the preparation's code type."""
-    if torch.cuda.get_device_capability(device) == (10, 0):
+    """The Q/K code type of VC-Attention-QK8 on ``device``: INT8 on SM90,
+    SM100, and SM120, whose tensor cores multiply INT8 codes, and E4M3 on
+    SM103 and SM107. VC plans reject SM107, so the E4M3 answer there only
+    names the preparation's code type."""
+    if torch.cuda.get_device_capability(device) in VC_INT8_QK_COMPUTE_CAPABILITIES:
         return torch.int8
     return torch.float8_e4m3fn
 
 
 @torch.no_grad()
 def vc_reference(
-    q: torch.Tensor, ops: VCAttentionOperands, *, sm_scale: float | None = None
+    ops: VCAttentionOperands, *, sm_scale: float | None = None
 ) -> torch.Tensor:  # noqa: D401
-    """fp32 attention of ``q`` over the dequantized VC operands (what the kernel
-    computes, up to E4M3 P rounding), as ``[B, S_q, H, D]`` fp32. Under
-    VC-Attention-QK8 the rotated E4M3 ``ops.q`` and ``ops.k`` are dequantized
-    with their scales and ``q`` is unused."""
+    """fp32 attention over the dequantized VC operands (what the kernel
+    computes, up to E4M3 P rounding), as ``[B, S_q, H, D]`` fp32."""
     b, s_k, h, d = ops.k.shape
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(d)
@@ -218,20 +229,29 @@ def vc_reference(
             -1
         )
     else:
-        q = q.float()
+        q = ops.q.float()
         k = ops.k.float()
     v = ops.v.float() * ops.v_scale.unsqueeze(1)
     repairs_v = ops.repair_tiles > 0
     if repairs_v:
-        # Repair rows add to the numerator only, the zero padding of the partial
-        # last tile is masked, and the denominator runs over the original tokens.
+        # Repair rows add to the numerator only, unused repair slots and the
+        # zero padding of the partial last tile are masked, and the denominator
+        # runs over the original tokens.
         repair = ops.repair_tiles * VC_K_BLOCK_SIZE
         whole = ops.seq_len_kv // VC_K_BLOCK_SIZE * VC_K_BLOCK_SIZE
         end = ops.seq_len_kv + repair
         row = torch.arange(s_k, device=k.device)
         original = (row < whole) | ((row >= whole + repair) & (row < end))
+        invalid = row >= end
+        if ops.repair_tokens <= 0:
+            raise ValueError(
+                "vc_reference requires repair_tokens > 0 when repair_tiles > 0"
+            )
+        invalid = invalid | (
+            (row >= whole + ops.repair_tokens) & (row < whole + repair)
+        )
         scores = torch.einsum("bqhd,bkhd->bhqk", q, k) * sm_scale
-        scores = scores.masked_fill(row >= end, -torch.inf)
+        scores = scores.masked_fill(invalid, -torch.inf)
         weights = torch.exp(scores - scores.amax(dim=-1, keepdim=True))
         out = torch.einsum("bhqk,bkhd->bqhd", weights, v)
         denom = weights[..., original].sum(dim=-1).permute(0, 2, 1)  # [B, Sq, H]
@@ -248,6 +268,14 @@ def vc_reference(
     return torch.einsum("bhqk,bkhd->bqhd", probs, v)
 
 
+def vc_repair_tokens(seq_len_kv: int, budget: float) -> int:
+    """Repair token count for a V repair run: ``budget * seq_len_kv`` rounded,
+    at least one."""
+    if not (0.0 < budget < 1.0):
+        raise ValueError(f"budget must be in (0, 1), got {budget}")
+    return max(1, round(budget * seq_len_kv))
+
+
 def vc_repair_kv_len(seq_len_kv: int, repair_tiles: int) -> int:
     """K/V rows of a V repair run, the sequence zero-padded to whole tiles plus
     the repair tiles."""
@@ -257,9 +285,7 @@ def vc_repair_kv_len(seq_len_kv: int, repair_tiles: int) -> int:
 def vc_repair_tiles(seq_len_kv: int, budget: float) -> int:
     """Repair tiles of a V repair run, whole 128-row tiles holding the selected
     tokens, ``budget`` times the sequence length rounded and at least one."""
-    if not (0.0 < budget < 1.0):
-        raise ValueError(f"budget must be in (0, 1), got {budget}")
-    return blocks(max(1, round(budget * seq_len_kv)), VC_K_BLOCK_SIZE)
+    return blocks(vc_repair_tokens(seq_len_kv, budget), VC_K_BLOCK_SIZE)
 
 
 def vc_scale_shapes(
@@ -295,7 +321,7 @@ def vc_scale_shapes(
             blocks(seq_len_kv, VC_K_BLOCK_SIZE),
         )
     shapes["v_scale"] = (batch_size, num_kv_heads, head_dim)
-    if config.demean:
+    if config.v_smoothing:
         shapes["tile_means"] = (
             batch_size,
             num_kv_heads,
@@ -308,6 +334,10 @@ def vc_scale_shapes(
 __all__ = [
     "E4M3_MAX",
     "INT8_QK_MAX",
+    "VC_COMPUTE_CAPABILITIES",
+    "VC_INT8_QK_COMPUTE_CAPABILITIES",
+    "VC_NON_TCGEN05_COMPUTE_CAPABILITIES",
+    "VC_QK8_DTYPES",
     "vc_qk8_dtype",
     "VC_HEAD_DIM",
     "VC_K_BLOCK_SIZE",
@@ -317,6 +347,7 @@ __all__ = [
     "validate_vc_params",
     "vc_repair_kv_len",
     "vc_repair_tiles",
+    "vc_repair_tokens",
     "vc_mean_group_shape",
     "vc_mean_operand_shape",
     "VC_MEAN_GROUP_TILES",
