@@ -193,6 +193,31 @@ def test_softmax_low_temperature_normalization(shape, per_row_temperature):
     torch.testing.assert_close(probs, expected, atol=1e-6, rtol=0)
 
 
+@pytest.mark.parametrize("vocab_size", [8192, 32768])
+@pytest.mark.parametrize("offset", [0, 4])
+@pytest.mark.parametrize(
+    "temperature,logit0",
+    [(0.1, 1e38), (1.0, float("inf"))],
+)
+def test_softmax_positive_infinity_matches_torch(
+    vocab_size, offset, temperature, logit0
+):
+    # +inf is not the all -inf sentinel: row 0 is NaN like torch, row 1 finite.
+    fin_idx = vocab_size // 2
+    storage = torch.empty(2 * vocab_size + offset, device="cuda:0")
+    logits = storage[offset:].view(2, vocab_size)
+    logits.fill_(-torch.inf)
+    logits[0, 0] = logit0
+    logits[0, fin_idx] = 0.0
+    logits[0, fin_idx + 1] = 0.0
+    logits[1, :] = 0.0
+    probs = flashinfer.sampling.softmax(logits, temperature=temperature)
+    expected = torch.softmax(logits / temperature, dim=-1)
+    assert torch.isnan(expected[0]).all()
+    assert torch.isfinite(probs[1]).all()
+    torch.testing.assert_close(probs, expected, equal_nan=True, atol=1e-6, rtol=0)
+
+
 def test_softmax_rejects_cpu_before_cuda_state(monkeypatch):
     def fail_if_called(*args, **kwargs):
         pytest.fail("CUDA workspace or capability state was accessed for CPU logits")
