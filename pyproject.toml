@@ -135,6 +135,8 @@ exclude = [
 "flashinfer.experimental.sm120_dsa_indexer" = ["csrc/**"]
 # CUDA sources of the experimental SM80-89 DSA indexer, JIT-compiled on first use.
 "flashinfer.experimental.sm80_dsa_indexer" = ["csrc/**"]
+# CUDA sources of the experimental SM90 Mamba2 SSD prefill backend, JIT-compiled on first use.
+"flashinfer.experimental.sm90_ssd_combined" = ["csrc/**", "README.md"]
 # JIT source closure for the experimental SM107 QSA token indexer.
 "flashinfer.experimental.qsa_topk_indexer" = ["csrc/**", "README.md"]
 # JIT source of the experimental SM107 QSA prefill token indexer over flat BF16 keys.

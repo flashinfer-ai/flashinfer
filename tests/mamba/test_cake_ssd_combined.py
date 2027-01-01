@@ -2948,9 +2948,13 @@ def test_source_public_api_signatures_are_stable():
         == expected_run
     )
     # The functional entry inserts the runner-config state dtype before the
-    # caller-owned final states and the state-slot arguments.
+    # caller-owned final states and the state-slot arguments, and appends
+    # backend selection at the end.
     expected_fwd = (
-        expected_run[:-5] + (("state_dtype", positional, None),) + expected_run[-5:]
+        expected_run[:-5]
+        + (("state_dtype", positional, None),)
+        + expected_run[-5:]
+        + (("backend", positional, "auto"),)
     )
     assert _signature_contract(module.ssd_combined_fwd) == expected_fwd
 

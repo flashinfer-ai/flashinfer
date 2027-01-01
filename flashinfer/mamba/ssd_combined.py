@@ -34,11 +34,16 @@ import torch
 from cutlass import Int32
 from cutlass.base_dsl.compiler import GenerateLineInfo  # profiling
 
-from ..api_logging import flashinfer_api
+from ..api_logging import (
+    flashinfer_api,
+    require_experimental_auto_backends,
+    warn_experimental_backend_once,
+)
 from ..gdn_kernels.cute_dsl_cache_naming import persist_cute_dsl_compile
 from ..jit.mamba.seq_chunk_cumsum import gen_seq_chunk_cumsum_module
 from ..trace.templates.mamba import ssd_combined_trace_dispatch
 from ..triton.kernels.ssd_chunk_state import chunk_cumsum_fwd
+from ..utils import is_sm90a_supported
 from .ssd_kernel import SSDKernel
 
 
@@ -1368,8 +1373,9 @@ def ssd_combined_fwd(
     final_state_slots: Optional[torch.Tensor] = None,
     initial_state_flags: Optional[torch.Tensor] = None,
     null_slot_id: int = -1,
+    backend: str = "auto",
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Run the source-built Cake SSDCombined backend.
+    """Run the Mamba2 SSDCombined forward pass.
 
     Args:
         x: BF16 input tensor of shape
@@ -1470,6 +1476,17 @@ def ssd_combined_fwd(
             placeholder block.  When not -1, every state side the call binds
             needs a slot vector (a dense initial or returned final side
             raises ``ValueError``); checkpoint slots equal to it are skipped.
+        backend: Backend selection: ``"auto"`` (default), ``"cake"`` (Blackwell
+            SM100/SM103/SM107/SM110), or ``"sm90_cuda"`` (experimental Hopper
+            SM90a backend under :mod:`flashinfer.experimental.sm90_ssd_combined`).
+            Explicit ``backend="sm90_cuda"`` needs no environment variable and
+            emits :class:`~flashinfer.api_logging.ExperimentalWarning` once;
+            ``backend="auto"`` selects ``"sm90_cuda"`` on SM90a only when
+            ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`` is set.  On
+            ``"sm90_cuda"``, packed-varlen ``cu_seqlens`` / ``seq_idx`` values
+            are preprocessed on-device without host synchronization (for CUDA
+            Graph capture); malformed metadata is memory-safe but yields
+            undefined outputs and final states.
 
     Returns:
         A pair containing the token-major output ``out`` with shape
@@ -1479,8 +1496,12 @@ def ssd_combined_fwd(
         ``return_final_states`` is false.
     """
 
-    _, _, nheads, headdim = x.shape
-    _, _, ngroups, dstate = B.shape
+    if backend not in ("auto", "cake", "sm90_cuda"):
+        raise ValueError(
+            f"ssd_combined_fwd backend must be 'auto', 'cake', or 'sm90_cuda', "
+            f"got {backend!r}"
+        )
+
     if state_dtype is None:
         state_dtype = next(
             (
@@ -1504,6 +1525,86 @@ def ssd_combined_fwd(
             raise ValueError(
                 f"{name} dtype {states.dtype} doesn't match state_dtype {state_dtype}"
             )
+
+    use_sm90_cuda = False
+    if backend == "sm90_cuda" or (
+        backend == "auto"
+        and isinstance(x, torch.Tensor)
+        and x.is_cuda
+        and is_sm90a_supported(x.device)
+    ):
+        from ..experimental.sm90_ssd_combined.support import (
+            sm90_ssd_combined_requirement,
+        )
+
+        supported = sm90_ssd_combined_requirement(
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D=D,
+            z=z,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            initial_states=initial_states,
+            seq_idx=seq_idx,
+            chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
+            seq_chunk_cumsum=seq_chunk_cumsum,
+            update_seq_chunk_cumsum=update_seq_chunk_cumsum,
+            checkpoint_token_indices=checkpoint_token_indices,
+            checkpoint_state_slots=checkpoint_state_slots,
+            checkpoint_states=checkpoint_states,
+            out=out,
+            return_final_states=return_final_states,
+            num_seqs=num_seqs,
+            cu_seqlens=cu_seqlens,
+            state_dtype=state_dtype,
+            final_states=final_states,
+            initial_state_slots=initial_state_slots,
+            final_state_slots=final_state_slots,
+            initial_state_flags=initial_state_flags,
+            null_slot_id=null_slot_id,
+            backend=backend,
+        )
+        if supported:
+            if backend == "auto":
+                require_experimental_auto_backends("ssd_combined_fwd -> sm90_cuda")
+                warn_experimental_backend_once(
+                    "ssd_combined_fwd", "sm90_cuda", automatic=True
+                )
+            else:
+                warn_experimental_backend_once("ssd_combined_fwd", "sm90_cuda")
+            use_sm90_cuda = True
+
+    if use_sm90_cuda:
+        from ..experimental.sm90_ssd_combined import sm90_ssd_combined_fwd
+
+        return sm90_ssd_combined_fwd(
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D=D,
+            z=z,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            initial_states=initial_states,
+            out=out,
+            final_states=final_states,
+            return_final_states=return_final_states,
+            state_dtype=state_dtype,
+            cu_seqlens=cu_seqlens,
+            seq_idx=seq_idx,
+            num_seqs=num_seqs,
+        )
+
+    _, _, nheads, headdim = x.shape
+    _, _, ngroups, dstate = B.shape
     config = _SSDCombinedRunnerConfig(
         chunk_size=128,
         nheads=nheads,
