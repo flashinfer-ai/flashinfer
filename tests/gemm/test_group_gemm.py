@@ -151,6 +151,30 @@ def test_segment_gemm_overwrites_out(backend, column_major, dtype):
     assert torch.equal(out, expected)
 
 
+@pytest.mark.parametrize(
+    "strided_weights,strided_indptr", [(True, False), (False, True), (True, True)]
+)
+def test_segment_gemm_strided_metadata(strided_weights, strided_indptr):
+    ws = torch.empty(32 * 1024 * 1024, dtype=torch.int8, device="cuda:0")
+    wrapper = flashinfer.gemm.SegmentGEMMWrapper(ws)
+    x = torch.ones(6, 128, device="cuda:0", dtype=torch.float16)
+    eye = torch.eye(128, device=x.device, dtype=x.dtype)
+    weights = torch.stack([eye, 2 * eye, 3 * eye])
+    # Backing storage holds valid indices too, so a strided read silently picks wrong entries.
+    indices = torch.tensor([0, 2, 1, 0, 2, 0], device=x.device)[::2]
+    indptr = torch.tensor([0, 1, 2, 6, 3, 6, 6], device=x.device)[::2]
+    result = wrapper.run(
+        x,
+        weights,
+        3,
+        True,
+        seg_indptr=indptr if strided_indptr else indptr.contiguous(),
+        weight_indices=indices if strided_weights else indices.contiguous(),
+    )
+    ref = x.new_tensor([1, 1, 2, 3, 3, 3]).unsqueeze(1).expand_as(x)
+    torch.testing.assert_close(result, ref, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     test_segment_gemm(199, 17, 128, 1024, False, False, torch.float16, "cuda:0", "auto")
     test_segment_gemm(199, 17, 128, 1024, False, True, torch.float16, "cuda:0", "auto")
