@@ -508,6 +508,9 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
 
     setRunnerProfiles(profile_ids, base_activation_type);
 
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<std::uintptr_t>(output.data_ptr()) % 16, 0)
+        << "cutlass_fused_moe output pointer must be 16B-aligned";
+
     auto stream = get_stream(input.device());
 
     WorkspaceInfo workspace_info =
@@ -673,6 +676,9 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
         clamped_relu2_limit, situ_beta, situ_linear_beta);
 
     setRunnerProfiles(profile_ids, base_activation_type);
+
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<std::uintptr_t>(output.data_ptr()) % 16, 0)
+        << "cutlass_fused_moe output pointer must be 16B-aligned";
 
     auto stream = get_stream(input.device());
 

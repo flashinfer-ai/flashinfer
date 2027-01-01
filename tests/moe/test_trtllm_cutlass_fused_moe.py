@@ -5798,6 +5798,146 @@ def test_vectorized_kernel_rejects_misaligned_input():
         )
 
 
+@_CUTLASS_MOE_ARCH_SKIP
+def test_vectorized_kernel_rejects_misaligned_output():
+    """Finalize kernels use vectorized stores that require a 16B-aligned
+    output base; a misaligned output view must fail fast on the host instead
+    of raising an async cudaErrorMisalignedAddress / IMA."""
+    torch.manual_seed(42)
+    m, hidden, inter, e, top_k = 4, 128, 128, 8, 2
+    w31, w2, weights, ids = _small_moe_inputs(m, hidden, inter, e, top_k)
+    x = torch.randn(m, hidden, dtype=torch.bfloat16, device="cuda")
+
+    buf = torch.empty(m * hidden + 8, dtype=torch.bfloat16, device="cuda")
+    out = buf[1 : 1 + m * hidden].view(m, hidden)
+    assert out.is_contiguous() and out.data_ptr() % 16 != 0
+
+    with pytest.raises(Exception, match="16B-aligned"):
+        fused_moe.cutlass_fused_moe(
+            x,
+            ids,
+            weights,
+            w31,
+            w2,
+            torch.bfloat16,
+            quant_scales=None,
+            output=out,
+        )
+
+
+@pytest.mark.skipif(
+    get_compute_capability(torch.device("cuda"))[0] not in (10, 11, 12),
+    reason="NVFP4 CUTLASS MoE requires SM100, SM110, or SM120/SM121",
+)
+@pytest.mark.parametrize(
+    "num_experts,top_k,hidden_size,inter_size,act_type",
+    [
+        (32, 8, 2048, 512, ActivationType.Swiglu),
+        (32, 6, 2816, 1920, ActivationType.Relu2),
+    ],
+)
+def test_moe_nvfp4_cuda_graph_capture_replay(
+    num_experts, top_k, hidden_size, inter_size, act_type
+):
+    """Regression test for issue #2776: NVFP4 cutlass_fused_moe must capture
+    and replay cleanly under CUDA graphs across multiple batch sizes on
+    Blackwell (including GB10 / SM121) with shared graph pool and preallocated
+    output slices."""
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    is_gated = act_type in (ActivationType.Swiglu, ActivationType.Geglu)
+    w1_n = inter_size * 2 if is_gated else inter_size
+
+    w1 = torch.randn((num_experts, w1_n, hidden_size), device=device, dtype=dtype) * 0.1
+    w2 = torch.randn((num_experts, hidden_size, inter_size), device=device, dtype=dtype) * 0.1
+    w1_gs = (448.0 * 6.0) / w1.abs().amax(dim=(1, 2)).float().clamp(min=1e-6)
+    w2_gs = (448.0 * 6.0) / w2.abs().amax(dim=(1, 2)).float().clamp(min=1e-6)
+    w1_q_l, w1_sf_l, w2_q_l, w2_sf_l = [], [], [], []
+    for i in range(num_experts):
+        q, sf = fp4_quantize(w1[i], w1_gs[i : i + 1])
+        w1_q_l.append(q)
+        w1_sf_l.append(sf)
+        q, sf = fp4_quantize(w2[i], w2_gs[i : i + 1])
+        w2_q_l.append(q)
+        w2_sf_l.append(sf)
+    w1_q = torch.stack(w1_q_l).contiguous().view(torch.long)
+    w1_sf = torch.stack(w1_sf_l).view(torch.int32)
+    w2_q = torch.stack(w2_q_l).contiguous().view(torch.long)
+    w2_sf = torch.stack(w2_sf_l).view(torch.int32)
+
+    a1_gs_1d = torch.tensor([1.0], device=device, dtype=torch.float32)
+    a1_gs = torch.tensor(1.0, device=device, dtype=torch.float32)
+    a2_gs = torch.tensor(1.0, device=device, dtype=torch.float32)
+    quant_scales = [
+        a1_gs,
+        w1_sf,
+        1.0 / (a1_gs * w1_gs),
+        a2_gs,
+        w2_sf,
+        1.0 / (a2_gs * w2_gs),
+    ]
+
+    batch_sizes = [64, 32, 16, 8, 4, 2, 1]
+    max_m = max(batch_sizes)
+    ws_bytes = fused_moe.cutlass_fused_moe_workspace_size(
+        max_m,
+        hidden_size,
+        inter_size,
+        num_experts,
+        top_k,
+        x_dtype=torch.uint8,
+        weight_dtype=torch.long,
+        output_dtype=dtype,
+        activation_type=act_type,
+    )
+    ws = torch.empty(ws_bytes, device=device, dtype=torch.uint8)
+    big_x = torch.randn((max_m, hidden_size), device=device, dtype=dtype) * 0.1
+    big_out = torch.empty((max_m, hidden_size), device=device, dtype=dtype)
+    big_exp = torch.randint(0, num_experts, (max_m, top_k), device=device, dtype=torch.int32)
+    big_sc = torch.full((max_m, top_k), 1.0 / top_k, device=device, dtype=torch.float32)
+
+    pool = torch.cuda.graph_pool_handle()
+    for m in batch_sizes:
+        h, sf = fp4_quantize(big_x[:m], a1_gs_1d)
+        out = big_out[:m]
+        exp = big_exp[:m]
+        sc = big_sc[:m]
+
+        out_ref = torch.empty((m, hidden_size), device=device, dtype=dtype)
+        fused_moe.cutlass_fused_moe(
+            h, exp, sc, w1_q, w2_q, dtype,
+            quant_scales=quant_scales, input_sf=sf, output=out_ref,
+            activation_type=act_type, workspace_buffer=ws,
+        )
+        torch.cuda.synchronize()
+
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            fused_moe.cutlass_fused_moe(
+                h, exp, sc, w1_q, w2_q, dtype,
+                quant_scales=quant_scales, input_sf=sf, output=out,
+                activation_type=act_type, workspace_buffer=ws,
+            )
+        torch.cuda.current_stream().wait_stream(s)
+        torch.cuda.synchronize()
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, pool=pool):
+            fused_moe.cutlass_fused_moe(
+                h, exp, sc, w1_q, w2_q, dtype,
+                quant_scales=quant_scales, input_sf=sf, output=out,
+                activation_type=act_type, workspace_buffer=ws,
+            )
+        torch.cuda.synchronize()
+        out.zero_()
+        g.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out, out_ref, rtol=0, atol=0)
+
+
+
 def _load_prequant_scale_test_module():
     from flashinfer.jit import env as jit_env
     from flashinfer.jit.core import gen_jit_spec
