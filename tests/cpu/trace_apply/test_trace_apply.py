@@ -14,6 +14,7 @@ Two layers, one file:
 
 from __future__ import annotations
 
+import functools
 import importlib
 
 import pytest
@@ -211,7 +212,7 @@ def test_stateful_plan_run_namespace_and_candidate_kwargs():
 
 @pytest.mark.cpu_only
 def test_mla_stateful_adapter_recovers_moved_wrapper_plan_state():
-    from flashinfer.trace_apply.plan_capture import adapter_for
+    from flashinfer.trace_apply.plan_capture import adapter_for, stash_plan_kwargs
 
     moved = "flashinfer.mla._batch_mla._wrapper.BatchMLAPagedAttentionWrapper.run"
     import flashinfer.mla  # noqa: F401  # Registers the moved wrapper trace.
@@ -239,6 +240,14 @@ def test_mla_stateful_adapter_recovers_moved_wrapper_plan_state():
     assert candidate_kwargs["kv_indptr"].tolist() == [0, 1, 2]
     assert candidate_kwargs["kv_indices"].tolist() == [3, 4]
     assert candidate_kwargs["sm_scale"] == 0.125
+
+    # A replan that sets the attributes without a recorded plan(), as
+    # fast_decode_plan() does: its scale of None is not an earlier plan's scale.
+    wrapper = _Wrapper()
+    wrapper._sm_scale = None
+    stash_plan_kwargs(wrapper, {"sm_scale": 0.5})
+    namespace = build_ns((wrapper, q_nope, q_pe, ckv_cache, kpe_cache), {})
+    assert "sm_scale" not in adapt.build_candidate_kwargs(template, namespace)
 
 
 @pytest.mark.cpu_only
@@ -1825,3 +1834,1071 @@ def test_trtllm_moe_apply_keeps_original_for_num_active_tokens(monkeypatch):
     getattr(core, attr)(**call_kwargs, num_active_tokens=count)
     assert calls == ["solution", "original"]
     assert ta.stats().get(MOE_FP8_API, {}).get("fallback_num_active_tokens", 0) == 1
+
+
+@pytest.mark.cpu_only
+def test_compiled_solution_keeps_original_for_cpu_operands(monkeypatch):
+    """A CUDA-language solution is a GPU kernel, so a call with host tensors
+    keeps the original API instead of handing them to the solution."""
+    calls = []
+
+    def cpu_original(input, weight, *args, **kwargs):
+        calls.append("original")
+        return input - 1.0
+
+    def kernel(*args):
+        calls.append("solution")
+
+    monkeypatch.setattr(fnorm, "rmsnorm", cpu_original)
+    sol = Solution.from_dict(
+        {
+            "name": "cuda_rms",
+            "definition": "rmsnorm_h16",
+            "author": "tester",
+            "spec": {
+                "language": "cuda",
+                "target_hardware": ["sm100"],
+                "entry_point": "main.cu::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cu", "content": "// not built\n"}],
+        }
+    )
+    # Stand the built kernel in, as a sealed-package loader does.
+    ta.register_preloaded("rmsnorm_h16", "cuda_rms", kernel)
+    try:
+        assert ta.enable_apply({"rmsnorm_h16": sol})
+        out = flashinfer.norm.rmsnorm(torch.ones(4, 16), torch.ones(16))
+    finally:
+        ta.unregister_preloaded("rmsnorm_h16", "cuda_rms")
+    assert calls == ["original"]
+    assert torch.equal(out, torch.zeros(4, 16))
+
+
+@pytest.mark.cpu_only
+def test_compiled_solution_is_not_loaded_for_cpu_operands(monkeypatch):
+    """A call with host tensors falls back before a CUDA solution is loaded."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import flashinfer.trace_apply.apply as apply_mod
+
+    calls = []
+
+    def cpu_original(input, weight, *args, **kwargs):
+        calls.append("original")
+        return input - 1.0
+
+    def no_build(solution):
+        calls.append("load")
+        return lambda *args: calls.append("solution")
+
+    monkeypatch.setattr(fnorm, "rmsnorm", cpu_original)
+    monkeypatch.setattr(apply_mod, "load_solution", no_build)
+    sol = Solution.from_dict(
+        {
+            "name": "cuda_rms_unbuilt",
+            "definition": "rmsnorm_h16",
+            "author": "tester",
+            "spec": {
+                "language": "cuda",
+                "target_hardware": ["sm100"],
+                "entry_point": "main.cu::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cu", "content": "// not built\n"}],
+        }
+    )
+    assert ta.enable_apply({"rmsnorm_h16": sol})
+    flashinfer.norm.rmsnorm(torch.ones(4, 16), torch.ones(16))
+    assert calls == ["original"]
+    # Control: the same call on fake CUDA operands goes through the patched loader.
+    with FakeTensorMode():
+        x = torch.empty(4, 16, device="cuda:0")
+        w = torch.empty(16, device="cuda:0")
+    flashinfer.norm.rmsnorm(x, w)
+    assert calls == ["original", "load", "solution"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("language", ["triton", "cutedsl", "cutile", "tilelang"])
+def test_gpu_kernel_language_solution_keeps_original_for_cpu_operands(
+    monkeypatch, language
+):
+    """Triton, CuTe DSL, cuTile and TileLang solutions are Python modules that
+    run GPU kernels. Their language is not Python, so host tensors keep the
+    original API for them too."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import flashinfer.trace_apply.apply as apply_mod
+
+    calls = []
+
+    def cpu_original(input, weight, *args, **kwargs):
+        calls.append("original")
+        return input - 1.0
+
+    def no_build(solution):
+        calls.append("load")
+        return lambda *args, **kwargs: calls.append("solution")
+
+    monkeypatch.setattr(fnorm, "rmsnorm", cpu_original)
+    monkeypatch.setattr(apply_mod, "load_solution", no_build)
+    sol = Solution.from_dict(
+        {
+            "name": f"{language}_rms",
+            "definition": "rmsnorm_h16",
+            "author": "tester",
+            "spec": {
+                "language": language,
+                "target_hardware": ["sm100"],
+                "entry_point": "main.py::run",
+            },
+            "sources": [{"path": "main.py", "content": "# not loaded\n"}],
+        }
+    )
+    assert ta.enable_apply({"rmsnorm_h16": sol})
+    out = flashinfer.norm.rmsnorm(torch.ones(4, 16), torch.ones(16))
+    assert calls == ["original"]
+    assert torch.equal(out, torch.zeros(4, 16))
+    # Control: the same call on fake CUDA operands goes through the patched loader.
+    with FakeTensorMode():
+        x = torch.empty(4, 16, device="cuda:0")
+        w = torch.empty(16, device="cuda:0")
+    flashinfer.norm.rmsnorm(x, w)
+    assert calls == ["original", "load", "solution"]
+
+
+@pytest.mark.cpu_only
+def test_cpp_solution_still_runs_on_host_tensors(monkeypatch):
+    """A C++ (cpp) solution can be built for the host, so a call with host
+    tensors still runs it."""
+    calls = []
+
+    def cpu_original(input, weight, *args, **kwargs):
+        calls.append("original")
+        return input - 1.0
+
+    def kernel(*args):
+        calls.append("solution")
+
+    monkeypatch.setattr(fnorm, "rmsnorm", cpu_original)
+    sol = Solution.from_dict(
+        {
+            "name": "cpp_rms",
+            "definition": "rmsnorm_h16",
+            "author": "tester",
+            "spec": {
+                "language": "cpp",
+                "target_hardware": ["cpu"],
+                "entry_point": "main.cpp::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cpp", "content": "// not built\n"}],
+        }
+    )
+    ta.register_preloaded("rmsnorm_h16", "cpp_rms", kernel)
+    try:
+        assert ta.enable_apply({"rmsnorm_h16": sol})
+        flashinfer.norm.rmsnorm(torch.ones(4, 16), torch.ones(16))
+    finally:
+        ta.unregister_preloaded("rmsnorm_h16", "cpp_rms")
+    assert calls == ["solution"]
+
+
+@pytest.mark.cpu_only
+def test_kept_wrapper_keeps_original_for_cpu_operands_after_disable(monkeypatch):
+    """A wrapper kept across disable_apply() still serves the entry it cached;
+    a call with host tensors keeps the original API there too."""
+    calls = []
+
+    def original(input, weight, *args, **kwargs):
+        calls.append("original")
+        return input - 1.0
+
+    def kernel(*args):
+        calls.append("solution")
+
+    monkeypatch.setattr(fnorm, "rmsnorm", original)
+    sol = Solution.from_dict(
+        {
+            "name": "cuda_rms_kept",
+            "definition": "rmsnorm_h16",
+            "author": "tester",
+            "spec": {
+                "language": "cuda",
+                "target_hardware": ["sm100"],
+                "entry_point": "main.cu::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cu", "content": "// not built\n"}],
+        }
+    )
+    ta.register_preloaded("rmsnorm_h16", "cuda_rms_kept", kernel)
+    try:
+        assert ta.enable_apply({"rmsnorm_h16": sol})
+        api = flashinfer.norm.rmsnorm
+        # A call whose operands pass the device check caches the entry.
+        with pytest.MonkeyPatch.context() as on_cuda:
+            on_cuda.setattr(
+                "flashinfer.trace_apply.apply._has_non_cuda_operand",
+                lambda *args: False,
+            )
+            api(torch.ones(4, 16), torch.ones(16))
+        assert calls == ["solution"]
+        ta.disable_apply()
+        calls.clear()
+        api(torch.ones(4, 16), torch.ones(16))
+    finally:
+        ta.unregister_preloaded("rmsnorm_h16", "cuda_rms_kept")
+    assert calls == ["original"]
+
+
+@pytest.mark.cpu_only
+def test_kept_wrapper_fallback_does_not_mark_a_later_mapping(monkeypatch, caplog):
+    """A wrapper kept across disable_apply() serves no mapping. Its fallback
+    for host tensors does not mark the name of a later enable_apply() as
+    matched. So that mapping's disable_apply() still reports it."""
+    import logging
+
+    def original(input, weight, *args, **kwargs):
+        return input - 1.0
+
+    def kernel(*args):
+        pass
+
+    def cuda_solution(name):
+        return Solution.from_dict(
+            {
+                "name": name,
+                "definition": "rmsnorm_h16",
+                "author": "tester",
+                "spec": {
+                    "language": "cuda",
+                    "target_hardware": ["sm100"],
+                    "entry_point": "main.cu::run",
+                    "destination_passing_style": True,
+                },
+                "sources": [{"path": "main.cu", "content": "// not built\n"}],
+            }
+        )
+
+    monkeypatch.setattr(fnorm, "rmsnorm", original)
+    ta.register_preloaded("rmsnorm_h16", "cuda_rms_first", kernel)
+    try:
+        assert ta.enable_apply({"rmsnorm_h16": cuda_solution("cuda_rms_first")})
+        kept = flashinfer.norm.rmsnorm
+        with pytest.MonkeyPatch.context() as on_cuda:
+            on_cuda.setattr(
+                "flashinfer.trace_apply.apply._has_non_cuda_operand",
+                lambda *args: False,
+            )
+            kept(torch.ones(4, 16), torch.ones(16))
+        ta.disable_apply()
+        assert ta.enable_apply({"rmsnorm_h16": cuda_solution("cuda_rms_second")})
+        kept(torch.ones(4, 16), torch.ones(16))
+        with caplog.at_level(logging.WARNING, logger="flashinfer.trace_apply"):
+            ta.disable_apply()
+    finally:
+        ta.unregister_preloaded("rmsnorm_h16", "cuda_rms_first")
+    assert "rmsnorm_h16" in caplog.text
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("host", ["none", "k", "v", "both"])
+def test_compiled_solution_keeps_original_for_cpu_tensor_in_tuple_input(
+    monkeypatch, tmp_path, host
+):
+    """A host tensor inside a tuple input, here the (k_cache, v_cache) paged KV
+    cache of MultiLevelCascadeAttentionWrapper.run, keeps the original API even
+    when q is on CUDA. With both caches on CUDA the call runs the solution."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import flashinfer.cascade as fcascade
+
+    calls = []
+
+    def original(self, q, paged_kv_cache, *args, **kwargs):
+        calls.append("original")
+
+    def kernel(*args):
+        calls.append("solution")
+
+    cache_shape = (3, 16, 2, 64)  # pages, page size, KV heads, head dim
+    with FakeTensorMode():
+        q = torch.empty(5, 4, 64, device="cuda:0")
+        cuda_k = torch.empty(cache_shape, device="cuda:0")
+        cuda_v = torch.empty(cache_shape, device="cuda:0")
+    cache = (
+        torch.empty(cache_shape) if host in ("k", "both") else cuda_k,
+        torch.empty(cache_shape) if host in ("v", "both") else cuda_v,
+    )
+    wrapper = fcascade.MultiLevelCascadeAttentionWrapper.__new__(
+        fcascade.MultiLevelCascadeAttentionWrapper
+    )
+    # The name a caller gets from tracing the all-CUDA call.
+    name = flashinfer.fi_trace(
+        wrapper.run, tmp_path, q=q, paged_kv_cache=(cuda_k, cuda_v)
+    )["name"]
+    monkeypatch.setattr(fcascade.MultiLevelCascadeAttentionWrapper, "run", original)
+    sol = Solution.from_dict(
+        {
+            "name": "cuda_cascade",
+            "definition": name,
+            "author": "tester",
+            "spec": {
+                "language": "cuda",
+                "target_hardware": ["sm100"],
+                "entry_point": "main.cu::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cu", "content": "// not built\n"}],
+        }
+    )
+    ta.register_preloaded(name, "cuda_cascade", kernel)
+    try:
+        assert ta.enable_apply({name: sol})
+        wrapper.run(q, cache)
+    finally:
+        ta.unregister_preloaded(name, "cuda_cascade")
+    assert calls == (["solution"] if host == "none" else ["original"])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cache_on", ["cuda_tuple", "cpu_single"])
+def test_compiled_solution_keeps_original_for_single_cpu_tensor_in_split_input(
+    monkeypatch, cache_on
+):
+    """A template may split one parameter into tuple entries (tuple_idx), as the
+    paged-decode k_cache/v_cache do, while the API also takes one tensor there.
+    A CPU tensor passed that way keeps the original API; the (k, v) tuple on
+    CUDA reaches the solution with both entries."""
+    from types import SimpleNamespace
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import flashinfer.trace_apply.apply as apply_module
+    from flashinfer.trace.template import Const, Tensor, TraceTemplate
+
+    calls = []
+
+    def original(q, cache, out=None):
+        calls.append("original")
+
+    def kernel(*args):
+        calls.append(("solution", args[1:3]))
+
+    template = TraceTemplate(
+        op_type="synthetic_split_cache",
+        name_prefix="synthetic_split_cache",
+        axes={"width": Const(abbrev="w")},
+        inputs={
+            "q": Tensor(["width"]),
+            "k": Tensor(["width"], param="cache", tuple_idx=0),
+            "v": Tensor(["width"], param="cache", tuple_idx=1),
+        },
+        outputs={"output": Tensor(["width"], dtype_from="q")},
+    )
+    owner = SimpleNamespace(run=original)
+    fi_api = "tests.synthetic_split_cache.run"
+    monkeypatch.setattr(
+        apply_module, "_registry_by_fi_api", lambda: {fi_api: (original, [template])}
+    )
+    monkeypatch.setattr(apply_module, "_resolve_target", lambda _fi_api: (owner, "run"))
+    monkeypatch.setattr(apply_module, "_build_alias_map", lambda: {})
+    with FakeTensorMode():
+        q = torch.empty(4, device="cuda:0")
+        cuda_k = torch.empty(4, device="cuda:0")
+        cuda_v = torch.empty(4, device="cuda:0")
+    cache = (cuda_k, cuda_v) if cache_on == "cuda_tuple" else torch.empty(2, 4)
+    name = "synthetic_split_cache_w4"
+    sol = Solution.from_dict(
+        {
+            "name": "cuda_split",
+            "definition": name,
+            "author": "tester",
+            "spec": {
+                "language": "cuda",
+                "target_hardware": ["sm100"],
+                "entry_point": "main.cu::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cu", "content": "// not built\n"}],
+        }
+    )
+    ta.register_preloaded(name, "cuda_split", kernel)
+    try:
+        assert ta.enable_apply({name: sol})
+        owner.run(q, cache)
+    finally:
+        ta.unregister_preloaded(name, "cuda_split")
+    if cache_on == "cuda_tuple":
+        assert len(calls) == 1 and calls[0][0] == "solution"
+        assert calls[0][1][0] is cuda_k and calls[0][1][1] is cuda_v
+    else:
+        assert calls == ["original"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("out_on", ["cuda", "cpu"])
+def test_compiled_solution_keeps_original_for_cpu_destination_buffer(
+    monkeypatch, out_on
+):
+    """A host ``out`` buffer keeps the original API even when every input is on
+    CUDA. With ``out`` on CUDA the call runs the solution."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    calls = []
+
+    def original(input, weight, eps=1e-6, out=None, *args, **kwargs):
+        calls.append("original")
+        return out
+
+    def kernel(*args):
+        calls.append("solution")
+
+    monkeypatch.setattr(fnorm, "rmsnorm", original)
+    sol = Solution.from_dict(
+        {
+            "name": "cuda_rms_out",
+            "definition": "rmsnorm_h16",
+            "author": "tester",
+            "spec": {
+                "language": "cuda",
+                "target_hardware": ["sm100"],
+                "entry_point": "main.cu::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cu", "content": "// not built\n"}],
+        }
+    )
+    with FakeTensorMode():
+        x = torch.empty(4, 16, device="cuda:0")
+        w = torch.empty(16, device="cuda:0")
+        cuda_out = torch.empty(4, 16, device="cuda:0")
+    out = cuda_out if out_on == "cuda" else torch.empty(4, 16)
+    ta.register_preloaded("rmsnorm_h16", "cuda_rms_out", kernel)
+    try:
+        assert ta.enable_apply({"rmsnorm_h16": sol})
+        flashinfer.norm.rmsnorm(x, w, out=out)
+    finally:
+        ta.unregister_preloaded("rmsnorm_h16", "cuda_rms_out")
+    assert calls == (["solution"] if out_on == "cuda" else ["original"])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("q_on", ["cuda", "cpu"])
+def test_compiled_solution_runs_with_plan_metadata_on_the_host(monkeypatch, q_on):
+    """plan() takes its index metadata on the host, so a host indptr passed to
+    plan() still runs the registered solution, which gets the wrapper's device
+    copy. A host data operand of run() still keeps the original API."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import flashinfer.trace_apply.apply as apply_module
+    from flashinfer.trace.template import Const, Tensor, TraceTemplate
+    from flashinfer.trace_apply import plan_capture
+    from flashinfer.trace_apply.plan_capture import StatefulAdapter
+
+    calls = []
+    with FakeTensorMode():
+        device_buf = torch.empty(3, dtype=torch.int32, device="cuda:0")
+
+    class Owner:
+        def plan(self, indptr):
+            self._indptr_buf = device_buf
+
+        def run(self, q, out=None):
+            calls.append("original")
+
+    original = Owner.run
+
+    def kernel(*args):
+        calls.append("solution")
+
+    template = TraceTemplate(
+        op_type="synthetic_planned",
+        name_prefix="synthetic_planned",
+        axes={"width": Const(abbrev="w")},
+        inputs={
+            "q": Tensor(["width"]),
+            "kv_indptr": Tensor(["len_indptr"], dtype="int32", optional=True),
+        },
+        outputs={"output": Tensor(["width"], dtype_from="q")},
+    )
+    fi_api = "tests.synthetic_planned.Owner.run"
+    adapter = StatefulAdapter(
+        plan_attr="plan",
+        plan_inputs={"kv_indptr": "indptr"},
+        device_attrs={"kv_indptr": "_indptr_buf"},
+    )
+    monkeypatch.setattr(
+        apply_module, "_registry_by_fi_api", lambda: {fi_api: (original, [template])}
+    )
+    monkeypatch.setattr(apply_module, "_resolve_target", lambda _fi_api: (Owner, "run"))
+    monkeypatch.setattr(apply_module, "_build_alias_map", lambda: {})
+    monkeypatch.setattr(plan_capture, "is_stateful", lambda name: name == fi_api)
+    monkeypatch.setattr(plan_capture, "adapter_for", lambda _name: adapter)
+    if q_on == "cuda":
+        with FakeTensorMode():
+            q = torch.empty(4, device="cuda:0")
+    else:
+        q = torch.empty(4)
+    name = "synthetic_planned_w4"
+    sol = Solution.from_dict(
+        {
+            "name": "cuda_planned",
+            "definition": name,
+            "author": "tester",
+            "spec": {
+                "language": "cuda",
+                "target_hardware": ["sm100"],
+                "entry_point": "main.cu::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cu", "content": "// not built\n"}],
+        }
+    )
+    ta.register_preloaded(name, "cuda_planned", kernel)
+    try:
+        assert ta.enable_apply({name: sol})
+        owner = Owner()
+        owner.plan(torch.zeros(3, dtype=torch.int32))  # host indptr, as plan() allows
+        owner.run(q)
+    finally:
+        ta.unregister_preloaded(name, "cuda_planned")
+    assert calls == (["solution"] if q_on == "cuda" else ["original"])
+
+
+@pytest.mark.cpu_only
+def test_host_operand_fallback_counts_as_a_match(monkeypatch, caplog):
+    """A call that matched a registered solution's name but kept the original
+    API for its host operands is a match: disable_apply() does not report the
+    solution as never matched."""
+    import logging
+
+    def cpu_original(input, weight, *args, **kwargs):
+        return input - 1.0
+
+    monkeypatch.setattr(fnorm, "rmsnorm", cpu_original)
+    sol = Solution.from_dict(
+        {
+            "name": "cuda_rms_matched",
+            "definition": "rmsnorm_h16",
+            "author": "tester",
+            "spec": {
+                "language": "cuda",
+                "target_hardware": ["sm100"],
+                "entry_point": "main.cu::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cu", "content": "// not built\n"}],
+        }
+    )
+    assert ta.enable_apply({"rmsnorm_h16": sol})
+    flashinfer.norm.rmsnorm(torch.ones(4, 16), torch.ones(16))
+    with caplog.at_level(logging.WARNING, logger="flashinfer.trace_apply"):
+        ta.disable_apply()
+    assert "rmsnorm_h16" not in caplog.text
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("q_on", ["cuda", "cpu"])
+def test_host_scalar_tensor_input_still_reaches_the_solution(monkeypatch, q_on):
+    """An input the template declares as a scalar (a scale) may come as a
+    one-element host tensor, which the API accepts, so the call still runs
+    the solution. A host ``q`` operand still keeps the original API."""
+    from types import SimpleNamespace
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import flashinfer.trace_apply.apply as apply_module
+    from flashinfer.trace.template import Const, Scalar, Tensor, TraceTemplate
+
+    calls = []
+
+    def original(q, scale, out=None):
+        calls.append("original")
+
+    def kernel(*args):
+        calls.append("solution")
+
+    template = TraceTemplate(
+        op_type="synthetic_scaled",
+        name_prefix="synthetic_scaled",
+        axes={"width": Const(abbrev="w")},
+        inputs={"q": Tensor(["width"]), "scale": Scalar("float32")},
+        outputs={"output": Tensor(["width"], dtype_from="q")},
+    )
+    owner = SimpleNamespace(run=original)
+    fi_api = "tests.synthetic_scaled.run"
+    monkeypatch.setattr(
+        apply_module, "_registry_by_fi_api", lambda: {fi_api: (original, [template])}
+    )
+    monkeypatch.setattr(apply_module, "_resolve_target", lambda _fi_api: (owner, "run"))
+    monkeypatch.setattr(apply_module, "_build_alias_map", lambda: {})
+    if q_on == "cuda":
+        with FakeTensorMode():
+            q = torch.empty(4, device="cuda:0")
+    else:
+        q = torch.empty(4)
+    name = "synthetic_scaled_w4"
+    sol = Solution.from_dict(
+        {
+            "name": "cuda_scaled",
+            "definition": name,
+            "author": "tester",
+            "spec": {
+                "language": "cuda",
+                "target_hardware": ["sm100"],
+                "entry_point": "main.cu::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cu", "content": "// not built\n"}],
+        }
+    )
+    ta.register_preloaded(name, "cuda_scaled", kernel)
+    try:
+        assert ta.enable_apply({name: sol})
+        owner.run(q, torch.ones(1))  # the scale as a one-element host tensor
+    finally:
+        ta.unregister_preloaded(name, "cuda_scaled")
+    assert calls == (["solution"] if q_on == "cuda" else ["original"])
+
+
+@pytest.mark.cpu_only
+def test_plan_namespace_keys_match_augment_namespace():
+    """plan_namespace_keys names every key augment_namespace fills from a
+    planned wrapper, for each stateful API, so the device check skips each
+    plan-derived input."""
+    from flashinfer.trace_apply import plan_capture
+
+    class Owner:
+        pass
+
+    assert plan_capture.STATEFUL_ADAPTERS
+    for fi_api, adapter in plan_capture.STATEFUL_ADAPTERS.items():
+        owner = Owner()
+        for attr in adapter.self_attrs.values():
+            setattr(owner, attr, object())
+        plan_capture.stash_plan_kwargs(
+            owner, {param: object() for param in adapter.plan_inputs.values()}
+        )
+        filled = plan_capture.augment_namespace(adapter, None, {}, owner)
+        assert set(filled) == plan_capture.plan_namespace_keys(adapter, None), fi_api
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "language, plan_device, plan_dtype, invariant, buf_len, graph",
+    [
+        ("cuda", "cpu", torch.int32, False, 3, False),
+        ("cpp", "cpu", torch.int32, False, 3, False),
+        ("cuda", "cuda:1", torch.int32, False, 3, False),
+        ("cuda", "cpu", torch.int64, False, 3, False),
+        ("cuda", "cuda:1", torch.int32, True, 3, False),
+        ("cuda", "cpu", torch.int32, False, 8, False),
+        ("cuda", "cpu", torch.int32, False, 3, True),
+    ],
+)
+def test_gpu_kernel_gets_device_copy_of_host_plan_metadata(
+    monkeypatch, language, plan_device, plan_dtype, invariant, buf_len, graph
+):
+    """A prefill wrapper's plan() copies host index metadata, or metadata on
+    another GPU, to its device. A CUDA solution gets that device copy. If the
+    wrapper keeps it in another dtype (int64 metadata kept as int32) or in a
+    longer buffer, or is in CUDA-graph mode, the call keeps the original API. A
+    batch-invariant wrapper's plan() leaves that buffer stale, so there the
+    call keeps the original API too. A C++ solution gets the tensor passed to
+    plan()."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import flashinfer.trace_apply.apply as apply_module
+    from flashinfer.trace.template import Const, Tensor, TraceTemplate
+    from flashinfer.trace_apply import plan_capture
+    from flashinfer.trace_apply.plan_capture import StatefulAdapter
+
+    received = []
+    fake = FakeTensorMode()
+    with fake:
+        q = torch.empty(4, device="cuda:0")
+        device_buf = torch.empty(buf_len, dtype=torch.int32, device="cuda:0")
+
+    class Owner:
+        device = "cuda:0"
+        _batch_invariant = object() if invariant else None
+        _use_cuda_graph = (
+            1 if graph else False
+        )  # the constructors accept any truthy value
+
+        def plan(self, indptr):
+            # A device copy; in CUDA-graph mode a preallocated buffer.
+            self._indptr_buf = device_buf
+
+        def run(self, q, out=None):
+            received.append("original")
+
+    original = Owner.run
+
+    def kernel(*args):
+        received.append(args[1])
+
+    template = TraceTemplate(
+        op_type="synthetic_device_planned",
+        name_prefix="synthetic_device_planned",
+        axes={"width": Const(abbrev="w")},
+        inputs={
+            "q": Tensor(["width"]),
+            "kv_indptr": Tensor(["len_indptr"], dtype="int32", optional=True),
+        },
+        outputs={"output": Tensor(["width"], dtype_from="q")},
+    )
+    fi_api = "tests.synthetic_device_planned.Owner.run"
+    adapter = StatefulAdapter(
+        plan_attr="plan",
+        plan_inputs={"kv_indptr": "indptr"},
+        device_attrs={"kv_indptr": "_indptr_buf"},
+    )
+    monkeypatch.setattr(
+        apply_module, "_registry_by_fi_api", lambda: {fi_api: (original, [template])}
+    )
+    monkeypatch.setattr(apply_module, "_resolve_target", lambda _fi_api: (Owner, "run"))
+    monkeypatch.setattr(apply_module, "_build_alias_map", lambda: {})
+    monkeypatch.setattr(plan_capture, "is_stateful", lambda name: name == fi_api)
+    monkeypatch.setattr(plan_capture, "adapter_for", lambda _name: adapter)
+    name = "synthetic_device_planned_w4"
+    sol = Solution.from_dict(
+        {
+            "name": f"{language}_device_planned",
+            "definition": name,
+            "author": "tester",
+            "spec": {
+                "language": language,
+                "target_hardware": ["sm100"],
+                "entry_point": "main.cu::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cu", "content": "// not built\n"}],
+        }
+    )
+    if plan_device == "cpu":
+        host_indptr = torch.zeros(3, dtype=plan_dtype)
+    else:
+        with fake:
+            host_indptr = torch.zeros(3, dtype=plan_dtype, device=plan_device)
+    ta.register_preloaded(name, f"{language}_device_planned", kernel)
+    try:
+        assert ta.enable_apply({name: sol})
+        owner = Owner()
+        owner.plan(host_indptr)
+        owner.run(q)
+    finally:
+        ta.unregister_preloaded(name, f"{language}_device_planned")
+    assert len(received) == 1
+    if language == "cuda" and (
+        plan_dtype != device_buf.dtype or invariant or buf_len != 3 or graph
+    ):
+        assert received == ["original"]
+    elif language == "cuda":
+        assert received[0] is device_buf
+    else:
+        assert received[0] is host_indptr
+
+
+@pytest.mark.cpu_only
+def test_prefill_adapters_name_device_copies_of_plan_tensors():
+    """Every plan() input that is not a template scalar names a wrapper
+    attribute in device_attrs. So a GPU kernel gets plan()'s device copy,
+    not the host tensor passed to plan()."""
+    import importlib
+
+    from flashinfer.trace.template import Scalar
+    from flashinfer.trace_apply import apply as apply_module
+    from flashinfer.trace_apply import plan_capture
+
+    assert plan_capture.STATEFUL_ADAPTERS
+    for fi_api in plan_capture.STATEFUL_ADAPTERS:
+        importlib.import_module(fi_api.rsplit(".", 2)[0])
+    registry = apply_module._registry_by_fi_api()
+    for fi_api, adapter in plan_capture.STATEFUL_ADAPTERS.items():
+        _original, templates = registry[fi_api]
+        assert templates, fi_api
+        for template in templates:
+            tensor_keys = {
+                key
+                for key in adapter.plan_inputs
+                if not isinstance(template.inputs.get(key), Scalar)
+            }
+            assert tensor_keys <= set(adapter.device_attrs), (
+                fi_api,
+                template.name_prefix,
+            )
+
+
+@pytest.mark.cpu_only
+def test_wrapper_without_device_copy_keeps_original_in_eager_calls(monkeypatch):
+    """If the wrapper holds no device copy of host plan() metadata, a CUDA
+    solution's call keeps the original API in eager mode too. So the eager
+    calls before a CUDA-graph capture run the same API as the capture. A
+    later plan() that keeps a device copy runs the solution."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import flashinfer.trace_apply.apply as apply_module
+    from flashinfer.trace.template import Const, Tensor, TraceTemplate
+    from flashinfer.trace_apply import plan_capture
+    from flashinfer.trace_apply.plan_capture import StatefulAdapter
+
+    calls = []
+    with FakeTensorMode():
+        q = torch.empty(4, device="cuda:0")
+        device_buf = torch.empty(3, dtype=torch.int32, device="cuda:0")
+
+    class Owner:
+        device = "cuda:0"
+
+        def plan(self, indptr):
+            self._indptr_buf = device_buf
+
+        def run(self, q, out=None):
+            calls.append("original")
+
+    original = Owner.run
+
+    def kernel(*args):
+        calls.append(("solution", args[1].device.type))
+
+    template = TraceTemplate(
+        op_type="synthetic_captured_plan",
+        name_prefix="synthetic_captured_plan",
+        axes={"width": Const(abbrev="w")},
+        inputs={
+            "q": Tensor(["width"]),
+            "kv_indptr": Tensor(["len_indptr"], dtype="int32", optional=True),
+        },
+        outputs={"output": Tensor(["width"], dtype_from="q")},
+    )
+    fi_api = "tests.synthetic_captured_plan.Owner.run"
+    adapter = StatefulAdapter(
+        plan_attr="plan",
+        plan_inputs={"kv_indptr": "indptr"},
+        device_attrs={"kv_indptr": "_indptr_buf"},
+    )
+    monkeypatch.setattr(
+        apply_module, "_registry_by_fi_api", lambda: {fi_api: (original, [template])}
+    )
+    monkeypatch.setattr(apply_module, "_resolve_target", lambda _fi_api: (Owner, "run"))
+    monkeypatch.setattr(apply_module, "_build_alias_map", lambda: {})
+    monkeypatch.setattr(plan_capture, "is_stateful", lambda name: name == fi_api)
+    monkeypatch.setattr(plan_capture, "adapter_for", lambda _name: adapter)
+    name = "synthetic_captured_plan_w4"
+    sol = Solution.from_dict(
+        {
+            "name": "cuda_captured_plan",
+            "definition": name,
+            "author": "tester",
+            "spec": {
+                "language": "cuda",
+                "target_hardware": ["sm100"],
+                "entry_point": "main.cu::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cu", "content": "// not built\n"}],
+        }
+    )
+    ta.register_preloaded(name, "cuda_captured_plan", kernel)
+    try:
+        assert ta.enable_apply({name: sol})
+        owner = Owner()
+        owner.plan(torch.zeros(3, dtype=torch.int32))
+        owner._indptr_buf = None  # as a plan that keeps no device copy
+        owner.run(q)
+        owner.plan(torch.zeros(3, dtype=torch.int32))
+        owner.run(q)
+    finally:
+        ta.unregister_preloaded(name, "cuda_captured_plan")
+    assert calls == ["original", ("solution", "cuda")]
+
+
+@pytest.mark.cpu_only
+def test_host_plan_tensor_without_device_copy_keeps_original(monkeypatch):
+    """A plan() input that no adapter attribute holds a device copy of keeps
+    the original API for a CUDA solution instead of reaching it as the host
+    tensor."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import flashinfer.trace_apply.apply as apply_module
+    from flashinfer.trace.template import Const, Tensor, TraceTemplate
+    from flashinfer.trace_apply import plan_capture
+    from flashinfer.trace_apply.plan_capture import StatefulAdapter
+
+    calls = []
+    with FakeTensorMode():
+        q = torch.empty(4, device="cuda:0")
+
+    class Owner:
+        def plan(self, indptr):
+            return None
+
+        def run(self, q, out=None):
+            calls.append("original")
+
+    original = Owner.run
+
+    def kernel(*args):
+        calls.append("solution")
+
+    template = TraceTemplate(
+        op_type="synthetic_uncopied_plan",
+        name_prefix="synthetic_uncopied_plan",
+        axes={"width": Const(abbrev="w")},
+        inputs={
+            "q": Tensor(["width"]),
+            "kv_indptr": Tensor(["len_indptr"], dtype="int32", optional=True),
+        },
+        outputs={"output": Tensor(["width"], dtype_from="q")},
+    )
+    fi_api = "tests.synthetic_uncopied_plan.Owner.run"
+    adapter = StatefulAdapter(plan_attr="plan", plan_inputs={"kv_indptr": "indptr"})
+    monkeypatch.setattr(
+        apply_module, "_registry_by_fi_api", lambda: {fi_api: (original, [template])}
+    )
+    monkeypatch.setattr(apply_module, "_resolve_target", lambda _fi_api: (Owner, "run"))
+    monkeypatch.setattr(apply_module, "_build_alias_map", lambda: {})
+    monkeypatch.setattr(plan_capture, "is_stateful", lambda name: name == fi_api)
+    monkeypatch.setattr(plan_capture, "adapter_for", lambda _name: adapter)
+    name = "synthetic_uncopied_plan_w4"
+    sol = Solution.from_dict(
+        {
+            "name": "cuda_uncopied_plan",
+            "definition": name,
+            "author": "tester",
+            "spec": {
+                "language": "cuda",
+                "target_hardware": ["sm100"],
+                "entry_point": "main.cu::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cu", "content": "// not built\n"}],
+        }
+    )
+    ta.register_preloaded(name, "cuda_uncopied_plan", kernel)
+    try:
+        assert ta.enable_apply({name: sol})
+        owner = Owner()
+        owner.plan(torch.zeros(3, dtype=torch.int32))
+        owner.run(q)
+    finally:
+        ta.unregister_preloaded(name, "cuda_uncopied_plan")
+    assert calls == ["original"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case, expected",
+    [
+        ("replanned_while_disabled", "original"),
+        ("replanned_after_empty_enable", "original"),
+        ("planned_before_enable", "original"),
+        ("failed_plan", "original"),
+        ("kept_run", "original"),
+        ("kept_plan_and_run", "original"),
+        ("kept_run_after_solution_switch", "original"),
+        ("enabled_again_without_disable", 0.125),
+        ("replanned_while_enabled", 0.5),
+        ("scale_set_without_plan", 0.5),
+        ("planner_set_on_the_wrapper", "original"),
+        ("planner_that_calls_plan", 0.5),
+        ("begin_forward_after_plan", 0.5),
+        ("begin_forward_alone", 0.5),
+        ("begin_forward_set_on_the_wrapper", "original"),
+        ("mla_plan_without_index_inputs", 0.125),
+    ],
+)
+def test_solution_gets_only_the_current_plan(monkeypatch, tmp_path, case, expected):
+    """A solution gets the arguments of the wrapper's current plan(). If that
+    plan() ran while Apply was off, or the last plan() raised, the call keeps
+    the original API instead of using an earlier plan's arguments."""
+    from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper as Wrapper
+
+    indptr = torch.tensor([0, 4], dtype=torch.int32)
+    plan_args = (indptr, indptr)
+    operands = dict.fromkeys("qkv", torch.zeros(4, 2, 8))
+    if case == "mla_plan_without_index_inputs":
+        # plan(metadata=...) names no index input, and a dense backend keeps
+        # none on the wrapper. The plan was recorded, so the solution is served.
+        from flashinfer.mla import BatchMLAPagedAttentionWrapper as Wrapper
+
+        plan_args = ()
+        operands = {
+            "q_nope": torch.zeros(1, 2, 8),
+            "q_pe": torch.zeros(1, 2, 4),
+            "ckv_cache": torch.zeros(3, 4, 8),
+            "kpe_cache": torch.zeros(3, 4, 4),
+        }
+
+    received = []
+
+    def plan(self, qo_indptr=None, kv_indptr=None, sm_scale=None):
+        if sm_scale == "bad":
+            raise ValueError("bad plan")
+
+    live_run = Wrapper.run
+    monkeypatch.setattr(Wrapper, "plan", plan)
+    # The prefill wrappers bind plan() to begin_forward too.
+    monkeypatch.setattr(Wrapper, "begin_forward", plan, raising=False)
+    monkeypatch.setattr(
+        Wrapper,
+        "run",
+        functools.wraps(live_run)(lambda *_a, **_k: received.append("original")),
+    )
+
+    def solution(**kwargs):
+        received.append(kwargs.get("sm_scale"))
+
+    wrapper = object.__new__(Wrapper)
+    name = live_run.fi_trace(save_dir=tmp_path, **operands)["name"]
+    solutions = {name: solution}
+    if case == "planned_before_enable":
+        wrapper.plan(indptr, indptr, sm_scale=0.5)
+    assert ta.enable_apply(solutions)
+    kept_plan, run = Wrapper.plan, Wrapper.run
+    if case not in ("planned_before_enable", "begin_forward_alone"):
+        wrapper.plan(*plan_args, sm_scale=0.125)
+    if case in ("replanned_while_disabled", "replanned_after_empty_enable"):
+        if case == "replanned_while_disabled":
+            ta.disable_apply()
+        else:
+            ta.enable_apply({})
+        wrapper.plan(indptr, indptr, sm_scale=0.5)
+        assert ta.enable_apply(solutions)
+    elif case.startswith("kept"):
+        # A wrapper the caller kept still serves the solution it has cached.
+        run(wrapper, **operands)
+        assert received.pop() == 0.125
+        if case == "kept_run_after_solution_switch":
+            assert ta.enable_apply({"rmsnorm_h1536": solution})
+        else:
+            ta.disable_apply()
+        if case == "kept_plan_and_run":
+            kept_plan(wrapper, indptr, indptr, sm_scale=0.25)
+        wrapper.plan(indptr, indptr, sm_scale=0.5)
+    elif case == "enabled_again_without_disable":
+        assert ta.enable_apply(solutions)
+    elif case == "failed_plan":
+        with pytest.raises(ValueError, match="bad plan"):
+            wrapper.plan(indptr, indptr, sm_scale="bad")
+    elif case == "replanned_while_enabled":
+        wrapper.plan(indptr, indptr, sm_scale=0.5)
+    elif case == "scale_set_without_plan":
+        wrapper._sm_scale = 0.5
+    elif case.startswith("planner"):
+        # As callers set partial(fast_decode_plan, wrapper).
+        planner = Wrapper.plan if case == "planner_that_calls_plan" else plan
+        wrapper.plan = functools.partial(planner, wrapper)
+        wrapper.plan(indptr, indptr, sm_scale=0.5)
+    elif case.startswith("begin_forward"):
+        if case == "begin_forward_set_on_the_wrapper":
+            wrapper.begin_forward = functools.partial(plan, wrapper)
+        wrapper.begin_forward(indptr, indptr, sm_scale=0.5)
+    (run if case.startswith("kept") else Wrapper.run)(wrapper, **operands)
+    assert received == [expected]
+    ta.disable_apply()
+    assert Wrapper.plan is Wrapper.begin_forward is plan
