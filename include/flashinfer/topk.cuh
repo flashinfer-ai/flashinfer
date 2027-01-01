@@ -1599,6 +1599,52 @@ cudaError_t RadixTopKMaskLogitsMultiCTA(DType* logits, DType* masked_logits, IdT
 
 // ==================== Multi-CTA Radix Top-K Renorm Probs ====================
 
+template <bool SINGLE_CTA, bool DETERMINISTIC>
+__device__ __forceinline__ float RadixTopKRenormScale(float block_sum, float* shared_sum,
+                                                      RadixRowState* state, int& barrier_phase,
+                                                      uint32_t ctas_per_group,
+                                                      uint32_t cta_in_group, uint32_t tx) {
+  float sum;
+  if constexpr (SINGLE_CTA) {
+    if (tx == 0) {
+      *shared_sum = block_sum;
+    }
+    __syncthreads();
+    sum = *shared_sum;
+  } else {
+    if (tx == 0 && cta_in_group == 0) {
+      state->sum_topk = 0.0f;
+      if constexpr (DETERMINISTIC) {
+        state->sum_topk_fixed = 0;
+      }
+    }
+    AdvanceRadixGroupBarrier(state, barrier_phase, ctas_per_group, tx);
+
+    if (tx == 0) {
+      if (isnan(block_sum)) {
+        // A fixed-point sum cannot represent NaN. Use the float accumulator
+        // to propagate it in both modes, even when only one CTA saw it.
+        atomicExch(&state->sum_topk, block_sum);
+      } else if (block_sum > 0) {
+        if constexpr (DETERMINISTIC) {
+          atomicAdd(
+              &state->sum_topk_fixed,
+              static_cast<unsigned long long>(double(block_sum) * kRenormDeterministicScale + 0.5));
+        } else {
+          atomicAdd(&state->sum_topk, block_sum);
+        }
+      }
+    }
+    AdvanceRadixGroupBarrier(state, barrier_phase, ctas_per_group, tx);
+    sum = state->sum_topk;
+    if constexpr (DETERMINISTIC) {
+      sum += float(double(state->sum_topk_fixed) / kRenormDeterministicScale);
+    }
+  }
+  // max(NaN, epsilon) would turn an invalid row into a scale of 1e8.
+  return math::ptx_rcp(sum < 1e-8f ? 1e-8f : sum);
+}
+
 /*!
  * \brief Multi-CTA Radix Top-K RenormProb kernel with unified single/multi-CTA paths.
  *
@@ -1696,52 +1742,12 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
       __syncthreads();
 
       if constexpr (!SINGLE_CTA) {
-        // Multi-CTA: accumulate the group sum. The deterministic path uses
-        // fixed-point integer atomics (order-independent); the default path
-        // keeps float atomicAdd, whose CTA-arrival-order-dependent rounding
-        // makes results vary across invocations.
         // A peer may still be reading the previous row's sum (no barrier follows that read):
         // every CTA of the group passes this barrier before the first CTA resets it.
         AdvanceRadixGroupBarrier(state, barrier_phase, ctas_per_group, tx);
-        if (tx == 0) {
-          if (cta_in_group == 0) {
-            if constexpr (DETERMINISTIC) {
-              state->sum_topk_fixed = 0;  // First CTA initializes
-            } else {
-              state->sum_topk = 0.0f;  // First CTA initializes
-            }
-          }
-        }
-        // Barrier for initialization
-        AdvanceRadixGroupBarrier(state, barrier_phase, ctas_per_group, tx);
-
-        if (tx == 0 && block_sum > 0) {
-          if constexpr (DETERMINISTIC) {
-            atomicAdd(&state->sum_topk_fixed,
-                      static_cast<unsigned long long>(
-                          double(block_sum) * kRenormDeterministicScale + 0.5));
-          } else {
-            atomicAdd(&state->sum_topk, block_sum);
-          }
-        }
-
-        // Barrier to ensure all CTAs have contributed
-        AdvanceRadixGroupBarrier(state, barrier_phase, ctas_per_group, tx);
-        float group_sum;
-        if constexpr (DETERMINISTIC) {
-          group_sum = float(double(state->sum_topk_fixed) / kRenormDeterministicScale);
-        } else {
-          group_sum = state->sum_topk;
-        }
-        normalizer = math::ptx_rcp(max(group_sum, 1e-8f));
-      } else {
-        // Single-CTA: use block_sum directly
-        if (tx == 0) {
-          *shared_sum = block_sum;
-        }
-        __syncthreads();
-        normalizer = math::ptx_rcp(max(*shared_sum, 1e-8f));
       }
+      normalizer = RadixTopKRenormScale<SINGLE_CTA, DETERMINISTIC>(
+          block_sum, shared_sum, state, barrier_phase, ctas_per_group, cta_in_group, tx);
 
       // Normalize and store
 #pragma unroll 2
@@ -1784,6 +1790,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
     pivot = Traits::FromOrdered(ordered_pivot);
 
     // ========== Stage 2: Compute sum of elements >= pivot ==========
+    // Skip only values strictly below the pivot so NaNs enter the reduction.
     float thread_sum = 0.0f;
     vec_t<DType, VEC_SIZE> data_vec;
     const uint32_t aligned_size = (actual_chunk_size / VEC_SIZE) * VEC_SIZE;
@@ -1793,7 +1800,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
       data_vec.cast_load(probs + row_idx * vocab_size + chunk_start + i);
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        if (data_vec[j] >= pivot) {
+        if (!(data_vec[j] < pivot)) {
           thread_sum += float(data_vec[j]);
         }
       }
@@ -1801,7 +1808,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
     // Handle tail
     for (uint32_t i = aligned_size + tx; i < actual_chunk_size; i += BLOCK_THREADS) {
       DType val = probs[row_idx * vocab_size + chunk_start + i];
-      if (val >= pivot) {
+      if (!(val < pivot)) {
         thread_sum += float(val);
       }
     }
@@ -1812,56 +1819,16 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
     float block_sum = BlockReduce(temp_storage).Sum(thread_sum);
     __syncthreads();
 
-    if constexpr (!SINGLE_CTA) {
-      // Multi-CTA: accumulate the group sum. See the k >= vocab_size branch
-      // above for the deterministic-vs-float-atomic rationale.
-      if (tx == 0) {
-        if (cta_in_group == 0) {
-          if constexpr (DETERMINISTIC) {
-            state->sum_topk_fixed = 0;  // First CTA initializes
-          } else {
-            state->sum_topk = 0.0f;  // First CTA initializes
-          }
-        }
-      }
-      // Barrier for initialization
-      AdvanceRadixGroupBarrier(state, barrier_phase, ctas_per_group, tx);
+    normalizer = RadixTopKRenormScale<SINGLE_CTA, DETERMINISTIC>(
+        block_sum, shared_sum, state, barrier_phase, ctas_per_group, cta_in_group, tx);
 
-      if (tx == 0 && block_sum > 0) {
-        if constexpr (DETERMINISTIC) {
-          atomicAdd(
-              &state->sum_topk_fixed,
-              static_cast<unsigned long long>(double(block_sum) * kRenormDeterministicScale + 0.5));
-        } else {
-          atomicAdd(&state->sum_topk, block_sum);
-        }
-      }
-
-      // Barrier to ensure all CTAs have contributed
-      AdvanceRadixGroupBarrier(state, barrier_phase, ctas_per_group, tx);
-      float group_sum;
-      if constexpr (DETERMINISTIC) {
-        group_sum = float(double(state->sum_topk_fixed) / kRenormDeterministicScale);
-      } else {
-        group_sum = state->sum_topk;
-      }
-      normalizer = math::ptx_rcp(max(group_sum, 1e-8f));
-    } else {
-      // Single-CTA: use block_sum directly
-      if (tx == 0) {
-        *shared_sum = block_sum;
-      }
-      __syncthreads();
-      normalizer = math::ptx_rcp(max(*shared_sum, 1e-8f));
-    }
-
-    // ========== Stage 3: Normalize elements >= pivot, set others to 0 ==========
+    // Mask before multiplying so even filtered entries propagate a NaN scale.
 #pragma unroll 2
     for (uint32_t i = tx * VEC_SIZE; i < aligned_size; i += BLOCK_THREADS * VEC_SIZE) {
       data_vec.cast_load(probs + row_idx * vocab_size + chunk_start + i);
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        data_vec[j] = (data_vec[j] >= pivot) ? DType(float(data_vec[j]) * normalizer) : DType(0);
+        data_vec[j] = DType((data_vec[j] >= pivot ? float(data_vec[j]) : 0.0f) * normalizer);
       }
       data_vec.store(renormed_prob + row_idx * vocab_size + chunk_start + i);
     }
@@ -1869,7 +1836,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKRenormProbKernel_Multi
     for (uint32_t i = aligned_size + tx; i < actual_chunk_size; i += BLOCK_THREADS) {
       DType val = probs[row_idx * vocab_size + chunk_start + i];
       renormed_prob[row_idx * vocab_size + chunk_start + i] =
-          (val >= pivot) ? DType(float(val) * normalizer) : DType(0);
+          DType((val >= pivot ? float(val) : 0.0f) * normalizer);
     }
   }
 
