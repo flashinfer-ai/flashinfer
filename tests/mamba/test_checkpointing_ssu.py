@@ -494,6 +494,70 @@ def test_checkpointing_ssu_heads_per_group(impl):
     )
 
 
+def test_two_kernel_partial_head_tile():
+    """A head tile that does not divide heads per group must stay inside the group."""
+    device = "cuda"
+    dtype = torch.bfloat16
+    nheads, ngroups, head_dim, d_state, T = 28, 2, 64, 128, 4
+    max_window = 8
+    cache_size = 2
+    ring_len = max_window + T
+    torch.manual_seed(0)
+
+    def run(heads_per_cta, prev_k):
+        state = torch.randn(
+            cache_size, nheads, head_dim, d_state, device=device, dtype=dtype
+        )
+        x_cache = torch.randn(
+            cache_size, nheads, ring_len, head_dim, device=device, dtype=dtype
+        )
+        B_cache = torch.randn(
+            cache_size, ngroups, ring_len, d_state, device=device, dtype=dtype
+        )
+        dt_cache = torch.randn(cache_size, nheads, ring_len, device=device).abs()
+        before = dt_cache[1].clone()
+        out = torch.empty(1, T, nheads, head_dim, device=device, dtype=dtype)
+        scratch = allocate_checkpointing_ssu_scratch(
+            1, nheads, T, max_window, dtype, device
+        )
+        checkpointing_ssu(
+            state=state,
+            x_cache=x_cache,
+            B_cache=B_cache,
+            dt_cache=dt_cache,
+            ring_start=torch.zeros(cache_size, dtype=torch.int32, device=device),
+            prev_num_accepted_tokens=torch.full(
+                (cache_size,), prev_k, dtype=torch.int32, device=device
+            ),
+            x=torch.randn(1, T, nheads, head_dim, device=device, dtype=dtype),
+            dt=torch.rand(1, T, nheads, 1, device=device, dtype=dtype).expand(
+                -1, -1, -1, head_dim
+            ),
+            A=(-1 - torch.rand(nheads, 1, 1, device=device)).expand(
+                -1, head_dim, d_state
+            ),
+            B=torch.randn(1, T, ngroups, d_state, device=device, dtype=dtype),
+            C=torch.randn(1, T, ngroups, d_state, device=device, dtype=dtype),
+            out=out,
+            cb_scaled=scratch[0],
+            cumAdt_vec=scratch[1],
+            cb_old=scratch[2],
+            algorithm="two-kernel",
+            precompute_heads_per_cta=heads_per_cta,
+        )
+        return out, state, dt_cache, before
+
+    for prev_k in (0, 2):
+        torch.manual_seed(0)
+        out_div, state_div, dt_div, _ = run(7, prev_k)
+        torch.manual_seed(0)
+        out_part, state_part, dt_part, before = run(3, prev_k)
+        assert torch.equal(dt_part[1], before)
+        torch.testing.assert_close(out_part, out_div, rtol=0, atol=0)
+        torch.testing.assert_close(state_part, state_div, rtol=0, atol=0)
+        torch.testing.assert_close(dt_part[0], dt_div[0], rtol=0, atol=0)
+
+
 def test_two_kernel_matches_monolithic(tmp_path, request):
     """The two-kernel path (caller passes cb_scaled/cumAdt_vec/cb_old scratch)
     must match the monolithic kernel (no scratch) bit-for-bit on out, state, and
