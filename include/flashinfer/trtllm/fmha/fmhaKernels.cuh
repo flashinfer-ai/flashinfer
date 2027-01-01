@@ -382,13 +382,68 @@ class TllmGenFmhaKernel {
   }
 
   std::pair<bool, std::string> checkIfKernelExist(RunnerParams const& params) const {
+    if (params.mHeadDimQk < 32 || params.mHeadDimQk > 1024 || (params.mHeadDimQk % 8) != 0 ||
+        params.mHeadDimV < 32 || params.mHeadDimV > 1024 || (params.mHeadDimV % 8) != 0) {
+      return std::make_pair(
+          false, "Unsupported head dimensions (must be multiples of 8 in [32, 1024]): headDimQk=" +
+                     std::to_string(params.mHeadDimQk) +
+                     ", headDimV=" + std::to_string(params.mHeadDimV));
+    }
+    if (params.mNumHeadsQ <= 0 || params.mNumHeadsKv <= 0 ||
+        (params.mNumHeadsQ % params.mNumHeadsKv) != 0) {
+      return std::make_pair(false,
+                            "numHeadsQ must be a positive multiple of numHeadsKv: numHeadsQ=" +
+                                std::to_string(params.mNumHeadsQ) +
+                                ", numHeadsKv=" + std::to_string(params.mNumHeadsKv));
+    }
+    if (isPagedKv(params.mQkvLayout) && !isSparseMla(params.mSparseMlaType)) {
+      if (params.mNumTokensPerPage <= 0 ||
+          (params.mNumTokensPerPage & (params.mNumTokensPerPage - 1)) != 0 ||
+          (!useDynamicNumTokensPerPage(params) && params.mNumTokensPerPage >= (1 << 16))) {
+        return std::make_pair(false, "Paged KV requires a power-of-2 numTokensPerPage, got " +
+                                         std::to_string(params.mNumTokensPerPage));
+      }
+    }
+    if (isGenerationKernel(params.mKernelType) && isMlaGenKernel(params)) {
+      int const hqPerKv = params.mNumHeadsQPerKv;
+      if (hqPerKv > 64 && hqPerKv < 128 && (hqPerKv & (hqPerKv - 1)) != 0) {
+        return std::make_pair(false, "Non-power-of-two MLA numHeadsQPerKv must be <= 64, got " +
+                                         std::to_string(hqPerKv));
+      }
+      if (!isSparseMla(params.mSparseMlaType) &&
+          !((params.mLeftSlidingWindow == -1 ||
+             params.mMaxSeqLenKv <= params.mLeftSlidingWindow + 1) &&
+            params.mRightSlidingWindow <= 0 && params.mChunkedAttentionSize == 0)) {
+        return std::make_pair(
+            false,
+            "TRTLLM-GEN MLA generation requires a window that covers the whole KV sequence.");
+      }
+    }
     // The selectKernelParams that might be updated.
     SelectKernelParams selectKernelParams{params};
     // Select the kernel.
     selectKernel(params, selectKernelParams);
     // Hash the runner params.
     auto [hashId, info] = hashFromRunnerParams(params, selectKernelParams);
-    return std::make_pair(mKernelMetaMap.find(hashId) != mKernelMetaMap.end(), info);
+    auto const findMetaIter = mKernelMetaMap.find(hashId);
+    if (findMetaIter == mKernelMetaMap.end()) {
+      return std::make_pair(false, info);
+    }
+    auto const& kernelMeta = mKernelMeta[findMetaIter->second];
+    int const numHeadsPerCta =
+        kernelMeta.mGroupsHeadsQ ? std::min(params.mNumHeadsQPerKv, kernelMeta.mStepQ) : 1;
+    if ((params.mNumHeadsQ % numHeadsPerCta) != 0) {
+      return std::make_pair(false, "numHeadsQ (" + std::to_string(params.mNumHeadsQ) +
+                                       ") is not divisible by numHeadsPerCta (" +
+                                       std::to_string(numHeadsPerCta) + "): " + info);
+    }
+    if ((kernelMeta.mHeadDimV % selectKernelParams.mHeadDimPerCtaV) != 0) {
+      return std::make_pair(false, "headDimV (" + std::to_string(kernelMeta.mHeadDimV) +
+                                       ") is not divisible by headDimPerCtaV (" +
+                                       std::to_string(selectKernelParams.mHeadDimPerCtaV) +
+                                       "): " + info);
+    }
+    return std::make_pair(true, info);
   }
 
   // Planning-only query for dense MLA. This is the first kernel selected by run(), whose
@@ -1028,18 +1083,28 @@ class TllmGenFmhaKernel {
 
     // The maximum number Ctas per Kv sequence, which makes sure that each CtaKv has work to do.
     // Here we assume the stepKv is 256.
-    int const maxNumCtasPerSeqKv = flashinfer::ceil_div(params.mMaxSeqLenKv, 256);
-    ;
-    // The number of Ctas.
-    int const numCtas = static_cast<int32_t>(params.mBatchSize * params.mMaxSeqLenQ *
-                                             flashinfer::ceil_div(params.mNumHeadsQPerKv, 16));
+    int64_t const maxNumCtasPerSeqKv = flashinfer::ceil_div(params.mMaxSeqLenKv, 256);
+    int64_t const headCtas = flashinfer::ceil_div(params.mNumHeadsQPerKv, 16);
+    int64_t const mpCount = params.mMultiProcessorCount;
+    if (params.mBatchSize <= 0 || params.mMaxSeqLenQ <= 0 || headCtas <= 0 || mpCount <= 0 ||
+        params.mBatchSize > mpCount / params.mMaxSeqLenQ) {
+      return false;
+    }
+    int64_t const batchQ =
+        static_cast<int64_t>(params.mBatchSize) * static_cast<int64_t>(params.mMaxSeqLenQ);
+    if (batchQ > mpCount / headCtas) {
+      return false;
+    }
+    // The number of Ctas (guaranteed to be in [1, mpCount]).
+    int64_t const numCtas = batchQ * headCtas;
     // Compute numCtasPerSeqKv.
-    int const numCtasPerSeqKv =
-        std::min(maxNumCtasPerSeqKv, std::max(1, int32_t(params.mMultiProcessorCount / numCtas)));
+    int64_t const numCtasPerSeqKv =
+        std::min(maxNumCtasPerSeqKv, std::max<int64_t>(1, mpCount / numCtas));
     // Compute the seqLenPerCtaKv.
-    int const seqLenPerCtaKv = flashinfer::ceil_div(params.mMaxSeqLenKv, numCtasPerSeqKv);
+    int64_t const seqLenPerCtaKv =
+        flashinfer::ceil_div(static_cast<int64_t>(params.mMaxSeqLenKv), numCtasPerSeqKv);
     // Whether we should use the SwapsMmaAbForGeneration kernel for MLA generation.
-    return seqLenPerCtaKv <= 1024 && numCtas <= params.mMultiProcessorCount;
+    return seqLenPerCtaKv <= 1024;
   }
 
   // Return the smallest shipped MLA head tile that contains a head group below 64 heads which
@@ -1099,7 +1164,8 @@ class TllmGenFmhaKernel {
           flashinfer::ceil_div(effectiveSeqLenKv, selectKernelParams.mTileSizeKv);
       bool const useHalfTileSizeQ =
           halfTileSizeQ >= 8 &&
-          params.mBatchSize * maxNumCtasPerSeqKv <= params.mMultiProcessorCount / 8 &&
+          static_cast<int64_t>(params.mBatchSize) * static_cast<int64_t>(maxNumCtasPerSeqKv) <=
+              static_cast<int64_t>(params.mMultiProcessorCount / 8) &&
           params.mMaxSeqLenQ <= 16;
       tileSizeQ = useHalfTileSizeQ ? halfTileSizeQ : fullTileSizeQ;
     } else {
@@ -1124,9 +1190,11 @@ class TllmGenFmhaKernel {
       // Threshold: batchSize * numCtasPerToken * 8 > MP -> crossover at batch ~ MP/16 ~ 9.
       int const numCtasPerToken = params.mNumHeadsQPerKv / 64;
       bool const use2CtaForMultiTokenMla = params.mMaxSeqLenQ > 1;
-      bool const use2Cta = params.mNumHeadsQPerKv == 128 &&
-                           (use2CtaForMultiTokenMla ||
-                            params.mBatchSize * numCtasPerToken * 8 > params.mMultiProcessorCount);
+      bool const use2Cta =
+          params.mNumHeadsQPerKv == 128 &&
+          (use2CtaForMultiTokenMla ||
+           static_cast<int64_t>(params.mBatchSize) * static_cast<int64_t>(numCtasPerToken) * 8 >
+               static_cast<int64_t>(params.mMultiProcessorCount));
       if (use2Cta) {
         selectKernelParams.mUses2CtaMma = true;
         selectKernelParams.mHeadDimPerCtaV = 256;
@@ -1171,9 +1239,11 @@ class TllmGenFmhaKernel {
     selectKernelParams.mGroupsTokensHeadsQ = true;
     selectKernelParams.mUses2CtaMma = false;
 
-    int const groupedRows = params.mMaxSeqLenQ * params.mNumHeadsQPerKv;
-    int const baseNumCtas =
-        params.mBatchSize * params.mNumHeadsKv * flashinfer::ceil_div(groupedRows, 64);
+    int64_t const groupedRows =
+        static_cast<int64_t>(params.mMaxSeqLenQ) * static_cast<int64_t>(params.mNumHeadsQPerKv);
+    int64_t const baseNumCtas = static_cast<int64_t>(params.mBatchSize) *
+                                static_cast<int64_t>(params.mNumHeadsKv) *
+                                flashinfer::ceil_div(groupedRows, int64_t{64});
     if (baseNumCtas <= 1) {
       selectKernelParams.mHeadDimPerCtaV = 128;
     } else if (baseNumCtas <= 4) {
@@ -1307,15 +1377,26 @@ class TllmGenFmhaKernel {
     // The copy of the selectKernelParams, which makes sure it won't modify the original
     // selectKernelParams when computing the number of CTAs.
     SelectKernelParams selectKernelParamsCopy = selectKernelParams;
-    // Load the kernel.
-    auto [func, kernelMeta] = loadKernel(params, selectKernelParamsCopy);
+    // Look up metadata without loading cubins so availability queries stay metadata-only and
+    // unused candidate cubins are never loaded during heuristic probing.
+    auto canComputeCtaConfig = [&](KernelMeta const& meta, SelectKernelParams const& sel) {
+      int const headsPerCta =
+          meta.mGroupsHeadsQ ? std::min(params.mNumHeadsQPerKv, meta.mStepQ) : 1;
+      return (params.mNumHeadsQ % headsPerCta) == 0 && (meta.mHeadDimV % sel.mHeadDimPerCtaV) == 0;
+    };
+    KernelMeta const* kernelMetaPtr = findKernelMeta(params, selectKernelParamsCopy);
+    if (kernelMetaPtr == nullptr || !canComputeCtaConfig(*kernelMetaPtr, selectKernelParamsCopy)) {
+      return;
+    }
     // Compute numCtasX, numCtasY and numCtasZ.
-    computeCtaAndClusterConfig(ctaLaunchParams, params, kernelMeta, selectKernelParamsCopy);
+    computeCtaAndClusterConfig(ctaLaunchParams, params, *kernelMetaPtr, selectKernelParamsCopy);
 
     // If there are no free SMs or tileSizeQ is already the smallest one, skip the heuristic
     // selection.
-    if (ctaLaunchParams.mNumCtasX * ctaLaunchParams.mNumCtasY * ctaLaunchParams.mNumCtasZ * 2 >
-            params.mMultiProcessorCount ||
+    int64_t const initialNumCtas = static_cast<int64_t>(ctaLaunchParams.mNumCtasX) *
+                                   static_cast<int64_t>(ctaLaunchParams.mNumCtasY) *
+                                   static_cast<int64_t>(ctaLaunchParams.mNumCtasZ);
+    if (initialNumCtas * 2 > static_cast<int64_t>(params.mMultiProcessorCount) ||
         selectKernelParamsCopy.mTileSizeQ <= 8) {
       // No need to select the kernel further.
       return;
@@ -1346,11 +1427,15 @@ class TllmGenFmhaKernel {
         selectKernelParamsCopy.mKernelType = FmhaKernelType::SwapsMmaAbForGeneration;
       }
       // Keep headDimPerCtaV and multiCtasKvMode in sync with the candidate kernelType so
-      // loadKernel hashes a registered kernel.
+      // findKernelMeta hashes a registered kernel.
       syncGqaGenerationTraitsForKernelHash(params, selectKernelParamsCopy);
 
-      // Load the kernel.
-      std::tie(func, kernelMeta) = loadKernel(params, selectKernelParamsCopy);
+      kernelMetaPtr = findKernelMeta(params, selectKernelParamsCopy);
+      if (kernelMetaPtr == nullptr ||
+          !canComputeCtaConfig(*kernelMetaPtr, selectKernelParamsCopy)) {
+        continue;
+      }
+      auto const& kernelMeta = *kernelMetaPtr;
 
       // Compute the number of CTAs.
       computeCtaAndClusterConfig(ctaLaunchParams, params, kernelMeta, selectKernelParamsCopy);
@@ -1368,10 +1453,12 @@ class TllmGenFmhaKernel {
               ctaLaunchParams.mMaxNumCtasKv;
 
       // Compute the total number of CTAs.
-      int32_t numCtas =
-          ctaLaunchParams.mNumCtasX * ctaLaunchParams.mNumCtasY * ctaLaunchParams.mNumCtasZ;
+      int64_t numCtas = static_cast<int64_t>(ctaLaunchParams.mNumCtasX) *
+                        static_cast<int64_t>(ctaLaunchParams.mNumCtasY) *
+                        static_cast<int64_t>(ctaLaunchParams.mNumCtasZ);
       // Compute the number of waves.
-      int32_t numWaves = flashinfer::ceil_div(numCtas, params.mMultiProcessorCount);
+      int64_t numWaves =
+          flashinfer::ceil_div(numCtas, static_cast<int64_t>(params.mMultiProcessorCount));
       // Compute the total modeling kernel time.
       modelingKernelTime *= numWaves;
 
@@ -1417,7 +1504,8 @@ class TllmGenFmhaKernel {
     selectKernelParams.mGroupsTokensHeadsQ = true;
 
     // The number of tokensQ and headsQ that can be grouped into one CTA.
-    int numTokensHeadsQ = params.mNumHeadsQPerKv * params.mMaxSeqLenQ;
+    int64_t numTokensHeadsQ =
+        static_cast<int64_t>(params.mNumHeadsQPerKv) * static_cast<int64_t>(params.mMaxSeqLenQ);
     // When numHeadsQPerKv >= 64, use KeepsMmaAbForGeneration kernel.
     if (numTokensHeadsQ <= 8) {
       tileSizeQ = 8;
@@ -1546,6 +1634,17 @@ class TllmGenFmhaKernel {
                selectKernelParams.mUsesSpcompress, selectKernelParams.mFusesDsv4InvRopeFp8Quant,
                /*usesDsv4Ue8m0ScaleO=*/selectKernelParams.mFusesDsv4InvRopeFp8Quant),
         info);
+  }
+
+  // Metadata-only kernel lookup (never downloads or loads a cubin).
+  KernelMeta const* findKernelMeta(RunnerParams const& params,
+                                   SelectKernelParams& selectKernelParams) const {
+    auto [hashId, info] = hashFromRunnerParams(params, selectKernelParams);
+    auto const findMetaIter = mKernelMetaMap.find(hashId);
+    if (findMetaIter == mKernelMetaMap.end()) {
+      return nullptr;
+    }
+    return &mKernelMeta[findMetaIter->second];
   }
 
   // Load a single kernel (called by `run()` when needed).

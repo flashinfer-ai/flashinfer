@@ -459,6 +459,7 @@ from .sparse import (
     VariableBlockSparseAttentionWrapper as VariableBlockSparseAttentionWrapper,
 )
 from .sparse import qsa_sparse_paged_attention as qsa_sparse_paged_attention
+from .trtllm_fmha import is_trtllm_fmha_supported as is_trtllm_fmha_supported
 from .trtllm_low_latency_gemm import (
     prepare_low_latency_gemm_weights as prepare_low_latency_gemm_weights,
 )
