@@ -126,6 +126,9 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
     TVM_FFI_ICHECK(scale_row_out.ndim() == 2 && scale_row_out.size(0) == rows &&
                    scale_row_out.size(1) == cols / 16)
         << "scale_row_out shape mismatch for NVFP4";
+    constexpr int kSFVecBytes = 2 * kEltsPerLdg;
+    TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(scale_row_out.data_ptr()) % kSFVecBytes == 0)
+        << "scale_row_out pointer must be aligned to " << kSFVecBytes << " bytes";
     params.scale_row = scale_row_out.data_ptr();
   }
 
@@ -151,7 +154,13 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
   // Skip host division computation when isAdaLN is false.
   reduced_divisor divisor(Ktraits::isAdaLN ? static_cast<int32_t>(rows) : 1);
 
-  ln_fwd_kernel<<<grid, block, 0, stream>>>(params, divisor);
+  const bool is_contiguous = (params.x_row_stride_vecs == Ktraits::VEC_COLS) &&
+                             (params.z_row_stride_vecs == Ktraits::VEC_COLS);
+  if (is_contiguous) {
+    ln_fwd_kernel<true><<<grid, block, 0, stream>>>(params, divisor);
+  } else {
+    ln_fwd_kernel<false><<<grid, block, 0, stream>>>(params, divisor);
+  }
   const cudaError_t err = cudaGetLastError();
   TVM_FFI_ICHECK(err == cudaSuccess)
       << "rmsnorm_silu kernel launch failed: " << cudaGetErrorString(err);

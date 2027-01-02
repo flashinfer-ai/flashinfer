@@ -286,22 +286,11 @@ def _compute_default_knobs(C: int, dtype: str):
     return None
 
 
-def _is_lut_hit(C: int, num_tokens: int, dtype: str, sm_version: int = 100) -> bool:
-    """Return True if (C, num_tokens, dtype, sm_version) matches a tuned LUT entry."""
-    if sm_version >= 100:
-        if (C, num_tokens, dtype) in _KNOB_LUT:
-            return True
-        return (
-            _lookup_range_lut(C, num_tokens, dtype, _KNOB_RANGE_LUT_SM100PLUS)
-            is not None
-        )
-    if sm_version == 90:
-        return _lookup_range_lut(C, num_tokens, dtype, _KNOB_RANGE_LUT_SM90) is not None
-    return False
-
-
 def select_knobs(C: int, num_tokens: int, dtype: str, sm_version: int = 100):
     """Select knobs from LUT or fallback heuristic.
+
+    Returns ``(knobs, is_lut)`` from a single lookup so callers never have to
+    repeat LUT membership checks.
 
     Lookup priority:
     - SM100+: exact ``_KNOB_LUT`` first; on miss, the
@@ -312,15 +301,15 @@ def select_knobs(C: int, num_tokens: int, dtype: str, sm_version: int = 100):
     if sm_version >= 100:
         key = (C, num_tokens, dtype)
         if key in _KNOB_LUT:
-            return _KNOB_LUT[key]
+            return _KNOB_LUT[key], True
         knobs = _lookup_range_lut(C, num_tokens, dtype, _KNOB_RANGE_LUT_SM100PLUS)
         if knobs is not None:
-            return knobs
+            return knobs, True
     elif sm_version == 90:
         knobs = _lookup_range_lut(C, num_tokens, dtype, _KNOB_RANGE_LUT_SM90)
         if knobs is not None:
-            return knobs
-    return _compute_default_knobs(C, dtype)
+            return knobs, True
+    return _compute_default_knobs(C, dtype), False
 
 
 def _estimate_ctas_per_row(
@@ -412,7 +401,7 @@ def _generate_config(
         "constexpr bool useBlockScaleColwiseKernel = false;",
         f"constexpr int DESIRED_OCCUPANCY = {occupancy};",
         "",
-        "using Ktraits = Kernel_traits<WTYPE, ITYPE, OTYPE, CTYPE, NORM_OTYPE, uint64_t,",
+        "using Ktraits = Kernel_traits<WTYPE, ITYPE, OTYPE, CTYPE, NORM_OTYPE, uint32_t,",
         "    HIDDEN_SIZE, BATCH_SIZE, CTAS_PER_ROW, WARPS_M, WARPS_N, BYTES_PER_LDG,",
         "    isRMSNorm, isAdaLN, isBatchFirst, hasGamma, hasBeta, useSmemGamma,",
         "    USE_CLUSTER, false>;",

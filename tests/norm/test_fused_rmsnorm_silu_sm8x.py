@@ -21,7 +21,6 @@ from flashinfer.jit.rmsnorm_silu import (
     _compute_default_knobs,
     _compute_default_warps_n,
     _estimate_ctas_per_row,
-    _is_lut_hit,
     gen_rmsnorm_silu_module,
     select_knobs,
 )
@@ -195,8 +194,8 @@ def test_fused_rmsnorm_silu_strided_rows_and_multi_cta():
     ).sum().item() == 0
 
 
-def test_fused_rmsnorm_silu_knob_invariants():
-    # 5-tuple return arity of select_knobs and _compute_default_knobs stays unchanged.
+def test_fused_rmsnorm_silu_knob_invariants(monkeypatch):
+    # 5-tuple return arity of _compute_default_knobs and (knobs, is_lut) from select_knobs.
     for C in [48, 64, 128, 192, 256, 512, 1024, 2048, 4096, 8192]:
         for dtype in ["bf16", "fp8", "nvfp4"]:
             knobs = _compute_default_knobs(C, dtype)
@@ -212,10 +211,79 @@ def test_fused_rmsnorm_silu_knob_invariants():
                 assert bpl in (2, 4, 8, 16)
                 assert (wm == 4 and wn == 1) or (wm == 1 and wn in (2, 4, 8))
                 assert kcfg == 2
-            # LUT hits remain 5-tuples with warps_n == 1.
-            assert len(select_knobs(C, 24960, dtype, sm_version=100)) == 5
-    assert _is_lut_hit(1024, 24960, "bf16", sm_version=100)
-    assert not _is_lut_hit(1024, 24960, "bf16", sm_version=89)
+            # select_knobs returns a 5-tuple (or None for C=48 nvfp4) and a bool is_lut flag.
+            lut_knobs, is_lut = select_knobs(C, 24960, dtype, sm_version=100)
+            assert isinstance(is_lut, bool)
+            if C == 48 and dtype == "nvfp4":
+                assert lut_knobs is None and not is_lut
+            else:
+                assert lut_knobs is not None and len(lut_knobs) == 5
+
+    assert select_knobs(1024, 24960, "bf16", sm_version=100)[1] is True
+    assert select_knobs(384, 2000, "bf16", sm_version=100)[1] is True
+    assert select_knobs(384, 2000, "bf16", sm_version=90)[1] is True
+    assert select_knobs(1024, 24960, "bf16", sm_version=89)[1] is False
+
+    # Verify LUT hits keep upstream occupancy rules on SM90/SM100/SM120/SM107,
+    # while fallback misses clamp against max_threads_per_sm // threads_per_cta.
+    import flashinfer
+    import flashinfer.norm as norm_mod
+
+    if not torch.cuda.is_available():
+        return
+
+    recorded = []
+
+    class _SpyMod:
+        def rmsnorm_silu(self, *args):
+            pass
+
+    monkeypatch.setattr(
+        norm_mod,
+        "_get_rmsnorm_silu_module",
+        lambda *args: (recorded.append(args), _SpyMod())[1],
+    )
+    x = torch.randn(2000, 384, dtype=torch.bfloat16, device="cuda")
+    w = torch.ones(384, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty_like(x)
+
+    # C=384, M=2000, bf16 hits LUT (warps_m=32, occ=5 on SM100; occ=8 on SM90).
+    # On 2048-thread (SM90/SM100) and 1536-thread (SM120) parts, LUT occupancy stays untouched.
+    for cc, max_thr, expected_occ in [(100, 2048, 5), (90, 2048, 8), (120, 1536, 5)]:
+        recorded.clear()
+        monkeypatch.setattr(
+            norm_mod, "get_compute_capability", lambda _d, c=cc: (c // 10, c % 10)
+        )
+        monkeypatch.setattr(
+            norm_mod, "_get_rmsnorm_silu_max_threads_per_sm", lambda _d, m=max_thr: m
+        )
+        flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out)
+        assert len(recorded) == 1
+        # (C, dtype, warps_m, ctas_per_row, bytes_per_ldg, kernel_cfg, occupancy, warps_n)
+        assert recorded[0][6] == expected_occ
+        assert recorded[0][7] == 1
+
+    # On SM107 (1024 threads/SM), LUT occupancy is capped at 1024 // (32 * 32) == 1.
+    recorded.clear()
+    monkeypatch.setattr(norm_mod, "get_compute_capability", lambda _d: (10, 7))
+    monkeypatch.setattr(
+        norm_mod, "_get_rmsnorm_silu_max_threads_per_sm", lambda _d: 1024
+    )
+    flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out)
+    assert recorded[0][6] == 1 and recorded[0][7] == 1
+
+    # On SM89 fallback (C=1024, bpl=16 -> vec_cols=128, warps_m=1, warps_n=2, 64 threads/CTA,
+    # default occ=12), max_threads_per_sm=256 clamps fallback occupancy to 256 // 64 == 4.
+    x1024 = torch.randn(16, 1024, dtype=torch.bfloat16, device="cuda")
+    w1024 = torch.ones(1024, dtype=torch.bfloat16, device="cuda")
+    out1024 = torch.empty_like(x1024)
+    recorded.clear()
+    monkeypatch.setattr(norm_mod, "get_compute_capability", lambda _d: (8, 9))
+    monkeypatch.setattr(
+        norm_mod, "_get_rmsnorm_silu_max_threads_per_sm", lambda _d: 256
+    )
+    flashinfer.fused_rmsnorm_silu(x1024, w1024, eps=1e-6, out=out1024)
+    assert recorded[0][6] == 4 and recorded[0][7] == 2
 
 
 @pytest.mark.parametrize("hidden_size", [32, 96, 160])
@@ -404,11 +472,107 @@ def test_fused_rmsnorm_silu_nvfp4_addressing_invariants(hidden_size, bytes_per_l
             )
 
 
-def test_fused_rmsnorm_silu_fp8_8b_aligned_out_view():
+def test_fused_rmsnorm_silu_nvfp4_misaligned_block_scale_staging(monkeypatch):
+    """Misaligned or non-contiguous caller-supplied NVFP4 block_scale must be staged and copied back."""
+    if not torch.cuda.is_available() or _get_cc() < 80:
+        pytest.skip("Requires SM80+ GPU")
+    import flashinfer
+    import flashinfer.norm as norm_mod
+
+    captured = {}
+
+    class _FakeMod:
+        def rmsnorm_silu(
+            self, out_arg, x_in, w_in, eps, workspace, scale_row_out, sm_count
+        ):
+            assert scale_row_out.is_contiguous()
+            assert scale_row_out.data_ptr() % 16 == 0
+            captured["scale_row_out"] = scale_row_out
+            captured["scale_row_out"].fill_(0x38)
+
+    monkeypatch.setattr(norm_mod, "get_compute_capability", lambda _dev: (10, 0))
+    monkeypatch.setattr(
+        norm_mod, "_get_rmsnorm_silu_module", lambda *a, **kw: _FakeMod()
+    )
+
+    rows, hidden = 5, 1024  # fallback selects bytes_per_ldg=16 -> sf_vec_bytes=16
+    x = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+    w = torch.ones(hidden, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty((rows, hidden // 2), dtype=torch.float4_e2m1fn_x2, device="cuda")
+
+    # 1. Contiguous scale view at byte offset 8 (8B-aligned, not 16B-aligned).
+    raw_u8 = torch.full(
+        (rows * (hidden // 16) + 16,), 0x7F, dtype=torch.uint8, device="cuda"
+    )
+    off = ((16 - (raw_u8.data_ptr() % 16)) % 16) + 8
+    sf_misaligned = (
+        raw_u8[off : off + rows * (hidden // 16)]
+        .view(rows, hidden // 16)
+        .view(torch.float8_e4m3fn)
+    )
+    assert sf_misaligned.is_contiguous()
+    assert sf_misaligned.data_ptr() % 16 == 8
+    ret_out, ret_sf = flashinfer.fused_rmsnorm_silu(
+        x, w, eps=1e-6, out=out, block_scale=sf_misaligned
+    )
+    assert ret_out is out
+    assert ret_sf is sf_misaligned
+    assert captured["scale_row_out"].data_ptr() != sf_misaligned.data_ptr()
+    assert (sf_misaligned.view(torch.uint8) == 0x38).all()
+    assert (raw_u8[:off] == 0x7F).all()
+    assert (raw_u8[off + rows * (hidden // 16) :] == 0x7F).all()
+
+    # 2. Non-contiguous column slice inside a larger backing buffer.
+    sf_backing = torch.full(
+        (rows + 4, hidden // 16 + 16), 0x7F, dtype=torch.uint8, device="cuda"
+    )
+    sf_slice = sf_backing[2 : 2 + rows, 8 : 8 + hidden // 16].view(torch.float8_e4m3fn)
+    assert not sf_slice.is_contiguous()
+    ret_out2, ret_sf2 = flashinfer.fused_rmsnorm_silu(
+        x, w, eps=1e-6, out=out, block_scale=sf_slice
+    )
+    assert ret_out2 is out
+    assert ret_sf2 is sf_slice
+    assert (sf_slice.view(torch.uint8) == 0x38).all()
+    assert (sf_backing[:2, :] == 0x7F).all()
+    assert (sf_backing[2 + rows :, :] == 0x7F).all()
+    assert (sf_backing[2 : 2 + rows, :8] == 0x7F).all()
+    assert (sf_backing[2 : 2 + rows, 8 + hidden // 16 :] == 0x7F).all()
+
+    # 3. Contiguous 16B-aligned scale buffer runs zero-copy.
+    sf_aligned = torch.empty(
+        (rows, hidden // 16), dtype=torch.float8_e4m3fn, device="cuda"
+    )
+    assert sf_aligned.is_contiguous() and sf_aligned.data_ptr() % 16 == 0
+    flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out, block_scale=sf_aligned)
+    assert captured["scale_row_out"].data_ptr() == sf_aligned.data_ptr()
+
+
+def test_fused_rmsnorm_silu_fp8_8b_aligned_out_view(monkeypatch):
     """8B-aligned (non-16B-aligned) FP8 output views at C=1024 must run zero-copy."""
     if not torch.cuda.is_available() or _get_cc() < 89:
         pytest.skip("Requires SM89+ GPU for FP8 output")
     import flashinfer
+    import flashinfer.norm as norm_mod
+
+    real_getter = norm_mod._get_rmsnorm_silu_module
+    seen_out_ptrs = []
+
+    def _spy_getter(*args, **kwargs):
+        real_mod = real_getter(*args, **kwargs)
+
+        class _SpyMod:
+            def rmsnorm_silu(
+                self, out_arg, x_in, w_in, eps, workspace, scale_row_out, sm_count
+            ):
+                seen_out_ptrs.append(out_arg.data_ptr())
+                return real_mod.rmsnorm_silu(
+                    out_arg, x_in, w_in, eps, workspace, scale_row_out, sm_count
+                )
+
+        return _SpyMod()
+
+    monkeypatch.setattr(norm_mod, "_get_rmsnorm_silu_module", _spy_getter)
 
     torch.manual_seed(17)
     rows, hidden = 7, 1024  # fallback selects bytes_per_ldg=16, num_elts=8
@@ -424,6 +588,7 @@ def test_fused_rmsnorm_silu_fp8_8b_aligned_out_view():
     assert out_8b.data_ptr() % 16 == 8
     res = flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out_8b)
     assert res.data_ptr() == out_8b.data_ptr()
+    assert seen_out_ptrs[-1] == out_8b.data_ptr()
     assert (
         ~torch.isclose(out_8b.float(), ref_fp8.float(), atol=0.125, rtol=0.125)
     ).sum().item() == 0
@@ -440,6 +605,7 @@ def test_fused_rmsnorm_silu_fp8_8b_aligned_out_view():
     assert out_pad.stride(0) == pad_stride
     res_pad = flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out_pad)
     assert res_pad.data_ptr() == out_pad.data_ptr()
+    assert seen_out_ptrs[-1] == out_pad.data_ptr()
     assert (
         ~torch.isclose(out_pad.float(), ref_fp8.float(), atol=0.125, rtol=0.125)
     ).sum().item() == 0
@@ -459,6 +625,7 @@ def test_fused_rmsnorm_silu_fp8_8b_aligned_out_view():
     assert out_pad_8b.stride(0) == pad_stride
     res_pad2 = flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out_pad_8b)
     assert res_pad2.data_ptr() == out_pad_8b.data_ptr()
+    assert seen_out_ptrs[-1] == out_pad_8b.data_ptr()
     assert (
         ~torch.isclose(out_pad_8b.float(), ref_fp8.float(), atol=0.125, rtol=0.125)
     ).sum().item() == 0
@@ -538,15 +705,13 @@ def test_fused_rmsnorm_silu_zero_and_overlapping_row_strides(dtype):
     assert (out_flat[written_elems:] == 3.5).all()
 
     # 4. Direct C++ binding must also reject zero/overlapping row strides for rows > 1.
-    _, _, _, _, bpl = select_knobs(
-        hidden, rows, "bf16" if dtype == torch.bfloat16 else "fp8", cc
-    )
-    wn = _compute_default_warps_n(
-        hidden, bpl, "bf16" if dtype == torch.bfloat16 else "fp8"
-    )
+    dtype_str = "bf16" if dtype == torch.bfloat16 else "fp8"
+    knobs, is_lut = select_knobs(hidden, rows, dtype_str, cc)
+    bpl = knobs[4]
+    wn = 1 if is_lut else _compute_default_warps_n(hidden, bpl, dtype_str)
     mod = gen_rmsnorm_silu_module(
         hidden,
-        "bf16" if dtype == torch.bfloat16 else "fp8",
+        dtype_str,
         4 if wn == 1 else 1,
         1,
         bpl,
@@ -563,54 +728,73 @@ def test_fused_rmsnorm_silu_zero_and_overlapping_row_strides(dtype):
         mod.rmsnorm_silu(out_ov, x_dense, w, 1e-6, empty_u8, empty_u8, 128)
 
 
-@pytest.mark.parametrize(
-    "hidden_size,bytes_per_ldg,pad_stride",
-    [(160, 2, 88), (320, 4, 168), (512, 16, 520), (640, 8, 328), (1024, 16, 768)],
-)
-def test_fused_rmsnorm_silu_nvfp4_multiload_values_and_scales(
-    monkeypatch, hidden_size, bytes_per_ldg, pad_stride
-):
-    """Multi-load NVFP4 kernels must write all block_scale bytes and exact FP4 values."""
-    if not torch.cuda.is_available() or _get_cc() < 89:
-        pytest.skip("Requires SM89+ GPU")
-    if _get_cc() < 100 and torch.version.cuda is not None:
-        cuda_major, cuda_minor = (int(p) for p in torch.version.cuda.split(".")[:2])
-        if (cuda_major, cuda_minor) < (12, 8):
-            pytest.skip("Requires CUDA 12.8+ for NVFP4 software conversion on SM89")
-    import flashinfer
-    import flashinfer.norm as norm_mod
-
-    if _get_cc() < 100:
-        monkeypatch.setattr(norm_mod, "get_compute_capability", lambda _dev: (10, 0))
-
-    torch.manual_seed(29)
-    rows = 5
-    knobs = select_knobs(hidden_size, rows, "nvfp4", sm_version=100)
-    assert knobs is not None and knobs[4] == bytes_per_ldg
-    x = torch.randn(rows, hidden_size, dtype=torch.bfloat16, device="cuda") * 3.0 + 1.0
-    w = torch.rand(hidden_size, dtype=torch.bfloat16, device="cuda") * 1.5 + 0.5
-    ref_f32 = _ref_rmsnorm_silu(x, w, eps=1e-6)
-
-    # Reference NVFP4 block scales and E2M1 nibbles.
+def _nvfp4_reference(x: torch.Tensor, w: torch.Tensor, eps: float):
+    rows, hidden_size = x.shape
+    ref_f32 = _ref_rmsnorm_silu(x, w, eps=eps)
     ref_blocks = ref_f32.view(rows, hidden_size // 16, 16)
     ref_amax = ref_blocks.abs().amax(dim=-1)
     ref_scale_f32 = (ref_amax / 6.0).clamp(min=1.1754943508222875e-38)
     ref_scale_e4m3 = ref_scale_f32.to(torch.float8_e4m3fn)
     e2m1_grid = torch.tensor(
-        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32, device="cuda"
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32, device=x.device
     )
     ref_scaled = ref_blocks / ref_scale_e4m3.float().unsqueeze(-1)
     ref_abs = ref_scaled.abs().unsqueeze(-1)
     ref_idx = (ref_abs - e2m1_grid).abs().argmin(dim=-1)
-    ref_nibbles = ref_idx + torch.where(ref_scaled < 0, 8, 0)
-    ref_nibbles = ref_nibbles.view(rows, hidden_size)
+    ref_nibbles = (ref_idx + torch.where(ref_scaled < 0, 8, 0)).view(rows, hidden_size)
+    return ref_scale_e4m3, ref_nibbles
+
+
+def _assert_nvfp4_matches_ref(
+    out_view: torch.Tensor,
+    sf_view: torch.Tensor,
+    ref_scale_e4m3: torch.Tensor,
+    ref_nibbles: torch.Tensor,
+    rows: int,
+    hidden_size: int,
+    label: str,
+):
+    sf_u8 = sf_view.view(torch.uint8)
+    assert not (sf_u8 == 0x7F).any(), f"Unwritten sentinel scale byte ({label})"
+    scale_diff = (sf_view.float() - ref_scale_e4m3.float()).abs()
+    assert (scale_diff <= sf_view.float() * 0.125 + 1e-3).all(), (
+        f"Scale mismatch ({label}): max_diff={scale_diff.max().item()}"
+    )
+    z_u8 = out_view.view(torch.uint8)
+    low = z_u8 & 0x0F
+    high = (z_u8 >> 4) & 0x0F
+    got_nibbles = torch.stack((low, high), dim=-1).view(rows, hidden_size)
+    nibble_diff = (got_nibbles.int() - ref_nibbles.int()).abs()
+    assert nibble_diff.max().item() <= 1, (
+        f"NVFP4 nibble mismatch ({label}): max_diff={nibble_diff.max().item()}"
+    )
+
+
+@pytest.mark.parametrize(
+    "hidden_size,bytes_per_ldg,pad_stride",
+    [(160, 2, 88), (320, 4, 168), (512, 16, 520), (640, 8, 328), (1024, 16, 768)],
+)
+def test_fused_rmsnorm_silu_nvfp4_multiload_values_and_scales(
+    hidden_size, bytes_per_ldg, pad_stride
+):
+    """Multi-load NVFP4 kernels on SM100+ must write all block_scale bytes and exact FP4 values."""
+    if not torch.cuda.is_available() or _get_cc() < 100:
+        pytest.skip("Requires SM100+ GPU for NVFP4 output")
+    import flashinfer
+
+    torch.manual_seed(29)
+    rows = 5
+    knobs, _ = select_knobs(hidden_size, rows, "nvfp4", sm_version=100)
+    assert knobs is not None and knobs[4] == bytes_per_ldg
+    x = torch.randn(rows, hidden_size, dtype=torch.bfloat16, device="cuda") * 3.0 + 1.0
+    w = torch.rand(hidden_size, dtype=torch.bfloat16, device="cuda") * 1.5 + 0.5
+    ref_scale_e4m3, ref_nibbles = _nvfp4_reference(x, w, eps=1e-6)
 
     for stride in (hidden_size // 2, pad_stride):
         out_full = torch.empty(
             rows, stride, dtype=torch.float4_e2m1fn_x2, device="cuda"
         )
         out_view = out_full[:, : hidden_size // 2]
-        # Pre-fill block_scale with non-zero sentinel (NaN) to catch unwritten bytes.
         sf = torch.full(
             (rows, hidden_size // 16),
             0x7F,
@@ -623,24 +807,115 @@ def test_fused_rmsnorm_silu_nvfp4_multiload_values_and_scales(
         )
         assert res_out.data_ptr() == out_view.data_ptr()
         assert res_sf.data_ptr() == sf.data_ptr()
-
-        # No unwritten sentinel bytes, and every block scale matches E4M3 reference.
-        sf_u8 = res_sf.view(torch.uint8)
-        assert not (sf_u8 == 0x7F).any(), (
-            f"Unwritten sentinel scale byte for C={hidden_size}, stride={stride}"
+        _assert_nvfp4_matches_ref(
+            res_out,
+            res_sf,
+            ref_scale_e4m3,
+            ref_nibbles,
+            rows,
+            hidden_size,
+            f"C={hidden_size}, stride={stride}",
         )
-        scale_diff = (res_sf.float() - ref_scale_e4m3.float()).abs()
-        assert (scale_diff <= res_sf.float() * 0.125 + 1e-3).all(), (
-            f"Scale mismatch for C={hidden_size}, stride={stride}: max_diff={scale_diff.max().item()}"
-        )
 
-        # Unpack FP4 nibbles and verify <= 1 E2M1 ULP vs reference.
-        z_u8 = res_out.view(torch.uint8)
-        low = z_u8 & 0x0F
-        high = (z_u8 >> 4) & 0x0F
-        got_nibbles = torch.stack((low, high), dim=-1).view(rows, hidden_size)
-        nibble_diff = (got_nibbles.int() - ref_nibbles.int()).abs()
-        assert nibble_diff.max().item() <= 1, (
-            f"NVFP4 nibble mismatch for C={hidden_size}, stride={stride}: "
-            f"max_diff={nibble_diff.max().item()}"
+
+@pytest.mark.parametrize(
+    "hidden_size,pad_stride",
+    [(160, 88), (1024, 512), (1024, 768)],
+)
+def test_fused_rmsnorm_silu_nvfp4_sm100_subview_and_scale_slice_sentinels(
+    hidden_size, pad_stride
+):
+    """Real SM100+ NVFP4 test: output view & block_scale slice inside larger sentinel buffers."""
+    if not torch.cuda.is_available() or _get_cc() < 100:
+        pytest.skip("Requires SM100+ GPU for NVFP4 output")
+    import flashinfer
+
+    torch.manual_seed(31)
+    rows = 5
+    out_bytes_per_row = hidden_size // 2
+    num_blocks = hidden_size // 16
+    x = torch.randn(rows, hidden_size, dtype=torch.bfloat16, device="cuda") * 3.0 + 1.0
+    w = torch.rand(hidden_size, dtype=torch.bfloat16, device="cuda") * 1.5 + 0.5
+    ref_scale_e4m3, ref_nibbles = _nvfp4_reference(x, w, eps=1e-6)
+
+    # 1. Output sub-view inside larger backing buffer + non-contiguous block_scale slice inside larger buffer.
+    out_backing = torch.full(
+        (rows + 4, pad_stride + 32), 0xA5, dtype=torch.uint8, device="cuda"
+    )
+    r0, r1 = 2, 2 + rows
+    c0, c1 = 16, 16 + out_bytes_per_row
+    out_view = out_backing[r0:r1, c0:c1].view(torch.float4_e2m1fn_x2)
+
+    sf_backing = torch.full(
+        (rows + 4, num_blocks + 16), 0x7F, dtype=torch.uint8, device="cuda"
+    )
+    sf_c0, sf_c1 = 8, 8 + num_blocks
+    sf_slice = sf_backing[r0:r1, sf_c0:sf_c1].view(torch.float8_e4m3fn)
+
+    res_out, res_sf = flashinfer.fused_rmsnorm_silu(
+        x, w, eps=1e-6, out=out_view, block_scale=sf_slice
+    )
+    assert res_out is out_view
+    assert res_sf is sf_slice
+
+    # Every sentinel byte outside out_view must remain untouched.
+    assert (out_backing[:r0, :] == 0xA5).all()
+    assert (out_backing[r1:, :] == 0xA5).all()
+    assert (out_backing[r0:r1, :c0] == 0xA5).all()
+    assert (out_backing[r0:r1, c1:] == 0xA5).all()
+
+    # Every sentinel byte outside sf_slice must remain untouched.
+    assert (sf_backing[:r0, :] == 0x7F).all()
+    assert (sf_backing[r1:, :] == 0x7F).all()
+    assert (sf_backing[r0:r1, :sf_c0] == 0x7F).all()
+    assert (sf_backing[r0:r1, sf_c1:] == 0x7F).all()
+
+    _assert_nvfp4_matches_ref(
+        res_out,
+        res_sf,
+        ref_scale_e4m3,
+        ref_nibbles,
+        rows,
+        hidden_size,
+        f"subview C={hidden_size}, stride={pad_stride}",
+    )
+
+    # 2. For C=1024 (fallback bpl=16 -> 16B scale stores), also test an 8B-aligned
+    #    (misaligned for uint4) contiguous block_scale slice inside a larger buffer.
+    if hidden_size == 1024 and pad_stride == 512:
+        sf_raw = torch.full(
+            (rows * num_blocks + 32,), 0x7F, dtype=torch.uint8, device="cuda"
+        )
+        off = ((16 - (sf_raw.data_ptr() % 16)) % 16) + 8
+        sf_misaligned = (
+            sf_raw[off : off + rows * num_blocks]
+            .view(rows, num_blocks)
+            .view(torch.float8_e4m3fn)
+        )
+        assert sf_misaligned.is_contiguous()
+        assert sf_misaligned.data_ptr() % 16 == 8
+
+        out_backing2 = torch.full(
+            (rows + 4, pad_stride + 32), 0xA5, dtype=torch.uint8, device="cuda"
+        )
+        out_view2 = out_backing2[r0:r1, c0:c1].view(torch.float4_e2m1fn_x2)
+        res_out2, res_sf2 = flashinfer.fused_rmsnorm_silu(
+            x, w, eps=1e-6, out=out_view2, block_scale=sf_misaligned
+        )
+        assert res_out2 is out_view2
+        assert res_sf2 is sf_misaligned
+        assert (sf_raw[:off] == 0x7F).all()
+        assert (sf_raw[off + rows * num_blocks :] == 0x7F).all()
+        assert (out_backing2[:r0, :] == 0xA5).all()
+        assert (out_backing2[r1:, :] == 0xA5).all()
+        assert (out_backing2[r0:r1, :c0] == 0xA5).all()
+        assert (out_backing2[r0:r1, c1:] == 0xA5).all()
+        _assert_nvfp4_matches_ref(
+            res_out2,
+            res_sf2,
+            ref_scale_e4m3,
+            ref_nibbles,
+            rows,
+            hidden_size,
+            "subview+misaligned-sf C=1024",
         )

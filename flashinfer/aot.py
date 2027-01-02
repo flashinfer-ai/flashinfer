@@ -1414,7 +1414,7 @@ def gen_all_modules(
             for C in _SUPPORTED_C:
                 for tokens in _SUPPORTED_TOKENS:
                     for dtype in ["bf16", "fp8", "nvfp4"]:
-                        knobs = select_knobs(C, tokens, dtype)
+                        knobs, _ = select_knobs(C, tokens, dtype)
                         if knobs is None:
                             continue
                         wm, sc, kcfg, occ, bpl = knobs

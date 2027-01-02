@@ -37,6 +37,7 @@ struct LnFwdShared {
   __align__(16) float smem_mxfp8[SMEM_MXFP8_ELEMENTS];
 };
 
+template <bool Contiguous = true>
 __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void ln_fwd_kernel(
     PersistentLnFwdParams params,
     reduced_divisor
@@ -152,7 +153,7 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
 
   constexpr compute_t rn = 1.f / compute_t(Ktraits::COLS);
 
-  size_t idx = static_cast<size_t>(c);
+  index_t idx = c;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n");
@@ -225,14 +226,14 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
   compute_t amax = 0;
 
   index_t remaining_rows = params.rows - bidm * ROWS_PER_CTA;
-  int row_increment_step = params.ctas_per_col * ROWS_PER_CTA;
+  int64_t row_increment_step = static_cast<int64_t>(params.ctas_per_col) * ROWS_PER_CTA;
   int batch_idx = 0, remainder = 0;
   int batch_increment_step = 0, step_remainder = 0;
   if constexpr (isAdaLN) {
     if constexpr (isBatchFirst) {
       divisor.divmod(r, batch_idx, remainder);  //  row =  batch_idx * seqLen + remainder;
                                                 //  (remainder < seqLen)  batch_idx = r/seqLen
-      divisor.divmod(row_increment_step, batch_increment_step,
+      divisor.divmod(static_cast<int>(row_increment_step), batch_increment_step,
                      step_remainder);  // row_increment_step =
                                        // batch_increment_step * seqLen +
                                        // step_remainder (remainder <
@@ -240,24 +241,37 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
     } else {
       batch_idx = divisor.mod(r);  // batch_idx = row % BATCH_SIZE;
       batch_increment_step = divisor.mod(
-          row_increment_step);  // batch_increment_step = row_increment_step % BATCH_SIZE;
+          static_cast<int>(row_increment_step));  // batch_increment_step = row_increment_step %
+                                                  // BATCH_SIZE;
     }
   }
 
   const int64_t x_row_stride_vecs =
-      (params.x_row_stride_vecs > 0) ? params.x_row_stride_vecs : static_cast<int64_t>(VEC_COLS);
+      Contiguous ? static_cast<int64_t>(VEC_COLS)
+                 : ((params.x_row_stride_vecs > 0) ? params.x_row_stride_vecs
+                                                   : static_cast<int64_t>(VEC_COLS));
   const int64_t z_row_stride_vecs =
-      (params.z_row_stride_vecs > 0) ? params.z_row_stride_vecs : static_cast<int64_t>(VEC_COLS);
+      Contiguous ? static_cast<int64_t>(VEC_COLS)
+                 : ((params.z_row_stride_vecs > 0) ? params.z_row_stride_vecs
+                                                   : static_cast<int64_t>(VEC_COLS));
 
-  for (int64_t row = static_cast<int64_t>(r); row < static_cast<int64_t>(params.rows);
-       row += row_increment_step, batch_idx += batch_increment_step, remainder += step_remainder) {
-    size_t idx = static_cast<size_t>(row * x_row_stride_vecs + static_cast<int64_t>(c));
+  for (int row = r; row < params.rows;
+       batch_idx += batch_increment_step, remainder += step_remainder) {
+    const Ivec* x_row =
+        Contiguous ? (static_cast<const Ivec*>(params.x) +
+                      static_cast<size_t>(static_cast<uint32_t>(row)) * VEC_COLS)
+                   : static_cast<const Ivec*>(params.x);
+    size_t x_idx = Contiguous
+                       ? static_cast<size_t>(c)
+                       : static_cast<size_t>(static_cast<int64_t>(row) * x_row_stride_vecs +
+                                             static_cast<int64_t>(c));
 
     // Load x and convert to compute type per row per thread.
     // For partial tail LDG, OOB lanes skip the load and write zero into xf,
     // which is the identity for sum / sum-of-squares (rn = 1/COLS uses the
     // true C, so the RMS computation remains exact).
     compute_t xf[LDGS * NUM_ELTS];
+    index_t col_idx = c;
 #pragma unroll 128
     for (int it = 0; it < LDGS; it++) {
       bool iter_valid = true;
@@ -266,7 +280,11 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
       }
       if (iter_valid) {
         Ivec x_it;
-        x_it.load_from(params.x, idx);
+        if constexpr (Contiguous) {
+          x_it.load_from(x_row, col_idx);
+        } else {
+          x_it.load_from(params.x, x_idx);
+        }
 #pragma unroll
         for (int jt = 0; jt < NUM_ELTS; jt++) {
           xf[it * NUM_ELTS + jt] = compute_t(x_it.data.elt[jt]);
@@ -277,14 +295,20 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
           xf[it * NUM_ELTS + jt] = compute_t(0);
         }
       }
-      idx += VEC_COLS_PER_LDG;
+      if constexpr (Contiguous) {
+        col_idx += VEC_COLS_PER_LDG;
+      } else {
+        x_idx += VEC_COLS_PER_LDG;
+      }
     }
 
     // Compute mean and variance per row per thread
     // How many rows current CTA will handle for this iteration
     int rows_per_cta = remaining_rows >= ROWS_PER_CTA ? ROWS_PER_CTA : remaining_rows;
     stats_t s = stats.compute<Ktraits::isRMSNorm, LDGS, NUM_ELTS>(xf, rn, rows_per_cta);
-    remaining_rows -= params.ctas_per_col * ROWS_PER_CTA;  // for next iteration
+    remaining_rows = (remaining_rows > row_increment_step)
+                         ? static_cast<index_t>(remaining_rows - row_increment_step)
+                         : 0;  // for next iteration
     compute_t mu = Get<0>::of<stats_t, compute_t>(s);
     compute_t m2 = Get<1>::of<stats_t, compute_t>(s);
     if constexpr (!Ktraits::isRMSNorm) {
@@ -298,7 +322,15 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
       rs_ptr[row] = rs;
     }
 
-    idx = static_cast<size_t>(row * z_row_stride_vecs + static_cast<int64_t>(c));
+    Ovec* z_row =
+        Contiguous ? (static_cast<Ovec*>(params.z) +
+                      static_cast<size_t>(static_cast<uint32_t>(row)) * VEC_COLS)
+                   : static_cast<Ovec*>(params.z);
+    size_t z_idx = Contiguous
+                       ? static_cast<size_t>(c)
+                       : static_cast<size_t>(static_cast<int64_t>(row) * z_row_stride_vecs +
+                                             static_cast<int64_t>(c));
+    index_t z_col_idx_contig = c;
 
     if constexpr (isAdaLN) {
       if constexpr (isBatchFirst) {
@@ -312,8 +344,13 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
         }
       }
     }
-    size_t gamma_idx =
-        static_cast<size_t>(c) + static_cast<size_t>(batch_idx * LDGS) * VEC_COLS_PER_LDG;
+    index_t gamma_idx = c + (batch_idx * LDGS) * VEC_COLS_PER_LDG;
+    constexpr bool kVecColsDivisibleByBlock = (VEC_COLS % mxfp8_block_size == 0);
+    constexpr size_t kSFBlocksPerRow = VEC_COLS / mxfp8_block_size;
+    const size_t sf_row_base =
+        kVecColsDivisibleByBlock
+            ? (static_cast<size_t>(static_cast<uint32_t>(row)) * kSFBlocksPerRow)
+            : (static_cast<size_t>(static_cast<uint32_t>(row)) * VEC_COLS);
 #pragma unroll 128
     for (int it = 0; it < LDGS; it++) {
       bool iter_valid = true;
@@ -397,27 +434,31 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
                       (Ktraits::COLS % mxfp8_block_size == 0));  // ensure cols divisable by 32
 
         size_t sf_row_idx =
-            static_cast<size_t>(row * static_cast<int64_t>(VEC_COLS) +
-                                static_cast<int64_t>(it) * VEC_COLS_PER_LDG +
-                                static_cast<int64_t>(c)) /
-            mxfp8_block_size;
+            kVecColsDivisibleByBlock
+                ? (sf_row_base +
+                   static_cast<size_t>(it * VEC_COLS_PER_LDG + c) / mxfp8_block_size)
+                : ((sf_row_base + static_cast<size_t>(it) * VEC_COLS_PER_LDG +
+                    static_cast<size_t>(c)) /
+                   mxfp8_block_size);
         [[maybe_unused]] NormOvec z_intermediate;
+        void* z_dst = Contiguous ? static_cast<void*>(z_row) : params.z;
+        size_t z_store_idx = Contiguous ? static_cast<size_t>(z_col_idx_contig) : z_idx;
         if constexpr (std::is_same<compute_t, norm_output_t>::value) {
-          rowwise_scale_helper.blockQuantizeStore(z_math, params.scale_row, sf_row_idx, params.z,
-                                                  idx);
+          rowwise_scale_helper.blockQuantizeStore(z_math, params.scale_row, sf_row_idx, z_dst,
+                                                  z_store_idx);
         } else {
           z_math.to(z_intermediate);
           rowwise_scale_helper.blockQuantizeStore(z_intermediate, params.scale_row, sf_row_idx,
-                                                  params.z, idx);
+                                                  z_dst, z_store_idx);
         }
         if constexpr (isBlockScale_1D2X2X) {
           if constexpr (useBlockScaleColwiseKernel) {
             // Store the temporary z_math values in workspace and launch a separate kernel to
             // compute the colwise scaling results
             if constexpr (std::is_same<compute_t, norm_output_t>::value) {
-              z_math.store_to(params.z_math, idx);
+              z_math.store_to(params.z_math, z_store_idx);
             } else {
-              z_intermediate.store_to(params.z_math, idx);
+              z_intermediate.store_to(params.z_math, z_store_idx);
             }
           } else {
             if constexpr (std::is_same<compute_t, norm_output_t>::value) {
@@ -431,16 +472,16 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
             index_t sf_col_col_idx = 0;
             index_t sf_col_row_width = 0;
             index_t z_col_idx = 0;
-            index_t z_row_offset = row - row % mxfp8_block_size;
+            index_t z_row_offset = static_cast<index_t>(row) - static_cast<index_t>(row) % mxfp8_block_size;
             if constexpr (!isBlockScale_1D2X2X_Transpose) {
-              sf_col_row_idx = row / mxfp8_block_size;
+              sf_col_row_idx = static_cast<index_t>(row) / mxfp8_block_size;
               sf_col_col_idx = it * VEC_COLS_PER_LDG + bidn * VEC_COLS_PER_LDG_PER_CTA + warp;
               sf_col_row_width = VEC_COLS;
               z_col_idx = (z_row_offset + lane) * VEC_COLS + sf_col_col_idx;
             } else {
               constexpr index_t group_size = mxfp8_block_size / NUM_ELTS;
               sf_col_row_idx = it * COLS_PER_LDG + bidn * COLS_PER_LDG_PER_CTA + warp * NUM_ELTS;
-              sf_col_col_idx = row / mxfp8_block_size;
+              sf_col_col_idx = static_cast<index_t>(row) / mxfp8_block_size;
               sf_col_row_width = params.rows / mxfp8_block_size;
               z_col_idx = (sf_col_row_idx + lane / group_size) * params.rows / NUM_ELTS +
                           z_row_offset / NUM_ELTS + (lane % group_size);
@@ -459,12 +500,29 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
         if (iter_valid) {
           Ovec z;
           z_math.to(z);
-          z.store_to(params.z, idx);
+          if constexpr (Contiguous) {
+            z.store_to(z_row, z_col_idx_contig);
+          } else {
+            z.store_to(params.z, z_idx);
+          }
         }
       }
-      idx += VEC_COLS_PER_LDG;
+      if constexpr (Contiguous) {
+        z_col_idx_contig += VEC_COLS_PER_LDG;
+      } else {
+        z_idx += VEC_COLS_PER_LDG;
+      }
       gamma_idx += VEC_COLS_PER_LDG;
     }  // LDGS
+
+    if constexpr (KERNEL_CFG == 2) {
+      break;
+    }
+    int64_t next_row = static_cast<int64_t>(row) + row_increment_step;
+    if (next_row >= static_cast<int64_t>(params.rows)) {
+      break;
+    }
+    row = static_cast<int>(next_row);
   }  // grid stride loop
 
   // Write scale_inv before launch_dependents - consumer needs it to dequantize FP8 output

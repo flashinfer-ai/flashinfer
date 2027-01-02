@@ -699,6 +699,7 @@ struct Reducer : public Reducer<T, 1, WARPS_M, WARPS_N, USE_CLUSTER, WHOLE_CTA> 
   inline __device__ T allreduce(T data, Op& op, int32_t warps_m) {
     data = Base::reduce(data, op, warps_m);
 
+#if defined(LN_USE_CLUSTER) && LN_USE_CLUSTER
     if constexpr (USE_CLUSTER) {
 #if (__CUDA_ARCH__ >= 900) && (CUDART_VERSION >= 12080) && !defined(_MSC_VER)
       auto cluster = cooperative_groups::this_cluster();
@@ -771,9 +772,11 @@ struct Reducer : public Reducer<T, 1, WARPS_M, WARPS_N, USE_CLUSTER, WHOLE_CTA> 
 
       return total;
 #else
-      static_assert(true, "Cluster enabled on host side but not available on device");
+      static_assert(!USE_CLUSTER, "Cluster enabled on host side but not available on device");
 #endif
-    } else {
+    } else
+#endif
+    {
       // We switch workspace every iteration.
       T* workspace = inter_cta_.phase_counter_ & 0x1 ? w1_ : w0_;
 
@@ -1026,6 +1029,7 @@ struct Stats {
     stats_t block_stats =
         block_stats_.template compute<isRMSNorm, LDGS, NUM_ELTS>(elts, block_rn, warps_m);
 
+#if defined(LN_USE_CLUSTER) && LN_USE_CLUSTER
     if constexpr (USE_CLUSTER) {
 #if (__CUDA_ARCH__ >= 900) && (CUDART_VERSION >= 12080) && !defined(_MSC_VER)
       auto cluster = cooperative_groups::this_cluster();
@@ -1098,9 +1102,11 @@ struct Stats {
 
       return {m, m2};
 #else
-      static_assert(true, "Cluster enabled on host side but not available on device");
+      static_assert(!USE_CLUSTER, "Cluster enabled on host side but not available on device");
 #endif
-    } else {
+    } else
+#endif
+    {
       // We switch workspace every iteration.
       stats_t* workspace = inter_cta_.phase_counter_ & 0x1 ? w1_ : w0_;
 
