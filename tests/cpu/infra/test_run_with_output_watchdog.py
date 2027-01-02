@@ -36,7 +36,7 @@ def assert_process_stopped(pid: int, message: str) -> None:
 
 
 def run_watchdog(
-    *command: str, timeout_seconds: str = "5"
+    *command: str, timeout_seconds: str = "5", term_grace_seconds: str = "0.1"
 ) -> subprocess.CompletedProcess:
     return subprocess.run(
         [
@@ -45,7 +45,7 @@ def run_watchdog(
             "--timeout-seconds",
             timeout_seconds,
             "--term-grace-seconds",
-            "0.1",
+            term_grace_seconds,
             "--",
             *command,
         ],
@@ -175,3 +175,56 @@ time.sleep(30)
     assert "watchdog could not write" in result.stderr
     child_pid = int(child_pid_file.read_text())
     assert_process_stopped(child_pid, "watchdog left the child running")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--timeout-seconds", "nan"),
+        ("--timeout-seconds", "inf"),
+        ("--timeout-seconds", "-inf"),
+        ("--timeout-seconds", "0"),
+        ("--timeout-seconds", "-1"),
+        ("--term-grace-seconds", "nan"),
+        ("--term-grace-seconds", "inf"),
+        ("--term-grace-seconds", "-inf"),
+        ("--term-grace-seconds", "-0.1"),
+    ],
+)
+def test_watchdog_rejects_invalid_timeout_arguments(flag: str, value: str) -> None:
+    args = [sys.executable, str(WATCHDOG)]
+    if flag == "--term-grace-seconds":
+        args += ["--timeout-seconds", "5"]
+    args += [
+        f"{flag}={value}",
+        "--",
+        sys.executable,
+        "-c",
+        "print('should not run')",
+    ]
+    result = subprocess.run(
+        args,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "timeouts must be" in result.stderr
+    assert "ValueError" not in result.stderr
+
+
+@pytest.mark.cpu_only
+def test_watchdog_accepts_zero_term_grace_seconds() -> None:
+    result = run_watchdog(
+        sys.executable,
+        "-c",
+        "print('ok')",
+        term_grace_seconds="0",
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == "ok\n"

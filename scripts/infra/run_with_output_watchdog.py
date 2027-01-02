@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import heapq
+import math
 import os
 import selectors
 import signal
@@ -357,8 +358,15 @@ def parse_args() -> argparse.Namespace:
         args.command = args.command[1:]
     if not args.command:
         parser.error("a command is required after --")
-    if args.timeout_seconds <= 0 or args.term_grace_seconds < 0:
-        parser.error("timeouts must be positive")
+    if (
+        not math.isfinite(args.timeout_seconds)
+        or args.timeout_seconds <= 0
+        or not math.isfinite(args.term_grace_seconds)
+        or args.term_grace_seconds < 0
+    ):
+        parser.error(
+            "timeouts must be finite, with timeout-seconds > 0 and term-grace-seconds >= 0"
+        )
     return args
 
 
