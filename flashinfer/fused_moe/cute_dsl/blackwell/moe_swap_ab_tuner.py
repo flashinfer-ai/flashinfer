@@ -81,16 +81,9 @@ def canonicalize_swap_ab_tactic(tactic: Any) -> Tuple:
     """
     # Fast path for already-canonical tuple tactics (avoids recursive as_tuple
     # rebuild while preserving exact bool/int type checks and nested-list support).
-    if type(tactic) is tuple:
-        n = len(tactic)
-        if n == 5:
-            tile_size, gemm1, gemm2, k_steps, use_dynamic = tactic
-        elif n == 4:
-            tile_size, gemm1, gemm2, k_steps = tactic
-            use_dynamic = True
-        else:
-            tile_size = None
-            gemm1 = gemm2 = k_steps = use_dynamic = None
+    if type(tactic) is tuple and len(tactic) in (4, 5):
+        tile_size, gemm1, gemm2, k_steps = tactic[:4]
+        use_dynamic = tactic[4] if len(tactic) == 5 else True
         if (
             type(tile_size) is int
             and type(use_dynamic) is bool
@@ -105,7 +98,9 @@ def canonicalize_swap_ab_tactic(tactic: Any) -> Tuple:
             and _is_canonical_swap_ab_gemm(gemm1)
             and _is_canonical_swap_ab_gemm(gemm2)
         ):
-            return tactic if n == 5 else (tile_size, gemm1, gemm2, k_steps, True)
+            return (
+                tactic if len(tactic) == 5 else (tile_size, gemm1, gemm2, k_steps, True)
+            )
     if not isinstance(tactic, (tuple, list)) or len(tactic) not in (4, 5):
         raise ValueError(
             "swap-AB tactic must be (tile_size, gemm1, gemm2, k_steps_pair)"
