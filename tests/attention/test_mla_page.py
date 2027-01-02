@@ -448,6 +448,90 @@ def test_dense_mla_decode_rejects_packed_uint8_cache():
         )
 
 
+@pytest.mark.parametrize("kv_len", [16, 48, 4096])
+@pytest.mark.parametrize("lse_mode", ["base2", "basee"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_batch_mla_fa2_lse_single_owner_split_and_nonsplit(kv_len, lse_mode, dtype):
+    """Regression test for #11714: verify FA2 BatchMLAPagedAttentionKernel produces
+    race-free, deterministic base-2 and base-e LSE across both non-split-KV
+    (write_o final_lse) and split-KV (write_o partial_lse + DevicePersistentMergeStates)."""
+    major, minor = get_compute_capability(torch.device("cuda:0"))
+    if major < 8:
+        pytest.skip(f"SM{major}{minor} does not support FA2 MLA")
+
+    torch.manual_seed(17)
+    device = "cuda:0"
+    q_len = 3
+    num_heads = 16
+    page_size = 16
+    num_pages = math.ceil(kv_len / page_size)
+    sm_scale = 1.0 / math.sqrt(128 + KPE_DIM)
+
+    q_nope = torch.randn(q_len, num_heads, CKV_DIM, dtype=dtype, device=device) * 0.5
+    q_pe = torch.randn(q_len, num_heads, KPE_DIM, dtype=dtype, device=device) * 0.5
+    ckv_cache = (
+        torch.randn(num_pages, page_size, CKV_DIM, dtype=dtype, device=device) * 0.5
+    )
+    kpe_cache = (
+        torch.randn(num_pages, page_size, KPE_DIM, dtype=dtype, device=device) * 0.5
+    )
+
+    metadata = flashinfer.mla.MLAPlanMetadata.csr(
+        torch.tensor([0, q_len], dtype=torch.int32),
+        torch.tensor([0, num_pages], dtype=torch.int32),
+        torch.arange(num_pages, dtype=torch.int32),
+        torch.tensor([kv_len], dtype=torch.int32),
+    )
+    workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+    wrapper = flashinfer.mla.BatchMLAPagedAttentionWrapper(workspace, backend="fa2")
+    wrapper.plan(
+        metadata=metadata,
+        num_heads=num_heads,
+        head_dim_ckv=CKV_DIM,
+        head_dim_kpe=KPE_DIM,
+        page_size=page_size,
+        causal=False,
+        sm_scale=sm_scale,
+        q_data_type=dtype,
+        kv_data_type=dtype,
+        query_layout="split",
+        kv_cache_layout="split",
+        lse_mode=lse_mode,
+    )
+
+    q_full = torch.cat([q_nope, q_pe], dim=-1).float()
+    kv_full = (
+        torch.cat([ckv_cache, kpe_cache], dim=-1)
+        .reshape(-1, CKV_DIM + KPE_DIM)[:kv_len]
+        .float()
+    )
+    scores = torch.einsum("qhd,kd->qhk", q_full, kv_full) * sm_scale
+    ref_lse = torch.logsumexp(scores, dim=-1)
+    if lse_mode == "base2":
+        ref_lse = ref_lse / math.log(2.0)
+
+    first_lse = None
+    for _ in range(4):
+        lse_out = torch.full(
+            (q_len, num_heads), float("nan"), dtype=torch.float32, device=device
+        )
+        out = torch.empty((q_len, num_heads, CKV_DIM), dtype=dtype, device=device)
+        ret_out, ret_lse = wrapper.run(
+            query=(q_nope, q_pe),
+            kv_cache=(ckv_cache, kpe_cache),
+            out=out,
+            lse=lse_out,
+            return_lse=True,
+            return_lse_base_on_e=(lse_mode == "basee"),
+        )
+        assert ret_out is out and ret_lse is lse_out
+        torch.testing.assert_close(lse_out, ref_lse, atol=2e-3, rtol=2e-3)
+        if first_lse is None:
+            first_lse = lse_out.clone()
+        else:
+            assert torch.equal(lse_out, first_lse)
+
+
 if __name__ == "__main__":
     test_append_mla_paged_kv_cache([45], 64)
     test_append_mla_paged_kv_cache([4096], 64)
