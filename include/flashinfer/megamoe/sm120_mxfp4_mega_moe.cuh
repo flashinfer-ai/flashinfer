@@ -37,6 +37,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #ifndef FLASHINFER_MEGAMOE_SM120_GIN
 #define FLASHINFER_MEGAMOE_SM120_GIN 0
@@ -115,6 +116,25 @@ constexpr int kSfPer = kNv ? 64 : 128;        // channels per 4-byte scale word
 constexpr int kXB = kA4 ? 2 : 1;              // channels per quantized value byte
 constexpr int kSfVec = kNv ? 16 : 32;         // channels per activation scale byte
 constexpr int kQW = kA4 ? (kNv ? 2 : 4) : 8;  // 32-bit value words per kSfVec group
+
+// Combine partial format: 0 = BF16 (default), 2 = FP8 E4M3 (per-128-col fp32 scale).
+#ifndef FLASHINFER_MEGAMOE_SM120_COMB
+#define FLASHINFER_MEGAMOE_SM120_COMB 0
+#endif
+constexpr int kComb = FLASHINFER_MEGAMOE_SM120_COMB;
+static_assert(kComb == 0 || kComb == 2,
+              "FLASHINFER_MEGAMOE_SM120_COMB must be 0 (bf16) or 2 (fp8)");
+using CombElem = std::conditional_t<kComb == 0, __nv_bfloat16, uint8_t>;
+
+__host__ __device__ constexpr size_t comb_row_bytes(int H, bool align128 = true) {
+  if constexpr (kComb == 0) {
+    return size_t(H) * 2;
+  } else {
+    const size_t sc = size_t(H / kRowsPerItem) * sizeof(float);
+    return align128 ? ((size_t(H) + sc + 127) & ~size_t(127))
+                    : (size_t(H) + ((sc + 15) & ~size_t(15)));
+  }
+}
 
 __host__ __device__ constexpr size_t act_bytes(int n) { return kA4 ? size_t(n) / 2 : size_t(n); }
 __host__ __device__ constexpr size_t act_scale_bytes(int n) {
@@ -234,7 +254,7 @@ enum : int {
 struct Peers {
   uint8_t* pool[kMaxWorld];
   int* recv_flag[kMaxWorld];
-  __nv_bfloat16* comb[kMaxWorld];
+  CombElem* comb[kMaxWorld];
   int* comb_flag[kMaxWorld];
   int* route[kMaxWorld];
   int* route_flag[kMaxWorld];
@@ -250,8 +270,11 @@ struct Gin {
   int raw_nctx;
   uint8_t flags;
   size_t off_route, off_comb_gin, off_stage_row, off_stage_comb, off_stage_route, off_pool;
+  size_t comb_row;  // byte stride of one combine partial row (H*2 for bf16; aligned H+4*(H/128) for
+                    // fp8)
   uint8_t* stage_row;
-  __nv_bfloat16 *stage_comb, *comb_gin;
+  CombElem *stage_comb, *comb_gin;
+  float* p2p_comb_s;  // local staging for coalesced 16B P2P FP8 combine scale flushes
   int *cidx, *stage_route;
 };
 
@@ -363,6 +386,12 @@ __device__ __forceinline__ void st_p2p_v4(uint4* dst, uint4 v, bool wt) {
     asm volatile("st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(dst), "r"(v.x), "r"(v.y),
                  "r"(v.z), "r"(v.w)
                  : "memory");
+  else
+    *dst = v;
+}
+__device__ __forceinline__ void st_p2p_f32(float* dst, float v, bool wt) {
+  if (wt)
+    asm volatile("st.global.wt.f32 [%0], %1;" ::"l"(dst), "f"(v) : "memory");
   else
     *dst = v;
 }
@@ -2337,6 +2366,7 @@ template <int kT, bool kAllowSingleSig = true>
 __device__ __forceinline__ void send_tile_combine_impl(const Args& a, const Map& m, const int* s_tw,
                                                        const int* s_tp, int ntok) {
   const int H = a.H, TCAP = a.TCAP, TOPK = a.TOPK, EL = a.EL;
+  const size_t cr = (kComb == 0) ? size_t(H) * 2 : a.gin.comb_row;
   if (a.gin.flags & kNicMultiWarp) {
     const int warp = int(threadIdx.x) / 32, lane = int(threadIdx.x) & 31, W = a.W;
     for (int idx = warp; idx < W; idx += kWarps) {
@@ -2349,10 +2379,9 @@ __device__ __forceinline__ void send_tile_combine_impl(const Args& a, const Map&
         const int i0 = b0 ? (__ffs(b0) - 1) : (32 + __ffs(b1) - 1);
         const int n = __popc(b0) + __popc(b1);
         const size_t r = size_t(s_tp[i0]);
-        const size_t dst_off =
-            a.gin.off_comb_gin + (size_t(a.rank) * TCAP * TOPK + r) * size_t(H) * 2;
-        const size_t src_off = a.gin.off_stage_comb + (size_t(w) * TCAP * TOPK + r) * size_t(H) * 2;
-        const size_t bytes = size_t(n) * size_t(H) * 2;
+        const size_t dst_off = a.gin.off_comb_gin + (size_t(a.rank) * TCAP * TOPK + r) * cr;
+        const size_t src_off = a.gin.off_stage_comb + (size_t(w) * TCAP * TOPK + r) * cr;
+        const size_t bytes = size_t(n) * cr;
         gin_put<false>(a, w, dst_off, src_off, bytes, kSigComb + a.rank, uint64_t(n),
                        rx_gin_ctx(a, m, w));
       }
@@ -2366,9 +2395,9 @@ __device__ __forceinline__ void send_tile_combine_impl(const Args& a, const Map&
   int n = 1;
   while (tid + n < ntok && s_tw[tid + n] == w) ++n;
   const size_t r = size_t(s_tp[tid]);
-  const size_t dst_off = a.gin.off_comb_gin + (size_t(a.rank) * TCAP * TOPK + r) * size_t(H) * 2;
-  const size_t src_off = a.gin.off_stage_comb + (size_t(w) * TCAP * TOPK + r) * size_t(H) * 2;
-  const size_t bytes = size_t(n) * size_t(H) * 2;
+  const size_t dst_off = a.gin.off_comb_gin + (size_t(a.rank) * TCAP * TOPK + r) * cr;
+  const size_t src_off = a.gin.off_stage_comb + (size_t(w) * TCAP * TOPK + r) * cr;
+  const size_t bytes = size_t(n) * cr;
   const int ctx = rx_gin_ctx(a, m, w);
 #if MEGAMOE_SM120_NCCL_232
   if constexpr (kAllowSingleSig) {
@@ -2470,6 +2499,59 @@ SM120_NOINLINE int gate_item(const Args& a, const Map& m, int item, int nblk1, i
 }
 #endif
 
+// Quantize 128-col FC2 float row (`s_row`) to FP8 E4M3 + 1 fp32 scale (`amax / 448`).
+// Invoked by 8 contiguous lanes (q = 0..7) per token row; each lane packs 16 cols into uint4.
+__device__ __forceinline__ void store_fc2_fp8_vec16(uint8_t* row, int H, int rb, int q, int lane,
+                                                    const float* s_row, bool wt,
+                                                    float* scale_dst = nullptr) {
+  float v[16];
+  float amax = 0.f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    v[i] = s_row[q * 16 + i];
+    amax = fmaxf(amax, fabsf(v[i]));
+  }
+  const uint32_t gmask = 0xffu << (lane & 24);
+  amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 1, 8));
+  amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 2, 8));
+  amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 4, 8));
+  const float scale = amax * (1.f / 448.f);
+  const float inv = (amax > 0.f) ? (448.f / amax) : 0.f;
+  const uint32_t w0 = cvt_e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
+  const uint32_t w1 = cvt_e4m3x4(v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
+  const uint32_t w2 = cvt_e4m3x4(v[8] * inv, v[9] * inv, v[10] * inv, v[11] * inv);
+  const uint32_t w3 = cvt_e4m3x4(v[12] * inv, v[13] * inv, v[14] * inv, v[15] * inv);
+  st_p2p_v4(reinterpret_cast<uint4*>(row + rb * kRowsPerItem + q * 16), make_uint4(w0, w1, w2, w3),
+            wt);
+  if (q == 0) {
+    if (scale_dst)
+      *scale_dst = scale;
+    else
+      st_p2p_f32(reinterpret_cast<float*>(row + H) + rb, scale, wt);
+  }
+}
+
+// Coalesced 16B P2P scale flush: after all FC2 blocks of a tile complete, flush staged per-128-col
+// fp32 combine scales to remote P2P peers as aligned 16B write-through stores instead of 4B PCIe
+// writes per block.
+SM120_NOINLINE void flush_p2p_comb_scales_ni(const Args& a, const Map& m, const int* s_tw,
+                                             const int* s_tp, int ntok, int sc_stride) {
+  if constexpr (kComb == 0) return;
+  const int sc_v4 = sc_stride >> 2;
+  const size_t comb_r = a.gin.comb_row;
+  const size_t row_cap = size_t(a.TCAP) * a.TOPK;
+  for (int u = int(threadIdx.x); u < ntok * sc_v4; u += blockDim.x) {
+    const int tk = u / sc_v4, q = u % sc_v4;
+    const int w = s_tw[tk];
+    if (w == a.rank || is_rx_gin(m, w)) continue;
+    const size_t p = size_t(s_tp[tk]);
+    const uint4 sv =
+        reinterpret_cast<const uint4*>(a.gin.p2p_comb_s + (size_t(w) * row_cap + p) * sc_stride)[q];
+    uint8_t* dst = reinterpret_cast<uint8_t*>(a.peers.comb[w]) + p * comb_r + a.H;
+    st_p2p_v4(reinterpret_cast<uint4*>(dst) + q, sv, true);
+  }
+}
+
 // Streaming peer-ready combine poller: runs on warp 0 of the single CTA that claims kCtrCombLock,
 // publishing peer readiness bits into ctr[kCtrCombMask] as P2P flags / GIN signals land.
 __device__ __forceinline__ bool poll_combine_peers_impl(const Args& a, const int* s_rows,
@@ -2547,13 +2629,28 @@ __device__ __forceinline__ void accum_bf16_vec8(float (&s)[8], const __nv_bfloat
   }
 }
 
+__device__ __forceinline__ void accum_fp8_vec8(float (&s)[8], const uint8_t* row, int H, int h8,
+                                               float wk) {
+  const uint2 u = __ldcs(reinterpret_cast<const uint2*>(row + h8));
+  const float w = wk * reinterpret_cast<const float*>(row + H)[h8 / kRowsPerItem];
+  const uint32_t words[2] = {u.x, u.y};
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    const uint16_t two = static_cast<uint16_t>((words[r >> 1] >> ((r & 1) * 16)) & 0xffffu);
+    const __half2 h2 = __nv_cvt_fp8x2_to_halfraw2(two, __NV_E4M3);
+    const float2 f = __half22float2(h2);
+    s[2 * r] += w * f.x;
+    s[2 * r + 1] += w * f.y;
+  }
+}
+
 // Wait until peer `dk` has its bit set in `ctr[kCtrCombMask]`. Keeps strict k = 0..TOPK-1
 // accumulation order for 100% bitwise-deterministic CUDA graph replay and quantize_input parity,
 // while opportunistically prefetching already-ready later peers (k2 > k) into L2 during the slow
 // wait path so HBM combine reads overlap with in-flight RDMA puts.
 template <int kMaxB>
 __device__ __forceinline__ bool wait_comb_peer_pf(int* ctr, int dk, int k, int TOPK,
-                                                  const __nv_bfloat16* my_src, int my_d, int h0,
+                                                  const CombElem* my_src, int my_d, int H, int h0,
                                                   int nb, int lane, uint32_t& rmask,
                                                   uint32_t& pf_done, int* s_ok) {
   if ((rmask >> dk) & 1u) return true;
@@ -2566,11 +2663,24 @@ __device__ __forceinline__ bool wait_comb_peer_pf(int* ctr, int dk, int k, int T
       pf_done |= (1u << k2);
       const unsigned long long p2 =
           __shfl_sync(0xffffffffu, reinterpret_cast<unsigned long long>(my_src), k2);
-      if (p2 && (lane & 7) == 0) {
-        const __nv_bfloat16* src2 = reinterpret_cast<const __nv_bfloat16*>(p2) + h0;
+      if constexpr (kComb == 0) {
+        if (p2 && (lane & 7) == 0) {
+          const __nv_bfloat16* src2 = reinterpret_cast<const __nv_bfloat16*>(p2) + h0;
 #pragma unroll
-        for (int b = 0; b < kMaxB; ++b) {
-          if (b < nb) asm volatile("prefetch.global.L2 [%0];" ::"l"(src2 + b * 256));
+          for (int b = 0; b < kMaxB; ++b) {
+            if (b < nb) asm volatile("prefetch.global.L2 [%0];" ::"l"(src2 + b * 256));
+          }
+        }
+      } else {
+        if (p2 && (lane & 15) == 0) {
+          const uint8_t* row2 = reinterpret_cast<const uint8_t*>(p2);
+#pragma unroll
+          for (int b = 0; b < kMaxB; ++b) {
+            if (b < nb) asm volatile("prefetch.global.L2 [%0];" ::"l"(row2 + h0 + b * 256));
+          }
+          if (lane == 0) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(row2 + H + (h0 / kRowsPerItem) * 4));
+          }
         }
       }
     }
@@ -2590,14 +2700,15 @@ __device__ __forceinline__ bool wait_comb_peer_pf(int* ctr, int dk, int k, int T
   return true;
 }
 
-// Dynamic multi-block combine worker (each warp reduces `step` contiguous 256-col BF16 blocks).
+// Dynamic multi-block combine worker (each warp reduces `step` contiguous 256-col combine blocks).
 template <int kMaxB>
 SM120_NOINLINE void stream_combine_workers_dyn_ni(const Args& a, const int16_t* s_rt, int* s_ok,
                                                   int step) {
   const int lane = int(threadIdx.x) & 31;
   const int H = a.H, EL = a.EL, TOPK = a.TOPK, TCAP = a.TCAP;
+  const size_t comb_r = (kComb == 0) ? size_t(H) : a.gin.comb_row;
   int* ctr = a.ctr;
-  const __nv_bfloat16* comb = a.peers.comb[a.rank];
+  const CombElem* comb = a.peers.comb[a.rank];
   const int hw = H / 256;
   const int ng_per_t = (hw + step - 1) / step;
   const int ngrp = a.T * ng_per_t;
@@ -2611,7 +2722,7 @@ SM120_NOINLINE void stream_combine_workers_dyn_ni(const Args& a, const int16_t* 
     const int b0 = (grp % ng_per_t) * step;
     const int nb = min(step, hw - b0);
     const int h0 = b0 * 256 + lane * 8;
-    const __nv_bfloat16* my_src = nullptr;
+    const CombElem* my_src = nullptr;
     float my_w = 0.f;
     int my_d = -1;
     if (lane < TOPK) {
@@ -2621,11 +2732,11 @@ SM120_NOINLINE void stream_combine_workers_dyn_ni(const Args& a, const int16_t* 
         const int d = eid / EL;
         my_d = d;
 #if MEGAMOE_SM120_GIN_DEVICE
-        my_src = is_gin(a, d)
-                     ? a.gin.comb_gin + (size_t(d) * TCAP * TOPK + a.gin.cidx[t * TOPK + lane]) * H
-                     : comb + (size_t(t) * TOPK + lane) * H;
+        my_src = is_gin(a, d) ? a.gin.comb_gin +
+                                    (size_t(d) * TCAP * TOPK + a.gin.cidx[t * TOPK + lane]) * comb_r
+                              : comb + (size_t(t) * TOPK + lane) * comb_r;
 #else
-        my_src = comb + (size_t(t) * TOPK + lane) * H;
+        my_src = comb + (size_t(t) * TOPK + lane) * comb_r;
 #endif
       }
     }
@@ -2636,16 +2747,24 @@ SM120_NOINLINE void stream_combine_workers_dyn_ni(const Args& a, const int16_t* 
           __shfl_sync(0xffffffffu, reinterpret_cast<unsigned long long>(my_src), k);
       if (!p) continue;
       const int dk = __shfl_sync(0xffffffffu, my_d, k);
-      if (!wait_comb_peer_pf<kMaxB>(ctr, dk, k, TOPK, my_src, my_d, h0, nb, lane, rmask, pf_done,
+      if (!wait_comb_peer_pf<kMaxB>(ctr, dk, k, TOPK, my_src, my_d, H, h0, nb, lane, rmask, pf_done,
                                     s_ok)) {
         timed_out = true;
         break;
       }
       const float wk = __shfl_sync(0xffffffffu, my_w, k);
-      const __nv_bfloat16* src_k = reinterpret_cast<const __nv_bfloat16*>(p) + h0;
+      if constexpr (kComb == 0) {
+        const __nv_bfloat16* src_k = reinterpret_cast<const __nv_bfloat16*>(p) + h0;
 #pragma unroll
-      for (int b = 0; b < kMaxB; ++b) {
-        if (b < nb) accum_bf16_vec8(s[b], src_k + b * 256, wk);
+        for (int b = 0; b < kMaxB; ++b) {
+          if (b < nb) accum_bf16_vec8(s[b], src_k + b * 256, wk);
+        }
+      } else {
+        const uint8_t* row_k = reinterpret_cast<const uint8_t*>(p);
+#pragma unroll
+        for (int b = 0; b < kMaxB; ++b) {
+          if (b < nb) accum_fp8_vec8(s[b], row_k, H, h0 + b * 256, wk);
+        }
       }
     }
     if (timed_out) break;
@@ -2672,8 +2791,9 @@ __device__ __forceinline__ void stream_combine_workers_impl(const Args& a, const
                                                             int* s_ok) {
   const int warp = int(threadIdx.x) / 32, lane = int(threadIdx.x) & 31;
   const int H = a.H, EL = a.EL, TOPK = a.TOPK, TCAP = a.TCAP;
+  const size_t comb_r = (kComb == 0) ? size_t(H) : a.gin.comb_row;
   int* ctr = a.ctr;
-  const __nv_bfloat16* comb = a.peers.comb[a.rank];
+  const CombElem* comb = a.peers.comb[a.rank];
   const int hw = H / 256, nwarp = a.T * hw;
   const bool dyn = nwarp > int(gridDim.x) * (kWarps - 1);
   if constexpr (kAllowDyn) {
@@ -2719,7 +2839,7 @@ __device__ __forceinline__ void stream_combine_workers_impl(const Args& a, const
     }
     if (vw >= nwarp) break;
     const int t = vw / hw, h8 = (vw % hw) * 256 + lane * 8;
-    const __nv_bfloat16* my_src = nullptr;
+    const CombElem* my_src = nullptr;
     float my_w = 0.f;
     int my_d = -1;
     if (lane < TOPK) {
@@ -2729,11 +2849,11 @@ __device__ __forceinline__ void stream_combine_workers_impl(const Args& a, const
         const int d = eid / EL;
         my_d = d;
 #if MEGAMOE_SM120_GIN_DEVICE
-        my_src = is_gin(a, d)
-                     ? a.gin.comb_gin + (size_t(d) * TCAP * TOPK + a.gin.cidx[t * TOPK + lane]) * H
-                     : comb + (size_t(t) * TOPK + lane) * H;
+        my_src = is_gin(a, d) ? a.gin.comb_gin +
+                                    (size_t(d) * TCAP * TOPK + a.gin.cidx[t * TOPK + lane]) * comb_r
+                              : comb + (size_t(t) * TOPK + lane) * comb_r;
 #else
-        my_src = comb + (size_t(t) * TOPK + lane) * H;
+        my_src = comb + (size_t(t) * TOPK + lane) * comb_r;
 #endif
       }
     }
@@ -2744,13 +2864,17 @@ __device__ __forceinline__ void stream_combine_workers_impl(const Args& a, const
           __shfl_sync(0xffffffffu, reinterpret_cast<unsigned long long>(my_src), k);
       if (!p) continue;
       const int dk = __shfl_sync(0xffffffffu, my_d, k);
-      if (!wait_comb_peer_pf<1>(ctr, dk, k, TOPK, my_src, my_d, h8, 1, lane, rmask, pf_done,
+      if (!wait_comb_peer_pf<1>(ctr, dk, k, TOPK, my_src, my_d, H, h8, 1, lane, rmask, pf_done,
                                 s_ok)) {
         timed_out = true;
         break;
       }
-      accum_bf16_vec8(s, reinterpret_cast<const __nv_bfloat16*>(p) + h8,
-                      __shfl_sync(0xffffffffu, my_w, k));
+      const float wk = __shfl_sync(0xffffffffu, my_w, k);
+      if constexpr (kComb == 0) {
+        accum_bf16_vec8(s, reinterpret_cast<const __nv_bfloat16*>(p) + h8, wk);
+      } else {
+        accum_fp8_vec8(s, reinterpret_cast<const uint8_t*>(p), H, h8, wk);
+      }
     }
     if (timed_out) break;
     uint32_t pk[4];
@@ -2799,7 +2923,8 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
     sm120_mega_moe_kernel(Args a) {
   constexpr int NT = kTileN / kTile;
   constexpr int kS = xstages(NT);
-  constexpr bool kPackFc2 = kA4 || NT >= 4;
+  constexpr bool kPackFc2 = (kComb == 0) && (kA4 || NT >= 4);
+  constexpr bool kPackFc2Fp8 = (kComb != 0) && (kA4 || NT >= 4);
   constexpr bool kSplitFc2 = (kA4 || NT >= 4) && (kGate || NT >= 2);
   const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
   const int H = a.H, I = a.I, EL = a.EL, W = a.W, TOPK = a.TOPK, TCAP = a.TCAP;
@@ -3224,10 +3349,14 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
 #endif
       int eff_lag = lag0;
       bool p2p_nodrain = false;
-      if (p2p_ch && !a.gin.mask && tiles_sum >= 2 * lag0 &&
-          size_t(a.T) * TOPK * H * 2 >= (12ull << 20)) {
-        eff_lag = lag1;
-        p2p_nodrain = true;
+      if (p2p_ch && !a.gin.mask && tiles_sum >= 2 * lag0) {
+        if constexpr (kComb != 0) {
+          eff_lag = min(tiles_sum, max(lag0 * 2, (tiles_sum + 1) / 2));
+          p2p_nodrain = true;
+        } else if (size_t(a.T) * TOPK * H * 2 >= (12ull << 20)) {
+          eff_lag = lag1;
+          p2p_nodrain = true;
+        }
       }
       if (a.gin.mask) {
         if constexpr (kGate) {
@@ -3604,9 +3733,21 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
                       st_base, mbar_base, s_xseq, xg);
         __syncthreads();
 
-        // FC2 epilogue: warp-packed BF16 on W4A4 and W4A8 NT>=8; float s_tile on W4A8 NT<=4
-        // (keeps 128-reg store schedule 100% spill-free).
+        // FC2 epilogue: warp-packed BF16 (kComb==0) or warp-packed FP8 E4M3 + fp32 scale
+        // (kComb!=0) on W4A4 and W4A8 NT>=4; float s_tile fallback on W4A8 NT<=3 (keeps 128-reg
+        // store schedule spill-free).
+        constexpr int kFc2Fp8Words = kRowsPerItem / 4;  // 32 u32 = 128 FP8 bytes
+        constexpr int kFc2Fp8Stride =
+            kFc2Fp8Words + 4;                        // [0..31] fp8, [32] f32 scale, [33..35] pad
+        constexpr int kFc2WamaxStride = kWarps + 4;  // 12 floats/token (bank-conflict-free)
+        static_assert(
+            kTileN * (kFc2Fp8Stride * sizeof(uint32_t) + kFc2WamaxStride * sizeof(float)) <=
+                tile_smem_bytes<kTileN>(),
+            "s_fc2_fp8 + s_wamax exceeds tile_smem_bytes");
         uint32_t(*s_fc2)[68] = reinterpret_cast<uint32_t(*)[68]>(s_dyn);
+        uint32_t(*s_fc2_fp8)[kFc2Fp8Stride] = reinterpret_cast<uint32_t(*)[kFc2Fp8Stride]>(s_dyn);
+        float(*s_wamax)[kFc2WamaxStride] =
+            reinterpret_cast<float(*)[kFc2WamaxStride]>(s_fc2_fp8 + kTileN);
         float(*s_tile)[kRowsPerItem] = reinterpret_cast<float(*)[kRowsPerItem]>(s_dyn);
         const float alpha2 = kNv ? a.alpha2[el] : 1.f;
         if constexpr (kPackFc2) {
@@ -3625,6 +3766,54 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
             s_fc2[th * 8 + 2 * c][col_pair] = *reinterpret_cast<const uint32_t*>(&b0);
             s_fc2[th * 8 + 2 * c + 1][col_pair] = *reinterpret_cast<const uint32_t*>(&b1);
           }
+        } else if constexpr (kPackFc2Fp8) {
+#pragma unroll
+          for (int th = 0; th < NT; ++th) {
+            const float v00 = acc[0][th][0] * alpha2, v01 = acc[0][th][1] * alpha2;
+            const float v10 = acc[0][th][2] * alpha2, v11 = acc[0][th][3] * alpha2;
+            float m0 = fmaxf(fabsf(v00), fabsf(v10));
+            float m1 = fmaxf(fabsf(v01), fabsf(v11));
+            m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 4));
+            m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 4));
+            m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 8));
+            m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 8));
+            m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 16));
+            m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 16));
+            if (g == 0) {
+              s_wamax[th * 8 + 2 * c][warp] = m0;
+              s_wamax[th * 8 + 2 * c + 1][warp] = m1;
+            }
+          }
+          __syncthreads();
+          const int odd = g & 1;
+          const int hi = (g >> 1) & 1;
+          const int col_quad = warp * 4 + (g >> 2) + hi * 2;
+#pragma unroll
+          for (int th = 0; th < NT; ++th) {
+            const int t0 = th * 8 + 2 * c;
+            float amax0 = s_wamax[t0][g];
+            float amax1 = s_wamax[t0 + 1][g];
+            amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 4));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, 4));
+            amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 8));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, 8));
+            amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 16));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, 16));
+            if (warp == 0 && g == 0) {
+              s_fc2_fp8[t0][kFc2Fp8Words] = __float_as_uint(amax0 * (1.f / 448.f));
+              s_fc2_fp8[t0 + 1][kFc2Fp8Words] = __float_as_uint(amax1 * (1.f / 448.f));
+            }
+            const float inv0 = (amax0 > 0.f) ? (448.f / amax0) : 0.f;
+            const float inv1 = (amax1 > 0.f) ? (448.f / amax1) : 0.f;
+            const uint32_t b =
+                cvt_e4m3x4(acc[0][th][0] * alpha2 * inv0, acc[0][th][1] * alpha2 * inv1,
+                           acc[0][th][2] * alpha2 * inv0, acc[0][th][3] * alpha2 * inv1);
+            const uint32_t p = __shfl_xor_sync(0xffffffffu, b, 4);
+            const uint32_t h = odd ? __byte_perm(p, b, 0x7351) : __byte_perm(b, p, 0x6240);
+            const uint32_t q = __shfl_xor_sync(0xffffffffu, h, 8);
+            const uint32_t word = hi ? __byte_perm(q, h, 0x7632) : __byte_perm(h, q, 0x5410);
+            s_fc2_fp8[t0 + odd][col_quad] = word;
+          }
         } else {
 #pragma unroll
           for (int jb = 0; jb < kNbPerWarp; ++jb) {
@@ -3641,17 +3830,47 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
         }
         __syncthreads();
 
-        constexpr int kVec = kRowsPerItem / 8;  // 16 uint4 stores per token
+        constexpr int kVec = (kComb == 0) ? (kRowsPerItem / 8) : (kRowsPerItem / 16);
+        constexpr bool kStageP2pS = (kComb != 0) && (NT >= 2);
+        const int sc_stride = (nblk2 + 3) & ~3;
+        const size_t comb_r = (kComb == 0) ? size_t(H) : a.gin.comb_row;
+        const uint32_t rmask_rx = rx_gin_mask_of(m);
+        const bool has_p2p_peers = (W > 1) && (!rmask_rx || __popc(rmask_rx) < W - 1);
+        const bool stage_p2p_s = kStageP2pS && has_p2p_peers && (a.gin.p2p_comb_s != nullptr) &&
+                                 (size_t(a.T) * TOPK * nblk2 >= 16384ull);
         if constexpr (kSplitFc2) {
-          if (rx_gin_mask_of(m)) {
+          if (rmask_rx) {
 #if MEGAMOE_SM120_GIN_DEVICE
-            for (int u = int(threadIdx.x); u < ntok * kVec; u += blockDim.x) {
-              const int tk = u / kVec, q = u % kVec;
-              const int w = s_tok.c.w[tk];
-              if (!is_rx_gin(m, w)) continue;
-              const uint4 out4 = reinterpret_cast<const uint4*>(&s_fc2[tk][0])[q];
-              __nv_bfloat16* dst = a.gin.stage_comb + (size_t(w) * TCAP * TOPK + s_tok.c.p[tk]) * H;
-              st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 8), out4, true);
+            if constexpr (kComb == 0) {
+              for (int u = int(threadIdx.x); u < ntok * kVec; u += blockDim.x) {
+                const int tk = u / kVec, q = u % kVec;
+                const int w = s_tok.c.w[tk];
+                if (!is_rx_gin(m, w)) continue;
+                const uint4 out4 = reinterpret_cast<const uint4*>(&s_fc2[tk][0])[q];
+                __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(a.gin.stage_comb) +
+                                     (size_t(w) * TCAP * TOPK + s_tok.c.p[tk]) * H;
+                st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 8), out4, true);
+              }
+            } else {
+              for (int u = int(threadIdx.x); u < ntok * kVec; u += blockDim.x) {
+                const int tk = u / kVec, q = u % kVec;
+                const int w = s_tok.c.w[tk];
+                if (!is_rx_gin(m, w)) {
+                  if (stage_p2p_s && w != a.rank && q == 0) {
+                    a.gin.p2p_comb_s[(size_t(w) * TCAP * TOPK + s_tok.c.p[tk]) * sc_stride + rb] =
+                        __uint_as_float(s_fc2_fp8[tk][kFc2Fp8Words]);
+                  }
+                  continue;
+                }
+                const uint4 out4 = reinterpret_cast<const uint4*>(&s_fc2_fp8[tk][0])[q];
+                uint8_t* dst = reinterpret_cast<uint8_t*>(a.gin.stage_comb) +
+                               (size_t(w) * TCAP * TOPK + s_tok.c.p[tk]) * comb_r;
+                st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 16), out4, true);
+                if (q == 0) {
+                  st_p2p_f32(reinterpret_cast<float*>(dst + H) + rb,
+                             __uint_as_float(s_fc2_fp8[tk][kFc2Fp8Words]), true);
+                }
+              }
             }
             __threadfence_system();
             __syncthreads();
@@ -3659,61 +3878,167 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
             __syncthreads();
             if (s_last) send_tile_combine<kTileN, kGate>(a, m, s_tok.c.w, s_tok.c.p, ntok);
 #endif
-            for (int u = int(threadIdx.x); u < ntok * kVec; u += blockDim.x) {
-              const int tk = u / kVec, q = u % kVec;
-              const int w = s_tok.c.w[tk];
-              if (is_rx_gin(m, w)) continue;
-              const uint4 out4 = reinterpret_cast<const uint4*>(&s_fc2[tk][0])[q];
-              __nv_bfloat16* dst = a.peers.comb[w] + size_t(s_tok.c.p[tk]) * H;
-              st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 8), out4,
-                        w != a.rank);
+            if constexpr (kComb == 0) {
+              for (int u = int(threadIdx.x); u < ntok * kVec; u += blockDim.x) {
+                const int tk = u / kVec, q = u % kVec;
+                const int w = s_tok.c.w[tk];
+                if (is_rx_gin(m, w)) continue;
+                const uint4 out4 = reinterpret_cast<const uint4*>(&s_fc2[tk][0])[q];
+                __nv_bfloat16* dst =
+                    reinterpret_cast<__nv_bfloat16*>(a.peers.comb[w]) + size_t(s_tok.c.p[tk]) * H;
+                st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 8), out4,
+                          w != a.rank);
+              }
+            } else {
+              for (int u = int(threadIdx.x); u < ntok * kVec; u += blockDim.x) {
+                const int tk = u / kVec, q = u % kVec;
+                const int w = s_tok.c.w[tk];
+                if (is_rx_gin(m, w)) continue;
+                const uint4 out4 = reinterpret_cast<const uint4*>(&s_fc2_fp8[tk][0])[q];
+                uint8_t* dst =
+                    reinterpret_cast<uint8_t*>(a.peers.comb[w]) + size_t(s_tok.c.p[tk]) * comb_r;
+                st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 16), out4,
+                          w != a.rank);
+                if (q == 0 && !(stage_p2p_s && w != a.rank)) {
+                  st_p2p_f32(reinterpret_cast<float*>(dst + H) + rb,
+                             __uint_as_float(s_fc2_fp8[tk][kFc2Fp8Words]), w != a.rank);
+                }
+              }
+              if (stage_p2p_s && s_last) {
+                flush_p2p_comb_scales_ni(a, m, s_tok.c.w, s_tok.c.p, ntok, sc_stride);
+              }
             }
             did_p2p_comb = true;
           } else {
-            for (int u = int(threadIdx.x); u < ntok * kVec; u += blockDim.x) {
-              const int tk = u / kVec, q = u % kVec;
-              const int w = s_tok.c.w[tk];
-              const uint4 out4 = reinterpret_cast<const uint4*>(&s_fc2[tk][0])[q];
-              __nv_bfloat16* dst = a.peers.comb[w] + size_t(s_tok.c.p[tk]) * H;
-              st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 8), out4,
-                        w != a.rank);
+            if constexpr (kComb == 0) {
+              for (int u = int(threadIdx.x); u < ntok * kVec; u += blockDim.x) {
+                const int tk = u / kVec, q = u % kVec;
+                const int w = s_tok.c.w[tk];
+                const uint4 out4 = reinterpret_cast<const uint4*>(&s_fc2[tk][0])[q];
+                __nv_bfloat16* dst =
+                    reinterpret_cast<__nv_bfloat16*>(a.peers.comb[w]) + size_t(s_tok.c.p[tk]) * H;
+                st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 8), out4,
+                          w != a.rank);
+              }
+            } else {
+              for (int u = int(threadIdx.x); u < ntok * kVec; u += blockDim.x) {
+                const int tk = u / kVec, q = u % kVec;
+                const int w = s_tok.c.w[tk];
+                const uint4 out4 = reinterpret_cast<const uint4*>(&s_fc2_fp8[tk][0])[q];
+                uint8_t* dst =
+                    reinterpret_cast<uint8_t*>(a.peers.comb[w]) + size_t(s_tok.c.p[tk]) * comb_r;
+                st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 16), out4,
+                          w != a.rank);
+                if (q == 0) {
+                  if (stage_p2p_s && w != a.rank) {
+                    a.gin.p2p_comb_s[(size_t(w) * TCAP * TOPK + s_tok.c.p[tk]) * sc_stride + rb] =
+                        __uint_as_float(s_fc2_fp8[tk][kFc2Fp8Words]);
+                  } else {
+                    st_p2p_f32(reinterpret_cast<float*>(dst + H) + rb,
+                               __uint_as_float(s_fc2_fp8[tk][kFc2Fp8Words]), w != a.rank);
+                  }
+                }
+              }
+              if (stage_p2p_s) {
+                __threadfence();
+                __syncthreads();
+                if (threadIdx.x == 0) s_last = (atomicAdd(ctr + kCtrTile + tile_g, 1) == nblk2 - 1);
+                __syncthreads();
+                if (s_last) flush_p2p_comb_scales_ni(a, m, s_tok.c.w, s_tok.c.p, ntok, sc_stride);
+              }
             }
             did_p2p_comb = true;
           }
         } else {
-          for (int u = int(threadIdx.x); u < ntok * kVec; u += blockDim.x) {
-            const int tk = u / kVec, q = u % kVec;
-            const int w = s_tok.c.w[tk];
-            uint4 out4;
-            if constexpr (kPackFc2) {
-              out4 = reinterpret_cast<const uint4*>(&s_fc2[tk][0])[q];
-            } else {
-              uint32_t pk[4];
+          if constexpr (kComb == 0) {
+            for (int u = int(threadIdx.x); u < ntok * kVec; u += blockDim.x) {
+              const int tk = u / kVec, q = u % kVec;
+              const int w = s_tok.c.w[tk];
+              uint4 out4;
+              if constexpr (kPackFc2) {
+                out4 = reinterpret_cast<const uint4*>(&s_fc2[tk][0])[q];
+              } else {
+                uint32_t pk[4];
 #pragma unroll
-              for (int p = 0; p < 4; ++p) {
-                const __nv_bfloat162 b2 =
-                    __floats2bfloat162_rn(s_tile[tk][q * 8 + 2 * p], s_tile[tk][q * 8 + 2 * p + 1]);
-                pk[p] = *reinterpret_cast<const uint32_t*>(&b2);
+                for (int p = 0; p < 4; ++p) {
+                  const __nv_bfloat162 b2 = __floats2bfloat162_rn(s_tile[tk][q * 8 + 2 * p],
+                                                                  s_tile[tk][q * 8 + 2 * p + 1]);
+                  pk[p] = *reinterpret_cast<const uint32_t*>(&b2);
+                }
+                out4 = make_uint4(pk[0], pk[1], pk[2], pk[3]);
               }
-              out4 = make_uint4(pk[0], pk[1], pk[2], pk[3]);
-            }
-            __nv_bfloat16* dst =
+              __nv_bfloat16* dst =
 #if MEGAMOE_SM120_GIN_DEVICE
-                is_rx_gin(m, w) ? a.gin.stage_comb + (size_t(w) * TCAP * TOPK + s_tok.c.p[tk]) * H :
+                  is_rx_gin(m, w)
+                      ? reinterpret_cast<__nv_bfloat16*>(a.gin.stage_comb) +
+                            (size_t(w) * TCAP * TOPK + s_tok.c.p[tk]) * H
+                      :
 #endif
-                                a.peers.comb[w] + size_t(s_tok.c.p[tk]) * H;
-            st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 8), out4, w != a.rank);
+                      reinterpret_cast<__nv_bfloat16*>(a.peers.comb[w]) + size_t(s_tok.c.p[tk]) * H;
+              st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 8), out4,
+                        w != a.rank);
+            }
+          } else {
+            for (int u = int(threadIdx.x); u < ntok * kVec; u += blockDim.x) {
+              const int tk = u / kVec, q = u % kVec;
+              const int w = s_tok.c.w[tk];
+              const bool rx_gin = is_rx_gin(m, w);
+              uint8_t* dst =
+#if MEGAMOE_SM120_GIN_DEVICE
+                  rx_gin
+                      ? reinterpret_cast<uint8_t*>(a.gin.stage_comb) +
+                            (size_t(w) * TCAP * TOPK + s_tok.c.p[tk]) * comb_r
+                      :
+#endif
+                      reinterpret_cast<uint8_t*>(a.peers.comb[w]) + size_t(s_tok.c.p[tk]) * comb_r;
+              float* sc_dst = (stage_p2p_s && !rx_gin && w != a.rank)
+                                  ? (a.gin.p2p_comb_s +
+                                     (size_t(w) * TCAP * TOPK + s_tok.c.p[tk]) * sc_stride + rb)
+                                  : nullptr;
+              if constexpr (kPackFc2Fp8) {
+                const uint4 out4 = reinterpret_cast<const uint4*>(&s_fc2_fp8[tk][0])[q];
+                st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 16), out4,
+                          w != a.rank);
+                if (q == 0) {
+                  const float sc = __uint_as_float(s_fc2_fp8[tk][kFc2Fp8Words]);
+                  if (sc_dst)
+                    *sc_dst = sc;
+                  else
+                    st_p2p_f32(reinterpret_cast<float*>(dst + H) + rb, sc, w != a.rank);
+                }
+              } else {
+                store_fc2_fp8_vec16(dst, H, rb, q, lane, s_tile[tk], w != a.rank, sc_dst);
+              }
+            }
           }
-          if (!rx_gin_mask_of(m)) {
+          if (!rmask_rx) {
+            if constexpr (kStageP2pS) {
+              if (stage_p2p_s) {
+                __threadfence();
+                __syncthreads();
+                if (threadIdx.x == 0) s_last = (atomicAdd(ctr + kCtrTile + tile_g, 1) == nblk2 - 1);
+                __syncthreads();
+                if (s_last) flush_p2p_comb_scales_ni(a, m, s_tok.c.w, s_tok.c.p, ntok, sc_stride);
+              }
+            }
             did_p2p_comb = true;
           } else {
             __threadfence_system();
             __syncthreads();
-#if MEGAMOE_SM120_GIN_DEVICE
             if (threadIdx.x == 0) s_last = (atomicAdd(ctr + kCtrTile + tile_g, 1) == nblk2 - 1);
             __syncthreads();
-            if (s_last) send_tile_combine<kTileN, kGate>(a, m, s_tok.c.w, s_tok.c.p, ntok);
+            if (s_last) {
+#if MEGAMOE_SM120_GIN_DEVICE
+              send_tile_combine<kTileN, kGate>(a, m, s_tok.c.w, s_tok.c.p, ntok);
 #endif
+              if constexpr (kStageP2pS) {
+                if (stage_p2p_s) {
+                  flush_p2p_comb_scales_ni(a, m, s_tok.c.w, s_tok.c.p, ntok, sc_stride);
+                  __threadfence_system();
+                  __syncthreads();
+                }
+              }
+            }
             if (threadIdx.x == 0) s_item = (atomicAdd(ctr + kCtrL2Done, 1) == n2 - 1);
             __syncthreads();
             if (s_item && int(threadIdx.x) < W && !is_rx_gin(m, int(threadIdx.x))) {

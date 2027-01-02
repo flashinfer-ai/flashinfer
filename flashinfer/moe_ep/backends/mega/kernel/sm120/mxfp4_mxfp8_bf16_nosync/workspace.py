@@ -84,6 +84,16 @@ def pool_row_bytes(hidden: int, activation: str = "mxfp8") -> int:
     )
 
 
+def comb_row_bytes(hidden: int, comb_dtype: str = "bf16", align128: bool = True) -> int:
+    """Byte stride of one combine partial row (kernel: comb_row_bytes)."""
+    if comb_dtype == "bf16":
+        return hidden * 2
+    scale_bytes = (hidden // 128) * 4
+    if align128:
+        return _align(hidden + scale_bytes, 128)
+    return hidden + _align(scale_bytes, 16)
+
+
 def buffer_layout(
     ranks: int,
     experts: int,
@@ -94,17 +104,24 @@ def buffer_layout(
     gin: bool = False,
     wide: bool = False,
     activation: str = "mxfp8",
+    comb_dtype: str = "bf16",
 ) -> list[int]:
     """Byte offsets of the symmetric buffer, in the order the binding reads them:
     [total, x, x_sf, topk_idx, topk_weights, pool, recv_flag, comb, comb_flag, route,
     route_flag, inter, inter_s, ctr, qbuf, qmeta, stage_row, stage_comb, comb_gin, cidx,
-    stage_route]. Every region sits at the same offset on every rank; both P2P and GIN
+    stage_route, p2p_comb_s]. Every region sits at the same offset on every rank; both P2P and GIN
     dispatch land directly in ``pool`` using unified tight per-sender packing."""
     epr = experts // ranks
     ps = capacity * min(topk, epr)
     rows = ranks * ps
     inter_rows = rows + epr * 64
     row_bytes = pool_row_bytes(hidden, activation)
+    comb_rb = comb_row_bytes(hidden, comb_dtype, align128=True)
+    p2p_comb_s_bytes = (
+        ranks * capacity * topk * _align(hidden // 128, 4) * 4
+        if comb_dtype != "bf16"
+        else 0
+    )
     sizes = (
         capacity * act_bytes(hidden, activation),
         capacity * act_scale_bytes(hidden, activation),
@@ -112,7 +129,7 @@ def buffer_layout(
         capacity * topk * 4,
         rows * row_bytes,
         16 * ranks * 4,  # up to 8 P2P dispatch chunks per sender + headroom
-        capacity * topk * hidden * 2,
+        capacity * topk * comb_rb,
         ranks * 4,
         2 * ranks * (epr + 1) * 4,  # two halves, by epoch parity
         ranks * 4,
@@ -122,10 +139,11 @@ def buffer_layout(
         capacity * row_bytes,
         capacity * topk * 8,
         ranks * ps * row_bytes if gin else 0,
-        ranks * capacity * topk * hidden * 2 if gin else 0,
-        ranks * capacity * topk * hidden * 2 if gin else 0,
+        ranks * capacity * topk * comb_rb if gin else 0,
+        ranks * capacity * topk * comb_rb if gin else 0,
         capacity * topk * 4 if gin else 0,
         2 * ranks * epr * 4 if gin else 0,  # two halves, by epoch parity
+        p2p_comb_s_bytes,
     )
     offsets, cursor = [], 0
     for size in sizes:
@@ -147,13 +165,14 @@ def kernel_module(
     gin_type: int | None = None,
     wide: bool = False,
     activation: str = "mxfp8",
+    comb_dtype: str = "bf16",
 ) -> Any:
     """The kernel's JIT module: P2P only, or with GIN pairs for one NCCL GIN backend; ``wide``
-    for groups of 9 to 32 ranks; one build per activation format."""
+    for groups of 9 to 32 ranks; one build per (activation, comb_dtype) format."""
     from .......jit.megamoe import gen_megamoe_sm120_mxfp4_module
 
     return gen_megamoe_sm120_mxfp4_module(
-        fast_math, gin_type, wide, activation
+        fast_math, gin_type, wide, activation, comb_dtype
     ).build_and_load()
 
 
@@ -194,6 +213,7 @@ class NosyncWorkspace:
         transport: str | tuple[int, ...],
         fast_math: bool,
         activation: str = "mxfp8",
+        comb_dtype: str = "bf16",
     ) -> None:
         if isinstance(transport, tuple):  # per-pair table (config.py): 1 P2P, 2 GIN
             if len(transport) != world_size * world_size:
@@ -212,6 +232,7 @@ class NosyncWorkspace:
         self.hidden = hidden
         self.intermediate = intermediate
         self.activation = activation
+        self.comb_dtype = comb_dtype
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.staged_rows = 0
         self.compile_tokens_per_rank: int | None = None
@@ -235,6 +256,7 @@ class NosyncWorkspace:
             gin=transport != "p2p",
             wide=wide_build(world_size),
             activation=activation,
+            comb_dtype=comb_dtype,
         )
         num_bytes = self.offsets[0]
         if world_size == 1:
@@ -256,6 +278,7 @@ class NosyncWorkspace:
             self._gin_type if self.gin else None,
             wide_build(world_size),
             activation,
+            comb_dtype,
         )
         if world_size > 1:
             torch.distributed.barrier(group=group)
@@ -285,7 +308,8 @@ class NosyncWorkspace:
 
     def _auto_p2p_max_tokens(self) -> int:
         row_bytes = pool_row_bytes(self.hidden, self.activation)
-        comm_per_tok = self.top_k * (row_bytes + 2 * self.hidden)
+        comb_rb = comb_row_bytes(self.hidden, self.comb_dtype, align128=False)
+        comm_per_tok = self.top_k * (row_bytes + comb_rb)
         weight_bytes = (
             (self.num_experts // self.world_size)
             * (3 * self.hidden * self.intermediate)
@@ -300,7 +324,8 @@ class NosyncWorkspace:
         if p2p_peers <= 0 or max_nic_peers <= 0:
             return 0
         row_bytes = pool_row_bytes(self.hidden, self.activation)
-        comm_per_tok = self.top_k * (row_bytes + 2 * self.hidden)
+        comb_rb = comb_row_bytes(self.hidden, self.comb_dtype, align128=False)
+        comm_per_tok = self.top_k * (row_bytes + comb_rb)
         p2p_comm_per_tok = comm_per_tok * p2p_peers / float(self.world_size - 1)
         nic_comm_per_tok = comm_per_tok * max_nic_peers / float(self.world_size - 1)
         return max(
@@ -407,6 +432,7 @@ class NosyncWorkspace:
                         transport="p2p",
                         fast_math=fast_math,
                         activation=self.activation,
+                        comb_dtype=self.comb_dtype,
                     )
                     self._p2p_max_t = p2p_tcap
             if 0 < max_nic_peers < ranks - 1:
@@ -538,4 +564,10 @@ class NosyncWorkspace:
             session[0].megamoe_sm120_gin_session_close(session[1])
 
 
-__all__ = ["NosyncWorkspace", "buffer_layout", "kernel_module", "pool_row_bytes"]
+__all__ = [
+    "NosyncWorkspace",
+    "buffer_layout",
+    "comb_row_bytes",
+    "kernel_module",
+    "pool_row_bytes",
+]

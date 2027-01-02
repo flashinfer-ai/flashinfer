@@ -38,6 +38,7 @@ enum Sm120Offset : int {
   kOffCombGin,
   kOffCidx,
   kOffStageRoute,
+  kOffP2pCombS,
   kNumSm120Offsets
 };
 
@@ -125,6 +126,7 @@ static int select_auto_nt(int W, int H, int I, bool has_gin, float e) {
         return e < 8.f ? 1 : e < 16.f ? 2 : (!s::kNv || e <= 96.f || e >= 120.f) ? 8 : 4;
       return e <= 16.f ? 1 : e <= 64.f ? 2 : (e <= 104.f || e >= (s::kNv ? 240.f : 220.f)) ? 8 : 4;
     }
+    if constexpr (s::kComb != 0) return e <= 12.f ? 1 : e < 72.f ? 2 : e <= 160.f ? 4 : 8;
     return e <= 12.f ? 1 : (e <= (s::kNv ? 140.f : 160.f) ? 2 : 8);
   }
 }
@@ -272,8 +274,8 @@ void megamoe_sm120_mxfp4_fused(
     a.gin.off_stage_row = offsets[kOffStageRow];
     a.gin.off_stage_comb = offsets[kOffStageComb];
     a.gin.stage_row = reinterpret_cast<uint8_t*>(local + offsets[kOffStageRow]);
-    a.gin.stage_comb = reinterpret_cast<__nv_bfloat16*>(local + offsets[kOffStageComb]);
-    a.gin.comb_gin = reinterpret_cast<__nv_bfloat16*>(local + offsets[kOffCombGin]);
+    a.gin.stage_comb = reinterpret_cast<s::CombElem*>(local + offsets[kOffStageComb]);
+    a.gin.comb_gin = reinterpret_cast<s::CombElem*>(local + offsets[kOffCombGin]);
     a.gin.cidx = reinterpret_cast<int*>(local + offsets[kOffCidx]);
     a.gin.off_stage_route = offsets[kOffStageRoute];
     a.gin.off_pool = offsets[kOffPool];
@@ -285,13 +287,17 @@ void megamoe_sm120_mxfp4_fused(
   } else {
     (void)force_all_gin;
   }
+  a.gin.comb_row = s::comb_row_bytes(hidden, eff_gin_mask == 0);
+  if constexpr (s::kComb != 0) {
+    a.gin.p2p_comb_s = reinterpret_cast<float*>(local + offsets[kOffP2pCombS]);
+  }
   for (int w = 0; w < world; ++w) {
     char* b = reinterpret_cast<char*>(symm_buffer_ptrs[w]);
     if (b == nullptr || ((base_gin_mask >> w) & 1u))
       continue;  // base GIN peer: no load/store mapping
     a.peers.pool[w] = reinterpret_cast<uint8_t*>(b + offsets[kOffPool]);
     a.peers.recv_flag[w] = reinterpret_cast<int*>(b + offsets[kOffRecvFlag]);
-    a.peers.comb[w] = reinterpret_cast<__nv_bfloat16*>(b + offsets[kOffComb]);
+    a.peers.comb[w] = reinterpret_cast<s::CombElem*>(b + offsets[kOffComb]);
     a.peers.comb_flag[w] = reinterpret_cast<int*>(b + offsets[kOffCombFlag]);
     a.peers.route[w] = reinterpret_cast<int*>(b + offsets[kOffRoute]);
     a.peers.route_flag[w] = reinterpret_cast<int*>(b + offsets[kOffRouteFlag]);
@@ -339,9 +345,9 @@ void megamoe_sm120_mxfp4_fused(
     const int p2p_peers = world - nic_peers;
     const size_t disp_bytes = static_cast<size_t>(nt_t) * a.TOPK * rx;
     const size_t nic_disp_bytes = (disp_bytes * size_t(nic_peers)) / size_t(world);
+    const size_t comb_rb = s::comb_row_bytes(hidden, false);
     const size_t nic_comb_bytes =
-        (static_cast<size_t>(nt_t) * a.TOPK * size_t(nic_peers) * size_t(hidden) * 2) /
-        size_t(world);
+        (static_cast<size_t>(nt_t) * a.TOPK * size_t(nic_peers) * comb_rb) / size_t(world);
     int eff_nctx = raw_nctx;
     a.gin.flags =
         compute_nic_policy(nic_peers, eff_max_nic_peers, p2p_peers, disp_bytes, nic_disp_bytes,

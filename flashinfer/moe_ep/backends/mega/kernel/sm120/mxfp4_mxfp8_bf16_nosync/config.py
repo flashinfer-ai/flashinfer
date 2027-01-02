@@ -25,6 +25,9 @@ TOKENS_PER_ITEM = (8, 16, 24, 32, 64)
 # MXFP4 (E2M1, UE8M0 per 32; the mma runs k64 on packed nibbles), or NVFP4 (E2M1, UE4M3 per 16
 # and a per-tensor scale; the weights are NVFP4 too)
 ACTIVATIONS = ("mxfp8", "mxfp4", "nvfp4")
+# Format of the FC2 combine partials written back to source ranks: BF16 (default, lossless) or
+# FP8 E4M3 with one fp32 scale per 128 hidden columns (~45% less combine traffic, slight quantization).
+COMB_DTYPES = ("bf16", "fp8")
 # Up to 256 tokens per rank (e.g. M=2048 on EP8). Its pools hold max_tokens_per_rank rows per
 # source rank and route slot.
 MAX_TOKENS_PER_RANK = 256
@@ -90,6 +93,7 @@ class Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig:
     tokens_per_item: int | None = None
     fast_math: bool = True
     activation: str = "mxfp8"
+    comb_dtype: str = "bf16"
     input_scale: float = 1.0
     inter_scale: float = 1.0
 
@@ -120,6 +124,10 @@ class Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig:
         if self.activation not in ACTIVATIONS:
             raise ValueError(
                 f"activation must be one of {ACTIVATIONS}, got {self.activation!r}"
+            )
+        if self.comb_dtype not in COMB_DTYPES:
+            raise ValueError(
+                f"comb_dtype must be one of {COMB_DTYPES}, got {self.comb_dtype!r}"
             )
         if not (self.input_scale > 0 and self.inter_scale > 0):
             raise ValueError("input_scale and inter_scale must be positive")

@@ -76,6 +76,7 @@ class NosyncOptions:
     top_k: int | None = None
     swiglu_limit: float | None = None
     activation: str = "mxfp8"
+    comb_dtype: str = "bf16"
 
 
 def nosync_token_limit(
@@ -166,6 +167,7 @@ class MoEEpNosyncLayer(nn.Module):
             Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig,
         )
         from ..backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_nosync.config import (
+            COMB_DTYPES,
             MAX_TOKENS_PER_RANK,
         )
         from ..backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_nosync.weights import (
@@ -186,6 +188,11 @@ class MoEEpNosyncLayer(nn.Module):
                 f"NosyncOptions.activation must be 'mxfp8' or 'mxfp4', got "
                 f"{options.activation!r} ('nvfp4' needs NVFP4 weights, which the cake and cutedsl "
                 "backends this option follows do not take: configure the nosync backend itself)"
+            )
+        if options.comb_dtype not in COMB_DTYPES:
+            raise MoEEpConfigError(
+                f"NosyncOptions.comb_dtype must be one of {COMB_DTYPES}, got "
+                f"{options.comb_dtype!r}"
             )
         if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
             12,
@@ -241,6 +248,7 @@ class MoEEpNosyncLayer(nn.Module):
             transport="p2p" if options.transport is None else options.transport,
             tokens_per_item=options.tokens_per_item,
             activation=options.activation,
+            comb_dtype=options.comb_dtype,
         )
         params = FleetParams(
             num_experts=fleet_params.num_experts,

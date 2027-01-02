@@ -415,6 +415,8 @@ SM120_ACT_FORMATS = (
     "mxfp4",
     "nvfp4",
 )  # FLASHINFER_MEGAMOE_SM120_ACT = the index
+SM120_COMB_DTYPES = ("bf16", "fp8")
+_SM120_COMB_CODES = {"bf16": 0, "fp8": 2}
 
 
 def gen_megamoe_sm120_mxfp4_module(
@@ -422,22 +424,37 @@ def gen_megamoe_sm120_mxfp4_module(
     gin_type: int | None = None,
     wide: bool = False,
     act_format: str = "mxfp8",
+    comb_dtype: str = "bf16",
 ) -> JitSpec:
     """SM120 MXFP4 nosync MegaMoE. Shapes are runtime arguments: one module per fast-math policy,
     P2P only (``gin_type`` None) or with NIC (GIN) pairs built for one NCCL GIN backend, so that
     the kernel inlines only that backend's put / signal code. ``wide``: the build for groups of 9
     to 32 ranks. ``act_format``: the activation format the kernel quantizes to and multiplies in
-    (one of ``SM120_ACT_FORMATS``; the weights are MXFP4 / NVFP4 E2M1)."""
+    (one of ``SM120_ACT_FORMATS``; the weights are MXFP4 / NVFP4 E2M1). ``comb_dtype``: the
+    FC2 combine partial format (``"bf16"`` default, or ``"fp8"`` per-128-col E4M3 + fp32 scale)."""
     csrc = _csrc_dir()
     tag, world_flags = _sm120_world_flags(wide)
     if act_format not in SM120_ACT_FORMATS:
         raise ValueError(
             f"act_format must be one of {SM120_ACT_FORMATS}, got {act_format!r}"
         )
-    uri = "megamoe_sm120_mxfp4" + ("" if act_format == "mxfp8" else f"_a_{act_format}")
+    if comb_dtype not in SM120_COMB_DTYPES:
+        raise ValueError(
+            f"comb_dtype must be one of {SM120_COMB_DTYPES}, got {comb_dtype!r}"
+        )
+    uri = (
+        "megamoe_sm120_mxfp4"
+        + ("" if act_format == "mxfp8" else f"_a_{act_format}")
+        + ("" if comb_dtype == "bf16" else f"_c_{comb_dtype}")
+    )
     cflags = [
         "-std=c++17",
         f"-DFLASHINFER_MEGAMOE_SM120_ACT={SM120_ACT_FORMATS.index(act_format)}",
+        *(
+            []
+            if comb_dtype == "bf16"
+            else [f"-DFLASHINFER_MEGAMOE_SM120_COMB={_SM120_COMB_CODES[comb_dtype]}"]
+        ),
         *world_flags,
     ]
     ldflags: list[str] = []
