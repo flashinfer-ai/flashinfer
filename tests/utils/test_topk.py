@@ -3977,10 +3977,18 @@ def test_topk_clusters_exact_two_clusters_repeated(batch_size):
 
 
 @pytest.mark.parametrize(
-    "seq_len,k",
-    [(36864, 16384), (40000, 16384), (70000, 16384), (32767, "max")],
+    "seq_len,k,rows",
+    [
+        (36864, 16384, 8),
+        (40000, 16384, 8),
+        (70000, 16384, 8),
+        (32767, "max", 8),
+        # 4 and 2 CTAs per cluster
+        (20483, 16384, 40),
+        (36863, "max", 130),
+    ],
 )
-def test_topk_clusters_large_k_uneven_split(seq_len, k):
+def test_topk_clusters_large_k_uneven_split(seq_len, k, rows):
     """Large k with every score in one radix bin: candidates spill to the global
     overflow buffer, and the CTA that gets the extra 4096-element chunk (plus
     the scalar tail of a row whose length is not a multiple of 4) must not run
@@ -3996,13 +4004,14 @@ def test_topk_clusters_large_k_uneven_split(seq_len, k):
             k += 1
 
     torch.manual_seed(0)
-    rows = 8
     scores = torch.rand(rows, seq_len, device="cuda") + 0.5
     ref_values = torch.topk(scores, k, dim=-1).values
 
     def check(indices):
         indices = indices.long()
         assert ((indices >= 0) & (indices < seq_len)).all()
+        sorted_indices = indices.sort(dim=-1).values
+        assert (sorted_indices[:, 1:] != sorted_indices[:, :-1]).all()
         got = scores.gather(1, indices).sort(dim=-1, descending=True).values
         torch.testing.assert_close(got, ref_values, rtol=0, atol=0)
 
