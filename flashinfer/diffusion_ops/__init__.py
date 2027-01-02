@@ -73,7 +73,10 @@ from .cake_minimax_h3_qkv_pack import (
     prepare_minimax_h3_qkv_quantize_pack,
 )
 
+from .sol_attn2 import sol_attn2_apply_sinks
+
 __all__ = [
+    "sol_attn2_apply_sinks",
     "fused_dit_gate_residual_layernorm_gamma_beta",
     "fused_dit_gate_residual_layernorm_scale_shift",
     "fused_dit_residual_layernorm_scale_shift",
