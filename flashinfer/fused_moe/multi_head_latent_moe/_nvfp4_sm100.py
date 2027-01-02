@@ -1,14 +1,12 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""SM100 (Blackwell B200) CuTeDSL 1-CTA/2-CTA NVFP4 multi-head latent MoE backend.
+"""SM100 (Blackwell B200) CuTeDSL NVFP4 multi-head latent MoE backend.
 
-Fuses router GEMM + NVFP4 input quantization + peak tracking into a single DRAM
-pass over ``x`` on normal inputs (with conditional device-side re-encode when
-tiny inputs require dynamic gain), pairs per-chunk 2-CTA expert tiles in one
-parallel kernel to preserve cross-chunk PDL chains, gathers ``(aq, scales)``
-in-kernel inside FC1 (eliminating the 151 MB sorted activation scratch), and
-runs overlapping-accumulator SW128 TMA-store FC2. Automatically switches between
-1-CTA (small batches) and 2-CTA (large batches) with bitwise identical outputs.
+Dispatches both production shapes ((D=256, I=1280, E=256, top_k=6) and (D=512,
+I=2048, E=256, top_k=8)) through a unified 2-CTA 3-in-1 router+encode+peak
+kernel and a unified 2-CTA fused FC1+SwiGLU+quant+FC2 MLP consuming
+32-column gate/up grouped W1/SF1 weights, while retaining the 1-CTA/2-CTA
+2-GEMM FC1/FC2 path for explicit ``cta_group=1`` parity and fallback shapes.
 """
 
 import functools
@@ -28,8 +26,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from . import _combine_cute, _plan_cute
-from ._nvfp4 import prepare_weights
+from . import _combine_cute, _nvfp4, _plan_cute
 
 __all__ = [
     "BLOCK_M",
@@ -53,6 +50,13 @@ def _ceil_div(numerator: int, denominator: int) -> int:
 
 D_DIM = 512
 I_DIM = 2048
+
+
+def prepare_weights(gate: torch.Tensor, up: torch.Tensor, down: torch.Tensor):
+    """Pack NVFP4 expert weights for SM100 with 32-column gate/up grouped W1/SF1."""
+    return _nvfp4.prepare_weights(gate, up, down, interleave_group=32)
+
+
 SF_VEC_SIZE = 16
 _RESERVED_SMEM = 2048
 _I32_MIN = -(1 << 31)
@@ -999,6 +1003,31 @@ def _check_sm100(dev_idx: int) -> Tuple[int, int]:
             f"_nvfp4_sm100 requires SM100/SM103 (cc 10.0 or 10.3), got cc ({major}, {minor})"
         )
     return major, minor
+
+
+@dsl_user_op
+def _asm(code: str, constraints: str, *args, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [arg.ir_value(loc=loc, ip=ip) for arg in args],
+        code,
+        constraints,
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _tcgen05_fence_before(*, loc=None, ip=None):
+    _asm("tcgen05.fence::before_thread_sync;", "", loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _tcgen05_fence_after(*, loc=None, ip=None):
+    _asm("tcgen05.fence::after_thread_sync;", "", loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -3065,24 +3094,26 @@ class CuteDslSm100Nvfp4MoeFC1:
             acc_producer.tail()
 
     @cute.jit
-    def _apply_swiglu_half(self, rAcc, cap_b, half_alpha_r, up_bias_b):
+    def _apply_swiglu_half(
+        self, rGate, rUp, off: cutlass.Constexpr, cap_b, half_alpha_r, up_bias_b
+    ):
         return _swiglu_8pairs_packed(
-            rAcc[0],
-            rAcc[1],
-            rAcc[2],
-            rAcc[3],
-            rAcc[4],
-            rAcc[5],
-            rAcc[6],
-            rAcc[7],
-            rAcc[8],
-            rAcc[9],
-            rAcc[10],
-            rAcc[11],
-            rAcc[12],
-            rAcc[13],
-            rAcc[14],
-            rAcc[15],
+            rGate[off + 0],
+            rUp[off + 0],
+            rGate[off + 1],
+            rUp[off + 1],
+            rGate[off + 2],
+            rUp[off + 2],
+            rGate[off + 3],
+            rUp[off + 3],
+            rGate[off + 4],
+            rUp[off + 4],
+            rGate[off + 5],
+            rUp[off + 5],
+            rGate[off + 6],
+            rUp[off + 6],
+            rGate[off + 7],
+            rUp[off + 7],
             cap_b,
             half_alpha_r,
             up_bias_b,
@@ -3292,29 +3323,20 @@ class CuteDslSm100Nvfp4MoeFC1:
 
                 prev_w0 = cutlass.Uint32(0)
                 prev_w1 = cutlass.Uint32(0)
-                cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, 0)], rAccA)
                 for subtile in cutlass.range_constexpr(4):
+                    g_sub = (subtile & 2) * 2 + (subtile & 1)
+                    u_sub = g_sub + 2
+                    cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, g_sub)], rAccA)
+                    cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, u_sub)], rAccB)
                     cute.arch.fence_view_async_tmem_load()
-                    cute.copy(
-                        tiled_t2r,
-                        tTR_tAcc[(None, None, None, 0, 2 * subtile + 1)],
-                        rAccB,
-                    )
-                    h0, h1, h2, h3, pk0 = self._apply_swiglu_half(
-                        rAccA, cap_b, half_alpha_r, up_bias_b
-                    )
-                    cute.arch.fence_view_async_tmem_load()
-                    if cutlass.const_expr(subtile < 3):
-                        cute.copy(
-                            tiled_t2r,
-                            tTR_tAcc[(None, None, None, 0, 2 * subtile + 2)],
-                            rAccA,
-                        )
-                    else:
+                    if cutlass.const_expr(subtile == 3):
                         with cute.arch.elect_one():
                             acc_pipe.consumer_release(acc_state)
+                    h0, h1, h2, h3, pk0 = self._apply_swiglu_half(
+                        rAccA, rAccB, 0, cap_b, half_alpha_r, up_bias_b
+                    )
                     h4, h5, h6, h7, pk1 = self._apply_swiglu_half(
-                        rAccB, cap_b, half_alpha_r, up_bias_b
+                        rAccA, rAccB, 8, cap_b, half_alpha_r, up_bias_b
                     )
                     w0, w1, sc_e4m3 = self._apply_quant_block16(
                         h0,
@@ -4357,9 +4379,9 @@ def _fake_2d(dtype, cols):
     )
 
 
-def _fake_vec(dtype):
+def _fake_vec(dtype, align: int = 4):
     return cute.runtime.make_fake_tensor(
-        dtype, (cute.sym_int(),), stride=(1,), assumed_align=4
+        dtype, (cute.sym_int(),), stride=(1,), assumed_align=align
     )
 
 
@@ -4535,14 +4557,18 @@ def select_nvfp4_sm100_configs(
         rank=True,
         use_sbias=(heads <= CuteDslSm100Nvfp4RouterConfig.SBIAS_HEADS),
     )
+    n_tiles = (2 * inter) // 128
     fc1_cfg = CuteDslSm100Nvfp4FC1Config(
-        k_dim=dim, n_dim=2 * inter, cta_group=cta_group
+        k_dim=dim,
+        n_dim=2 * inter,
+        cta_group=cta_group,
+        tail_split=(n_tiles >= 8 and (n_tiles & (n_tiles - 1)) == 0),
     )
     fc2_cfg = CuteDslSm100Nvfp4FC2Config(k_dim=inter, n_dim=dim, cta_group=cta_group)
     return router_cfg, fc1_cfg, fc2_cfg, chunk_cap
 
 
-def run_route_encode_nvfp4_sm100(
+def _validate_route_encode_inputs(
     x: torch.Tensor,
     router3: torch.Tensor,
     expert_bias: torch.Tensor,
@@ -4553,10 +4579,9 @@ def run_route_encode_nvfp4_sm100(
     ranks: torch.Tensor,
     idx: torch.Tensor,
     probs: torch.Tensor,
-    *,
-    norm_eps: float = 1e-12,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """3-in-1 SM100 router + NVFP4 input encode + gain (single DRAM pass over x on normal inputs)."""
+    norm_eps: float,
+) -> Tuple[int, int, int, int, int]:
+    """Validate common SM100 route+encode inputs and return (tokens, heads, dim, experts, dev)."""
     if x.ndim != 3 or x.dtype != torch.bfloat16 or not x.is_cuda:
         raise ValueError(
             f"x must be a 3D bfloat16 CUDA tensor, got shape={tuple(x.shape)} dtype={x.dtype}"
@@ -4587,14 +4612,6 @@ def run_route_encode_nvfp4_sm100(
             f"router3 must be bfloat16 on {target_device}, got device={router3.device} dtype={router3.dtype}"
         )
     experts = router3.shape[2]
-    router_cfg = CuteDslSm100Nvfp4RouterConfig(
-        dim=dim,
-        experts=experts,
-        top_k=top_k,
-        normalize=True,
-        rank=True,
-        use_sbias=(heads <= CuteDslSm100Nvfp4RouterConfig.SBIAS_HEADS),
-    )
     if (
         expert_bias.device != target_device
         or expert_bias.dtype != torch.float32
@@ -4642,6 +4659,47 @@ def run_route_encode_nvfp4_sm100(
         else torch.cuda.current_device()
     )
     _check_sm100(dev)
+    return tokens, heads, dim, experts, dev
+
+
+def run_route_encode_nvfp4_sm100(
+    x: torch.Tensor,
+    router3: torch.Tensor,
+    expert_bias: torch.Tensor,
+    fc1_bound: torch.Tensor,
+    top_k: int,
+    route_scale: float,
+    counts: torch.Tensor,
+    ranks: torch.Tensor,
+    idx: torch.Tensor,
+    probs: torch.Tensor,
+    *,
+    norm_eps: float = 1e-12,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """3-in-1 SM100 router + NVFP4 input encode + gain (single DRAM pass over x on normal inputs)."""
+    tokens, heads, dim, experts, dev = _validate_route_encode_inputs(
+        x,
+        router3,
+        expert_bias,
+        fc1_bound,
+        top_k,
+        route_scale,
+        counts,
+        ranks,
+        idx,
+        probs,
+        norm_eps,
+    )
+    router_cfg = CuteDslSm100Nvfp4RouterConfig(
+        dim=dim,
+        experts=experts,
+        top_k=top_k,
+        normalize=True,
+        rank=True,
+        use_sbias=(heads <= CuteDslSm100Nvfp4RouterConfig.SBIAS_HEADS),
+    )
+    target_device = x.device
+    rows = tokens * heads
     aq = torch.empty((rows, dim // 2), dtype=torch.uint8, device=target_device)
     s_u8 = torch.empty((rows, dim // 16), dtype=torch.uint8, device=target_device)
     gain = torch.empty((2,), dtype=torch.float32, device=target_device)
@@ -4705,13 +4763,17 @@ def run_experts_nvfp4_sm100(
     bm = fc1_cfg.bm
     if fc2_cfg.bm != bm:
         raise ValueError(f"fc1_cfg.bm ({bm}) must match fc2_cfg.bm ({fc2_cfg.bm})")
-    if fc1_cfg.k_dim != D_DIM or fc1_cfg.n_dim != 2 * I_DIM:
+    inter = fc2_cfg.k_dim
+    if (
+        fc1_cfg.k_dim != D_DIM
+        or fc2_cfg.n_dim != D_DIM
+        or inter < 256
+        or inter % 256 != 0
+        or fc1_cfg.n_dim != 2 * inter
+    ):
         raise ValueError(
-            f"fc1_cfg shape ({fc1_cfg.k_dim}, {fc1_cfg.n_dim}) must match ({D_DIM}, {2 * I_DIM})"
-        )
-    if fc2_cfg.k_dim != I_DIM or fc2_cfg.n_dim != D_DIM:
-        raise ValueError(
-            f"fc2_cfg shape ({fc2_cfg.k_dim}, {fc2_cfg.n_dim}) must match ({I_DIM}, {D_DIM})"
+            f"fc1_cfg/fc2_cfg shapes ({fc1_cfg.k_dim}, {fc1_cfg.n_dim}) / ({fc2_cfg.k_dim}, {fc2_cfg.n_dim}) "
+            f"must match D={D_DIM} and consistent inter % 256 == 0"
         )
     if chunk_cap <= 0 or chunk_cap > 4096 * bm or chunk_cap % bm != 0:
         raise ValueError(
@@ -4790,22 +4852,22 @@ def run_experts_nvfp4_sm100(
     if (
         w_fc1.ndim != 2
         or w_fc1.shape[1] != D_DIM // 2
-        or w_fc1.shape[0] % (2 * I_DIM) != 0
+        or w_fc1.shape[0] % (2 * inter) != 0
     ):
         raise ValueError(
-            f"w_fc1 must be [G*{2 * I_DIM}, {D_DIM // 2}], got {tuple(w_fc1.shape)}"
+            f"w_fc1 must be [G*{2 * inter}, {D_DIM // 2}], got {tuple(w_fc1.shape)}"
         )
-    if w_fc2.ndim != 2 or w_fc2.shape[1] != I_DIM // 2 or w_fc2.shape[0] % D_DIM != 0:
+    if w_fc2.ndim != 2 or w_fc2.shape[1] != inter // 2 or w_fc2.shape[0] % D_DIM != 0:
         raise ValueError(
-            f"w_fc2 must be [G*{D_DIM}, {I_DIM // 2}], got {tuple(w_fc2.shape)}"
+            f"w_fc2 must be [G*{D_DIM}, {inter // 2}], got {tuple(w_fc2.shape)}"
         )
-    groups_fc1 = w_fc1.shape[0] // (2 * I_DIM)
+    groups_fc1 = w_fc1.shape[0] // (2 * inter)
     groups_fc2 = w_fc2.shape[0] // D_DIM
     if groups_fc1 <= 0 or groups_fc1 != groups_fc2:
         raise ValueError(
             f"expert group count mismatch: w_fc1 has {groups_fc1}, w_fc2 has {groups_fc2}"
         )
-    expected_sfb1 = (groups_fc1 * (2 * I_DIM // 128), 8, 32, 4, 4)
+    expected_sfb1 = (groups_fc1 * (2 * inter // 128), D_DIM // 64, 32, 4, 4)
     if (
         w_fc1_scales.device != target_device
         or w_fc1_scales.dtype != torch.float8_e4m3fn
@@ -4816,7 +4878,7 @@ def run_experts_nvfp4_sm100(
         raise ValueError(
             f"w_fc1_scales must be contiguous 16B-aligned {expected_sfb1} float8_e4m3fn on {target_device}, got {tuple(w_fc1_scales.shape)} {w_fc1_scales.dtype}"
         )
-    expected_sfb2 = (groups_fc2 * (D_DIM // 128), 32, 32, 4, 4)
+    expected_sfb2 = (groups_fc2 * (D_DIM // 128), inter // 64, 32, 4, 4)
     if (
         w_fc2_scales.device != target_device
         or w_fc2_scales.dtype != torch.float8_e4m3fn
@@ -4843,8 +4905,8 @@ def run_experts_nvfp4_sm100(
         raise ValueError(
             f"chunk pairing supports at most 4096 tiles per chunk, got {chunk_tiles}"
         )
-    hidden = aq.new_empty((chunk, I_DIM // 2))
-    hidden_scales = scales.new_empty((chunk, I_DIM // SF_VEC_SIZE))
+    hidden = aq.new_empty((chunk, inter // 2))
+    hidden_scales = scales.new_empty((chunk, inter // SF_VEC_SIZE))
 
     fn_fc1 = _compiled_fc1(fc1_cfg, dev)
     fn_fc2 = _compiled_fc2(fc2_cfg, dev)
@@ -4926,13 +4988,12 @@ def run_fused(
     chunk_cap: int = 524288,
     cta_group: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Full SM100 NVFP4 MHL-MoE path: unified route+encode -> plan -> fused MLP (D=256) or 2-GEMM (D=512) -> combine."""
+    """Full SM100 NVFP4 MHL-MoE path: unified 2-CTA route+encode -> plan -> unified fused MLP (or 2-GEMM fallback) -> combine."""
     tokens, heads, dim = x.shape
     experts = router3.shape[2]
     n_slots = tokens * heads * top_k
     groups = heads * experts
-    use_fused_mlp = dim == 256
-    if use_fused_mlp:
+    if dim == 256:
         if cta_group not in (None, 2):
             raise ValueError(
                 f"SM100 NVFP4 fused backend only supports cta_group=2, got {cta_group}"
@@ -4941,42 +5002,85 @@ def run_fused(
             raise ValueError(
                 "SM100 NVFP4 fused backend expects 5 packed expert tensors (w1, sf1, w2, sf2, fc1_bound)"
             )
-        from . import _nvfp4_sm100_fused
-
-        inter = expert_weights[2].shape[1] * 2
-        fused_cfg = _nvfp4_sm100_fused.CuteDslSm100Nvfp4FusedConfig(
-            dim=dim, inter=inter
+    inter = (
+        expert_weights[2].shape[1] * 2
+        if len(expert_weights) >= 5 and expert_weights[2].ndim == 2
+        else I_DIM
+    )
+    use_fused = cta_group in (None, 2) and (
+        (
+            dim == 256
+            and inter >= 512
+            and inter % 256 == 0
+            and experts == 256
+            and top_k == 6
         )
-    else:
+        or (
+            dim == D_DIM
+            and inter >= 512
+            and inter % 256 == 0
+            and experts == 256
+            and top_k == 8
+        )
+    )
+    if use_fused:
+        from . import _nvfp4_sm100_fused, _nvfp4_sm100_router2cta
+
+        if _nvfp4_sm100_fused.CuteDslSm100Nvfp4Fused._max_b_ring(dim, inter) < 2:
+            use_fused = False
+    if not use_fused:
         _, fc1_cfg, fc2_cfg, eff_chunk = select_nvfp4_sm100_configs(
             tokens,
             heads,
             experts,
             top_k,
             dim,
-            I_DIM,
+            inter,
             chunk_cap=chunk_cap,
             cta_group=cta_group,
         )
+
     m_max = _plan_cute.max_sorted_rows(n_slots, groups, BLOCK_M)
     ws = _plan_cute.Workspace(
-        n_slots, groups, BLOCK_M, m_max, x.device, units=use_fused_mlp
+        n_slots,
+        groups,
+        BLOCK_M,
+        m_max,
+        x.device,
+        units=use_fused,
+        work_cnt=use_fused,
     )
-    aq, scales, gain = run_route_encode_nvfp4_sm100(
-        x,
-        router3,
-        expert_bias,
-        expert_weights[-1],
-        top_k,
-        route_scale,
-        ws.counts,
-        ws.ranks,
-        ws.idx,
-        ws.probs,
-        norm_eps=norm_eps,
-    )
+    if use_fused:
+        aq, scales, gain = _nvfp4_sm100_router2cta.run_route_encode_2cta_nvfp4_sm100(
+            x,
+            router3,
+            expert_bias,
+            expert_weights[-1],
+            top_k,
+            route_scale,
+            ws.counts,
+            ws.ranks,
+            ws.idx,
+            ws.probs,
+            norm_eps=norm_eps,
+        )
+    else:
+        aq, scales, gain = run_route_encode_nvfp4_sm100(
+            x,
+            router3,
+            expert_bias,
+            expert_weights[-1],
+            top_k,
+            route_scale,
+            ws.counts,
+            ws.ranks,
+            ws.idx,
+            ws.probs,
+            norm_eps=norm_eps,
+        )
     _plan_cute.plan_into(ws, top_k, heads, experts, BLOCK_M)
-    if use_fused_mlp:
+    if use_fused:
+        max_units = (m_max // BLOCK_M + groups) // 2
         slots = _nvfp4_sm100_fused.run_experts_fused_nvfp4_sm100(
             aq,
             scales,
@@ -4987,7 +5091,8 @@ def run_fused(
             ws.units,
             expert_weights,
             m_max,
-            cfg=fused_cfg,
+            max_units=max_units,
+            work_cnt=ws.work_cnt,
         )
     else:
         slots = run_experts_nvfp4_sm100(
