@@ -19,7 +19,7 @@ and the :class:`TunableRunner` used by
 
 Tactic format: ``(tile_size, gemm1_tactic, gemm2_tactic)`` where
 
-- ``tile_size``: 64 or 128 -- ``moe_sort``'s tile and both GEMMs' M tile;
+- ``tile_size``: 16 (Triton), 64 or 128 (CuTe) -- ``moe_sort``'s tile and both GEMMs' M tile;
 - ``gemm1_tactic``: ``(tile_shape_mn, swizzle_size)`` -- the gather+SwiGLU
   GEMM's CTA tile and its persistent-walk swizzle (M-tile blocks per pass
   over an expert's B; 1 is the plain N-fast walk);
@@ -28,6 +28,7 @@ Tactic format: ``(tile_size, gemm1_tactic, gemm2_tactic)`` where
   intermediate between two N-tile CTAs) and its tile raster order.
 """
 
+import importlib.util
 import itertools
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -77,6 +78,21 @@ DEFAULT_SM90_MOE_TACTIC = (
     ((128, 128), 1),
     ((128, 128), (1, 1), False),
 )
+
+# Reserved M=16 tuples use the same serializable format as the CuTe tactics.
+_M16_TACTICS = tuple((16, ((16, n), 1), ((16, 128), (1, 1), False)) for n in (32, 64))
+
+
+def _m16_shape(dtype, tokens, hidden, inter, top_k, experts):
+    # Only measured top-8 decode shapes. These bounds also keep all weight
+    # offsets in range for signed 32-bit element indexing.
+    return (
+        dtype == torch.bfloat16
+        and 5 <= tokens <= 16
+        and top_k == 8
+        and (experts, hidden, inter) in ((128, 2048, 768), (64, 3584, 2560))
+    )
+
 
 # Candidates profiled first under the autotuner's candidate budget, keyed by
 # routed rows per expert: (bound, entries), an entry being
@@ -241,6 +257,19 @@ def is_valid_tactic(
     for gated activations, ``intermediate_size`` for ``Relu2``.
     """
     params = _extract_tactic_params(tactic)
+    if params["tile_size"] == 16:
+        return (
+            gated
+            and tactic in _M16_TACTICS
+            and _m16_shape(
+                dtype,
+                num_tokens,
+                hidden_size,
+                intermediate_size,
+                top_k,
+                num_local_experts,
+            )
+        )
     cutlass_dtype = TORCH_TO_CUTLASS_DTYPE[dtype]
     permuted_m = get_max_num_permuted_tokens(
         num_tokens, top_k, num_local_experts, params["tile_size"]
@@ -517,7 +546,43 @@ class CuteDslFusedMoESm90Runner(TunableRunner):
                     gated=self.gated,
                 )
             )
+        if self._supports_m16(inputs):
+            tactics.extend(_M16_TACTICS)
         return tactics
+
+    def _supports_m16(self, inputs):
+        # Check on both enumeration and replay. A cached bucket alone does
+        # not guarantee the same layout, device, or expert shard.
+        if (
+            self.use_fused_finalize
+            or self.num_experts != self.num_local_experts
+            or self.local_expert_offset != 0
+            or self.activation_type != ActivationType.Swiglu.value
+            or self.swiglu_alpha != DEFAULT_SWIGLU_ALPHA
+            or self.swiglu_beta != DEFAULT_SWIGLU_BETA
+            or self.swiglu_limit != DEFAULT_SWIGLU_LIMIT
+            or self.situ_beta is not None
+            or self.situ_linear_beta is not None
+            or len(inputs) != 6
+        ):
+            return False
+        x, ids, scales, w1, w2, out = inputs
+        tokens, hidden = x.shape
+        inter, experts = w2.shape[2], self.num_experts
+        return (
+            _m16_shape(x.dtype, tokens, hidden, inter, self.top_k, experts)
+            and ids.shape == scales.shape == (tokens, self.top_k)
+            and ids.dtype == torch.int32
+            and scales.dtype == torch.float32
+            and w1.shape == (experts, 2 * inter, hidden)
+            and w2.shape == (experts, hidden, inter)
+            and out.shape == x.shape
+            and w1.dtype == w2.dtype == out.dtype == x.dtype
+            and x.is_cuda
+            and all(t.device == x.device and t.is_contiguous() for t in inputs)
+            and torch.cuda.get_device_capability(x.device) == (9, 0)
+            and importlib.util.find_spec("triton") is not None
+        )
 
     def _activation_key(self) -> Tuple[Any, ...]:
         """Activation parameters that select a distinct GEMM1 epilogue."""
@@ -549,6 +614,8 @@ class CuteDslFusedMoESm90Runner(TunableRunner):
         rows_per_expert = inputs[0].shape[0] * self.top_k / self.num_experts
         valid = set(tactics)
         preferred = [t for t in ranked_sm90_moe_tactics(rows_per_expert) if t in valid]
+        # Keep the first two native choices and compare within the same budget.
+        preferred[2:2] = [t for t in _M16_TACTICS if t in valid]
         chosen = set(preferred)
         return preferred + [t for t in tactics if t not in chosen]
 
@@ -573,6 +640,12 @@ class CuteDslFusedMoESm90Runner(TunableRunner):
     ) -> torch.Tensor:
         """Run the MoE forward with ``tactic`` (``None``/``-1``: the default)."""
         if tactic is None or tactic == -1:
+            tactic = DEFAULT_SM90_MOE_TACTIC
+        elif tactic in _M16_TACTICS:
+            if kwargs.get("intermediate_buffer") is None and self._supports_m16(inputs):
+                from ._sm90_decode import run_m16
+
+                return run_m16(*inputs, tile_n=tactic[1][0][1])
             tactic = DEFAULT_SM90_MOE_TACTIC
         params = _extract_tactic_params(tactic)
         (

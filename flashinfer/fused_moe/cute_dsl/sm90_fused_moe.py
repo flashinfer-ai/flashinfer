@@ -325,6 +325,11 @@ def cute_dsl_fused_moe_bf16(
           finalize (default) is atomic and not bitwise-reproducible —
           ``use_fused_finalize=False`` selects the deterministic path.
 
+    With Triton installed, the autotuner can also profile 16-row expert
+    tiles for small, fully local deterministic BF16 SwiGLU calls (top-8,
+    5–16 tokens). These use ordinary CUDA stream ordering without PDL.
+    The fixed default and fused finalize are unchanged.
+
     Tile selection goes through the FlashInfer AutoTuner. Under the
     :func:`autotune` context every tactic the runner offers for the token
     bucket (:meth:`~.sm90_tuner.CuteDslFusedMoESm90Runner.get_valid_tactics`)
