@@ -1306,14 +1306,16 @@ def test_persistent_main_matches_monolithic(monkeypatch):
             )
 
 
-def test_two_kernel_meta_ring_refill(monkeypatch):
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("main_pipeline_stages", [1, 2])
+def test_two_kernel_meta_ring_refill(monkeypatch, varlen, main_pipeline_stages):
     """Meta-ring REFILL path: with FLASHINFER_SSU_MAIN_CTA_PER_SM=1 the main grid is
     NUM_SMS CTAs and batch is sized so each CTA grid-strides over ~64 work-units —
-    crossing the meta-window refills at tile 30 and 60 (META_RING=32, STAGES=2) with
-    ring-slot wraparound.  prev_num_accepted is randomized per slot so write and
-    no-write units interleave inside every 32-unit window, and (NUM_SMS not being a
-    multiple of nheads) the head also varies per unit.  Must match the monolithic
-    reference."""
+    crossing the meta-window refills (META_RING=32, STAGES in {1, 2}) with
+    ring-slot wraparound across fixed-length and varlen inputs.  prev_num_accepted
+    is randomized per slot so write and no-write units interleave inside every
+    32-unit window, and (NUM_SMS not being a multiple of nheads) the head also
+    varies per unit.  Must match the monolithic reference bit-for-bit."""
     monkeypatch.setenv("FLASHINFER_SSU_MAIN_CTA_PER_SM", "1")
 
     device = "cuda"
@@ -1325,6 +1327,17 @@ def test_two_kernel_meta_ring_refill(monkeypatch):
     num_sms = torch.cuda.get_device_properties(device).multi_processor_count
     batch = (64 * num_sms) // nheads + 1
     cache_size = batch
+    lengths = [(i % T) + 1 for i in range(batch)] if varlen else [T] * batch
+    input_batch, input_tokens = (1, sum(lengths)) if varlen else (batch, T)
+    cu_seqlens = (
+        torch.tensor(
+            [0, *torch.cumsum(torch.tensor(lengths), dim=0).tolist()],
+            device=device,
+            dtype=torch.int32,
+        )
+        if varlen
+        else None
+    )
 
     torch.manual_seed(42)
     A_base = -torch.rand(nheads, device=device) - 0.5
@@ -1342,30 +1355,46 @@ def test_two_kernel_meta_ring_refill(monkeypatch):
         cache_size, nheads, ngroups, head_dim, d_state, max_window, T, dtype, device
     )
 
-    # Mixed per-slot pnat ∈ [0, max_window]: rows with pnat+T > max_window checkpoint,
+    # Mixed per-slot pnat ∈ [0, max_window]: rows with pnat+seq_len > max_window checkpoint,
     # the rest replay — interleaved inside every meta window.
     torch.manual_seed(7)
     prev_mixed = torch.randint(
         0, max_window + 1, (cache_size,), device=device, dtype=torch.int32
     )
-    assert (prev_mixed + T > max_window).any() and (prev_mixed + T <= max_window).any()
+    seq_lens_t = (
+        torch.tensor(lengths, device=device, dtype=torch.int32) if varlen else T
+    )
+    assert (prev_mixed + seq_lens_t > max_window).any() and (
+        prev_mixed + seq_lens_t <= max_window
+    ).any()
 
     def _run(*, two_kernel):
         torch.manual_seed(300)
-        x2 = torch.randn(batch, T, nheads, head_dim, device=device, dtype=dtype)
+        x2 = torch.randn(
+            input_batch, input_tokens, nheads, head_dim, device=device, dtype=dtype
+        )
         dt2 = repeat(
-            torch.randn(batch, T, nheads, device=device, dtype=dtype),
+            torch.randn(input_batch, input_tokens, nheads, device=device, dtype=dtype),
             "b t h -> b t h p",
             p=head_dim,
         )
-        B2 = torch.randn(batch, T, ngroups, d_state, device=device, dtype=dtype)
-        C2 = torch.randn(batch, T, ngroups, d_state, device=device, dtype=dtype)
+        B2 = torch.randn(
+            input_batch, input_tokens, ngroups, d_state, device=device, dtype=dtype
+        )
+        C2 = torch.randn(
+            input_batch, input_tokens, ngroups, d_state, device=device, dtype=dtype
+        )
         st = state0.clone()
-        out = torch.zeros(batch, T, nheads, head_dim, device=device, dtype=dtype)
+        out = torch.zeros(
+            input_batch, input_tokens, nheads, head_dim, device=device, dtype=dtype
+        )
         xc, bc, dtc = x_cache.clone(), B_cache.clone(), dt_cache.clone()
         kw = {}
         if two_kernel:
             kw.update(_two_kernel_scratch(batch, nheads, T, max_window, dtype, device))
+            kw["main_pipeline_stages"] = main_pipeline_stages
+        else:
+            kw["algorithm"] = "monolith"
         checkpointing_ssu(
             st,
             xc,
@@ -1382,6 +1411,8 @@ def test_two_kernel_meta_ring_refill(monkeypatch):
             D=D,
             dt_bias=dt_bias,
             dt_softplus=True,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=T if varlen else None,
             **kw,
         )
         return out, st, xc, bc, dtc
@@ -1391,7 +1422,7 @@ def test_two_kernel_meta_ring_refill(monkeypatch):
     test = _run(two_kernel=True)
     for name, r, t in zip(names, ref, test, strict=True):
         torch.testing.assert_close(
-            t, r, rtol=2e-2, atol=5e-1, msg=f"{name} mismatch (meta-ring refill)"
+            t, r, rtol=0, atol=0, msg=f"{name} mismatch (meta-ring refill)"
         )
 
 
