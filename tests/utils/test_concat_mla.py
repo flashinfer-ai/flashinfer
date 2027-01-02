@@ -285,6 +285,45 @@ def test_concat_mla_k_strided_inputs(dtype):
         assert torch.equal(k, ref)
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.bfloat16, torch.float16, torch.float8_e4m3fn, torch.float8_e5m2],
+)
+def test_concat_mla_k_unaligned_views(dtype):
+    """Verify bit-exact correctness when tensor offsets or head strides are not 16B-aligned."""
+    if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        major, minor = get_compute_capability(torch.device("cuda"))
+        if (major, minor) < (8, 9):
+            pytest.skip("FP8 requires SM >= 89")
+
+    num_tokens = 37
+    nope_buf = torch.randn(
+        num_tokens,
+        NUM_LOCAL_HEADS,
+        QK_NOPE_HEAD_DIM + 3,
+        device="cuda",
+        dtype=torch.bfloat16,
+    ).to(dtype)
+    k_nope = nope_buf[:, :, 1 : 1 + QK_NOPE_HEAD_DIM]
+
+    rope_buf = torch.randn(
+        num_tokens, 1, QK_ROPE_HEAD_DIM + 5, device="cuda", dtype=torch.bfloat16
+    ).to(dtype)
+    k_rope = rope_buf[:, :, 1 : 1 + QK_ROPE_HEAD_DIM]
+
+    k_buf = torch.empty(
+        num_tokens, NUM_LOCAL_HEADS, K_HEAD_DIM + 5, device="cuda", dtype=dtype
+    )
+    k = k_buf[:, :, 1 : 1 + K_HEAD_DIM]
+
+    concat_mla_k(k, k_nope, k_rope)
+    ref = _reference_concat(k_nope, k_rope)
+    if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        assert torch.equal(k.view(torch.uint8), ref.view(torch.uint8))
+    else:
+        assert torch.equal(k, ref)
+
+
 # ────────────────────────── Cross-dtype guard ──────────────────────────
 
 
