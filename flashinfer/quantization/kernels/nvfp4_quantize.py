@@ -30,6 +30,7 @@ Key differences from MXFP4:
 - 3 layouts: 128x4, 8x4, linear (vs 128x4, linear for MXFP4)
 """
 
+import contextlib
 import functools
 import os
 from typing import Callable, Optional, Tuple, Union, cast
@@ -55,7 +56,7 @@ from ...cute_dsl.fp4_common import (
     st_global_u64,
     warp_reduce,
 )
-from ...utils import get_device_sm_count
+from ...utils import get_compute_capability, get_device_sm_count
 from ..nvfp4_quantization_utils import (
     nvfp4_4over6_cache_key,
     _UNSET,
@@ -86,11 +87,22 @@ from ..quantization_cute_dsl_utils import (
     process_nvfp4_block_fp8,
     process_nvfp4_silu_block_half,
     process_nvfp4_silu_block_bfloat,
+    ld_global_v8_u32,
 )
 
 SF_LAYOUT_128x4 = 0
 SF_LAYOUT_8x4 = 1
 SF_LAYOUT_LINEAR = 2
+
+_NULL_CTX = contextlib.nullcontext()
+
+
+def _maybe_cuda_device(device: torch.device):
+    dev_idx = device.index
+    if dev_idx is None or dev_idx == torch.cuda.current_device():
+        return _NULL_CTX
+    return torch.cuda.device(dev_idx)
+
 
 # Blocks per SM for occupancy target
 _BLOCKS_PER_SM = 4
@@ -173,6 +185,7 @@ def _dispatch_process_nvfp4_block(
     silu_and_mul: bool,
     disable_fp4_quant_fast_math: bool,
     nvfp4_4over6_config: NVFP44Over6Config | None,
+    use_ld256: bool = False,
 ):
     """Dispatch one NVFP4 block by dtype and optional SwiGLU fusion."""
     if cutlass.const_expr(silu_and_mul):
@@ -209,6 +222,7 @@ def _dispatch_process_nvfp4_block(
                 disable_fp4_quant_fast_math,
                 nvfp4_4over6_config,
                 row_amax,
+                use_ld256=use_ld256,
             )
         else:
             return process_nvfp4_block_half(
@@ -218,6 +232,7 @@ def _dispatch_process_nvfp4_block(
                 disable_fp4_quant_fast_math,
                 nvfp4_4over6_config,
                 row_amax,
+                use_ld256=use_ld256,
             )
 
 
@@ -254,7 +269,12 @@ class NVFP4QuantizeLinearKernel:
         nvfp4_4over6_config: NVFP44Over6Config | None = None,
         silu_and_mul: bool = False,
         pair_fp8_blocks: bool = False,
+        warps_per_block: int = _LINEAR_WARPS_PER_BLOCK,
+        use_ld256: bool = False,
     ):
+        self.WARPS_PER_BLOCK = warps_per_block
+        self.SF_BLOCKS_PER_TB = warps_per_block * WARP_SIZE
+        self.use_ld256 = use_ld256
         self.dtype = dtype
         self.K = K
         self.is_bfloat16 = dtype == cutlass.BFloat16
@@ -316,6 +336,7 @@ class NVFP4QuantizeLinearKernel:
             self.silu_and_mul,
             self.disable_fp4_quant_fast_math,
             self.nvfp4_4over6_config,
+            use_ld256=self.use_ld256,
         )
 
     @cute.jit
@@ -488,6 +509,7 @@ class NVFP4QuantizeSwizzledKernel:
         silu_and_mul: bool = False,
         smooth_quant: bool = False,
         pair_fp8_blocks: bool = False,
+        use_ld256: bool = False,
     ):
         self.dtype = dtype
         self.K = K
@@ -502,6 +524,7 @@ class NVFP4QuantizeSwizzledKernel:
         # SwiGLU uses a 2*K-wide input and does not support FP8.
         self.silu_and_mul = silu_and_mul
         self.smooth_quant = smooth_quant
+        self.use_ld256 = use_ld256
         assert not (silu_and_mul and self.is_fp8), (
             "SwiGLU fusion does not support fp8 input"
         )
@@ -533,7 +556,7 @@ class NVFP4QuantizeSwizzledKernel:
     @cute.jit
     def _compute_sf_offset(
         self, row_idx: Int32, col_idx: Int32, padded_cols: Int32
-    ) -> Int32:
+    ) -> Int64:
         """Compute scale factor offset based on layout (compile-time dispatch)."""
         if cutlass.const_expr(self.sf_is_128x4):
             return compute_sf_index_swizzled_128x4_gpu(row_idx, col_idx, padded_cols)
@@ -649,6 +672,7 @@ class NVFP4QuantizeSwizzledKernel:
             self.silu_and_mul,
             self.disable_fp4_quant_fast_math,
             self.nvfp4_4over6_config,
+            use_ld256=self.use_ld256,
         )
 
     @cute.jit
@@ -979,6 +1003,7 @@ class NVFP4QuantizePerTokenKernel:
         sf_rows_per_group: int = 0,
         threads_per_row: int | None = None,
         sf_zero_alignment: int = 0,
+        use_ld256: bool = False,
     ):
         self.dtype = dtype
         self.K = K
@@ -1048,23 +1073,26 @@ class NVFP4QuantizePerTokenKernel:
             self.num_sf_blocks_per_row, threads_per_row, nvfp4_4over6_config
         )
         self.min_blocks_per_mp = max(1, target_threads_per_sm // threads)
+        self.use_ld256 = use_ld256
+        self.hoist_scales = (self.blocks_per_thread <= 3) or (not self.sf_is_128x4)
 
     @cute.jit
     def _compute_sf_offset(
         self, row_idx: Int32, col_idx: Int32, padded_cols: Int32
-    ) -> Int32:
+    ) -> Int64:
         if cutlass.const_expr(self.sf_rows_per_group):
-            row_idx = (
-                row_idx // self.rows_per_group * self.sf_rows_per_group
-                + row_idx % self.rows_per_group
-            )
+            sf_row = Int64(row_idx // self.rows_per_group) * Int64(
+                self.sf_rows_per_group
+            ) + Int64(row_idx % self.rows_per_group)
+        else:
+            sf_row = row_idx
         if cutlass.const_expr(self.sf_is_128x4):
-            return compute_sf_index_swizzled_128x4_gpu(row_idx, col_idx, padded_cols)
+            return compute_sf_index_swizzled_128x4_gpu(sf_row, col_idx, padded_cols)
         else:
             if cutlass.const_expr(self.sf_is_8x4):
-                return compute_sf_index_swizzled_8x4_gpu(row_idx, col_idx, padded_cols)
+                return compute_sf_index_swizzled_8x4_gpu(sf_row, col_idx, padded_cols)
             else:
-                return compute_sf_index_linear_gpu(row_idx, col_idx, padded_cols)
+                return compute_sf_index_linear_gpu(sf_row, col_idx, padded_cols)
 
     @cute.jit
     def _row_scales(
@@ -1207,6 +1235,16 @@ class NVFP4QuantizePerTokenKernel:
             row_in_cta = Int32(0)
             lane_in_row = tidx
         grid_stride, _, _ = cute.arch.grid_dim()
+        hoisted_gs_inv = (
+            Float32(mGlobalScaleInv[Int32(0)])
+            if cutlass.const_expr(self.hoist_scales)
+            else Float32(0.0)
+        )
+        hoisted_out_scale = (
+            Float32(mOutScale[Int32(0)])
+            if cutlass.const_expr(self.hoist_scales and self.fold_out_scale)
+            else Float32(1.0)
+        )
         start_row = bidx * Int32(self.rows_per_cta) + row_in_cta
         row_step = grid_stride * Int32(self.rows_per_cta)
         for row_idx in cutlass.range(start_row, padded_M, row_step):
@@ -1267,6 +1305,8 @@ class NVFP4QuantizePerTokenKernel:
                     mPerTokenScale,
                     mGlobalScaleInv,
                     mOutScale,
+                    hoisted_gs_inv,
+                    hoisted_out_scale,
                     reduction_buffer,
                     row_idx,
                     lane_in_row,
@@ -1390,6 +1430,8 @@ class NVFP4QuantizePerTokenKernel:
         mPerTokenScale: cute.Tensor,
         mGlobalScaleInv: cute.Tensor,
         mOutScale: cute.Tensor,
+        hoisted_gs_inv: Float32,
+        hoisted_out_scale: Float32,
         reduction_buffer: cute.Tensor,
         row_idx: Int32,
         lane_in_row: Int32,
@@ -1442,9 +1484,12 @@ class NVFP4QuantizePerTokenKernel:
                 sf_col_ld = cutlass.min(sf_col_idx, num_sf_blocks_per_row - Int32(1))
             elem_base = sf_col_ld * NVFP4_SF_VEC_SIZE
             ptr0 = get_ptr_as_int64(row_input, elem_base)
-            ptr1 = get_ptr_as_int64(row_input, elem_base + Int32(8))
-            h0, h1, h2, h3 = ld_global_v4_u32(ptr0)
-            h4, h5, h6, h7 = ld_global_v4_u32(ptr1)
+            if cutlass.const_expr(self.use_ld256):
+                h0, h1, h2, h3, h4, h5, h6, h7 = ld_global_v8_u32(ptr0)
+            else:
+                ptr1 = get_ptr_as_int64(row_input, elem_base + Int32(8))
+                h0, h1, h2, h3 = ld_global_v4_u32(ptr0)
+                h4, h5, h6, h7 = ld_global_v4_u32(ptr1)
             words.append((h0, h1, h2, h3, h4, h5, h6, h7))
             if cutlass.const_expr(self.is_bfloat16):
                 block_max_h2 = bfloat2_max_abs_8_fn(h0, h1, h2, h3, h4, h5, h6, h7)
@@ -1456,7 +1501,11 @@ class NVFP4QuantizePerTokenKernel:
             local_amax = fmax_f32(local_amax, block_max)
 
         row_amax = self._reduce_row_max(local_amax, reduction_buffer)
-        global_scale_inv = Float32(mGlobalScaleInv[Int32(0)])
+        global_scale_inv = (
+            hoisted_gs_inv
+            if cutlass.const_expr(self.hoist_scales)
+            else Float32(mGlobalScaleInv[Int32(0)])
+        )
         global_encode_scale, raw_per_token_scale = self._row_scales(
             row_amax, global_scale_inv
         )
@@ -1468,7 +1517,11 @@ class NVFP4QuantizePerTokenKernel:
             global_decode_scale = rcp_approx_ftz(global_encode_scale)
         per_token_scale = raw_per_token_scale
         if cutlass.const_expr(self.fold_out_scale):
-            per_token_scale = per_token_scale * Float32(mOutScale[Int32(0)])
+            per_token_scale = per_token_scale * (
+                hoisted_out_scale
+                if cutlass.const_expr(self.hoist_scales)
+                else Float32(mOutScale[Int32(0)])
+            )
         if lane_in_row == Int32(0):
             mPerTokenScale[row_idx] = per_token_scale
 
@@ -1614,7 +1667,7 @@ class NVFP4QuantizeTMAKernel:
     @cute.jit
     def _compute_sf_offset(
         self, row_idx: Int32, col_idx: Int32, padded_cols: Int32
-    ) -> Int32:
+    ) -> Int64:
         if cutlass.const_expr(self.sf_is_128x4):
             return compute_sf_index_swizzled_128x4_gpu(row_idx, col_idx, padded_cols)
         else:
@@ -2103,6 +2156,7 @@ def _nvfp4_kernel_name(
     sf_rows_per_group: int = 0,
     threads_per_row: int | None = None,
     sf_zero_alignment: int = 0,
+    use_ld256: bool = False,
 ) -> str:
     """Specialization name within the nvfp4_quantize module, encoding every
     parameter that affects codegen.
@@ -2135,6 +2189,8 @@ def _nvfp4_kernel_name(
         name += f"_t{threads}"
     if threads_per_row is not None and threads_per_row != threads:
         name += f"_tpr{threads_per_row}"
+    if use_ld256:
+        name += "_ld256"
     return name
 
 
@@ -2414,6 +2470,8 @@ def _get_compiled_kernel_nvfp4(
     global_scale_is_tensor: bool = True,
     smooth_quant: bool = False,
     pair_fp8_blocks: bool = False,
+    linear_warps_per_block: int = _LINEAR_WARPS_PER_BLOCK,
+    use_ld256: bool = False,
 ) -> Tuple[Callable, int]:
     """
     Get or compile NVFP4 kernel with TVM-FFI.
@@ -2441,6 +2499,12 @@ def _get_compiled_kernel_nvfp4(
     # Pairing only changes codegen for FP8 input; drop it otherwise so the
     # cache key (and the compiled artifact) is shared with the unpaired kernel.
     pair_fp8_blocks = pair_fp8_blocks and dtype_key == "float8_e4m3fn"
+    use_ld256 = (
+        use_ld256
+        and dtype_key != "float8_e4m3fn"
+        and not silu_and_mul
+        and not smooth_quant
+    )
     if smooth_quant and (dtype_key != "bfloat16" or sf_layout == SF_LAYOUT_LINEAR):
         raise ValueError("smooth quantization requires BF16 and a swizzled SF layout")
 
@@ -2480,12 +2544,16 @@ def _get_compiled_kernel_nvfp4(
             nvfp4_4over6_config,
             silu_and_mul=silu_and_mul,
             pair_fp8_blocks=pair_fp8_blocks,
+            warps_per_block=linear_warps_per_block,
+            use_ld256=use_ld256,
         )
 
         compiled_kernel = build_and_load_cute_dsl_kernel(
             _CUTE_DSL_MODULE,
             _nvfp4_kernel_name(
-                "linear",
+                f"linear_w{linear_warps_per_block}"
+                if linear_warps_per_block != _LINEAR_WARPS_PER_BLOCK
+                else "linear",
                 dtype_key,
                 K,
                 sf_layout,
@@ -2495,6 +2563,7 @@ def _get_compiled_kernel_nvfp4(
                 nvfp4_4over6_config,
                 global_scale_is_tensor,
                 pair_fp8_blocks=pair_fp8_blocks,
+                use_ld256=use_ld256,
             ),
             lambda: cute.compile(
                 linear_obj,
@@ -2523,6 +2592,7 @@ def _get_compiled_kernel_nvfp4(
             silu_and_mul=silu_and_mul,
             smooth_quant=smooth_quant,
             pair_fp8_blocks=pair_fp8_blocks,
+            use_ld256=use_ld256,
         )
 
         compiled_kernel = build_and_load_cute_dsl_kernel(
@@ -2539,6 +2609,7 @@ def _get_compiled_kernel_nvfp4(
                 global_scale_is_tensor,
                 smooth_quant,
                 pair_fp8_blocks=pair_fp8_blocks,
+                use_ld256=use_ld256,
             ),
             lambda: cute.compile(
                 swizzled_obj,
@@ -2574,6 +2645,7 @@ def _get_compiled_kernel_nvfp4_per_token(
     sf_rows_per_group: int = 0,
     threads_per_row: int | None = None,
     sf_zero_alignment: int = 0,
+    use_ld256: bool = False,
 ) -> Callable:
     _dtype_map = {
         "float16": cutlass.Float16,
@@ -2582,7 +2654,7 @@ def _get_compiled_kernel_nvfp4_per_token(
     cutlass_dtype = _dtype_map[dtype_key]
 
     sym_m = cute.sym_int()
-    sym_scale_size = cute.sym_int()
+    sym_scale_size = cute.sym_int64()
 
     input_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype, (sym_m, K), stride_order=(1, 0), assumed_align=16
@@ -2628,6 +2700,7 @@ def _get_compiled_kernel_nvfp4_per_token(
         rows_per_group=rows_per_group,
         sf_rows_per_group=sf_rows_per_group,
         sf_zero_alignment=sf_zero_alignment,
+        use_ld256=use_ld256,
     )
 
     return build_and_load_cute_dsl_kernel(
@@ -2648,6 +2721,7 @@ def _get_compiled_kernel_nvfp4_per_token(
             sf_rows_per_group=sf_rows_per_group,
             threads_per_row=kernel_obj.threads_per_row,
             sf_zero_alignment=kernel_obj.sf_zero_alignment,
+            use_ld256=use_ld256,
         ),
         lambda: cute.compile(
             kernel_obj,
@@ -2879,7 +2953,7 @@ def nvfp4_quantize_cute_dsl(
         ``scale_tensor`` holds the E4M3 scale factors (``uint8``) reshaped
         to ``[padded_rows, K/16]``.
     """
-    from ...utils import device_support_pdl, get_compute_capability
+    from ...utils import device_support_pdl
 
     _valid_sf_layouts = (SF_LAYOUT_128x4, SF_LAYOUT_8x4, SF_LAYOUT_LINEAR)
     assert sf_layout in _valid_sf_layouts, (
@@ -2990,7 +3064,7 @@ def nvfp4_quantize_cute_dsl(
 
         scale_output_size = padded_m * padded_sf_cols
 
-        with torch.cuda.device(input.device):
+        with _maybe_cuda_device(input.device):
             kernel_fn, rows_per_block = _get_compiled_kernel_nvfp4_tma(
                 dtype_key,
                 k,
@@ -3031,7 +3105,7 @@ def nvfp4_quantize_cute_dsl(
         return fp4_output, scale_output
 
     # Non-TMA path: dual-path dispatch
-    with torch.cuda.device(input.device):
+    with _maybe_cuda_device(input.device):
         kernel_fn, block_unit = _get_compiled_kernel_nvfp4(
             dtype_key,
             k,
@@ -3044,6 +3118,17 @@ def nvfp4_quantize_cute_dsl(
             # the dtype here so FP16/BF16 do not compile a duplicate (identical)
             # kernel under the "_fp8pair" cache name.
             pair_fp8_blocks=is_sm107 and input.dtype == torch.float8_e4m3fn,
+            linear_warps_per_block=(
+                4
+                if sf_layout == SF_LAYOUT_LINEAR
+                and m * num_sf_blocks_per_row < num_sm * (_LINEAR_SF_BLOCKS_PER_TB // 2)
+                else _LINEAR_WARPS_PER_BLOCK
+            ),
+            use_ld256=(
+                input.data_ptr() % 32 == 0
+                and get_compute_capability(input.device)[0] >= 10
+                and input.dtype != torch.float8_e4m3fn
+            ),
         )
 
         blocks_per_sm = _BLOCKS_PER_SM
@@ -3705,7 +3790,7 @@ def _nvfp4_quantize_per_token_cute_dsl(
     )
     per_token_scale = torch.empty(m, dtype=torch.float32, device=input.device)
 
-    with torch.cuda.device(input.device):
+    with _maybe_cuda_device(input.device):
         kernel_fn = _get_compiled_kernel_nvfp4_per_token(
             dtype_key,
             k,
@@ -3720,6 +3805,10 @@ def _nvfp4_quantize_per_token_cute_dsl(
             sf_rows_per_group=scale_group_rows,
             threads_per_row=threads_per_row,
             sf_zero_alignment=sf_zero_alignment,
+            use_ld256=(
+                input.data_ptr() % 32 == 0
+                and get_compute_capability(input.device)[0] >= 10
+            ),
         )
         kernel_fn(
             input,

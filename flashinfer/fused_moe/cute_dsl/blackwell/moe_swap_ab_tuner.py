@@ -54,6 +54,23 @@ DEFAULT_SWAP_AB_MOE_TACTIC = (
 )
 
 
+def _is_canonical_swap_ab_gemm(gemm: Any) -> bool:
+    if type(gemm) is not tuple or len(gemm) != 3:
+        return False
+    tiler, cluster, raster = gemm
+    return (
+        type(tiler) is tuple
+        and len(tiler) == 2
+        and type(tiler[0]) is int
+        and type(tiler[1]) is int
+        and type(cluster) is tuple
+        and len(cluster) == 2
+        and type(cluster[0]) is int
+        and type(cluster[1]) is int
+        and type(raster) is bool
+    )
+
+
 def canonicalize_swap_ab_tactic(tactic: Any) -> Tuple:
     """Canonicalize the swap-AB tactic from Python or JSON.
 
@@ -62,6 +79,28 @@ def canonicalize_swap_ab_tactic(tactic: Any) -> Tuple:
     Always returns the 5-tuple ``(tile_size, gemm1, gemm2, k_steps_pair,
     use_dynamic)``.
     """
+    # Fast path for already-canonical tuple tactics (avoids recursive as_tuple
+    # rebuild while preserving exact bool/int type checks and nested-list support).
+    if type(tactic) is tuple and len(tactic) in (4, 5):
+        tile_size, gemm1, gemm2, k_steps = tactic[:4]
+        use_dynamic = tactic[4] if len(tactic) == 5 else True
+        if (
+            type(tile_size) is int
+            and type(use_dynamic) is bool
+            and type(k_steps) is tuple
+            and len(k_steps) == 2
+            and (
+                k_steps[0] is None or (type(k_steps[0]) is int and k_steps[0] in (4, 8))
+            )
+            and (
+                k_steps[1] is None or (type(k_steps[1]) is int and k_steps[1] in (4, 8))
+            )
+            and _is_canonical_swap_ab_gemm(gemm1)
+            and _is_canonical_swap_ab_gemm(gemm2)
+        ):
+            return (
+                tactic if len(tactic) == 5 else (tile_size, gemm1, gemm2, k_steps, True)
+            )
     if not isinstance(tactic, (tuple, list)) or len(tactic) not in (4, 5):
         raise ValueError(
             "swap-AB tactic must be (tile_size, gemm1, gemm2, k_steps_pair)"

@@ -250,3 +250,72 @@ def test_rubin_gemm2_offers_cluster_n_2(tile_size):
         assert clusters == {(1, 1), (1, 2)}, (mma_tiler, mma_inst_shape, clusters)
     # A 2-CTA finalize keeps cluster (2, 1) only.
     assert all(t[2] == (2, 1) for t in tactics if t[1][0] == 256)
+
+
+@pytest.mark.cpu_only
+def test_canonicalize_swap_ab_tactic_nested_lists_and_strict_types():
+    """Nested lists normalize cleanly and exact bool/int checks are never bypassed."""
+    from flashinfer.fused_moe.cute_dsl.blackwell.moe_swap_ab_tuner import (
+        canonicalize_swap_ab_tactic,
+    )
+
+    g = ((128, 128), (1, 1), False)
+    expected = (128, g, g, (4, 8), True)
+
+    assert canonicalize_swap_ab_tactic((128, g, g, (4, 8))) == expected
+    assert canonicalize_swap_ab_tactic(expected) == expected
+    assert canonicalize_swap_ab_tactic((128, g, g, [4, 8])) == expected
+    assert (
+        canonicalize_swap_ab_tactic(
+            [128, [[128, 128], [1, 1], False], [[128, 128], [1, 1], False], [4, 8]]
+        )
+        == expected
+    )
+
+    # Strict bool/int checks must reject 1 for True and 4.0 for 4 even after valid calls.
+    with pytest.raises(ValueError, match="Dynamic scheduling choice must be a boolean"):
+        canonicalize_swap_ab_tactic((128, g, g, (4, 8), 1))
+    with pytest.raises(ValueError, match="Blackwell K-step depths"):
+        canonicalize_swap_ab_tactic((128, g, g, (4.0, 8.0)))
+    with pytest.raises(ValueError, match="Blackwell K-step depths"):
+        canonicalize_swap_ab_tactic((128, g, g, (True, 8)))
+
+
+@pytest.mark.cpu_only
+def test_get_cached_runner_skips_tensors_and_bounds_size():
+    """Runner cache skips tensor-valued kwargs, bypasses subclasses/mocks, and bounds size."""
+    import torch
+
+    from flashinfer.fused_moe.cute_dsl import fused_moe
+
+    class _DummyRunner:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    cache = {}
+    base_kw = {"num_experts": 8, "swiglu_limit": 1.0, "clamped_relu2_limit": None}
+    r1 = fused_moe._get_cached_runner(cache, _DummyRunner, _DummyRunner, base_kw)
+    r2 = fused_moe._get_cached_runner(cache, _DummyRunner, _DummyRunner, base_kw)
+    assert r1 is r2
+    assert len(cache) == 1
+
+    # Tensor-valued kwargs must never enter the cache or retain tensors.
+    for i in range(5):
+        t_kw = {
+            "num_experts": 8,
+            "swiglu_limit": 1.0,
+            "clamped_relu2_limit": torch.tensor([float(i)]),
+        }
+        rt = fused_moe._get_cached_runner(cache, _DummyRunner, _DummyRunner, t_kw)
+        assert rt is not r1
+    assert len(cache) == 1
+
+    # Distinct float kwargs must not grow the cache past _RUNNER_CACHE_MAX_SIZE.
+    for i in range(fused_moe._RUNNER_CACHE_MAX_SIZE + 20):
+        kw = {
+            "num_experts": 8,
+            "swiglu_limit": float(i),
+            "clamped_relu2_limit": None,
+        }
+        fused_moe._get_cached_runner(cache, _DummyRunner, _DummyRunner, kw)
+    assert len(cache) == fused_moe._RUNNER_CACHE_MAX_SIZE

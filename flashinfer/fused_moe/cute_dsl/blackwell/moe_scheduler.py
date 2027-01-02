@@ -49,11 +49,12 @@ def mbarrier_wait_acquire_cluster(
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> None:
-    """Wait on an mbarrier with ``.acquire.cluster`` PTX semantics.
+    """Wait on a cluster-scoped mbarrier without invalidating L1.
 
-    Matches cluster-scoped ``mbarrier.arrive`` and ``st.async`` ``complete_tx``
-    releases across CTAs (``cute.arch.mbarrier_wait`` omits ``.scope`` and
-    defaults to ``.acquire.cta`` in PTX).
+    Uses a relaxed cluster-scope try_wait followed by an acquire fence
+    restricted to ``shared::cluster`` (matching the PTX acquire pattern for
+    peer ``st.async`` and ``mbarrier.arrive`` releases without the L1 cache
+    invalidation cost of ``.acquire.cluster``).
     """
     llvm.inline_asm(
         None,
@@ -62,9 +63,43 @@ def mbarrier_wait_acquire_cluster(
             Int32(phase).ir_value(loc=loc, ip=ip),
         ],
         "{\n\t.reg .pred P1;\n\tLAB_WAIT:\n\t"
-        "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 "
+        "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 "
         "P1, [$0], $1, 10000000;\n\t"
-        "@P1 bra.uni DONE;\n\tbra.uni LAB_WAIT;\n\tDONE:\n\t}",
+        "@P1 bra.uni DONE;\n\tbra.uni LAB_WAIT;\n\tDONE:\n\t"
+        "fence.acquire.sync_restrict::shared::cluster.cluster;\n\t}",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def mbarrier_arrive_release_cluster(
+    mbar_ptr: cute.Pointer,
+    peer_cta_rank: Int32,
+    *,
+    loc: Optional[ir.Location] = None,
+    ip: Optional[ir.InsertionPoint] = None,
+) -> None:
+    """Release ``shared::cta`` accesses and arrive on a peer CTA's mbarrier.
+
+    Uses ``fence.release.sync_restrict::shared::cta.cluster`` paired with a
+    relaxed cluster-scoped arrive so peer empty-bank signals avoid a full
+    GPU-wide memory barrier on Blackwell.
+    """
+    llvm.inline_asm(
+        None,
+        [
+            mbar_ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            Int32(peer_cta_rank).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n\t.reg .b32 peer_bar;\n\t"
+        "mapa.shared::cluster.u32 peer_bar, $0, $1;\n\t"
+        "fence.release.sync_restrict::shared::cta.cluster;\n\t"
+        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [peer_bar];\n\t}",
         "r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -162,12 +197,11 @@ def claim_next_dynamic_work(
         if lane_idx == 0:
             next_off = sched_broadcast_view[slot]
             if in_bank == cutlass.Int32(SCHED_BROADCAST_BANK_SIZE - 1):
-                # Cluster-scoped release orders all 8 slot reads in this bank
-                # before CTA 0 can reuse the bank.
-                cute.arch.mbarrier_arrive(
+                # Cluster-scoped CTA-restricted release orders all 8 local
+                # shared::cta slot reads in this bank before CTA 0 reuses it.
+                mbarrier_arrive_release_cluster(
                     empty_mbar_base + bank,
                     cutlass.Int32(0),
-                    scope=_nvvm.MemScopeKind.CLUSTER,
                 )
         next_off = cute.arch.shuffle_sync(next_off, 0)
     return (
@@ -496,6 +530,9 @@ def _pop_capture_counter(device: torch.device, dev_idx: int) -> torch.Tensor:
 def acquire_sched_counter(
     device: torch.device,
     slot: int = 0,
+    cur_dev: Optional[int] = None,
+    stream_id: Optional[int] = None,
+    is_capturing: Optional[bool] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.cuda.Event]]:
     """Return a zero-initialized 2-int32 self-resetting scheduler counter and
     optional per-thread completion event.
@@ -508,14 +545,18 @@ def acquire_sched_counter(
     CU_STREAM_PER_THREAD (0x2), counters are bound to thread lifetime via
     ``threading.local`` and retired via completion events on thread exit.
     """
-    cur_dev = torch.cuda.current_device()
+    if cur_dev is None:
+        cur_dev = torch.cuda.current_device()
     dev_idx = device.index if device.index is not None else cur_dev
-    if _is_stream_capturing(device, dev_idx, cur_dev):
+    if is_capturing is None:
+        is_capturing = _is_stream_capturing(device, dev_idx, cur_dev)
+    if is_capturing:
         return _pop_capture_counter(device, dev_idx), None
     if _retired_sched_counters:
         with _sched_counter_lock:
             _reap_retired_sched_counters_locked()
-    stream_id = torch._C._cuda_getCurrentRawStream(dev_idx)
+    if stream_id is None:
+        stream_id = torch._C._cuda_getCurrentRawStream(dev_idx)
     if stream_id == 2:
         by_dev_slot: Optional[Dict[Tuple[int, int], _PerThreadSchedCounter]] = getattr(
             _sched_per_thread, "counters", None

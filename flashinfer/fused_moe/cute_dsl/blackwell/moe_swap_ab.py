@@ -60,7 +60,7 @@ _blockscaled_kernel_cache: Dict[Tuple, Any] = {}
 def _blockscaled_ptr(address: Optional[int], dtype, alignment: int = 16):
     if address is None:
         return None
-    return make_ptr(dtype, address, cute.AddressSpace.gmem, assumed_align=alignment)
+    return make_ptr(dtype, address, cutlass.AddressSpace.gmem, assumed_align=alignment)
 
 
 def _run_blockscaled_gemm(
@@ -105,6 +105,7 @@ def _run_blockscaled_gemm(
     sm_count=None,
     publish_routing_before_signal=False,
     activation_cache_policy: str = "normal",
+    _main_stream: Optional[torch.cuda.Stream] = None,
 ):
     activation_cache_hint = _CACHE_POLICIES.get(activation_cache_policy)
     if activation_cache_hint is None:
@@ -273,24 +274,31 @@ def _run_blockscaled_gemm(
         raise ValueError(
             "Unsupported split block-scaled GEMM shape, output dtype, or K steps"
         )
-    sched_counter: Optional[torch.Tensor] = None
-    sched_counter_event: Optional[torch.cuda.Event] = None
-    if use_dynamic_scheduler:
-        sched_counter, sched_counter_event = acquire_sched_counter(
-            activation.device, slot=0 if gather_input else 1
-        )
-    sched_counter_ptr = None if sched_counter is None else sched_counter.data_ptr()
-    if sched_counter_ptr is not None and sched_counter_ptr % 8:
-        raise ValueError("scheduler counter must be 8-byte aligned")
-
     dev_idx = activation.device.index
     prev_dev = torch.cuda.current_device()
+    active_dev = dev_idx if dev_idx is not None else prev_dev
     switch_dev = dev_idx is not None and dev_idx != prev_dev
     if switch_dev:
         torch.cuda.set_device(dev_idx)
     try:
-        current_stream = torch.cuda.current_stream(activation.device)
+        current_stream = (
+            torch.cuda.current_stream(activation.device)
+            if _main_stream is None
+            else _main_stream
+        )
         stream = current_stream.cuda_stream
+        sched_counter: Optional[torch.Tensor] = None
+        sched_counter_event: Optional[torch.cuda.Event] = None
+        if use_dynamic_scheduler:
+            sched_counter, sched_counter_event = acquire_sched_counter(
+                activation.device,
+                slot=0 if gather_input else 1,
+                cur_dev=active_dev,
+                stream_id=stream,
+            )
+        sched_counter_ptr = None if sched_counter is None else sched_counter.data_ptr()
+        if sched_counter_ptr is not None and sched_counter_ptr % 8:
+            raise ValueError("scheduler counter must be 8-byte aligned")
         if compiled is None:
             if (
                 native_mma_k == 64
@@ -475,6 +483,7 @@ def launch_gather_gemm(
     gated: bool = True,
     k_steps: Optional[int] = None,
     use_dynamic_scheduler: bool = True,
+    _main_stream: Optional[torch.cuda.Stream] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Gather input inside FC1 with the swap-AB weight layout."""
     _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps)
@@ -654,6 +663,7 @@ def launch_gather_gemm(
         activation_cache_policy="evict_last",
         use_dynamic_scheduler=use_dynamic_scheduler,
         sm_count=sm_count,
+        _main_stream=_main_stream,
     )
     return out, out_scale
 
@@ -683,6 +693,7 @@ def launch_finalize_gemm(
     use_fused_finalize: bool = True,
     k_steps: Optional[int] = None,
     use_dynamic_scheduler: bool = True,
+    _main_stream: Optional[torch.cuda.Stream] = None,
 ) -> torch.Tensor:
     """Launch FC2 with padded routed rows or fused atomic finalize.
 
@@ -773,5 +784,6 @@ def launch_finalize_gemm(
         activation_cache_policy="evict_last",
         use_dynamic_scheduler=use_dynamic_scheduler,
         sm_count=sm_count,
+        _main_stream=_main_stream,
     )
     return out

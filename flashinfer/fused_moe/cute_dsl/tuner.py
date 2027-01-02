@@ -1222,49 +1222,42 @@ class CuteDslFusedMoERunner(TunableRunner):
 
 
 _W4A16_ROUTE_TILES = (8, 16, 32, 64, 128, 192)
-_W4A16_K_TILE = 256
+_W4A16_K_TILES = (256, 128)
 # W4A16 maps output channels to M and routed rows to N, using M-major
 # traversal order for both static and dynamic schedulers.
 _W4A16_RASTER_ALONG_M = True
 # Grouped expert scheduling requires cluster N=1 when multiple routed rows
 # target the same expert.
-_W4A16_GEMM_TOPOLOGY_PAIRS = (
-    ((128, (1, 1)), (128, (1, 1))),
-    ((128, (2, 1)), (128, (2, 1))),
-    ((256, (2, 1)), (256, (2, 1))),
-    ((128, (2, 1)), (256, (2, 1))),
-    ((256, (2, 1)), (128, (2, 1))),
-    ((128, (2, 1)), (128, (1, 1))),
-    ((128, (1, 1)), (128, (2, 1))),
-    ((256, (2, 1)), (128, (1, 1))),
-    ((128, (1, 1)), (256, (2, 1))),
+_W4A16_GEMM_TOPOLOGIES = (
+    (128, (1, 1)),
+    (128, (2, 1)),
+    (256, (2, 1)),
 )
+
+
+def _get_w4a16_gemm_valid_tactics(route_tile: int) -> List[Tuple]:
+    """Get valid per-GEMM W4A16 tactics for a routing tile size."""
+    tactics: List[Tuple] = []
+    for mma_m, cluster_shape in _W4A16_GEMM_TOPOLOGIES:
+        if route_tile < 16 and mma_m == 256:
+            continue
+        # A 128x192 tile is excluded from W4A16 tactic enumeration (K=256
+        # cannot fit two load/transform stages, and 2-CTA 256x192 dominates).
+        if route_tile == 192 and mma_m == 128:
+            continue
+        for mma_k in _W4A16_K_TILES:
+            tactics.append(
+                ((mma_m, route_tile, mma_k), cluster_shape, _W4A16_RASTER_ALONG_M)
+            )
+    return tactics
 
 
 def get_w4a16_moe_valid_tactics() -> List[Tuple]:
     """Get valid W4A16 GEMM1/GEMM2 tactic pairs."""
     tactics: List[Tuple] = []
     for route_tile in _W4A16_ROUTE_TILES:
-        for gemm1_topology, gemm2_topology in _W4A16_GEMM_TOPOLOGY_PAIRS:
-            gemm1_m, gemm1_cluster_shape = gemm1_topology
-            gemm2_m, gemm2_cluster_shape = gemm2_topology
-            if route_tile < 16 and (gemm1_m == 256 or gemm2_m == 256):
-                continue
-            # A 128x192x256 tile cannot retain the two load and transform
-            # stages required by the warp-specialized pipeline.
-            if route_tile == 192 and (gemm1_m == 128 or gemm2_m == 128):
-                continue
-            gemm1_tactic = (
-                (gemm1_m, route_tile, _W4A16_K_TILE),
-                gemm1_cluster_shape,
-                _W4A16_RASTER_ALONG_M,
-            )
-            gemm2_tactic = (
-                (gemm2_m, route_tile, _W4A16_K_TILE),
-                gemm2_cluster_shape,
-                _W4A16_RASTER_ALONG_M,
-            )
-            tactics.append((gemm1_tactic, gemm2_tactic))
+        gemm_tactics = _get_w4a16_gemm_valid_tactics(route_tile)
+        tactics.extend(itertools.product(gemm_tactics, repeat=2))
     return tactics
 
 

@@ -52,6 +52,7 @@ Example (Wrapper API with CUDA Graph):
 
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
+import threading
 import warnings
 import weakref
 
@@ -1090,9 +1091,11 @@ def _moe_core_impl(
     # Reuse the caller's stream only within this invocation. Any temporary
     # stream switch must restore it before the next main-stream operation.
     main_stream = (
-        torch.cuda.current_stream() if use_async_memset and use_fused_finalize else None
+        torch.cuda.current_stream(x.device)
+        if x.is_cuda and not use_localized_path
+        else None
     )
-    if main_stream is not None and not swap_ab and not use_localized_path:
+    if main_stream is not None:
         gemm1_options["_main_stream"] = main_stream
         gemm2_options["_main_stream"] = main_stream
 
@@ -1513,6 +1516,7 @@ def _moe_core_impl(
             expected_active_slots=max(
                 1, (top_k * num_local_experts) // max(num_experts, 1)
             ),
+            _main_stream=main_stream,
         )
 
     return moe_output[:num_tokens]
@@ -2213,6 +2217,30 @@ def _cute_dsl_recipe_kwargs(
     return {"nvfp4_4over6": nvfp4_4over6} if quant_mode == "w4a4" else {}
 
 
+_DEFAULT_CUTE_DSL_MOE_RUNNER = CuteDslFusedMoERunner
+_DEFAULT_CUTE_DSL_W4A16_RUNNER = CuteDslFusedMoEW4A16Runner
+_RUNNER_CACHE_MAX_SIZE = 64
+_RUNNER_CACHE_LOCK = threading.Lock()
+_SWAP_AB_RUNNER_CACHE: Dict[Tuple, CuteDslFusedMoERunner] = {}
+_W4A16_RUNNER_CACHE: Dict[Tuple, CuteDslFusedMoEW4A16Runner] = {}
+
+
+def _get_cached_runner(cache, cls, default_cls, kwargs):
+    if cls is not default_cls or any(
+        isinstance(v, torch.Tensor) for v in kwargs.values()
+    ):
+        return cls(**kwargs)
+    key = tuple(kwargs.values())
+    with _RUNNER_CACHE_LOCK:
+        runner = cache.get(key)
+        if runner is None:
+            runner = cls(**kwargs)
+            if len(cache) >= _RUNNER_CACHE_MAX_SIZE:
+                cache.pop(next(iter(cache)))
+            cache[key] = runner
+        return runner
+
+
 def _cute_dsl_fused_moe_impl(
     x: torch.Tensor,
     x_sf: Optional[torch.Tensor],
@@ -2679,7 +2707,14 @@ def cute_dsl_fused_moe(
             swap_ab=swap_ab,
         )
         if localized_weights is None:
-            runners = [CuteDslFusedMoERunner(**runner_kwargs)]
+            runners = [
+                _get_cached_runner(
+                    _SWAP_AB_RUNNER_CACHE,
+                    CuteDslFusedMoERunner,
+                    _DEFAULT_CUTE_DSL_MOE_RUNNER,
+                    runner_kwargs,
+                )
+            ]
         else:
             localized_runner = CuteDslFusedMoERunner(
                 **runner_kwargs,
@@ -2734,22 +2769,27 @@ def cute_dsl_fused_moe(
                 "x_sf, fc2_input_scale, and per_token_scale must be None "
                 "when quant_mode='w4a16'"
             )
-        runner = CuteDslFusedMoEW4A16Runner(
-            num_experts=num_experts,
-            top_k=top_k,
-            num_local_experts=num_local_experts,
-            local_expert_offset=local_expert_offset,
-            use_fused_finalize=use_fused_finalize,
-            output_dtype=output_dtype,
-            enable_pdl=enable_pdl,
-            activation_type=activation.value,
-            swiglu_alpha=swiglu_alpha,
-            swiglu_beta=swiglu_beta,
-            swiglu_limit=swiglu_limit,
-            situ_beta=situ_beta,
-            situ_linear_beta=situ_linear_beta,
-            swap_ab=swap_ab,
-            use_cuda_graph=autotune_use_cuda_graph or swap_ab,
+        runner = _get_cached_runner(
+            _W4A16_RUNNER_CACHE,
+            CuteDslFusedMoEW4A16Runner,
+            _DEFAULT_CUTE_DSL_W4A16_RUNNER,
+            dict(
+                num_experts=num_experts,
+                top_k=top_k,
+                num_local_experts=num_local_experts,
+                local_expert_offset=local_expert_offset,
+                use_fused_finalize=use_fused_finalize,
+                output_dtype=output_dtype,
+                enable_pdl=enable_pdl,
+                activation_type=activation.value,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+                swiglu_limit=swiglu_limit,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                swap_ab=swap_ab,
+                use_cuda_graph=autotune_use_cuda_graph or swap_ab,
+            ),
         )
         runners = [runner]
         inputs = [
