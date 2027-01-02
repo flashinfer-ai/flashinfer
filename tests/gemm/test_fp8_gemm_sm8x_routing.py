@@ -143,9 +143,17 @@ def test_masked_ids_and_clamp_m_keys_match_reference(idx_dtype):
     assert torch.equal(got, ref)
 
     m_keys = torch.randint(-5, 25, (batches, m), dtype=idx_dtype, device=device)
+    if idx_dtype == torch.int64:
+        # Include values outside int32 range to catch pre-clamp narrowing regressions.
+        m_keys[0, 0] = 2**32
+        m_keys[0, 1] = -(2**32)
+        m_keys[0, 2] = 2**40
+        m_keys[0, 3] = -(2**40)
     got_clamp = fp8_gemm_sm8x._clamp_m_keys_ids(m_keys, 8)
     ref_clamp = m_keys.clamp(-1, 8).int().reshape(-1)
     assert torch.equal(got_clamp, ref_clamp)
+    if idx_dtype == torch.int64:
+        assert got_clamp[:4].tolist() == [8, -1, 8, -1]
 
 
 @pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64])

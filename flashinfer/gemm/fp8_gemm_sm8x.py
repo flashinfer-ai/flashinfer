@@ -147,9 +147,9 @@ def _group_rows(
     groups = int(starts.shape[0])
     if (
         1 <= groups <= _FUSED_ROUTING_MAX_GROUPS
-        and rows <= _I32_MAX
-        and r <= _I32_MAX
-        and max_blocks <= _I32_MAX
+        and 0 <= rows <= _I32_MAX - _FUSED_ROUTING_MAX_GROUPS
+        and 1 <= r <= _I32_MAX
+        and 0 <= max_blocks <= _I32_MAX
         and starts.ndim == 1
         and ends.ndim == 1
         and int(ends.shape[0]) == groups
@@ -251,7 +251,7 @@ def _m_indptr_ids(
         and m_indptr.is_cuda
         and (m_indptr.dtype == torch.int32 or m_indptr.dtype == torch.int64)
         and 1 <= int(m_indptr.shape[0]) <= _FUSED_ROUTING_MAX_GROUPS
-        and rows <= _I32_MAX
+        and 0 <= rows <= _I32_MAX
     ):
         if out is None:
             out = torch.empty(rows, dtype=torch.int32, device=m_indptr.device)
@@ -271,7 +271,7 @@ def _indptr_ids(ip: torch.Tensor, rows: int) -> torch.Tensor:
         and ip.is_cuda
         and (ip.dtype == torch.int32 or ip.dtype == torch.int64)
         and 1 <= int(ip.shape[0]) <= _FUSED_ROUTING_MAX_GROUPS
-        and rows <= _I32_MAX
+        and 0 <= rows <= _I32_MAX
     ):
         out = torch.empty(rows, dtype=torch.int32, device=ip.device)
         _w4a16_moe_sm80_module(None, False, None, False).indptr_ids(
@@ -295,7 +295,8 @@ def _masked_ids(
         and int(masked_m.shape[0]) == batches
         and masked_m.is_cuda
         and (masked_m.dtype == torch.int32 or masked_m.dtype == torch.int64)
-        and batches <= _I32_MAX
+        and 1 <= batches <= _I32_MAX
+        and m >= 0
     ):
         if out is None:
             out = torch.empty(batches * m, dtype=torch.int32, device=masked_m.device)
@@ -315,7 +316,7 @@ def _clamp_m_keys_ids(
     module=None,
 ) -> torch.Tensor:
     """Fused ``m_keys.clamp(-1, groups).int()`` for int64; direct ``clamp`` for int32."""
-    if m_keys.dtype == torch.int64 and m_keys.is_cuda and groups <= _I32_MAX:
+    if m_keys.dtype == torch.int64 and m_keys.is_cuda and 0 <= groups <= _I32_MAX:
         flat = m_keys.reshape(-1)
         if out is None:
             out = torch.empty(flat.numel(), dtype=torch.int32, device=m_keys.device)
@@ -348,6 +349,7 @@ def _span_ids(
         and (starts.dtype == torch.int32 or starts.dtype == torch.int64)
         and ends.dtype == starts.dtype
         and 1 <= groups <= _FUSED_ROUTING_MAX_GROUPS
+        and rows >= 0
     ):
         if out is None:
             out = torch.empty(rows, dtype=torch.int32, device=starts.device)
