@@ -214,7 +214,7 @@ def test_lamport_allreduce_norm_negative_zero_does_not_deadlock(
 
 
 @pytest.mark.parametrize("token_num", [1, 3])
-@pytest.mark.parametrize("hidden", [1152, 4352, 4608])
+@pytest.mark.parametrize("hidden", [1152, 4352, 4608, 7936])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_lamport_allreduce_norm_unaligned_cluster_and_tail_threads(
     lamport_module, token_num, hidden, dtype

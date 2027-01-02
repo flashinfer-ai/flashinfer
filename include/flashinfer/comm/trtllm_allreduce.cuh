@@ -825,21 +825,10 @@ cudaError_t lamport_style_one_shot_all_reduce_norm_kernel_launcher(AllReducePara
   int target_cluster_size =
       std::min(((warps_per_token + warp_min_number - 1) / warp_min_number), max_cluster_size);
   static constexpr int kMaxWarpsPerCta = details::kMaxCtaSize / details::kWarpSize;
-  int cluster_size = 1;
-  bool found_exact_divisor = false;
-  for (int cand = target_cluster_size; cand >= 1; --cand) {
-    if (warps_per_token % cand == 0 && (warps_per_token / cand) <= kMaxWarpsPerCta) {
-      cluster_size = cand;
-      found_exact_divisor = true;
-      break;
-    }
-  }
-  if (!found_exact_divisor) {
-    cluster_size = std::max(1, target_cluster_size);
-    while (cluster_size < max_cluster_size &&
-           (warps_per_token + cluster_size - 1) / cluster_size > kMaxWarpsPerCta) {
-      ++cluster_size;
-    }
+  int cluster_size = std::max(1, target_cluster_size);
+  while (cluster_size < max_cluster_size &&
+         (warps_per_token + cluster_size - 1) / cluster_size > kMaxWarpsPerCta) {
+    ++cluster_size;
   }
   int warps_per_cta = (warps_per_token + cluster_size - 1) / cluster_size;
   int cta_size = warps_per_cta * details::kWarpSize;
