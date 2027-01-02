@@ -10,6 +10,7 @@ from flashinfer.gemm import (
     mm_M1_16_K7168_N896,
     mm_M1_16_K7168_N896_bf16,
 )
+from flashinfer.gemm.routergemm import get_dsv3_router_gemm_module
 import torch.nn.functional as F
 from flashinfer.utils import get_compute_capability
 
@@ -563,3 +564,105 @@ def test_dsv3_router_gemm_op_rejects_padded_views(
 
     with pytest.raises(ValueError, match="dense"):
         fn_to_test(mat_a, mat_b, out, launch_with_pdl=False)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16])
+@pytest.mark.parametrize(
+    "num_experts,hidden_dim,output_dtype,fn_to_test",
+    (
+        [128, 7168, torch.bfloat16, mm_M1_16_K7168_N128],
+        [256, 7168, torch.float32, mm_M1_16_K7168_N256],
+        [256, 6144, torch.float32, mm_M1_16_K6144_N256],
+        [256, 7168, torch.bfloat16, mm_M1_16_K7168_N256_bf16],
+        [384, 7168, torch.float32, mm_M1_16_K7168_N384],
+        [384, 7168, torch.bfloat16, mm_M1_16_K7168_N384_bf16],
+        [896, 7168, torch.float32, mm_M1_16_K7168_N896],
+        [896, 7168, torch.bfloat16, mm_M1_16_K7168_N896_bf16],
+    ),
+)
+def test_dsv3_router_gemm_op_accuracy_and_cuda_graph(
+    num_tokens, num_experts, hidden_dim, output_dtype, fn_to_test
+):
+    compute_capability = get_compute_capability(torch.device("cuda"))
+    compute_capability_number = compute_capability[0] * 10 + compute_capability[1]
+    if compute_capability_number not in [90, 100, 103, 107]:
+        pytest.skip("Router GEMM is only supported on SM90, SM100, SM103, and SM107")
+
+    torch.manual_seed(42)
+    mat_a = torch.randn(num_tokens, hidden_dim, device="cuda", dtype=torch.bfloat16)
+    mat_b = torch.randn(
+        num_experts, hidden_dim, device="cuda", dtype=torch.bfloat16
+    ).t()
+    ref_fp32 = torch.matmul(mat_a.float(), mat_b.float())
+    ref_out = ref_fp32.to(output_dtype)
+
+    # Fill with a sentinel so unwritten elements (e.g. odd-M tail rows) are caught.
+    sentinel = -1234.0
+    out = torch.full(
+        (num_tokens, num_experts), sentinel, device="cuda", dtype=output_dtype
+    )
+    fn_to_test(mat_a, mat_b, out, launch_with_pdl=False)
+    torch.cuda.synchronize()
+
+    assert not torch.any(out == sentinel), "unwritten sentinel elements in output"
+    torch.testing.assert_close(out.float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+
+    # Verify CUDA Graph capture and replay match eager execution.
+    out_graph = torch.full_like(out, sentinel)
+    # Warm up on a side stream before graph capture.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        fn_to_test(mat_a, mat_b, out_graph, launch_with_pdl=True)
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+
+    out_graph.fill_(sentinel)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fn_to_test(mat_a, mat_b, out_graph, launch_with_pdl=True)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert not torch.any(out_graph == sentinel), (
+        "unwritten sentinel elements in graph replay"
+    )
+    torch.testing.assert_close(out_graph.float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16])
+@pytest.mark.parametrize(
+    "num_experts,hidden_dim,output_dtype,op_name",
+    (
+        [128, 7168, torch.bfloat16, "ml3_router_gemm_op"],
+        [256, 7168, torch.float32, "dsv3_router_gemm_op"],
+        [256, 7168, torch.bfloat16, "dsv3_bf16_router_gemm_op"],
+        [384, 7168, torch.float32, "kimi_k2_router_gemm_op"],
+    ),
+)
+def test_dsv3_router_gemm_direct_module_accuracy(
+    num_tokens, num_experts, hidden_dim, output_dtype, op_name
+):
+    """Directly exercise get_dsv3_router_gemm_module() ops bypassed by Cake on SM100/SM103."""
+    compute_capability = get_compute_capability(torch.device("cuda"))
+    compute_capability_number = compute_capability[0] * 10 + compute_capability[1]
+    if compute_capability_number not in [90, 100, 103, 107]:
+        pytest.skip("Router GEMM is only supported on SM90, SM100, SM103, and SM107")
+
+    torch.manual_seed(42)
+    mat_a = torch.randn(num_tokens, hidden_dim, device="cuda", dtype=torch.bfloat16)
+    mat_b = torch.randn(
+        num_experts, hidden_dim, device="cuda", dtype=torch.bfloat16
+    ).t()
+    ref_out = torch.matmul(mat_a.float(), mat_b.float()).to(output_dtype)
+
+    sentinel = -1234.0
+    out = torch.full(
+        (num_tokens, num_experts), sentinel, device="cuda", dtype=output_dtype
+    )
+    op = getattr(get_dsv3_router_gemm_module(), op_name)
+    op(mat_a, mat_b, out, launch_with_pdl=False)
+    torch.cuda.synchronize()
+
+    assert not torch.any(out == sentinel), "unwritten sentinel elements in output"
+    torch.testing.assert_close(out.float(), ref_out.float(), atol=2e-2, rtol=2e-2)

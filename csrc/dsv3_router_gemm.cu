@@ -8,11 +8,10 @@ namespace flashinfer::trtllm_dsv3_router_gemm {
 template <typename Tin, typename Tout, int kNumTokens, int kNumExperts, int kHiddenDim>
 void invokeRouterGemm(Tout* output, Tin const* mat_a, Tin const* mat_b, cudaStream_t stream,
                       bool use_pdl = false) {
-  constexpr int VPT = 16 / sizeof(Tin);
-  constexpr int kBlockSize = 128;
+  constexpr RouterGemmTileConfig kCfg = select_router_gemm_config<kNumExperts, kNumTokens>();
   cudaLaunchConfig_t config;
-  config.gridDim = kNumExperts;
-  config.blockDim = kBlockSize;
+  config.gridDim = kNumExperts / kCfg.tn;
+  config.blockDim = kCfg.sub_threads * kCfg.m_groups;
   config.dynamicSmemBytes = 0;
   config.stream = stream;
   cudaLaunchAttribute attrs[1];
@@ -21,8 +20,8 @@ void invokeRouterGemm(Tout* output, Tin const* mat_a, Tin const* mat_b, cudaStre
   config.numAttrs = 1;
   config.attrs = attrs;
   auto status = cudaLaunchKernelEx(
-      &config, router_gemm_kernel<Tin, Tout, kBlockSize, VPT, kNumTokens, kNumExperts, kHiddenDim>,
-      output, mat_a, mat_b);
+      &config, router_gemm_kernel<Tin, Tout, kNumTokens, kNumExperts, kHiddenDim>, output, mat_a,
+      mat_b);
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "cudaLaunchKernelEx failed with error code " << cudaGetErrorString(status);
 }
@@ -59,21 +58,28 @@ struct LoopUnroller<kEnd, kEnd, kNumExperts, kHiddenDim> {
 template <typename Tout, int64_t tout_code, int kNumExperts, int kHiddenDim, int kBegin, int kEnd>
 void generic_router_gemm_op(TensorView mat_a, TensorView mat_b, TensorView out,
                             bool launch_with_pdl) {
-  // Kernel processes VPT(=8 for bf16) * kBlockSize(=128) = 1024 elements of K per iteration.
-  static_assert(kHiddenDim % 1024 == 0, "kHiddenDim must be a multiple of 1024");
+  // Kernel processes VPT(=8 for bf16) * kCfg.sub_threads elements of K per full iteration
+  // (1024 for 128 sub-threads, 2048 for 256 sub-threads) and handles any remainder in a tail path.
+  static_assert(kHiddenDim % 8 == 0, "kHiddenDim must be a multiple of 8");
   int const num_tokens = mat_a.sizes()[0];
   int const num_experts = mat_b.sizes()[1];
   int const hidden_dim = mat_a.sizes()[1];
   auto const out_dtype_ = out.dtype();
   auto const data_type = mat_a.dtype();
-  TVM_FFI_ICHECK(mat_a.dim() == 2 && mat_b.dim() == 2) << "mat_a and mat_b must be 2D tensors";
-  TVM_FFI_ICHECK(mat_a.strides()[1] == 1 && out.strides()[1] == 1)
+  auto const weight_type = mat_b.dtype();
+  TVM_FFI_ICHECK(mat_a.dim() == 2 && mat_b.dim() == 2 && out.dim() == 2)
+      << "mat_a, mat_b, and out must be 2D tensors";
+  TVM_FFI_ICHECK(mat_a.strides()[1] == 1 && (num_tokens == 1 || mat_a.strides()[0] == hidden_dim) &&
+                 out.strides()[1] == 1 && (num_tokens == 1 || out.strides()[0] == num_experts))
       << "mat_a and out must be row-major";
-  TVM_FFI_ICHECK(mat_b.strides()[0] == 1) << "mat_b must be column-major";
+  TVM_FFI_ICHECK(mat_b.strides()[0] == 1 && (num_experts == 1 || mat_b.strides()[1] == hidden_dim))
+      << "mat_b must be column-major";
   auto stream = get_stream(mat_a.device());
   bool use_custom_kernel = false;
   if (num_tokens >= 1 && num_tokens <= 16 && num_experts == kNumExperts &&
-      hidden_dim == kHiddenDim && encode_dlpack_dtype(data_type) == bfloat16_code &&
+      hidden_dim == kHiddenDim && out.sizes()[0] == num_tokens && out.sizes()[1] == num_experts &&
+      encode_dlpack_dtype(data_type) == bfloat16_code &&
+      encode_dlpack_dtype(weight_type) == bfloat16_code &&
       encode_dlpack_dtype(out_dtype_) == tout_code) {
     use_custom_kernel = true;
   }
