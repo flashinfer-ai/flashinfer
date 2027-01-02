@@ -151,8 +151,29 @@ def scaled_dot_kkt(k, g_sub, beta, cu_seqlens_sub, chunk_indices_sub, H, K):
 
 
 # ---------------------------------------------------------------------------
-# 3. M = (I + A)^{-1} for a 64x64 strictly-lower A: block doubling on -A
+# 3. Invert the two diagonal halves of I + A, then form the lower left block.
 # ---------------------------------------------------------------------------
+@triton.jit
+def _inv32(neg_a):
+    r = tl.arange(0, 32)[:, None]
+    c = tl.arange(0, 32)[None, :]
+    inv = tl.where(r == c, 1.0, 0.0) + tl.where(
+        ((r >> 1) == (c >> 1)) & (r > c), neg_a, 0.0
+    )
+    for level in tl.static_range(1, 5):
+        diagonal = (r >> (level + 1)) == (c >> (level + 1))
+        lower = ((r >> level) & 1) == 1
+        left = ((c >> level) & 1) == 0
+        edge = tl.where(diagonal & lower & left, neg_a, 0.0)
+        inv = tl.dot(
+            tl.dot(inv, edge, input_precision="tf32x3"),
+            inv,
+            inv,
+            input_precision="tf32x3",
+        )
+    return inv
+
+
 @triton.jit
 def _solve_tril_kernel(
     A_ptr,
@@ -160,7 +181,6 @@ def _solve_tril_kernel(
     cu_seqlens_ptr,
     chunk_indices_ptr,
     H: tl.constexpr,
-    BT: tl.constexpr,
 ):
     i_t = tl.program_id(0).to(tl.int64)
     i_h = tl.program_id(1).to(tl.int64)
@@ -168,62 +188,32 @@ def _solve_tril_kernel(
     i_c = tl.load(chunk_indices_ptr + i_t * 2 + 1).to(tl.int64)
     bos = tl.load(cu_seqlens_ptr + i_n).to(tl.int64)
     eos = tl.load(cu_seqlens_ptr + i_n + 1).to(tl.int64)
-    T = eos - bos
-    o_t = i_c * BT + tl.arange(0, BT)
-    m_t = o_t < T
-    base = ((bos + o_t) * H + i_h)[:, None] * BT
-    p_A = A_ptr + base + tl.arange(0, BT)[None, :]
-    b_A = tl.load(p_A, mask=m_t[:, None], other=0.0).to(tl.float32)
-    b_N = -b_A
-    r = tl.arange(0, BT)[:, None]
-    c = tl.arange(0, BT)[None, :]
-    b_M = tl.where(r == c, 1.0, 0.0) + tl.where(
-        ((r >> 1) == (c >> 1)) & (r > c), b_N, 0.0
+    rows = bos + i_c * 64 + tl.arange(0, 32)
+    first = rows[:, None] < eos
+    second = rows[:, None] + 32 < eos
+    top = ((rows * H + i_h) * 64)[:, None] + tl.arange(0, 32)[None, :]
+    bottom = top + (32 * H * 64)
+    a00 = -tl.load(A_ptr + top, mask=first, other=0.0).to(tl.float32)
+    a11 = -tl.load(A_ptr + bottom + 32, mask=second, other=0.0).to(tl.float32)
+    a10 = -tl.load(A_ptr + bottom, mask=second, other=0.0).to(tl.float32)
+    # For [[L, 0], [B, R]], the inverse has a single off-diagonal
+    # block -R^{-1} B L^{-1}. Keep the original order of the two dots.
+    m00 = _inv32(a00)
+    m11 = _inv32(a11)
+    m10 = tl.dot(
+        tl.dot(m11, a10, input_precision="tf32x3"), m00, input_precision="tf32x3"
     )
-    m2 = ((r >> 2) == (c >> 2)) & (((r >> 1) & 1) == 1) & (((c >> 1) & 1) == 0)
-    b_M = tl.dot(
-        tl.dot(b_M, tl.where(m2, b_N, 0.0), input_precision="tf32x3"),
-        b_M,
-        b_M,
-        input_precision="tf32x3",
-    )
-    m4 = ((r >> 3) == (c >> 3)) & (((r >> 2) & 1) == 1) & (((c >> 2) & 1) == 0)
-    b_M = tl.dot(
-        tl.dot(b_M, tl.where(m4, b_N, 0.0), input_precision="tf32x3"),
-        b_M,
-        b_M,
-        input_precision="tf32x3",
-    )
-    m8 = ((r >> 4) == (c >> 4)) & (((r >> 3) & 1) == 1) & (((c >> 3) & 1) == 0)
-    b_M = tl.dot(
-        tl.dot(b_M, tl.where(m8, b_N, 0.0), input_precision="tf32x3"),
-        b_M,
-        b_M,
-        input_precision="tf32x3",
-    )
-    m16 = ((r >> 5) == (c >> 5)) & (((r >> 4) & 1) == 1) & (((c >> 4) & 1) == 0)
-    b_M = tl.dot(
-        tl.dot(b_M, tl.where(m16, b_N, 0.0), input_precision="tf32x3"),
-        b_M,
-        b_M,
-        input_precision="tf32x3",
-    )
-    m32 = (r >= 32) & (c < 32)
-    b_M = tl.dot(
-        tl.dot(b_M, tl.where(m32, b_N, 0.0), input_precision="tf32x3"),
-        b_M,
-        b_M,
-        input_precision="tf32x3",
-    )
-    p_M = M_ptr + base + tl.arange(0, BT)[None, :]
-    tl.store(p_M, b_M.to(p_M.dtype.element_ty), mask=m_t[:, None])
+    tl.store(M_ptr + top, m00, mask=first)
+    tl.store(M_ptr + top + 32, tl.full((32, 32), 0.0, tl.float32), mask=first)
+    tl.store(M_ptr + bottom, m10, mask=second)
+    tl.store(M_ptr + bottom + 32, m11, mask=second)
 
 
 def solve_tril(A, cu_seqlens_sub, chunk_indices_sub, H, out_dtype):
     M = torch.empty(A.shape, dtype=out_dtype, device=A.device)
     if chunk_indices_sub.shape[0] > 0:
         _solve_tril_kernel[(chunk_indices_sub.shape[0], H)](
-            A, M, cu_seqlens_sub, chunk_indices_sub, H=H, BT=BT, num_warps=4
+            A, M, cu_seqlens_sub, chunk_indices_sub, H=H, num_warps=2
         )
     return M
 
@@ -419,7 +409,20 @@ def fwd_h(
         else None
     )
     BK = max(16, triton.next_power_of_2(K))
-    BV = 32
+    BV, warps, stages = 32, 4, 1
+    # A narrower value tile shortens the serial recurrence for long sequences.
+    # Keep the wider tile if the extra programs would need another wave.
+    if (
+        K == 128
+        and V == 64
+        and num_householder == 3
+        and k.dtype == torch.bfloat16
+        and num_seqs > 0
+        and num_chunks >= 4 * num_seqs
+    ):
+        props = torch.cuda.get_device_properties(k.device)
+        if props.minor == 0 and num_seqs * H * 4 <= props.multi_processor_count:
+            BV, warps, stages = 16, 8, 2
     if num_seqs > 0:
         grid = (num_seqs * H, triton.cdiv(V, BV))
         _fwd_h_kernel[grid](
@@ -443,8 +446,8 @@ def fwd_h(
             NH=num_householder,
             HAS_H0=h0 is not None,
             HAS_HT=output_final_state,
-            num_warps=4,
-            num_stages=1,
+            num_warps=warps,
+            num_stages=stages,
         )
     return h, v_new, ht
 
