@@ -567,6 +567,67 @@ def test_alphamoe_nvfp4_rejects_invalid_host_contracts():
         _launch(k128)
 
 
+def test_alphamoe_nvfp4_routed_rejects_route_offset_beyond_int32():
+    """The routed contract rejects per-route offsets that wrap signed int32.
+
+    The routed kernels index their per-route workspace as 32-bit ``pair * K``
+    with ``pair < M * top_k``, so M=43691 tokens at K=6144, top_k=8
+    (43691 * 8 * 6144 = 2147500032 > 2**31 - 1) would wrap to negative
+    offsets, while M=43690 stays inside. Host validation only; no kernel is
+    launched.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("AlphaMoE NVFP4 contract tests require CUDA")
+    from flashinfer.fused_moe import alphamoe_nvfp4_routed_moe
+    from flashinfer.fused_moe.alphamoe_nvfp4_sm100 import (
+        _check_alphamoe_nvfp4_supported,
+        _check_routed_route_extent,
+    )
+
+    n, k, experts, top_k, block_m, plan_experts = 256, 6144, 256, 8, 8, 1000
+    f8 = torch.float8_e4m3fn
+
+    def host_args(m):
+        return (
+            torch.zeros((m, k // 2), dtype=torch.uint8, device="cuda"),
+            torch.zeros((m, k // 16), dtype=f8, device="cuda"),
+            torch.zeros((experts, n, k // 2), dtype=torch.uint8, device="cuda"),
+            torch.zeros((experts, n, k // 16), dtype=f8, device="cuda"),
+            torch.zeros((experts, k, n // 4), dtype=torch.uint8, device="cuda"),
+            torch.zeros((experts, k, (n // 2) // 16), dtype=f8, device="cuda"),
+            torch.zeros((experts,), dtype=torch.float32, device="cuda"),
+            torch.zeros((experts,), dtype=torch.float32, device="cuda"),
+            torch.zeros((experts,), dtype=torch.float32, device="cuda"),
+            torch.zeros((plan_experts * block_m,), dtype=torch.int32, device="cuda"),
+            torch.zeros((plan_experts,), dtype=torch.int32, device="cuda"),
+            torch.zeros((1,), dtype=torch.int32, device="cuda"),
+            torch.zeros((m, top_k), dtype=torch.float32, device="cuda"),
+            torch.zeros((m, k), dtype=torch.bfloat16, device="cuda"),
+        )
+
+    # Boundary: the largest M inside the contract is accepted, the next is not.
+    _check_routed_route_extent(host_args(43690)[0], top_k)
+    with pytest.raises(ValueError, match=r"M \* top_k \* K"):
+        _check_routed_route_extent(host_args(43691)[0], top_k)
+
+    # The public routed entry raises the same error before any launch.
+    with pytest.raises(ValueError, match=r"M \* top_k \* K"):
+        alphamoe_nvfp4_routed_moe(
+            *host_args(43691),
+            torch.zeros((43691, top_k), dtype=torch.int32, device="cuda"),
+            torch.zeros((experts + 2,), dtype=torch.int32, device="cuda"),
+            top_k,
+            block_m=block_m,
+            routed_scaling_factor=1.0,
+        )
+
+    # The shared validator is unchanged for the aligned entry: a shape whose
+    # per-route extent exceeds int32 is still accepted there.
+    assert _check_alphamoe_nvfp4_supported(
+        *host_args(65536), top_k, block_m=block_m, routed_scaling_factor=1.0
+    )
+
+
 # The 128-token batch plan: N = 256, K = 7168, 256 experts, top-8, block_m 16. Routed
 # scaling 1.0 keeps the BF16 accumulation error of the 128 x 7168 output well inside the
 # contract tolerance.
