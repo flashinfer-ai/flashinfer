@@ -138,9 +138,11 @@ def _blockscaled_matmul_kernel(
     UPDATES: tl.constexpr,
     UPDATE: tl.constexpr,
 ):
-    output = tl.program_id(0) * OUTPUTS + tl.arange(0, OUTPUTS)
+    output = tl.program_id(0).to(tl.int64) * OUTPUTS + tl.arange(0, OUTPUTS).to(
+        tl.int64
+    )
     row_a, row_b = output // N, output % N
-    valid = output < M * N
+    valid = output < tl.full((), M, tl.int64) * tl.full((), N, tl.int64)
     carry = tl.full((OUTPUTS,), 0, tl.float32)
     status = tl.full((OUTPUTS,), 0, tl.int32)
     for step in range(UPDATES):
@@ -406,7 +408,7 @@ def _activation_kernel(
     LINEAR_BETA: tl.constexpr,
     INV_LINEAR_BETA: tl.constexpr,
 ):
-    index = tl.program_id(0) * 256 + tl.arange(0, 256)
+    index = tl.program_id(0).to(tl.int64) * 256 + tl.arange(0, 256).to(tl.int64)
     row, column = index // WIDTH, index % WIDTH
     if ALPHA_SCALAR:
         alpha = tl.load(ALPHA)
@@ -618,7 +620,7 @@ def _fc2_scale_kernel(
     ROW_SCALE_SCALAR: tl.constexpr,
     SCALE_DTYPE: tl.constexpr,
 ):
-    index = tl.program_id(0) * 256 + tl.arange(0, 256)
+    index = tl.program_id(0).to(tl.int64) * 256 + tl.arange(0, 256).to(tl.int64)
     row = index // WIDTH
     if ALPHA_SCALAR:
         scale = tl.load(ALPHA)
@@ -691,7 +693,7 @@ def scale_fc2(
 def _combine_kernel(
     ROWS, WEIGHTS, VALID, OUT, N: tl.constexpr, H: tl.constexpr, K: tl.constexpr
 ):
-    index = tl.program_id(0) * 256 + tl.arange(0, 256)
+    index = tl.program_id(0).to(tl.int64) * 256 + tl.arange(0, 256).to(tl.int64)
     token, channel = index // H, index % H
     result = tl.full((256,), 0.0, tl.float32)
     for slot in tl.static_range(K):
