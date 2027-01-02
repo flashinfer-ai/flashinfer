@@ -1324,7 +1324,7 @@ static __global__ void __launch_bounds__(512, 1) twoShotAllReduceKernel(AllReduc
   T* local_output_buffer = reinterpret_cast<T*>(params.local_output_buffer_ptr);
 
   size_t const chunk_start = bidx * params.elts_per_block + tidx * VEC_SIZE;
-  size_t const chunk_end = min(chunk_start + params.elts_per_block, params.elts_per_rank);
+  size_t const chunk_end = std::min((bidx + 1) * params.elts_per_block, params.elts_per_rank);
 
   T* buffers[RANKS_PER_NODE];
   int ranks[RANKS_PER_NODE];
