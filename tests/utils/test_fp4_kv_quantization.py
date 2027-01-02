@@ -610,6 +610,172 @@ def test_nvfp4_kv_dequantize_paged_rejects_non_scalar_scale():
         )
 
 
+def test_nvfp4_kv_dequant_all_e2m1_nibbles_and_edge_shapes():
+    """Verify all 16 E2M1 nibbles, non-power-of-2 K, unaligned views, and M=0."""
+    cc = get_compute_capability()
+    if cc < 80:
+        pytest.skip(f"SM{cc} does not support FP8 E4M3 (requires SM80+)")
+
+    # Pack all 16 nibble values (0..15) into 8 bytes -> 16 elements.
+    nibbles = torch.arange(16, dtype=torch.uint8, device="cuda")
+    packed_row = (nibbles[0::2] | (nibbles[1::2] << 4)).contiguous()
+    fp4_all = packed_row.unsqueeze(0).repeat(4, 1).contiguous()
+    scales_all = torch.full(
+        (4, 1), 0x38, dtype=torch.uint8, device="cuda"
+    )  # 1.0 in E4M3
+    global_scale = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+    out = flashinfer.nvfp4_kv_dequantize(
+        fp4_all, scales_all, global_scale, output_dtype=torch.bfloat16
+    )
+    ref = reference_dequant(
+        packed_row.unsqueeze(0), scales_all[:1, 0], 1.0, torch.bfloat16
+    )
+    torch.testing.assert_close(
+        out.float(), ref.repeat(4, 1).float(), atol=0.0, rtol=0.0
+    )
+
+    # Non-power-of-2 K and unaligned storage_offset=1 contiguous views (both input and output)
+    from flashinfer.quantization.fp4_quantization import (
+        get_fp4_kv_dequantization_module,
+    )
+
+    mod = get_fp4_kv_dequantization_module()
+    for M, K in [(17, 48), (33, 96), (64, 192)]:
+        fp4_buf = torch.randint(
+            0, 256, (M * (K // 2) + 1,), dtype=torch.uint8, device="cuda"
+        )
+        fp4_view = fp4_buf[1:].view(M, K // 2)
+        sf = torch.randint(1, 120, (M, K // 16), dtype=torch.uint8, device="cuda")
+        gs = torch.tensor([0.5], dtype=torch.float32, device="cuda")
+        out_buf = torch.empty((M * K + 1,), dtype=torch.bfloat16, device="cuda")
+        out_view = out_buf[1:].view(M, K)
+        mod.nvfp4_kv_dequant(fp4_view, sf, gs, out_view)
+        ref_unaligned = reference_dequant(fp4_view, sf, 0.5, torch.bfloat16)
+        torch.testing.assert_close(
+            out_view.float(), ref_unaligned.float(), atol=1e-3, rtol=1e-3
+        )
+
+    # M = 0 should succeed cleanly
+    empty_fp4 = torch.empty((0, 32), dtype=torch.uint8, device="cuda")
+    empty_sf = torch.empty((0, 4), dtype=torch.uint8, device="cuda")
+    empty_out = flashinfer.nvfp4_kv_dequantize(
+        empty_fp4, empty_sf, global_scale, output_dtype=torch.bfloat16
+    )
+    assert empty_out.shape == (0, 64)
+
+
+@pytest.mark.parametrize("kv_layout", ["NHD", "HND"])
+@pytest.mark.parametrize(
+    "k_head_dim,v_head_dim", [(128, 128), (64, 64), (192, 128), (64, 128)]
+)
+def test_nvfp4_kv_dequantize_paged_edge_shapes(kv_layout, k_head_dim, v_head_dim):
+    """Test non-divisible num_heads, page_size=1, unequal head_dims, and ragged seq_lens."""
+    cc = get_compute_capability()
+    if cc < 80:
+        pytest.skip(f"SM{cc} does not support FP8 E4M3 (requires SM80+)")
+
+    torch.manual_seed(123)
+    batch_size = 4
+    max_seq_len = 17
+    page_size = 1 if (k_head_dim == 128 and v_head_dim == 128) else 4
+    num_kv_heads = 3
+    pages_per_seq = (max_seq_len + page_size - 1) // page_size
+    num_pages = batch_size * pages_per_seq
+
+    k_cache_nhd = torch.randint(
+        0,
+        256,
+        (num_pages, page_size, num_kv_heads, k_head_dim // 2),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    v_cache_nhd = torch.randint(
+        0,
+        256,
+        (num_pages, page_size, num_kv_heads, v_head_dim // 2),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    k_scales_nhd = torch.randint(
+        1,
+        120,
+        (num_pages, page_size, num_kv_heads, k_head_dim // 16),
+        dtype=torch.uint8,
+        device="cuda",
+    ).view(torch.float8_e4m3fn)
+    v_scales_nhd = torch.randint(
+        1,
+        120,
+        (num_pages, page_size, num_kv_heads, v_head_dim // 16),
+        dtype=torch.uint8,
+        device="cuda",
+    ).view(torch.float8_e4m3fn)
+
+    if kv_layout == "NHD":
+        k_cache, v_cache = k_cache_nhd, v_cache_nhd
+        k_scales, v_scales = k_scales_nhd, v_scales_nhd
+    else:
+        k_cache = k_cache_nhd.permute(0, 2, 1, 3).contiguous()
+        v_cache = v_cache_nhd.permute(0, 2, 1, 3).contiguous()
+        k_scales = k_scales_nhd.permute(0, 2, 1, 3).contiguous()
+        v_scales = v_scales_nhd.permute(0, 2, 1, 3).contiguous()
+
+    perm = torch.randperm(num_pages, dtype=torch.int32, device="cuda")
+    block_tables = perm.reshape(batch_size, pages_per_seq)
+    seq_lens = torch.tensor(
+        [0, 1, page_size + 1, max_seq_len], dtype=torch.int32, device="cuda"
+    )
+    k_scale_val, v_scale_val = 0.75, 0.25
+    k_scale = torch.tensor([k_scale_val], dtype=torch.float32, device="cuda")
+    v_scale = torch.tensor([v_scale_val], dtype=torch.float32, device="cuda")
+    output_k = torch.full(
+        (batch_size, max_seq_len, num_kv_heads, k_head_dim),
+        77.0,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    output_v = torch.full(
+        (batch_size, max_seq_len, num_kv_heads, v_head_dim),
+        77.0,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+
+    flashinfer.nvfp4_kv_dequantize_paged(
+        (k_cache, v_cache),
+        (k_scales, v_scales),
+        block_tables,
+        seq_lens,
+        k_scale,
+        v_scale,
+        output_k,
+        output_v,
+        kv_layout=kv_layout,
+    )
+
+    ref_k = torch.full_like(output_k, 77.0)
+    ref_v = torch.full_like(output_v, 77.0)
+    for b, sl in enumerate(seq_lens.cpu().tolist()):
+        for t in range(sl):
+            page = int(block_tables[b, t // page_size].item())
+            entry = t % page_size
+            ref_k[b, t] = reference_dequant(
+                k_cache_nhd[page, entry],
+                k_scales_nhd[page, entry],
+                k_scale_val,
+                torch.bfloat16,
+            )
+            ref_v[b, t] = reference_dequant(
+                v_cache_nhd[page, entry],
+                v_scales_nhd[page, entry],
+                v_scale_val,
+                torch.bfloat16,
+            )
+
+    torch.testing.assert_close(output_k.float(), ref_k.float(), atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(output_v.float(), ref_v.float(), atol=1e-3, rtol=1e-3)
+
+
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_nvfp4_kv_quant(shape, dtype):

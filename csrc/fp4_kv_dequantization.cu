@@ -29,159 +29,351 @@
 // Number of elements per block scale group
 constexpr int NVFP4_BLOCK_SIZE = 16;
 
-// E2M1 lookup table
-__device__ __constant__ float E2M1_LUT[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,
-                                              4.0f,  6.0f,  -0.0f, -0.5f, -1.0f, -1.5f,
-                                              -2.0f, -3.0f, -4.0f, -6.0f};
-
-// Dequantize 4 FP4 values (packed in uint16_t) to float2x2
-__device__ __forceinline__ void dequant_fp4x4_to_float2x2(uint16_t packed_fp4, float scale_0,
-                                                          float scale_1, float global_scale,
-                                                          float2& out0, float2& out1) {
-  uint8_t fp4_0 = (packed_fp4 >> 0) & 0xF;
-  uint8_t fp4_1 = (packed_fp4 >> 4) & 0xF;
-  uint8_t fp4_2 = (packed_fp4 >> 8) & 0xF;
-  uint8_t fp4_3 = (packed_fp4 >> 12) & 0xF;
-
-  out0.x = E2M1_LUT[fp4_0] * scale_0 * global_scale;
-  out0.y = E2M1_LUT[fp4_1] * scale_0 * global_scale;
-  out1.x = E2M1_LUT[fp4_2] * scale_1 * global_scale;
-  out1.y = E2M1_LUT[fp4_3] * scale_1 * global_scale;
+// Decode a 4-bit E2M1 nibble in registers without constant-cache serialization.
+// Matches E2M1_LUT[16] bit-for-bit (including -0.0f for nibble 8).
+__device__ __forceinline__ float e2m1_nibble_to_float(uint32_t nibble) {
+  const uint32_t mag = nibble & 0x7u;
+  const uint32_t bits =
+      (mag > 1u) ? (0x3f000000u + (mag << 22)) : (mag ? 0x3f000000u : 0u);
+  return __uint_as_float(bits | ((nibble & 0x8u) << 28));
 }
 
-template <typename OutType, int BLOCK_SIZE = 128, int ELTS_PER_THREAD = 16>
-__global__ void nvfp4_dequant_vectorized_kernel(const uint8_t* __restrict__ fp4_data,
-                                                const uint8_t* __restrict__ block_scales,
-                                                const float* __restrict__ global_scale_ptr,
-                                                OutType* __restrict__ output, const int M,
-                                                const int K) {
-  const int row = blockIdx.x;
-  const int tid = threadIdx.x;
+__device__ __forceinline__ float decode_fp8_e4m3_scale(uint8_t scale_byte) {
+  return static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3*>(&scale_byte));
+}
 
-  if (row >= M) return;
-
-  extern __shared__ uint8_t smem[];
-  float& global_scale = *reinterpret_cast<float*>(smem);
-  // smem_scales starts after global_scale (aligned to 4 bytes)
-  uint8_t* smem_scales = smem + sizeof(float);
-
-  if (tid == 0) {
-    global_scale = *global_scale_ptr;
+template <typename OutType>
+__device__ __forceinline__ uint32_t pack_pair_to_u32(float v0, float v1) {
+  if constexpr (std::is_same_v<OutType, __nv_bfloat16>) {
+    __nv_bfloat162 packed = __float22bfloat162_rn(make_float2(v0, v1));
+    return *reinterpret_cast<const uint32_t*>(&packed);
+  } else {
+    half2 packed = __float22half2_rn(make_float2(v0, v1));
+    return *reinterpret_cast<const uint32_t*>(&packed);
   }
+}
 
-  const int K_scales = K / NVFP4_BLOCK_SIZE;
-  const int K_packed = K / 2;
+template <typename OutType>
+__device__ __forceinline__ uint4 dequant_fp4x8_to_uint4(uint32_t packed_fp4, float scale) {
+  uint4 out;
+  out.x = pack_pair_to_u32<OutType>(e2m1_nibble_to_float(packed_fp4 & 0xfu) * scale,
+                                    e2m1_nibble_to_float((packed_fp4 >> 4) & 0xfu) * scale);
+  out.y = pack_pair_to_u32<OutType>(e2m1_nibble_to_float((packed_fp4 >> 8) & 0xfu) * scale,
+                                    e2m1_nibble_to_float((packed_fp4 >> 12) & 0xfu) * scale);
+  out.z = pack_pair_to_u32<OutType>(e2m1_nibble_to_float((packed_fp4 >> 16) & 0xfu) * scale,
+                                    e2m1_nibble_to_float((packed_fp4 >> 20) & 0xfu) * scale);
+  out.w = pack_pair_to_u32<OutType>(e2m1_nibble_to_float((packed_fp4 >> 24) & 0xfu) * scale,
+                                    e2m1_nibble_to_float((packed_fp4 >> 28) & 0xfu) * scale);
+  return out;
+}
 
-  for (int i = tid; i < K_scales; i += BLOCK_SIZE) {
-    smem_scales[i] = block_scales[row * K_scales + i];
-  }
-  __syncthreads();
+__device__ __forceinline__ uint32_t load_u32_unaligned(const uint8_t* ptr) {
+  return static_cast<uint32_t>(ptr[0]) | (static_cast<uint32_t>(ptr[1]) << 8) |
+         (static_cast<uint32_t>(ptr[2]) << 16) | (static_cast<uint32_t>(ptr[3]) << 24);
+}
 
-  constexpr int PACKED_PER_THREAD = ELTS_PER_THREAD / 2;
-  const int elts_per_block = BLOCK_SIZE * ELTS_PER_THREAD;
-
-  const uint8_t* row_fp4 = fp4_data + row * K_packed;
-  OutType* row_output = output + row * K;
-
-  for (int base_col = 0; base_col < K; base_col += elts_per_block) {
-    const int col_start = base_col + tid * ELTS_PER_THREAD;
-
-    if (col_start >= K) break;
-
+template <typename OutType>
+__device__ __forceinline__ void dequant_row_slice_8(const uint8_t* __restrict__ row_fp4,
+                                                    uint8_t scale_byte, float global_scale,
+                                                    OutType* __restrict__ dst, int vec_idx,
+                                                    bool aligned_fp4, bool aligned_out) {
+  const uint32_t packed_fp4 = aligned_fp4
+                                  ? __ldg(reinterpret_cast<const uint32_t*>(row_fp4) + vec_idx)
+                                  : load_u32_unaligned(row_fp4 + vec_idx * 4);
+  const float scale = decode_fp8_e4m3_scale(scale_byte) * global_scale;
+  const uint4 out_vec = dequant_fp4x8_to_uint4<OutType>(packed_fp4, scale);
+  if (aligned_out) {
+    __stcs(reinterpret_cast<uint4*>(dst) + vec_idx, out_vec);
+  } else {
+    const OutType* src = reinterpret_cast<const OutType*>(&out_vec);
+    OutType* out_ptr = dst + vec_idx * 8;
 #pragma unroll
-    for (int i = 0; i < PACKED_PER_THREAD / 2; ++i) {
-      const int col = col_start + i * 4;
-      if (col + 3 >= K) break;
-
-      const int packed_idx = col / 2;
-      uint16_t packed_fp4 = *reinterpret_cast<const uint16_t*>(&row_fp4[packed_idx]);
-
-      const int scale_idx_0 = col / NVFP4_BLOCK_SIZE;
-      const int scale_idx_1 = (col + 2) / NVFP4_BLOCK_SIZE;
-
-      const uint8_t scale_fp8_0 = smem_scales[scale_idx_0];
-      const uint8_t scale_fp8_1 = smem_scales[scale_idx_1];
-
-      const float scale_0 =
-          static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3*>(&scale_fp8_0));
-      const float scale_1 =
-          static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3*>(&scale_fp8_1));
-
-      float2 out0, out1;
-      dequant_fp4x4_to_float2x2(packed_fp4, scale_0, scale_1, global_scale, out0, out1);
-
-      if constexpr (std::is_same_v<OutType, __nv_bfloat16>) {
-        __nv_bfloat162 bf16_0 = __float22bfloat162_rn(out0);
-        __nv_bfloat162 bf16_1 = __float22bfloat162_rn(out1);
-
-        *reinterpret_cast<__nv_bfloat162*>(&row_output[col]) = bf16_0;
-        *reinterpret_cast<__nv_bfloat162*>(&row_output[col + 2]) = bf16_1;
-      } else if constexpr (std::is_same_v<OutType, half>) {
-        half2 h2_0 = __float22half2_rn(out0);
-        half2 h2_1 = __float22half2_rn(out1);
-
-        *reinterpret_cast<half2*>(&row_output[col]) = h2_0;
-        *reinterpret_cast<half2*>(&row_output[col + 2]) = h2_1;
-      }
+    for (int i = 0; i < 8; ++i) {
+      out_ptr[i] = src[i];
     }
   }
 }
 
-template <typename OutType, typename IdType>
-__global__ void nvfp4_paged_dequant_kernel(
-    const uint8_t* __restrict__ paged_cache, const uint8_t* __restrict__ paged_scales,
+// Dense NVFP4 KV dequantization for K >= 1024 (vecs_per_row >= BLOCK_SIZE):
+// each thread converts 8 elements (4B coalesced FP4 load -> 16B streaming uint4 store),
+// reading its FP8 block scale directly via __ldg without shared memory or barriers.
+template <typename OutType, int BLOCK_SIZE = 256>
+__global__ __launch_bounds__(BLOCK_SIZE) void nvfp4_dequant_2d_kernel(
+    const uint8_t* __restrict__ fp4_data, const uint8_t* __restrict__ block_scales,
+    const float* __restrict__ global_scale_ptr, OutType* __restrict__ output, const int K_packed,
+    const int K_scales, const int vecs_per_row) {
+  const int64_t row = blockIdx.x;
+  const int vec_idx = blockIdx.y * BLOCK_SIZE + threadIdx.x;
+  if (vec_idx >= vecs_per_row) return;
+
+  const float global_scale = __ldg(global_scale_ptr);
+  const uint8_t* row_fp4 = fp4_data + row * K_packed;
+  const uint8_t scale_byte = __ldg(block_scales + row * K_scales + (vec_idx >> 1));
+  dequant_row_slice_8<OutType>(row_fp4, scale_byte, global_scale, output + row * (K_packed * 2),
+                               vec_idx, true, true);
+}
+
+// Fast power-of-2 flat dense kernel for small K (vecs_per_row < BLOCK_SIZE and power-of-2):
+// packs multiple short rows per CTA using bit-shift/mask indexing (zero integer divisions).
+template <typename OutType, int BLOCK_SIZE = 256>
+__global__ __launch_bounds__(BLOCK_SIZE) void nvfp4_dequant_flat_pow2_kernel(
+    const uint8_t* __restrict__ fp4_data, const uint8_t* __restrict__ block_scales,
+    const float* __restrict__ global_scale_ptr, OutType* __restrict__ output,
+    const int64_t total_rows, const int K_packed, const int K_scales, const int log2_vecs_per_row) {
+  constexpr int LOG2_BLOCK_SIZE = (BLOCK_SIZE == 256) ? 8 : 7;
+  const int vec_idx = threadIdx.x & ((1 << log2_vecs_per_row) - 1);
+  const int64_t row =
+      (static_cast<int64_t>(blockIdx.x) << (LOG2_BLOCK_SIZE - log2_vecs_per_row)) +
+      (threadIdx.x >> log2_vecs_per_row);
+  if (row >= total_rows) return;
+
+  const float global_scale = __ldg(global_scale_ptr);
+  const uint8_t* row_fp4 = fp4_data + row * K_packed;
+  const uint8_t scale_byte = __ldg(block_scales + row * K_scales + (vec_idx >> 1));
+  dequant_row_slice_8<OutType>(row_fp4, scale_byte, global_scale, output + row * (K_packed * 2),
+                               vec_idx, true, true);
+}
+
+// Generic flat dense kernel for non-power-of-2 small K (e.g., K = 48, 96, 192) or unaligned views.
+template <typename OutType, int BLOCK_SIZE = 256>
+__global__ __launch_bounds__(BLOCK_SIZE) void nvfp4_dequant_flat_kernel(
+    const uint8_t* __restrict__ fp4_data, const uint8_t* __restrict__ block_scales,
+    const float* __restrict__ global_scale_ptr, OutType* __restrict__ output,
+    const int64_t total_vecs, const int K_packed, const int K_scales, const int vecs_per_row,
+    const bool aligned_fp4, const bool aligned_out) {
+  const int64_t global_vec = static_cast<int64_t>(blockIdx.x) * BLOCK_SIZE + threadIdx.x;
+  if (global_vec >= total_vecs) return;
+
+  const int64_t row = global_vec / vecs_per_row;
+  const int vec_idx = static_cast<int>(global_vec - row * vecs_per_row);
+  const float global_scale = __ldg(global_scale_ptr);
+  const uint8_t* row_fp4 = fp4_data + row * K_packed;
+  const uint8_t scale_byte = __ldg(block_scales + row * K_scales + (vec_idx >> 1));
+  dequant_row_slice_8<OutType>(row_fp4, scale_byte, global_scale, output + row * (K_packed * 2),
+                               vec_idx, aligned_fp4, aligned_out);
+}
+
+// Fused K+V paged NVFP4 KV dequantization when k_head_dim == v_head_dim and batch_size <= 65535.
+// Uses a 3D grid (token_blocks, head_blocks, batch_size) so `batch`, `token`, and `page` are
+// uniform across the CTA, enabling immediate CTA-wide early exit for padded tokens (`token >=
+// seq_lens[batch]`), a single broadcast `block_tables` lookup per CTA, and full occupancy across
+// both head_dim=64 and head_dim=128.
+template <typename OutType, typename IdType, int BLOCK_SIZE>
+__global__ __launch_bounds__(BLOCK_SIZE) void nvfp4_paged_dequant_fused_kv_3d_kernel(
+    const uint8_t* __restrict__ paged_k_cache, const uint8_t* __restrict__ paged_v_cache,
+    const uint8_t* __restrict__ paged_k_scales, const uint8_t* __restrict__ paged_v_scales,
     const IdType* __restrict__ block_tables, const int32_t* __restrict__ seq_lens,
-    const float* __restrict__ global_scale_ptr, OutType* __restrict__ output, const int batch_size,
-    const int max_seq_len, const int block_table_stride, const int num_pages, const int page_size,
-    const int num_heads, const int head_dim, const int64_t cache_stride_page,
-    const int64_t cache_stride_n, const int64_t cache_stride_h, const int64_t scale_stride_page,
-    const int64_t scale_stride_n, const int64_t scale_stride_h) {
-  const int row = blockIdx.x;
-  const int tid = threadIdx.x;
-
-  const int head = row % num_heads;
-  const int token = (row / num_heads) % max_seq_len;
-  const int batch = row / (num_heads * max_seq_len);
-
-  if (batch >= batch_size || token >= seq_lens[batch]) return;
+    const float* __restrict__ k_global_scale_ptr, const float* __restrict__ v_global_scale_ptr,
+    OutType* __restrict__ output_k, OutType* __restrict__ output_v, const int max_seq_len,
+    const int block_table_stride, const int num_pages, const int page_size, const int num_heads,
+    const int head_dim, const int vecs_per_head, const int tokens_per_block,
+    const int64_t k_stride_page, const int64_t k_stride_n, const int64_t k_stride_h,
+    const int64_t v_stride_page, const int64_t v_stride_n, const int64_t v_stride_h,
+    const int64_t ks_stride_page, const int64_t ks_stride_n, const int64_t ks_stride_h,
+    const int64_t vs_stride_page, const int64_t vs_stride_n, const int64_t vs_stride_h) {
+  const int batch = blockIdx.z;
+  const int token = blockIdx.x * tokens_per_block;
+  if (token >= __ldg(seq_lens + batch)) return;
 
   const int page_offset = token / page_size;
   const int entry_idx = token - page_offset * page_size;
-  const IdType page = block_tables[batch * block_table_stride + page_offset];
+  const IdType page = __ldg(block_tables + static_cast<int64_t>(batch) * block_table_stride +
+                            page_offset);
   if (page < 0 || page >= num_pages) return;
 
-  const int packed_dim = head_dim / 2;
-  const int scale_dim = head_dim / NVFP4_BLOCK_SIZE;
+  int local_tok = 0;
+  int head = 0;
+  int vec_idx = 0;
+  if (vecs_per_head <= BLOCK_SIZE) {
+    const int local_tid = threadIdx.x;
+    const int threads_per_tok = num_heads * vecs_per_head;
+    local_tok = local_tid / threads_per_tok;
+    if (local_tok >= tokens_per_block) return;
+    const int rem = local_tid - local_tok * threads_per_tok;
+    head = rem / vecs_per_head;
+    vec_idx = rem - head * vecs_per_head;
+  } else {
+    head = blockIdx.y;
+  }
 
-  const int64_t cache_base = static_cast<int64_t>(page) * cache_stride_page +
-                             static_cast<int64_t>(entry_idx) * cache_stride_n +
+  const int tok = token + local_tok;
+  if (tok >= max_seq_len || tok >= __ldg(seq_lens + batch)) return;
+  if (vecs_per_head <= BLOCK_SIZE && head >= num_heads) return;
+
+  // When tokens_per_block > 1 crosses a page boundary, recompute page lookup for the second token.
+  int tok_page = page;
+  int tok_entry = entry_idx;
+  if (local_tok > 0 && tok_entry + local_tok >= page_size) {
+    const int po = tok / page_size;
+    tok_entry = tok - po * page_size;
+    tok_page = __ldg(block_tables + static_cast<int64_t>(batch) * block_table_stride + po);
+    if (tok_page < 0 || tok_page >= num_pages) return;
+  } else {
+    tok_entry += local_tok;
+  }
+
+  const int64_t k_cache_base = static_cast<int64_t>(tok_page) * k_stride_page +
+                               static_cast<int64_t>(tok_entry) * k_stride_n +
+                               static_cast<int64_t>(head) * k_stride_h;
+  const int64_t v_cache_base = static_cast<int64_t>(tok_page) * v_stride_page +
+                               static_cast<int64_t>(tok_entry) * v_stride_n +
+                               static_cast<int64_t>(head) * v_stride_h;
+  const int64_t k_scale_base = static_cast<int64_t>(tok_page) * ks_stride_page +
+                               static_cast<int64_t>(tok_entry) * ks_stride_n +
+                               static_cast<int64_t>(head) * ks_stride_h;
+  const int64_t v_scale_base = static_cast<int64_t>(tok_page) * vs_stride_page +
+                               static_cast<int64_t>(tok_entry) * vs_stride_n +
+                               static_cast<int64_t>(head) * vs_stride_h;
+
+  const uint8_t* k_fp4 = paged_k_cache + k_cache_base;
+  const uint8_t* v_fp4 = paged_v_cache + v_cache_base;
+  const uint8_t* k_sf = paged_k_scales + k_scale_base;
+  const uint8_t* v_sf = paged_v_scales + v_scale_base;
+
+  const int64_t out_base =
+      ((static_cast<int64_t>(batch) * max_seq_len + tok) * num_heads + head) * head_dim;
+  OutType* k_out = output_k + out_base;
+  OutType* v_out = output_v + out_base;
+
+  const bool k_aligned_fp4 = (reinterpret_cast<uintptr_t>(k_fp4) & 3u) == 0;
+  const bool v_aligned_fp4 = (reinterpret_cast<uintptr_t>(v_fp4) & 3u) == 0;
+  const bool k_aligned_out = (reinterpret_cast<uintptr_t>(k_out) & 15u) == 0;
+  const bool v_aligned_out = (reinterpret_cast<uintptr_t>(v_out) & 15u) == 0;
+
+  const float k_global_scale = __ldg(k_global_scale_ptr);
+  const float v_global_scale = __ldg(v_global_scale_ptr);
+
+  if (vecs_per_head <= BLOCK_SIZE) {
+    dequant_row_slice_8<OutType>(k_fp4, __ldg(k_sf + (vec_idx >> 1)), k_global_scale, k_out,
+                                 vec_idx, k_aligned_fp4, k_aligned_out);
+    dequant_row_slice_8<OutType>(v_fp4, __ldg(v_sf + (vec_idx >> 1)), v_global_scale, v_out,
+                                 vec_idx, v_aligned_fp4, v_aligned_out);
+  } else {
+    for (int vi = threadIdx.x; vi < vecs_per_head; vi += BLOCK_SIZE) {
+      dequant_row_slice_8<OutType>(k_fp4, __ldg(k_sf + (vi >> 1)), k_global_scale, k_out, vi,
+                                   k_aligned_fp4, k_aligned_out);
+      dequant_row_slice_8<OutType>(v_fp4, __ldg(v_sf + (vi >> 1)), v_global_scale, v_out, vi,
+                                   v_aligned_fp4, v_aligned_out);
+    }
+  }
+}
+
+// Single-tensor 3D-grid paged NVFP4 KV dequantization (used when k_head_dim != v_head_dim).
+template <typename OutType, typename IdType, int BLOCK_SIZE>
+__global__ __launch_bounds__(BLOCK_SIZE) void nvfp4_paged_dequant_single_3d_kernel(
+    const uint8_t* __restrict__ paged_cache, const uint8_t* __restrict__ paged_scales,
+    const IdType* __restrict__ block_tables, const int32_t* __restrict__ seq_lens,
+    const float* __restrict__ global_scale_ptr, OutType* __restrict__ output, const int max_seq_len,
+    const int block_table_stride, const int num_pages, const int page_size, const int num_heads,
+    const int head_dim, const int vecs_per_head, const int tokens_per_block,
+    const int64_t cache_stride_page, const int64_t cache_stride_n, const int64_t cache_stride_h,
+    const int64_t scale_stride_page, const int64_t scale_stride_n, const int64_t scale_stride_h) {
+  const int batch = blockIdx.z;
+  const int token = blockIdx.x * tokens_per_block;
+  if (token >= __ldg(seq_lens + batch)) return;
+
+  const int page_offset = token / page_size;
+  const int entry_idx = token - page_offset * page_size;
+  const IdType page = __ldg(block_tables + static_cast<int64_t>(batch) * block_table_stride +
+                            page_offset);
+  if (page < 0 || page >= num_pages) return;
+
+  int local_tok = 0;
+  int head = 0;
+  int vec_idx = 0;
+  if (vecs_per_head <= BLOCK_SIZE) {
+    const int local_tid = threadIdx.x;
+    const int threads_per_tok = num_heads * vecs_per_head;
+    local_tok = local_tid / threads_per_tok;
+    if (local_tok >= tokens_per_block) return;
+    const int rem = local_tid - local_tok * threads_per_tok;
+    head = rem / vecs_per_head;
+    vec_idx = rem - head * vecs_per_head;
+  } else {
+    head = blockIdx.y;
+  }
+
+  const int tok = token + local_tok;
+  if (tok >= max_seq_len || tok >= __ldg(seq_lens + batch)) return;
+  if (vecs_per_head <= BLOCK_SIZE && head >= num_heads) return;
+
+  int tok_page = page;
+  int tok_entry = entry_idx;
+  if (local_tok > 0 && tok_entry + local_tok >= page_size) {
+    const int po = tok / page_size;
+    tok_entry = tok - po * page_size;
+    tok_page = __ldg(block_tables + static_cast<int64_t>(batch) * block_table_stride + po);
+    if (tok_page < 0 || tok_page >= num_pages) return;
+  } else {
+    tok_entry += local_tok;
+  }
+
+  const int64_t cache_base = static_cast<int64_t>(tok_page) * cache_stride_page +
+                             static_cast<int64_t>(tok_entry) * cache_stride_n +
                              static_cast<int64_t>(head) * cache_stride_h;
-  const int64_t scale_base = static_cast<int64_t>(page) * scale_stride_page +
-                             static_cast<int64_t>(entry_idx) * scale_stride_n +
+  const int64_t scale_base = static_cast<int64_t>(tok_page) * scale_stride_page +
+                             static_cast<int64_t>(tok_entry) * scale_stride_n +
                              static_cast<int64_t>(head) * scale_stride_h;
 
   const uint8_t* row_fp4 = paged_cache + cache_base;
   const uint8_t* row_scales = paged_scales + scale_base;
   OutType* row_output =
-      output + ((static_cast<int64_t>(batch) * max_seq_len + token) * num_heads + head) * head_dim;
-  const float global_scale = *global_scale_ptr;
+      output + ((static_cast<int64_t>(batch) * max_seq_len + tok) * num_heads + head) * head_dim;
 
-  for (int packed_col = tid; packed_col < packed_dim; packed_col += blockDim.x) {
-    const uint8_t packed_fp4 = row_fp4[packed_col];
-    const int col = packed_col * 2;
-    const int scale_idx = col / NVFP4_BLOCK_SIZE;
-    const uint8_t scale_fp8 = row_scales[scale_idx];
-    const float scale = static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3*>(&scale_fp8));
+  const bool aligned_fp4 = (reinterpret_cast<uintptr_t>(row_fp4) & 3u) == 0;
+  const bool aligned_out = (reinterpret_cast<uintptr_t>(row_output) & 15u) == 0;
+  const float global_scale = __ldg(global_scale_ptr);
 
-    const float out0 = E2M1_LUT[packed_fp4 & 0xF] * scale * global_scale;
-    const float out1 = E2M1_LUT[(packed_fp4 >> 4) & 0xF] * scale * global_scale;
-
-    if constexpr (std::is_same_v<OutType, __nv_bfloat16>) {
-      *reinterpret_cast<__nv_bfloat162*>(&row_output[col]) =
-          __float22bfloat162_rn(make_float2(out0, out1));
-    } else if constexpr (std::is_same_v<OutType, half>) {
-      *reinterpret_cast<half2*>(&row_output[col]) = __float22half2_rn(make_float2(out0, out1));
+  if (vecs_per_head <= BLOCK_SIZE) {
+    dequant_row_slice_8<OutType>(row_fp4, __ldg(row_scales + (vec_idx >> 1)), global_scale,
+                                 row_output, vec_idx, aligned_fp4, aligned_out);
+  } else {
+    for (int vi = threadIdx.x; vi < vecs_per_head; vi += BLOCK_SIZE) {
+      dequant_row_slice_8<OutType>(row_fp4, __ldg(row_scales + (vi >> 1)), global_scale,
+                                   row_output, vi, aligned_fp4, aligned_out);
     }
+  }
+}
+
+// Fallback 1D paged kernel for extreme batch_size > 65535.
+template <typename OutType, typename IdType, int BLOCK_SIZE = 256>
+__global__ __launch_bounds__(BLOCK_SIZE) void nvfp4_paged_dequant_single_1d_kernel(
+    const uint8_t* __restrict__ paged_cache, const uint8_t* __restrict__ paged_scales,
+    const IdType* __restrict__ block_tables, const int32_t* __restrict__ seq_lens,
+    const float* __restrict__ global_scale_ptr, OutType* __restrict__ output, const int batch_size,
+    const int max_seq_len, const int block_table_stride, const int num_pages, const int page_size,
+    const int num_heads, const int head_dim, const int vecs_per_head,
+    const int64_t cache_stride_page, const int64_t cache_stride_n, const int64_t cache_stride_h,
+    const int64_t scale_stride_page, const int64_t scale_stride_n, const int64_t scale_stride_h) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int head = static_cast<int>(row % num_heads);
+  const int64_t batch_token = row / num_heads;
+  const int token = static_cast<int>(batch_token % max_seq_len);
+  const int batch = static_cast<int>(batch_token / max_seq_len);
+  if (batch >= batch_size || token >= __ldg(seq_lens + batch)) return;
+
+  const int page_offset = token / page_size;
+  const int entry_idx = token - page_offset * page_size;
+  const IdType page = __ldg(block_tables + static_cast<int64_t>(batch) * block_table_stride +
+                            page_offset);
+  if (page < 0 || page >= num_pages) return;
+
+  const uint8_t* row_fp4 = paged_cache + static_cast<int64_t>(page) * cache_stride_page +
+                           static_cast<int64_t>(entry_idx) * cache_stride_n +
+                           static_cast<int64_t>(head) * cache_stride_h;
+  const uint8_t* row_scales = paged_scales + static_cast<int64_t>(page) * scale_stride_page +
+                              static_cast<int64_t>(entry_idx) * scale_stride_n +
+                              static_cast<int64_t>(head) * scale_stride_h;
+  OutType* row_output =
+      output + ((static_cast<int64_t>(batch) * max_seq_len + token) * num_heads + head) * head_dim;
+
+  const bool aligned_fp4 = (reinterpret_cast<uintptr_t>(row_fp4) & 3u) == 0;
+  const bool aligned_out = (reinterpret_cast<uintptr_t>(row_output) & 15u) == 0;
+  const float global_scale = __ldg(global_scale_ptr);
+
+  for (int vi = threadIdx.x; vi < vecs_per_head; vi += BLOCK_SIZE) {
+    dequant_row_slice_8<OutType>(row_fp4, __ldg(row_scales + (vi >> 1)), global_scale, row_output,
+                                 vi, aligned_fp4, aligned_out);
   }
 }
 
@@ -215,41 +407,68 @@ void nvfp4_kv_dequant(TensorView fp4_data, TensorView block_scales, TensorView g
   ffi::CUDADeviceGuard device_guard(fp4_data.device().device_id);
   cudaStream_t stream = get_stream(fp4_data.device());
 
+  if (M == 0) {
+    return;
+  }
+
   const float* scale_ptr = static_cast<const float*>(global_scale.data_ptr());
+  const int K_packed = K / 2;
+  const int K_scales = K / NVFP4_BLOCK_SIZE;
+  const int vecs_per_row = K / 8;
+  const bool aligned_fp4 = (reinterpret_cast<uintptr_t>(fp4_data.data_ptr()) & 3u) == 0;
+  const bool aligned_out = (reinterpret_cast<uintptr_t>(output.data_ptr()) & 15u) == 0;
 
-  constexpr int BLOCK_SIZE = 128;
-  dim3 grid(M);
-  dim3 block(BLOCK_SIZE);
-
-  constexpr int ELTS_PER_THREAD = 16;
-  const size_t smem_size = sizeof(float) + static_cast<size_t>(K / NVFP4_BLOCK_SIZE);
+  constexpr int BLOCK_SIZE = 256;
 
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(output.dtype(), c_type, [&] {
-    nvfp4_dequant_vectorized_kernel<c_type, BLOCK_SIZE, ELTS_PER_THREAD>
-        <<<grid, block, smem_size, stream>>>(static_cast<const uint8_t*>(fp4_data.data_ptr()),
-                                             static_cast<const uint8_t*>(block_scales.data_ptr()),
-                                             scale_ptr, static_cast<c_type*>(output.data_ptr()), M,
-                                             K);
+    if (aligned_fp4 && aligned_out && vecs_per_row >= BLOCK_SIZE) {
+      dim3 grid(M, (vecs_per_row + BLOCK_SIZE - 1) / BLOCK_SIZE);
+      nvfp4_dequant_2d_kernel<c_type, BLOCK_SIZE><<<grid, BLOCK_SIZE, 0, stream>>>(
+          static_cast<const uint8_t*>(fp4_data.data_ptr()),
+          static_cast<const uint8_t*>(block_scales.data_ptr()), scale_ptr,
+          static_cast<c_type*>(output.data_ptr()), K_packed, K_scales, vecs_per_row);
+    } else if (aligned_fp4 && aligned_out && vecs_per_row < BLOCK_SIZE &&
+               (vecs_per_row & (vecs_per_row - 1)) == 0) {
+      const int log2_vpr = __builtin_ctz(vecs_per_row);
+      const int rows_per_block = BLOCK_SIZE >> log2_vpr;
+      const int blocks = static_cast<int>((static_cast<int64_t>(M) + rows_per_block - 1) /
+                                          rows_per_block);
+      nvfp4_dequant_flat_pow2_kernel<c_type, BLOCK_SIZE><<<blocks, BLOCK_SIZE, 0, stream>>>(
+          static_cast<const uint8_t*>(fp4_data.data_ptr()),
+          static_cast<const uint8_t*>(block_scales.data_ptr()), scale_ptr,
+          static_cast<c_type*>(output.data_ptr()), static_cast<int64_t>(M), K_packed, K_scales,
+          log2_vpr);
+    } else {
+      const int64_t total_vecs = static_cast<int64_t>(M) * vecs_per_row;
+      const int blocks = static_cast<int>((total_vecs + BLOCK_SIZE - 1) / BLOCK_SIZE);
+      nvfp4_dequant_flat_kernel<c_type, BLOCK_SIZE><<<blocks, BLOCK_SIZE, 0, stream>>>(
+          static_cast<const uint8_t*>(fp4_data.data_ptr()),
+          static_cast<const uint8_t*>(block_scales.data_ptr()), scale_ptr,
+          static_cast<c_type*>(output.data_ptr()), total_vecs, K_packed, K_scales, vecs_per_row,
+          aligned_fp4, aligned_out);
+    }
+    FLASHINFER_CUDA_CHECK(cudaGetLastError());
     return true;
   });
 }
 
-void nvfp4_paged_kv_dequant(TensorView paged_k_cache, TensorView paged_v_cache, TensorView k_scales,
-                            TensorView v_scales, TensorView block_tables, TensorView seq_lens,
-                            TensorView k_global_scale, TensorView v_global_scale,
-                            TensorView output_k, TensorView output_v, int64_t kv_layout) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(paged_k_cache);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(paged_v_cache);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(k_scales);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(v_scales);
+void nvfp4_paged_kv_dequant(
+    TensorView paged_k_cache, TensorView paged_v_cache, TensorView k_scales, TensorView v_scales,
+    TensorView block_tables, TensorView seq_lens, TensorView k_global_scale,
+    TensorView v_global_scale, TensorView output_k, TensorView output_v, int64_t kv_layout) {
+  CHECK_CUDA(paged_k_cache);
+  CHECK_CUDA(paged_v_cache);
+  CHECK_CUDA(k_scales);
+  CHECK_CUDA(v_scales);
   CHECK_CUDA(block_tables);
-  CHECK_INPUT(seq_lens);
+  CHECK_CUDA(seq_lens);
   CHECK_CUDA(k_global_scale);
   CHECK_CUDA(v_global_scale);
   CHECK_CUDA(output_k);
   CHECK_CUDA(output_v);
 
-  TVM_FFI_ICHECK(kv_layout == 0 || kv_layout == 1) << "kv_layout must be 0 (NHD) or 1 (HND)";
+  TVM_FFI_ICHECK(kv_layout == 0 || kv_layout == 1)
+      << "kv_layout must be 0 (NHD) or 1 (HND), got " << kv_layout;
   TVM_FFI_ICHECK(paged_k_cache.ndim() == 4) << "paged_k_cache must be 4D";
   TVM_FFI_ICHECK(paged_v_cache.ndim() == 4) << "paged_v_cache must be 4D";
   TVM_FFI_ICHECK(k_scales.ndim() == 4) << "k_scales must be 4D";
@@ -259,62 +478,40 @@ void nvfp4_paged_kv_dequant(TensorView paged_k_cache, TensorView paged_v_cache, 
   TVM_FFI_ICHECK(output_k.ndim() == 4) << "output_k must be 4D";
   TVM_FFI_ICHECK(output_v.ndim() == 4) << "output_v must be 4D";
 
-  TVM_FFI_ICHECK(paged_k_cache.dtype() == dl_uint8) << "paged_k_cache must have dtype uint8";
-  TVM_FFI_ICHECK(paged_v_cache.dtype() == dl_uint8) << "paged_v_cache must have dtype uint8";
-  TVM_FFI_ICHECK(k_scales.dtype() == dl_float8_e4m3fn || k_scales.dtype() == dl_uint8)
-      << "k_scales must have dtype float8_e4m3fn or uint8";
-  TVM_FFI_ICHECK(v_scales.dtype() == dl_float8_e4m3fn || v_scales.dtype() == dl_uint8)
-      << "v_scales must have dtype float8_e4m3fn or uint8";
-  TVM_FFI_ICHECK(seq_lens.dtype() == dl_int32) << "seq_lens must have dtype int32";
-  TVM_FFI_ICHECK(k_global_scale.dtype() == dl_float32) << "k_global_scale must have dtype float32";
-  TVM_FFI_ICHECK(v_global_scale.dtype() == dl_float32) << "v_global_scale must have dtype float32";
-  TVM_FFI_ICHECK(k_global_scale.numel() == 1) << "k_global_scale must be a scalar tensor";
-  TVM_FFI_ICHECK(v_global_scale.numel() == 1) << "v_global_scale must be a scalar tensor";
-  TVM_FFI_ICHECK(output_k.dtype() == output_v.dtype())
-      << "output_k and output_v must have the same dtype";
+  const int num_pages = paged_k_cache.size(0);
+  const int page_size = kv_layout == 1 ? paged_k_cache.size(2) : paged_k_cache.size(1);
+  const int num_heads = kv_layout == 1 ? paged_k_cache.size(1) : paged_k_cache.size(2);
+  const int k_packed_dim = paged_k_cache.size(3);
+  const int v_packed_dim = paged_v_cache.size(3);
+  const int k_head_dim = k_packed_dim * 2;
+  const int v_head_dim = v_packed_dim * 2;
+  const int k_scale_dim = k_scales.size(3);
+  const int v_scale_dim = v_scales.size(3);
+
+  TVM_FFI_ICHECK(k_head_dim % NVFP4_BLOCK_SIZE == 0)
+      << "k_head_dim must be divisible by " << NVFP4_BLOCK_SIZE;
+  TVM_FFI_ICHECK(v_head_dim % NVFP4_BLOCK_SIZE == 0)
+      << "v_head_dim must be divisible by " << NVFP4_BLOCK_SIZE;
+  TVM_FFI_ICHECK(k_scale_dim == k_head_dim / NVFP4_BLOCK_SIZE)
+      << "k_scales last dim must be k_head_dim / " << NVFP4_BLOCK_SIZE;
+  TVM_FFI_ICHECK(v_scale_dim == v_head_dim / NVFP4_BLOCK_SIZE)
+      << "v_scales last dim must be v_head_dim / " << NVFP4_BLOCK_SIZE;
 
   const int batch_size = output_k.size(0);
   const int max_seq_len = output_k.size(1);
-  const int num_heads = output_k.size(2);
-  const int k_head_dim = output_k.size(3);
-  const int v_head_dim = output_v.size(3);
-  const int k_packed_dim = k_head_dim / 2;
-  const int v_packed_dim = v_head_dim / 2;
-  const int k_scale_dim = k_head_dim / NVFP4_BLOCK_SIZE;
-  const int v_scale_dim = v_head_dim / NVFP4_BLOCK_SIZE;
 
-  TVM_FFI_ICHECK(output_v.size(0) == batch_size) << "output_v batch size mismatch";
+  TVM_FFI_ICHECK(output_k.size(2) == num_heads) << "output_k num_heads mismatch";
+  TVM_FFI_ICHECK(output_k.size(3) == k_head_dim) << "output_k head_dim mismatch";
+  TVM_FFI_ICHECK(output_v.size(0) == batch_size) << "output_v batch_size mismatch";
   TVM_FFI_ICHECK(output_v.size(1) == max_seq_len) << "output_v max_seq_len mismatch";
   TVM_FFI_ICHECK(output_v.size(2) == num_heads) << "output_v num_heads mismatch";
-  TVM_FFI_ICHECK(block_tables.size(0) == batch_size) << "block_tables batch size mismatch";
-  TVM_FFI_ICHECK(seq_lens.size(0) == batch_size) << "seq_lens batch size mismatch";
-  TVM_FFI_ICHECK(k_head_dim > 0) << "output_k head_dim must be positive";
-  TVM_FFI_ICHECK(v_head_dim > 0) << "output_v head_dim must be positive";
-  TVM_FFI_ICHECK(k_head_dim % NVFP4_BLOCK_SIZE == 0)
-      << "output_k head_dim must be divisible by " << NVFP4_BLOCK_SIZE;
-  TVM_FFI_ICHECK(v_head_dim % NVFP4_BLOCK_SIZE == 0)
-      << "output_v head_dim must be divisible by " << NVFP4_BLOCK_SIZE;
+  TVM_FFI_ICHECK(output_v.size(3) == v_head_dim) << "output_v head_dim mismatch";
 
-  const int num_pages = paged_k_cache.size(0);
-  int page_size;
-  int cache_num_heads;
-  if (kv_layout == 0) {
-    page_size = paged_k_cache.size(1);
-    cache_num_heads = paged_k_cache.size(2);
-    TVM_FFI_ICHECK(paged_k_cache.size(3) == k_packed_dim) << "paged_k_cache head_dim mismatch";
-    TVM_FFI_ICHECK(paged_v_cache.size(3) == v_packed_dim) << "paged_v_cache head_dim mismatch";
-    TVM_FFI_ICHECK(k_scales.size(3) == k_scale_dim) << "k_scales head_dim mismatch";
-    TVM_FFI_ICHECK(v_scales.size(3) == v_scale_dim) << "v_scales head_dim mismatch";
-  } else {
-    cache_num_heads = paged_k_cache.size(1);
-    page_size = paged_k_cache.size(2);
-    TVM_FFI_ICHECK(paged_k_cache.size(3) == k_packed_dim) << "paged_k_cache head_dim mismatch";
-    TVM_FFI_ICHECK(paged_v_cache.size(3) == v_packed_dim) << "paged_v_cache head_dim mismatch";
-    TVM_FFI_ICHECK(k_scales.size(3) == k_scale_dim) << "k_scales head_dim mismatch";
-    TVM_FFI_ICHECK(v_scales.size(3) == v_scale_dim) << "v_scales head_dim mismatch";
-  }
-  TVM_FFI_ICHECK(cache_num_heads == num_heads) << "cache num_heads mismatch";
-  TVM_FFI_ICHECK(block_tables.size(1) * page_size >= max_seq_len)
+  TVM_FFI_ICHECK(block_tables.size(0) == batch_size) << "block_tables batch_size mismatch";
+  TVM_FFI_ICHECK(seq_lens.size(0) == batch_size) << "seq_lens batch_size mismatch";
+
+  const int min_blocks_per_seq = (max_seq_len + page_size - 1) / page_size;
+  TVM_FFI_ICHECK(block_tables.size(1) >= min_blocks_per_seq)
       << "block_tables column count insufficient for max_seq_len";
 
   auto check_cache_shape = [&](TensorView data, TensorView scales, const int packed_dim,
@@ -378,34 +575,127 @@ void nvfp4_paged_kv_dequant(TensorView paged_k_cache, TensorView paged_v_cache, 
   CHECK_INPUT(output_k);
   CHECK_INPUT(output_v);
 
-  const int k_block_size = k_packed_dim < 128 ? k_packed_dim : 128;
-  const int v_block_size = v_packed_dim < 128 ? v_packed_dim : 128;
-  dim3 k_block(k_block_size);
-  dim3 v_block(v_block_size);
-  dim3 grid(batch_size * max_seq_len * num_heads);
+  const int k_vecs_per_head = k_head_dim / 8;
+  const int v_vecs_per_head = v_head_dim / 8;
 
   DISPATCH_DLPACK_IDTYPE_TO_CTYPE(block_tables.dtype(), id_type, [&] {
     DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(output_k.dtype(), out_type, [&] {
-      nvfp4_paged_dequant_kernel<out_type, id_type><<<grid, k_block, 0, stream>>>(
-          static_cast<const uint8_t*>(paged_k_cache.data_ptr()),
-          static_cast<const uint8_t*>(k_scales.data_ptr()),
-          static_cast<const id_type*>(block_tables.data_ptr()),
-          static_cast<const int32_t*>(seq_lens.data_ptr()),
-          static_cast<const float*>(k_global_scale.data_ptr()),
-          static_cast<out_type*>(output_k.data_ptr()), batch_size, max_seq_len,
-          block_tables.size(1), num_pages, page_size, num_heads, k_head_dim, k_stride_page,
-          k_stride_n, k_stride_h, k_scale_stride_page, k_scale_stride_n, k_scale_stride_h);
-      FLASHINFER_CUDA_CHECK(cudaGetLastError());
-      nvfp4_paged_dequant_kernel<out_type, id_type><<<grid, v_block, 0, stream>>>(
-          static_cast<const uint8_t*>(paged_v_cache.data_ptr()),
-          static_cast<const uint8_t*>(v_scales.data_ptr()),
-          static_cast<const id_type*>(block_tables.data_ptr()),
-          static_cast<const int32_t*>(seq_lens.data_ptr()),
-          static_cast<const float*>(v_global_scale.data_ptr()),
-          static_cast<out_type*>(output_v.data_ptr()), batch_size, max_seq_len,
-          block_tables.size(1), num_pages, page_size, num_heads, v_head_dim, v_stride_page,
-          v_stride_n, v_stride_h, v_scale_stride_page, v_scale_stride_n, v_scale_stride_h);
-      FLASHINFER_CUDA_CHECK(cudaGetLastError());
+      if (k_head_dim == v_head_dim) {
+        const int threads_per_tok = num_heads * k_vecs_per_head;
+        const int block_size = (threads_per_tok <= 128) ? 128 : 256;
+        const int tokens_per_block =
+            (k_vecs_per_head <= block_size && threads_per_tok <= block_size)
+                ? (block_size / threads_per_tok)
+                : 1;
+        const int head_blocks =
+            (k_vecs_per_head <= block_size) ? 1 : (num_heads <= 65535 ? num_heads : 0);
+
+        if (batch_size <= 65535 && head_blocks > 0) {
+          const int token_blocks = (max_seq_len + tokens_per_block - 1) / tokens_per_block;
+          dim3 grid(token_blocks, head_blocks, batch_size);
+          if (block_size == 128) {
+            nvfp4_paged_dequant_fused_kv_3d_kernel<out_type, id_type, 128>
+                <<<grid, 128, 0, stream>>>(
+                    static_cast<const uint8_t*>(paged_k_cache.data_ptr()),
+                    static_cast<const uint8_t*>(paged_v_cache.data_ptr()),
+                    static_cast<const uint8_t*>(k_scales.data_ptr()),
+                    static_cast<const uint8_t*>(v_scales.data_ptr()),
+                    static_cast<const id_type*>(block_tables.data_ptr()),
+                    static_cast<const int32_t*>(seq_lens.data_ptr()),
+                    static_cast<const float*>(k_global_scale.data_ptr()),
+                    static_cast<const float*>(v_global_scale.data_ptr()),
+                    static_cast<out_type*>(output_k.data_ptr()),
+                    static_cast<out_type*>(output_v.data_ptr()), max_seq_len, block_tables.size(1),
+                    num_pages, page_size, num_heads, k_head_dim, k_vecs_per_head, tokens_per_block,
+                    k_stride_page, k_stride_n, k_stride_h, v_stride_page, v_stride_n, v_stride_h,
+                    k_scale_stride_page, k_scale_stride_n, k_scale_stride_h, v_scale_stride_page,
+                    v_scale_stride_n, v_scale_stride_h);
+          } else {
+            nvfp4_paged_dequant_fused_kv_3d_kernel<out_type, id_type, 256>
+                <<<grid, 256, 0, stream>>>(
+                    static_cast<const uint8_t*>(paged_k_cache.data_ptr()),
+                    static_cast<const uint8_t*>(paged_v_cache.data_ptr()),
+                    static_cast<const uint8_t*>(k_scales.data_ptr()),
+                    static_cast<const uint8_t*>(v_scales.data_ptr()),
+                    static_cast<const id_type*>(block_tables.data_ptr()),
+                    static_cast<const int32_t*>(seq_lens.data_ptr()),
+                    static_cast<const float*>(k_global_scale.data_ptr()),
+                    static_cast<const float*>(v_global_scale.data_ptr()),
+                    static_cast<out_type*>(output_k.data_ptr()),
+                    static_cast<out_type*>(output_v.data_ptr()), max_seq_len, block_tables.size(1),
+                    num_pages, page_size, num_heads, k_head_dim, k_vecs_per_head, tokens_per_block,
+                    k_stride_page, k_stride_n, k_stride_h, v_stride_page, v_stride_n, v_stride_h,
+                    k_scale_stride_page, k_scale_stride_n, k_scale_stride_h, v_scale_stride_page,
+                    v_scale_stride_n, v_scale_stride_h);
+          }
+          FLASHINFER_CUDA_CHECK(cudaGetLastError());
+          return true;
+        }
+      }
+
+      // Split K/V launch when k_head_dim != v_head_dim or extreme batch_size > 65535.
+      auto launch_single = [&](const TensorView& cache, const TensorView& scales,
+                               const TensorView& gscale, const TensorView& out, const int head_dim,
+                               const int vecs_per_head, const int64_t sp, const int64_t sn,
+                               const int64_t sh, const int64_t ssp, const int64_t ssn,
+                               const int64_t ssh) {
+        const int threads_per_tok = num_heads * vecs_per_head;
+        const int block_size = (threads_per_tok <= 128) ? 128 : 256;
+        const int tokens_per_block =
+            (vecs_per_head <= block_size && threads_per_tok <= block_size)
+                ? (block_size / threads_per_tok)
+                : 1;
+        const int head_blocks = (vecs_per_head <= block_size) ? 1 : num_heads;
+
+        if (batch_size <= 65535 && head_blocks <= 65535) {
+          const int token_blocks = (max_seq_len + tokens_per_block - 1) / tokens_per_block;
+          dim3 grid(token_blocks, head_blocks, batch_size);
+          if (block_size == 128) {
+            nvfp4_paged_dequant_single_3d_kernel<out_type, id_type, 128>
+                <<<grid, 128, 0, stream>>>(
+                    static_cast<const uint8_t*>(cache.data_ptr()),
+                    static_cast<const uint8_t*>(scales.data_ptr()),
+                    static_cast<const id_type*>(block_tables.data_ptr()),
+                    static_cast<const int32_t*>(seq_lens.data_ptr()),
+                    static_cast<const float*>(gscale.data_ptr()),
+                    static_cast<out_type*>(out.data_ptr()), max_seq_len, block_tables.size(1),
+                    num_pages, page_size, num_heads, head_dim, vecs_per_head, tokens_per_block, sp,
+                    sn, sh, ssp, ssn, ssh);
+          } else {
+            nvfp4_paged_dequant_single_3d_kernel<out_type, id_type, 256>
+                <<<grid, 256, 0, stream>>>(
+                    static_cast<const uint8_t*>(cache.data_ptr()),
+                    static_cast<const uint8_t*>(scales.data_ptr()),
+                    static_cast<const id_type*>(block_tables.data_ptr()),
+                    static_cast<const int32_t*>(seq_lens.data_ptr()),
+                    static_cast<const float*>(gscale.data_ptr()),
+                    static_cast<out_type*>(out.data_ptr()), max_seq_len, block_tables.size(1),
+                    num_pages, page_size, num_heads, head_dim, vecs_per_head, tokens_per_block, sp,
+                    sn, sh, ssp, ssn, ssh);
+          }
+        } else {
+          const int64_t total_rows =
+              static_cast<int64_t>(batch_size) * static_cast<int64_t>(max_seq_len) * num_heads;
+          nvfp4_paged_dequant_single_1d_kernel<out_type, id_type, 256>
+              <<<static_cast<unsigned int>(total_rows), 256, 0, stream>>>(
+                  static_cast<const uint8_t*>(cache.data_ptr()),
+                  static_cast<const uint8_t*>(scales.data_ptr()),
+                  static_cast<const id_type*>(block_tables.data_ptr()),
+                  static_cast<const int32_t*>(seq_lens.data_ptr()),
+                  static_cast<const float*>(gscale.data_ptr()),
+                  static_cast<out_type*>(out.data_ptr()), batch_size, max_seq_len,
+                  block_tables.size(1), num_pages, page_size, num_heads, head_dim, vecs_per_head,
+                  sp, sn, sh, ssp, ssn, ssh);
+        }
+        FLASHINFER_CUDA_CHECK(cudaGetLastError());
+      };
+
+      launch_single(paged_k_cache, k_scales, k_global_scale, output_k, k_head_dim, k_vecs_per_head,
+                    k_stride_page, k_stride_n, k_stride_h, k_scale_stride_page, k_scale_stride_n,
+                    k_scale_stride_h);
+      launch_single(paged_v_cache, v_scales, v_global_scale, output_v, v_head_dim, v_vecs_per_head,
+                    v_stride_page, v_stride_n, v_stride_h, v_scale_stride_page, v_scale_stride_n,
+                    v_scale_stride_h);
       return true;
     });
     return true;
