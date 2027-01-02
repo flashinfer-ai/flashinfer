@@ -16,10 +16,11 @@ def _run_collectively(fn, *, rank: int, world_size: int, process_group=None):
     """Run rank-local reference work and propagate any failure across all EP ranks."""
     if world_size <= 1:
         return fn()
-    result, error = None, None
+    result, error, local_exc = None, None, None
     try:
         result = fn()
     except Exception as exc:
+        local_exc = exc
         error = f"rank {rank}: {type(exc).__name__}: {exc}"
     errors = [None] * world_size
     dist.all_gather_object(errors, error, group=process_group)
@@ -27,7 +28,7 @@ def _run_collectively(fn, *, rank: int, world_size: int, process_group=None):
         failures = [err for err in errors if err is not None]
         raise RuntimeError(
             f"MegaMoE sampled reference failed on EP ranks: {failures}"
-        )
+        ) from local_exc
     return result
 
 

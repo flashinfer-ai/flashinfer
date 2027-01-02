@@ -99,6 +99,7 @@ def _rank_worker(rank: int, directory: str) -> None:
                 return torch.full((rows, hidden), val, dtype=torch.float32)
 
             err_msg = None
+            cause_type = None
             expected_sum = None
             with patch.object(
                 correctness, "compute_megamoe_reference_block_scaled", fake_ref
@@ -113,18 +114,33 @@ def _rank_worker(rank: int, directory: str) -> None:
                     expected_sum = float(expected.float().mean().item())
                 except RuntimeError as exc:
                     err_msg = str(exc)
+                    if exc.__cause__ is not None:
+                        cause_type = type(exc.__cause__).__name__
 
-            rec = {"mode": mode, "error": err_msg, "mean": expected_sum}
+            rec = {
+                "mode": mode,
+                "error": err_msg,
+                "cause": cause_type,
+                "mean": expected_sum,
+            }
             peers = [None, None]
             dist.all_gather_object(peers, rec)
             assert [p["error"] for p in peers] == [err_msg, err_msg]
             if mode == "healthy":
                 assert err_msg is None
+                assert cause_type is None
                 assert expected_sum == pytest.approx(3.5)
             else:
                 assert err_msg is not None
                 assert "MegaMoE sampled reference failed on EP ranks" in err_msg
                 assert "rank 1:" in err_msg
+                if rank == 1:
+                    expected_cause = (
+                        "KeyError" if mode == "routed_source0_fail" else "RuntimeError"
+                    )
+                    assert cause_type == expected_cause
+                else:
+                    assert cause_type is None
             records.append(rec)
         (out_dir / f"rank-{rank}.json").write_text(json.dumps(records, indent=2))
     finally:
