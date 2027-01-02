@@ -194,6 +194,8 @@ def _run_case(c, **overrides):
     "n,lens,H,dtype",
     [
         (3, (96, 160, 64), 2, torch.bfloat16),
+        (3, (192,), 1, torch.bfloat16),
+        (3, (193,), 1, torch.bfloat16),
         (3, (1, 65, 200), 2, torch.float16),
         (1, (64, 33), 2, torch.bfloat16),
         (3, (64,), 2, torch.float16),
