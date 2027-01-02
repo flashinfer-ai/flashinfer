@@ -79,6 +79,15 @@ def _mxfp4(t):
     ).reshape(shape)
 
 
+def _fp8_combine(t):
+    """The ``combine_dtype="fp8"`` rule: FP8 E4M3 with one fp32 scale (amax / 448) per 128 cols."""
+    groups = t.float().reshape(*t.shape[:-1], -1, 128)
+    amax = groups.abs().amax(-1, keepdim=True)
+    scale = torch.where(amax > 0, amax / 448.0, torch.ones_like(amax))
+    q = (groups / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return (q.float() * scale).reshape_as(t)
+
+
 def _effective_routes(idx, experts):
     """The kernel's view of top-k ids: out-of-range ids and repeats of an earlier slot of the same
     token are masked (-1), like an explicit -1."""
@@ -110,6 +119,7 @@ def _reference(
     capacity,
     quantize=True,
     activation="mxfp8",
+    combine_dtype="bf16",
 ):
     quant = _mxfp4 if activation == "mxfp4" else _mxfp8
     all_x = _gather_padded(x, capacity)
@@ -132,7 +142,11 @@ def _reference(
         gate, up = intermediate.chunk(2, dim=-1)
         hidden = torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10)
         hidden = quant(hidden) if quantize else hidden
-        down = (hidden @ w2[expert].T).to(torch.bfloat16).float()
+        down = hidden @ w2[expert].T
+        if combine_dtype == "fp8":
+            down = _fp8_combine(down)
+        else:
+            down = down.to(torch.bfloat16).float()
         routes[rows, slots] = down * all_weights[rows, slots, None]
     dist.all_reduce(routes)
     result = routes.sum(1).to(torch.bfloat16)
@@ -213,6 +227,7 @@ def _layer(args, rank, experts, raw1, raw2, nosync=True, quantize_input=True):
             transport=args.transport,
             tokens_per_item=args.tokens_per_item,
             activation=args.activation,
+            combine_dtype=args.combine_dtype,
         )
         if nosync
         else None,
@@ -327,6 +342,7 @@ def _worker(rank, args, init_method=None):
         y_alone = alone.forward(t) if with_alone else None
         torch.cuda.synchronize()
         if nosync:
+            active_combine = layer.nosync._workspace.active_combine_dtype(m_all)
             expected = _reference(
                 x.float(),
                 ref_idx,
@@ -337,6 +353,7 @@ def _worker(rank, args, init_method=None):
                 epr,
                 args.capacity,
                 activation=args.activation,
+                combine_dtype=active_combine,
             )
             exact = _reference(
                 x.float(), ref_idx, routing, ref1, ref2, rank, epr, args.capacity, False
@@ -347,6 +364,9 @@ def _worker(rank, args, init_method=None):
             assert layer.last_call_nosync == nosync, (m_all, nosync)
             if nosync:
                 assert layer.nosync._kernel.protocol_error(layer.nosync._workspace) == 0
+                assert (
+                    layer.nosync._workspace.last_call_combine_dtype == active_combine
+                ), (m_all, active_combine)
             assert y.shape == (m, h) and torch.isfinite(y).all()
             if not nosync:
                 assert torch.equal(y, y_alone), (
@@ -457,6 +477,7 @@ def _args(**overrides):
         transport="p2p",
         tokens_per_item=None,
         activation="mxfp8",
+        combine_dtype="bf16",
         uneven=False,
         fallback="cake",
         default_knobs=False,
@@ -1025,7 +1046,9 @@ def _standalone_worker(rank, args, init_method):
                 intermediate_size=ih,
                 top_k=topk,
                 swiglu_limit=10.0,
+                transport=args.transport,
                 activation=args.activation,
+                combine_dtype=args.combine_dtype,
                 tokens_per_item=args.tokens_per_item,
                 input_scale=_INPUT_SCALE,
                 inter_scale=_INTER_SCALE,
@@ -1048,14 +1071,20 @@ def _standalone_worker(rank, args, init_method):
             all_idx[r * args.capacity + rows : (r + 1) * args.capacity] = -1
         all_x = quantize(all_x, _INPUT_SCALE)
         routes = torch.zeros((*all_idx.shape, h), device="cuda", dtype=torch.float32)
+        active_combine = layer._ensure_workspace().active_combine_dtype(m)
         for expert in range(epr):
             rows, slots = torch.where(all_idx == rank * epr + expert)
             if rows.numel() == 0:
                 continue
             gate, up = (all_x[rows] @ ref1[expert].T).chunk(2, dim=-1)
             inter = torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10)
-            down = (quantize(inter, _INTER_SCALE) @ ref2[expert].T).to(torch.bfloat16)
-            routes[rows, slots] = down.float() * all_w[rows, slots, None]
+            down = quantize(inter, _INTER_SCALE) @ ref2[expert].T
+            down = (
+                _fp8_combine(down)
+                if active_combine == "fp8"
+                else down.to(torch.bfloat16).float()
+            )
+            routes[rows, slots] = down * all_w[rows, slots, None]
         dist.all_reduce(routes)
         expected = routes.sum(1).to(torch.bfloat16)[
             rank * args.capacity : rank * args.capacity + m
@@ -1064,6 +1093,7 @@ def _standalone_worker(rank, args, init_method):
             y = layer.forward(t)
             torch.cuda.synchronize()
             assert layer._kernel.protocol_error(layer._workspace) == 0
+            assert layer._workspace.last_call_combine_dtype == active_combine
             assert y.shape == (m, h) and torch.isfinite(y).all()
             relative_l2 = _rel(y, expected)
             assert relative_l2 < 5e-3, (args.activation, m, relative_l2)
@@ -1358,6 +1388,61 @@ def test_sm120_nosync_off_for_unsupported_geometry():
         torch.multiprocessing.spawn(_geometry_worker, args=(2, init_method), nprocs=2)
 
 
+def test_sm120_nosync_combine_dtype_auto_and_alias():
+    """Unit check for combine_dtype='auto' crossover math, layout sizing, and comb_dtype alias."""
+    from flashinfer.moe_ep import (
+        NosyncOptions,
+        Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig,
+    )
+    from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_nosync.workspace import (
+        auto_fp8_min_tokens,
+        comb_row_bytes,
+    )
+
+    assert auto_fp8_min_tokens(288, 1, 8, 4096, 2048) is None
+    assert auto_fp8_min_tokens(288, 8, 8, 4096, 2048) == 56  # EP8 GLM-5.3-Flash
+    assert auto_fp8_min_tokens(384, 8, 6, 5120, 2304) == 111  # EP8 DSV4.1-Flash
+    assert auto_fp8_min_tokens(288, 16, 8, 4096, 2048) == 28  # EP16 GLM-5.3-Flash
+    assert auto_fp8_min_tokens(384, 16, 6, 5120, 2304) == 56  # EP16 DSV4.1-Flash
+    assert comb_row_bytes(4096, "bf16") == 8192
+    assert comb_row_bytes(4096, "auto") == 8192
+    assert comb_row_bytes(4096, "fp8") == 4224
+
+    with pytest.warns(DeprecationWarning, match="comb_dtype"):
+        cfg = Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig(
+            intermediate_size=2048, top_k=8, comb_dtype="auto"
+        )
+    assert cfg.combine_dtype == "auto"
+
+    with pytest.warns(DeprecationWarning, match="comb_dtype"):
+        opt = NosyncOptions(comb_dtype="fp8")
+    assert opt.combine_dtype == "fp8"
+
+
+@pytest.mark.parametrize("combine_dtype", ["fp8", "auto"])
+@pytest.mark.parametrize("transport", ["p2p", "nic"])
+@pytest.mark.gpu_resources(count=4)
+def test_sm120_nosync_combine_dtype(combine_dtype, transport):
+    """FP8 and dynamic 'auto' combine across P2P and GIN, alternating BF16 and FP8 calls on
+    the same symmetric workspace (eager reuse + CUDA graph capture)."""
+    if transport == "nic" and not _NIC:
+        pytest.skip("set FLASHINFER_TEST_MEGAMOE_SM120_NIC=1 on a GIN-capable host")
+    if not _sm120_gpus(4):
+        pytest.skip("requires 4 SM120 GPUs")
+    # Default EP4 test shape (hidden=512, ih=256, E=256, topk=6) has auto_fp8_min_tokens=17:
+    # tokens alternate across the crossover so both BF16 (8, 16) and FP8 (17, 64) share one workspace.
+    _run(
+        _args(
+            ep=4,
+            tokens=[1, 8, 64, 16, 17, 8, 128],
+            transport=transport,
+            combine_dtype=combine_dtype,
+            uneven=True,
+            tokens_per_expert=32,
+        )
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--ep", type=int, choices=[2, 4, 8], default=4)
@@ -1379,6 +1464,9 @@ if __name__ == "__main__":
         "--tokens-per-item", type=int, choices=[8, 16, 24, 32, 64], default=None
     )
     parser.add_argument("--activation", choices=["mxfp8", "mxfp4"], default="mxfp8")
+    parser.add_argument(
+        "--combine-dtype", choices=["bf16", "fp8", "auto"], default="bf16"
+    )
     parser.add_argument("--uneven", action="store_true")
     parser.add_argument("--default-knobs", action="store_true")
     parser.add_argument("--epoch-start", type=int, default=None)

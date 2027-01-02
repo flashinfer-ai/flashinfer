@@ -42,6 +42,10 @@ _AUTO_P2P_COMM_WEIGHT_RATIO = 0.037
 _AUTO_P2P_DISPATCH_BYTES = 6 << 20
 _AUTO_ALL_GIN_P2P_BYTES = 1 << 20
 _AUTO_ALL_GIN_NIC_BYTES = 13 << 19
+# Dimensionless crossover for combine_dtype="auto": switch from lossless BF16 to FP8 E4M3
+# combine partials once bf16_comb_bytes / weight_bytes >= 0.008 (calibrated across EP8 P2P,
+# EP8 hybrid auto, and EP16 auto on RTX 6000D).
+_AUTO_FP8_COMB_WEIGHT_RATIO = 0.008
 
 
 def counter_ints(wide: bool = False) -> int:
@@ -84,14 +88,35 @@ def pool_row_bytes(hidden: int, activation: str = "mxfp8") -> int:
     )
 
 
-def comb_row_bytes(hidden: int, comb_dtype: str = "bf16", align128: bool = True) -> int:
-    """Byte stride of one combine partial row (kernel: comb_row_bytes)."""
-    if comb_dtype == "bf16":
+def comb_row_bytes(
+    hidden: int, combine_dtype: str = "bf16", align128: bool = True
+) -> int:
+    """Byte stride of one combine partial row (kernel: comb_row_bytes).
+
+    For ``"auto"``, returns the BF16 stride so one symmetric buffer accommodates both BF16
+    and FP8 combine modules without reallocation."""
+    if combine_dtype != "fp8":
         return hidden * 2
     scale_bytes = (hidden // 128) * 4
     if align128:
         return _align(hidden + scale_bytes, 128)
     return hidden + _align(scale_bytes, 16)
+
+
+def auto_fp8_min_tokens(
+    num_experts: int,
+    world_size: int,
+    top_k: int,
+    hidden: int,
+    intermediate: int,
+) -> int | None:
+    """Smallest uniform token count per rank where ``combine_dtype="auto"`` switches from
+    lossless BF16 to FP8 E4M3 combine partials (``None`` for single-rank)."""
+    if world_size <= 1:
+        return None
+    weight_bytes = (num_experts // world_size) * (3 * hidden * intermediate) // 2
+    comb_per_tok = top_k * hidden * 2
+    return max(1, math.ceil(_AUTO_FP8_COMB_WEIGHT_RATIO * weight_bytes / comb_per_tok))
 
 
 def buffer_layout(
@@ -104,7 +129,7 @@ def buffer_layout(
     gin: bool = False,
     wide: bool = False,
     activation: str = "mxfp8",
-    comb_dtype: str = "bf16",
+    combine_dtype: str = "bf16",
 ) -> list[int]:
     """Byte offsets of the symmetric buffer, in the order the binding reads them:
     [total, x, x_sf, topk_idx, topk_weights, pool, recv_flag, comb, comb_flag, route,
@@ -116,10 +141,10 @@ def buffer_layout(
     rows = ranks * ps
     inter_rows = rows + epr * 64
     row_bytes = pool_row_bytes(hidden, activation)
-    comb_rb = comb_row_bytes(hidden, comb_dtype, align128=True)
+    comb_rb = comb_row_bytes(hidden, combine_dtype, align128=True)
     p2p_comb_s_bytes = (
         ranks * capacity * topk * _align(hidden // 128, 4) * 4
-        if comb_dtype != "bf16"
+        if combine_dtype != "bf16"
         else 0
     )
     sizes = (
@@ -165,14 +190,14 @@ def kernel_module(
     gin_type: int | None = None,
     wide: bool = False,
     activation: str = "mxfp8",
-    comb_dtype: str = "bf16",
+    combine_dtype: str = "bf16",
 ) -> Any:
     """The kernel's JIT module: P2P only, or with GIN pairs for one NCCL GIN backend; ``wide``
-    for groups of 9 to 32 ranks; one build per (activation, comb_dtype) format."""
+    for groups of 9 to 32 ranks; one build per (activation, combine_dtype) format."""
     from .......jit.megamoe import gen_megamoe_sm120_mxfp4_module
 
     return gen_megamoe_sm120_mxfp4_module(
-        fast_math, gin_type, wide, activation, comb_dtype
+        fast_math, gin_type, wide, activation, combine_dtype
     ).build_and_load()
 
 
@@ -213,7 +238,7 @@ class NosyncWorkspace:
         transport: str | tuple[int, ...],
         fast_math: bool,
         activation: str = "mxfp8",
-        comb_dtype: str = "bf16",
+        combine_dtype: str = "bf16",
     ) -> None:
         if isinstance(transport, tuple):  # per-pair table (config.py): 1 P2P, 2 GIN
             if len(transport) != world_size * world_size:
@@ -232,7 +257,7 @@ class NosyncWorkspace:
         self.hidden = hidden
         self.intermediate = intermediate
         self.activation = activation
-        self.comb_dtype = comb_dtype
+        self.combine_dtype = combine_dtype
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.staged_rows = 0
         self.compile_tokens_per_rank: int | None = None
@@ -240,6 +265,8 @@ class NosyncWorkspace:
         self._p2p_ws: NosyncWorkspace | None = None
         self._p2p_max_t = 0
         self._all_gin_min_t = 0
+        self._fp8_min_t = self._resolve_fp8_min_tokens()
+        self.last_call_combine_dtype = "fp8" if combine_dtype == "fp8" else "bf16"
         self.gin: list[
             int
         ] = []  # [device ncclDevComm*, ncclWindow_t, GIN rank mask, contexts, max_nic_peers]
@@ -256,7 +283,7 @@ class NosyncWorkspace:
             gin=transport != "p2p",
             wide=wide_build(world_size),
             activation=activation,
-            comb_dtype=comb_dtype,
+            combine_dtype=combine_dtype,
         )
         num_bytes = self.offsets[0]
         if world_size == 1:
@@ -273,12 +300,23 @@ class NosyncWorkspace:
             self.peer_ptrs = [int(p) for p in self._symm_handle.buffer_ptrs]
         else:
             self._init_nccl_window(num_bytes, transport, fast_math)
+        gin_type = self._gin_type if self.gin else None
+        wide = wide_build(world_size)
+        base_combine = "fp8" if combine_dtype == "fp8" else "bf16"
         self.module = kernel_module(
             fast_math,
-            self._gin_type if self.gin else None,
-            wide_build(world_size),
+            gin_type,
+            wide,
             activation,
-            comb_dtype,
+            base_combine,
+        )
+        # In combine_dtype="auto", both BF16 and FP8 modules share the exact same symmetric
+        # buffer, NCCL window, epoch counter, flags, and GIN counters; load the FP8 module
+        # only when the workspace's capacity can reach the crossover.
+        self._fp8_module: Any = (
+            kernel_module(fast_math, gin_type, wide, activation, "fp8")
+            if combine_dtype == "auto" and self._fp8_min_t <= capacity
+            else None
         )
         if world_size > 1:
             torch.distributed.barrier(group=group)
@@ -306,9 +344,33 @@ class NosyncWorkspace:
         )
         self.destroyed = False
 
+    def _resolve_fp8_min_tokens(self) -> int:
+        if self.combine_dtype == "fp8":
+            return 0
+        if self.combine_dtype != "auto":
+            return self.capacity + 1
+        threshold = auto_fp8_min_tokens(
+            self.num_experts,
+            self.world_size,
+            self.top_k,
+            self.hidden,
+            self.intermediate,
+        )
+        return self.capacity + 1 if threshold is None else threshold
+
+    def active_combine_dtype(self, uniform_t: int) -> str:
+        """The concrete combine format (``"bf16"`` or ``"fp8"``) used for a call with ``uniform_t``."""
+        if self.combine_dtype == "fp8" or (
+            self._fp8_module is not None and uniform_t >= self._fp8_min_t
+        ):
+            return "fp8"
+        return "bf16"
+
     def _auto_p2p_max_tokens(self) -> int:
         row_bytes = pool_row_bytes(self.hidden, self.activation)
-        comb_rb = comb_row_bytes(self.hidden, self.comb_dtype, align128=False)
+        # Transport cutoffs sit well above _AUTO_FP8_COMB_WEIGHT_RATIO, so "auto" is already FP8 there.
+        comb_for_cutoff = "bf16" if self.combine_dtype == "bf16" else "fp8"
+        comb_rb = comb_row_bytes(self.hidden, comb_for_cutoff, align128=False)
         comm_per_tok = self.top_k * (row_bytes + comb_rb)
         weight_bytes = (
             (self.num_experts // self.world_size)
@@ -324,7 +386,8 @@ class NosyncWorkspace:
         if p2p_peers <= 0 or max_nic_peers <= 0:
             return 0
         row_bytes = pool_row_bytes(self.hidden, self.activation)
-        comb_rb = comb_row_bytes(self.hidden, self.comb_dtype, align128=False)
+        comb_for_cutoff = "bf16" if self.combine_dtype == "bf16" else "fp8"
+        comb_rb = comb_row_bytes(self.hidden, comb_for_cutoff, align128=False)
         comm_per_tok = self.top_k * (row_bytes + comb_rb)
         p2p_comm_per_tok = comm_per_tok * p2p_peers / float(self.world_size - 1)
         nic_comm_per_tok = comm_per_tok * max_nic_peers / float(self.world_size - 1)
@@ -432,7 +495,7 @@ class NosyncWorkspace:
                         transport="p2p",
                         fast_math=fast_math,
                         activation=self.activation,
-                        comb_dtype=self.comb_dtype,
+                        combine_dtype=self.combine_dtype,
                     )
                     self._p2p_max_t = p2p_tcap
             if 0 < max_nic_peers < ranks - 1:
@@ -484,9 +547,15 @@ class NosyncWorkspace:
                 input_scale,
                 inter_scale,
             )
+            self.last_call_combine_dtype = self._p2p_ws.last_call_combine_dtype
             return
         force_all_gin = self._all_gin_min_t > 0 and uniform_t >= self._all_gin_min_t
-        self.module.megamoe_sm120_mxfp4_fused(
+        use_fp8 = self._fp8_module is not None and uniform_t >= self._fp8_min_t
+        module = self._fp8_module if use_fp8 else self.module
+        self.last_call_combine_dtype = (
+            "fp8" if (self.combine_dtype == "fp8" or use_fp8) else "bf16"
+        )
+        module.megamoe_sm120_mxfp4_fused(
             y,
             x_bf16,
             x_q,
@@ -566,6 +635,7 @@ class NosyncWorkspace:
 
 __all__ = [
     "NosyncWorkspace",
+    "auto_fp8_min_tokens",
     "buffer_layout",
     "comb_row_bytes",
     "kernel_module",

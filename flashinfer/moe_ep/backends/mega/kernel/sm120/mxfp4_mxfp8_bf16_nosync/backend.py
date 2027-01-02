@@ -153,7 +153,7 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
             transport=config.transport,
             fast_math=config.fast_math,
             activation=config.activation,
-            comb_dtype=config.comb_dtype,
+            combine_dtype=config.combine_dtype,
         )
 
     def _workspace_pool_key(self, fleet_params: FleetParams) -> Any:
@@ -173,7 +173,7 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
             config.transport,
             config.fast_math,
             config.activation,
-            config.comb_dtype,
+            config.combine_dtype,
         )
 
     def validate_forward(
