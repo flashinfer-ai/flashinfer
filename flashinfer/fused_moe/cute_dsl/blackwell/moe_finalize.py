@@ -126,6 +126,8 @@ def _ctz_u32(mask, loc=None, ip=None):
 def _ld_global_vec_u32(addr, words: int, evict: bool = False, loc=None, ip=None):
     # Evict-first on 256-bit dead-scratch reads avoids polluting L1/L2 so output
     # write-combining and routing metadata stay resident in L2.
+    # Mark has_side_effects=True so LLVM cannot hoist expert-row loads above
+    # griddepcontrol.wait when PDL is enabled.
     regs = ", ".join(f"${i}" for i in range(words))
     cache = ".L1::no_allocate.L2::evict_first" if evict else ""
     res = llvm.inline_asm(
@@ -133,7 +135,7 @@ def _ld_global_vec_u32(addr, words: int, evict: bool = False, loc=None, ip=None)
         [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
         f"ld.global{cache}.v{words}.u32 {{{regs}}}, [${words}];",
         ",".join(["=r"] * words) + ",l",
-        has_side_effects=False,
+        has_side_effects=True,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
@@ -195,8 +197,19 @@ class _MoeFinalizeKernel:
         self.check_column_bounds = (hidden_size % tile_width) != 0
         self.enable_pdl = enable_pdl
         self.input_is_expanded = input_is_expanded
-        self.use_warp_meta = top_k <= 32
-        self.compact_slots = compact_slots and self.use_warp_meta
+        # Use coalesced warp metadata + shuffle/ballot for sparse EP compaction,
+        # non-PDL prefill (lower register pressure and L1 traffic), or whenever
+        # preloading scalar rows/weights would exceed the 96-reg budget. For
+        # dense PDL decode that fits the budget, scalar broadcast loads complete
+        # before griddepcontrol.wait so batched expert loads issue with zero
+        # post-wait shuffle latency.
+        scalar_reg_est = 2 * top_k + self.words_per_vector * vectors_per_thread * (
+            slot_batch + 2
+        )
+        self.compact_slots = compact_slots and top_k <= 32
+        self.use_warp_meta = top_k <= 32 and (
+            self.compact_slots or not enable_pdl or scalar_reg_est > 96
+        )
         self.use_2d_grid = use_2d_grid and self.hidden_tiles > 1
 
     @cute.jit
@@ -363,48 +376,12 @@ class _MoeFinalizeKernel:
                                 s,
                                 b,
                             )
-            elif cutlass.const_expr(
-                not self.compact_slots
-                and self.slot_batch > 1
-                and self.threads == 32
-                and self.top_k <= 8
-                and self.slot_batch >= self.top_k
-            ):
-                # Small single-batch top-k (decode): pre-shuffle rows/weights so
-                # all expert loads issue back-to-back without SHFL dependencies.
-                rows = cute.make_rmem_tensor((self.top_k,), cutlass.Int32)
-                weights = cute.make_rmem_tensor((self.top_k,), cutlass.Float32)
-                for slot in cutlass.range_constexpr(self.top_k):
-                    rows[slot] = cute.arch.shuffle_sync(my_row, slot)
-                    weights[slot] = cute.arch.shuffle_sync(my_weight, slot)
-                batch_vals = cute.make_rmem_tensor(
-                    (words_per_vec, self.vectors_per_thread, self.top_k),
-                    cutlass.Uint32,
-                )
-                for slot in cutlass.range_constexpr(self.top_k):
-                    if rows[slot] >= zero_i32:
-                        row = (
-                            route_base + slot
-                            if cutlass.const_expr(self.input_is_expanded)
-                            else cutlass.Int64(rows[slot])
-                        )
-                        self._load_row_vectors(
-                            in_base_addr, row, column, batch_vals, slot
-                        )
-                for slot in cutlass.range_constexpr(self.top_k):
-                    if rows[slot] >= zero_i32:
-                        self._accum_row_vectors(
-                            batch_vals,
-                            weights[slot],
-                            accum,
-                            column,
-                            1 if slot == 0 else 0,
-                            zero_i32,
-                            slot,
-                        )
             elif cutlass.const_expr(not self.compact_slots and self.slot_batch > 1):
-                # Dense routing: compile-time unrolled slot batches with on-demand
-                # warp shuffles (saving 2*(top_k-1) regs/thread).
+                # Dense routing with coalesced warp metadata: pre-shuffle each
+                # batch's row indices unconditionally so ptxas issues all
+                # batch_len loads back-to-back, and track validity in one
+                # ballot bitmask so b_rows dies before the FMA loop.
+                valid_mask = _ballot_nonneg(my_row)
                 for slot_base in cutlass.range_constexpr(
                     0, self.top_k, self.slot_batch
                 ):
@@ -417,14 +394,14 @@ class _MoeFinalizeKernel:
                     )
                     b_rows = cute.make_rmem_tensor((batch_len,), cutlass.Int32)
                     for b in cutlass.range_constexpr(batch_len):
+                        b_rows[b] = cute.arch.shuffle_sync(my_row, slot_base + b)
+                    for b in cutlass.range_constexpr(batch_len):
                         slot: cutlass.Constexpr[int] = slot_base + b
-                        r_val = cute.arch.shuffle_sync(my_row, slot)
-                        b_rows[b] = r_val
-                        if r_val >= zero_i32:
+                        if b_rows[b] >= zero_i32:
                             row = (
                                 route_base + slot
                                 if cutlass.const_expr(self.input_is_expanded)
-                                else cutlass.Int64(r_val)
+                                else cutlass.Int64(b_rows[b])
                             )
                             self._load_row_vectors(
                                 in_base_addr, row, column, batch_vals, b
@@ -432,7 +409,9 @@ class _MoeFinalizeKernel:
                     for b in cutlass.range_constexpr(batch_len):
                         slot: cutlass.Constexpr[int] = slot_base + b
                         w = cute.arch.shuffle_sync(my_weight, slot)
-                        if b_rows[b] >= zero_i32:
+                        if (valid_mask & cutlass.Uint32(1 << slot)) != cutlass.Uint32(
+                            0
+                        ):
                             self._accum_row_vectors(
                                 batch_vals,
                                 w,
@@ -502,7 +481,8 @@ class _MoeFinalizeKernel:
                                     -1,
                                 )
         else:
-            # Fallback for top_k > 32: scalar metadata load.
+            # Scalar metadata preload (dense PDL decode within register budget
+            # and top_k > 32 fallback): all routing reads issue before PDL wait.
             rows = cute.make_rmem_tensor((self.top_k,), cutlass.Int32)
             weights = cute.make_rmem_tensor((self.top_k,), cutlass.Float32)
             for slot in cutlass.range_constexpr(self.top_k):
@@ -512,26 +492,61 @@ class _MoeFinalizeKernel:
             if cutlass.const_expr(do_pdl_wait):
                 cute.arch.griddepcontrol_wait()
 
-            vec_vals = cute.make_rmem_tensor(
-                (words_per_vec, self.vectors_per_thread), cutlass.Uint32
-            )
-            for slot in cutlass.range_constexpr(self.top_k):
-                if rows[slot] >= zero_i32:
-                    row = (
-                        route_base + slot
-                        if cutlass.const_expr(self.input_is_expanded)
-                        else cutlass.Int64(rows[slot])
+            if cutlass.const_expr(self.slot_batch > 1):
+                for slot_base in cutlass.range_constexpr(
+                    0, self.top_k, self.slot_batch
+                ):
+                    batch_len: cutlass.Constexpr[int] = min(
+                        self.slot_batch, self.top_k - slot_base
                     )
-                    self._load_row_vectors(in_base_addr, row, column, vec_vals, -1)
-                    self._accum_row_vectors(
-                        vec_vals,
-                        weights[slot],
-                        accum,
-                        column,
-                        1 if slot == 0 else 0,
-                        zero_i32,
-                        -1,
+                    batch_vals = cute.make_rmem_tensor(
+                        (words_per_vec, self.vectors_per_thread, batch_len),
+                        cutlass.Uint32,
                     )
+                    for b in cutlass.range_constexpr(batch_len):
+                        slot: cutlass.Constexpr[int] = slot_base + b
+                        if rows[slot] >= zero_i32:
+                            row = (
+                                route_base + slot
+                                if cutlass.const_expr(self.input_is_expanded)
+                                else cutlass.Int64(rows[slot])
+                            )
+                            self._load_row_vectors(
+                                in_base_addr, row, column, batch_vals, b
+                            )
+                    for b in cutlass.range_constexpr(batch_len):
+                        slot: cutlass.Constexpr[int] = slot_base + b
+                        if rows[slot] >= zero_i32:
+                            self._accum_row_vectors(
+                                batch_vals,
+                                weights[slot],
+                                accum,
+                                column,
+                                1 if slot == 0 else 0,
+                                zero_i32,
+                                b,
+                            )
+            else:
+                vec_vals = cute.make_rmem_tensor(
+                    (words_per_vec, self.vectors_per_thread), cutlass.Uint32
+                )
+                for slot in cutlass.range_constexpr(self.top_k):
+                    if rows[slot] >= zero_i32:
+                        row = (
+                            route_base + slot
+                            if cutlass.const_expr(self.input_is_expanded)
+                            else cutlass.Int64(rows[slot])
+                        )
+                        self._load_row_vectors(in_base_addr, row, column, vec_vals, -1)
+                        self._accum_row_vectors(
+                            vec_vals,
+                            weights[slot],
+                            accum,
+                            column,
+                            1 if slot == 0 else 0,
+                            zero_i32,
+                            -1,
+                        )
 
         out_values = cute.make_rmem_tensor((words_per_vec,), cutlass.Uint32)
         for vector in cutlass.range_constexpr(self.vectors_per_thread):
@@ -609,9 +624,10 @@ class _MoeFinalizeKernel:
             tidx,
             self.enable_pdl,
         )
-
-        if cutlass.const_expr(self.enable_pdl):
-            cute.arch.griddepcontrol_launch_dependents()
+        # Terminal MoE kernel: keep use_pdl + griddepcontrol_wait() to overlap
+        # metadata prefetch with FC2, and omit a trailing
+        # griddepcontrol_launch_dependents() right before ret (zero overlap,
+        # while triggering a ptxas SM10x pass that breaks batched LDG hoisting).
 
 
 def _select_finalize_config(
@@ -621,7 +637,6 @@ def _select_finalize_config(
     sm_count: int,
     expected_active_slots: int | None = None,
     align_32: bool = False,
-    enable_pdl: bool = False,
 ) -> tuple[int, int, int, int, bool]:
     """Choose (threads, vectors_per_thread, slot_batch, vector_bits, compact_slots)."""
     is_sparse = (
@@ -643,10 +658,7 @@ def _select_finalize_config(
         # all-masked tokens when slot_batch < top_k.
         compact = is_sparse and slot_batch < top_k
         if num_tokens * tiles_128_w1 < sm_target:
-            # With PDL enabled on high-top-k dense workloads, 2-warp CTAs avoid
-            # single-warp griddepcontrol_wait scheduling stalls.
-            threads = 64 if (enable_pdl and not compact and top_k >= 16) else 32
-            return threads, 1, slot_batch, 64, compact
+            return 32, 1, slot_batch, 64, compact
         tiles_128_w2 = (hidden_size + 511) // 512
         threads = (
             64 if num_tokens > 16 and num_tokens * tiles_128_w2 >= sm_count else 32
@@ -684,7 +696,16 @@ def _select_finalize_config(
         ):
             slot_batch = min(top_k, 4) if top_k <= 32 else 1
             return 64, 1, slot_batch, 256, is_sparse and slot_batch < top_k
-        slot_batch = min(top_k, 8 if num_tokens <= 256 else 4) if top_k <= 32 else 1
+        slot_batch = (
+            min(
+                top_k,
+                8
+                if (num_tokens <= 256 or (num_tokens <= 512 and not is_sparse))
+                else 4,
+            )
+            if top_k <= 32
+            else 1
+        )
         threads = 128 if hidden_size % 1024 == 0 else 64
         return threads, 1, slot_batch, 128, is_sparse and slot_batch < top_k
 
@@ -737,13 +758,20 @@ def _select_finalize_config(
 
     # Very sparse EP (exp_active <= 1), huge prefill (> 4096), or unknown
     # density: minimize CTA count and per-CTA metadata overhead with wide
-    # 256-bit tiles (1 CTA/token at H<=4096, 2 CTAs/token at H=7168).
+    # 256-bit exact 1-CTA/token tiles within the register budget (24 regs/vec:
+    # 16 accum + 8 load buffer), falling back to 2-CTA tiles for wider H.
     if can_256:
         for threads in (64, 128):
             unit = threads * 16
             if hidden_size % unit == 0:
                 v = hidden_size // unit
                 if 1 <= v <= 2:
+                    return threads, v, 1, 256, is_sparse
+        for threads in (128, 64):
+            unit = threads * 16
+            if hidden_size % unit == 0:
+                v = hidden_size // unit
+                if v >= 1 and 24 * v <= 128:
                     return threads, v, 1, 256, is_sparse
         if hidden_size >= 4096:
             return 128, 2, 1, 256, is_sparse
@@ -837,19 +865,19 @@ def moe_unpermute(
             sm_count,
             expected_active_slots,
             align_32=align_32,
-            enable_pdl=enable_pdl,
         )
     )
-    # On large multi-wave grids, launching thousands of finalize CTAs as a PDL
-    # secondary grid incurs griddepcontrol_wait serialization that outweighs
-    # the ~1-2us metadata prefetch overlap. Gate PDL on CTA count vs SM count.
+    # On multi-wave grids exceeding ~1 resident wave (~6 CTAs/SM at 64-96
+    # regs/thread), launching finalize as a PDL secondary grid incurs
+    # griddepcontrol_wait serialization and disables coalesced warp metadata
+    # prefetch, outweighing the ~0.5-1us launch overlap.
     tile_width = threads * (vector_bits // 16) * vectors_per_thread
     hidden_tiles = (hidden_size + tile_width - 1) // tile_width
     use_2d_grid = hidden_tiles > 1 and num_tokens <= _MAX_GRID_Y
     effective_pdl = (
         enable_pdl
         and num_tokens <= _MAX_GRID_Y
-        and num_tokens * hidden_tiles <= sm_count * 16
+        and num_tokens * hidden_tiles <= sm_count * 6
     )
     ptr_align = vector_bits // 8
     dev_idx = output.device.index

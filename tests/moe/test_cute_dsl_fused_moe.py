@@ -1437,6 +1437,74 @@ class TestKernelInputValidation:
         assert torch.equal(s_g[:num_tokens], ref_g[:num_tokens])
         assert torch.equal(s_fin, ref_fin)
 
+    def test_moe_unpermute_large_grid_and_high_topk(self):
+        if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+            pytest.skip("Blackwell moe_unpermute requires SM100 or SM103")
+        from flashinfer.fused_moe.cute_dsl.blackwell import moe_finalize
+        from tests.moe.test_helpers.cute_dsl_moe_swap_ab_reference import (
+            combine_routes,
+        )
+
+        device = torch.device("cuda")
+        torch.manual_seed(0)
+
+        # 1D-grid fallback: num_tokens > 65535 with hidden_tiles > 1 (H=1536 -> tile_width=1024, 2 tiles).
+        num_tokens, hidden_size, top_k = 65537, 1536, 2
+        pool_rows = 128
+        permuted_in = torch.randn(
+            (pool_rows, hidden_size), dtype=torch.bfloat16, device=device
+        )
+        mapping = torch.randint(
+            -1, pool_rows, (num_tokens, top_k), dtype=torch.int32, device=device
+        )
+        mapping[-1, :] = -1  # all-masked tail token past 65535
+        scales = torch.randn((num_tokens, top_k), dtype=torch.float32, device=device)
+        out = torch.empty(
+            (num_tokens, hidden_size), dtype=torch.bfloat16, device=device
+        )
+        before_keys = set(moe_finalize._kernel_cache)
+        moe_finalize.moe_unpermute(
+            permuted_in, out, mapping, scales, num_tokens, top_k, enable_pdl=False
+        )
+        new_keys = set(moe_finalize._kernel_cache) - before_keys
+        if new_keys:
+            # Last tuple field is use_2d_grid; must be False for num_tokens > 65535.
+            assert any(key[-1] is False for key in new_keys)
+        valid = mapping >= 0
+        gathered = permuted_in[mapping.clamp(min=0)]
+        ref = combine_routes(gathered, scales, valid)
+        assert torch.equal(out.view(torch.uint16), ref.view(torch.uint16))
+
+        # Scalar metadata fallback: top_k > 32 (both PDL off and on).
+        num_tokens_k, hidden_size_k, top_k_hi = 16, 256, 33
+        permuted_k = torch.randn(
+            (64, hidden_size_k), dtype=torch.bfloat16, device=device
+        )
+        mapping_k = torch.randint(
+            -1, 64, (num_tokens_k, top_k_hi), dtype=torch.int32, device=device
+        )
+        mapping_k[0, :] = -1
+        scales_k = torch.randn(
+            (num_tokens_k, top_k_hi), dtype=torch.float32, device=device
+        )
+        ref_k = combine_routes(
+            permuted_k[mapping_k.clamp(min=0)], scales_k, mapping_k >= 0
+        )
+        for enable_pdl in (False, True):
+            out_k = torch.empty(
+                (num_tokens_k, hidden_size_k), dtype=torch.bfloat16, device=device
+            )
+            moe_finalize.moe_unpermute(
+                permuted_k,
+                out_k,
+                mapping_k,
+                scales_k,
+                num_tokens_k,
+                top_k_hi,
+                enable_pdl=enable_pdl,
+            )
+            assert torch.equal(out_k.view(torch.uint16), ref_k.view(torch.uint16))
+
 
 # =============================================================================
 # Test Class: Tactic-enumeration structural invariants (no GPU required)
@@ -2506,6 +2574,42 @@ class TestCuteDslMoeW4A16:
                 ((256, 192, 256), (2, 1), True),
                 ((256, 192, 256), (2, 1), True),
                 id="route192",
+            ),
+            pytest.param(
+                8,
+                ((128, 8, 128), (1, 1), True),
+                ((128, 8, 128), (2, 1), True),
+                id="route8-k128",
+            ),
+            pytest.param(
+                16,
+                ((128, 16, 128), (1, 1), True),
+                ((256, 16, 128), (2, 1), True),
+                id="route16-k128",
+            ),
+            pytest.param(
+                32,
+                ((128, 32, 128), (2, 1), True),
+                ((256, 32, 128), (2, 1), True),
+                id="route32-k128",
+            ),
+            pytest.param(
+                64,
+                ((256, 64, 128), (2, 1), True),
+                ((128, 64, 128), (1, 1), True),
+                id="route64-k128",
+            ),
+            pytest.param(
+                128,
+                ((256, 128, 128), (2, 1), True),
+                ((256, 128, 128), (2, 1), True),
+                id="route128-k128",
+            ),
+            pytest.param(
+                192,
+                ((256, 192, 128), (2, 1), True),
+                ((256, 192, 128), (2, 1), True),
+                id="route192-k128",
             ),
         ],
     )

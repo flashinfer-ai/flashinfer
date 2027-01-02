@@ -2218,17 +2218,22 @@ def _cute_dsl_recipe_kwargs(
 
 _DEFAULT_CUTE_DSL_MOE_RUNNER = CuteDslFusedMoERunner
 _DEFAULT_CUTE_DSL_W4A16_RUNNER = CuteDslFusedMoEW4A16Runner
+_RUNNER_CACHE_MAX_SIZE = 64
 _SWAP_AB_RUNNER_CACHE: Dict[Tuple, CuteDslFusedMoERunner] = {}
 _W4A16_RUNNER_CACHE: Dict[Tuple, CuteDslFusedMoEW4A16Runner] = {}
 
 
 def _get_cached_runner(cache, cls, default_cls, kwargs):
-    if cls is not default_cls:
+    if cls is not default_cls or any(
+        isinstance(v, torch.Tensor) for v in kwargs.values()
+    ):
         return cls(**kwargs)
     key = tuple(kwargs.values())
     runner = cache.get(key)
     if runner is None:
         runner = cls(**kwargs)
+        if len(cache) >= _RUNNER_CACHE_MAX_SIZE:
+            cache.pop(next(iter(cache)))
         cache[key] = runner
     return runner
 
