@@ -1497,6 +1497,57 @@ def test_mm_mxfp8_sm120_kernel_name_varies_with_every_argument(param):
         assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
 
 
+@pytest.mark.parametrize(
+    "minor,m,n,k,sms,budget,expected",
+    [
+        (0, 2, 1664, 1024, 64, 52, (16, 32)),
+        (0, 16, 1792, 5120, 64, 56, (16, 32)),
+        (0, 17, 1792, 5120, 64, 56, (32, 32)),
+        (0, 32, 2048, 2048, 64, 64, (32, 32)),
+        (0, 16, 1792, 5120, 64, 55, (32, 128)),
+        (0, 16, 1792, 5120, 55, 64, (32, 128)),
+        (1, 16, 1792, 5120, 64, 64, (32, 128)),
+        (0, 1, 1792, 5120, 64, 64, (16, 64)),
+        (0, 33, 1792, 5120, 64, 64, (32, 128)),
+        (0, 16, 1793, 5120, 64, 64, (32, 128)),
+        (0, 16, 2176, 5120, 80, 80, (32, 128)),
+        (0, 16, 1792, 768, 64, 64, (32, 128)),
+        (0, 16, 1792, 1152, 64, 64, (32, 128)),
+    ],
+)
+def test_sm120_mxfp8_projection_tactics(
+    monkeypatch, minor, m, n, k, sms, budget, expected
+):
+    """The default compile key and tuner agree on the single 32-column tactic."""
+    from flashinfer.gemm import gemm_mm_mxfp8_cute_dsl as module
+    from flashinfer.utils import sm_budget
+
+    if not module._b12x_mxfp8_dsl_supported():
+        pytest.skip("b12x MXFP8 requires CuTe DSL >= 4.6")
+    compiled = []
+
+    def fake_compile(cache, key, make_kernel, **kwargs):
+        compiled.append(key[1])
+        return (lambda *args: None), sms
+
+    monkeypatch.setattr(module, "get_device_index", lambda device: 0)
+    monkeypatch.setattr(module, "get_device_sm_count", lambda device: sms)
+    monkeypatch.setattr(module, "_compile_block_scaled_gemm", fake_compile)
+    a = torch.empty(m, k, dtype=torch.float8_e4m3fn)
+    b = torch.empty(n, k, dtype=a.dtype)
+    out = torch.empty(m, n, dtype=torch.bfloat16)
+    sa = torch.empty(128 * k // 32, dtype=torch.uint8)
+    sb = torch.empty(((n + 127) // 128) * 128 * k // 32, dtype=torch.uint8)
+    inputs = [a, b.T, sa, sb, out.dtype, out, None]
+    runner = module._b12x_gemm_mxfp8_runner(12, minor, False, out.dtype)
+    with sm_budget(budget):
+        tactics = runner.get_valid_tactics(inputs, None)
+        runner.forward(inputs, tactic=-1)
+    assert compiled == [expected]
+    narrow = [(t[0], t[3]) for t in tactics if t[0][1] == 32]
+    assert narrow == ([(expected, False)] if expected[1] == 32 else [])
+
+
 @pytest.mark.parametrize("op", ["fp4", "mxfp8"])
 @pytest.mark.parametrize(
     "tactic",
