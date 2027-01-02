@@ -205,12 +205,29 @@ class ColBandDynamicAtomicMoeTileScheduler:
     @dsl_user_op
     @cute.jit
     def get_next_block(
-        self, offsets: cute.Tensor, work_cnt: cute.Tensor, *, loc=None, ip=None
+        self,
+        offsets: cute.Tensor,
+        work_cnt: cute.Tensor,
+        early_exit_cta: Boolean,
+        *,
+        loc=None,
+        ip=None,
     ):
         lane = cute.arch.lane_idx()
         cg, po, cp = Int32(0), Int32(0), Int32(0)
         m_block, n_block, has = Int32(0), Int32(0), Boolean(False)
-        if self.band_total_tiles > Int32(0):
+        peek_done = Boolean(False)
+        if early_exit_cta:
+            if self.cur_band >= Int32(1):
+                peek_done = Boolean(True)
+            else:
+                cur_w = Int32(0)
+                if lane == Int32(0):
+                    cur_w = work_cnt[Int32(0)]
+                cur_w = cute.arch.shuffle_sync(cur_w, Int32(0))
+                if cur_w >= self.band_total_tiles:
+                    peek_done = Boolean(True)
+        if self.band_total_tiles > Int32(0) and not peek_done:
             nbi = Int32(0)
             if lane == Int32(0):
                 nbi = cute.arch.atomic_add(
@@ -352,11 +369,14 @@ def smem_to_gmem_scatter_colband(
 class CuteDslSm120MoeNvfp4Fc2ColBand:
     """Three-warpgroup NVFP4 FC2 with column-band scatter and release flags."""
 
-    def __init__(self, cfg, grid_x: int, num_bands: int):
+    def __init__(self, cfg, grid_x: int, num_bands: int, early_exit_sms: int = 0):
         assert num_bands in (1, 2, 4)
+        assert 0 <= int(early_exit_sms) < int(grid_x)
         self.cfg = cfg
         self.grid_x = int(grid_x)
         self.num_bands = int(num_bands)
+        self.early_exit_sms = int(early_exit_sms)
+        self.active_after_band0 = self.grid_x - self.early_exit_sms
         self.mma = cfg.mma
         self.sf = cfg.load_sf
         self.num_math_warps = cfg.num_math_warps
@@ -633,8 +653,14 @@ class CuteDslSm120MoeNvfp4Fc2ColBand:
                     band_total,
                     offsets,
                 )
+                bidx, _, _ = cute.arch.block_idx()
+                early_exit_cta = (
+                    bidx >= i32(self.active_after_band0)
+                    if cutlass.const_expr(self.early_exit_sms > 0)
+                    else Boolean(False)
+                )
                 has, e, m_tile, n_tile, m_off, m_bnd = sched.get_next_block(
-                    offsets, work_cnt
+                    offsets, work_cnt, early_exit_cta
                 )
                 while has:
                     prod.publish(
@@ -646,7 +672,7 @@ class CuteDslSm120MoeNvfp4Fc2ColBand:
                         ),
                     )
                     has, e, m_tile, n_tile, m_off, m_bnd = sched.get_next_block(
-                        offsets, work_cnt
+                        offsets, work_cnt, early_exit_cta
                     )
                 prod.publish_sentinel(sWork, sfull, sempty)
 
@@ -878,6 +904,12 @@ def make_colband_fc2_args(
     )
 
 
+def colband_early_exit_sms(world_size: int, num_sms: int) -> int:
+    """Return SMs to early-exit after chunk 0 so RingAdd runs without static chunk-0 tax."""
+    want = 8 if world_size == 4 else FC2_COLBAND_RESERVE_SMS
+    return want if num_sms > want else 0
+
+
 def get_compiled_colband_fc2(
     sample_args,
     *,
@@ -886,13 +918,23 @@ def get_compiled_colband_fc2(
     grid_x: int,
     enable_pdl: bool,
     sm_version: str,
+    early_exit_sms: int = 0,
 ):
-    key = (tuple(tile), int(num_bands), int(grid_x), bool(enable_pdl), sm_version)
+    key = (
+        tuple(tile),
+        int(num_bands),
+        int(grid_x),
+        bool(enable_pdl),
+        sm_version,
+        int(early_exit_sms),
+    )
     hit = _COMPILED_FC2.get(key)
     if hit is None:
         ab_stage = resolve_stage(tile, EpiMethod.WG_SCATTER)
         cfg = make_cfg(tile, ab_stage, epi=EpiMethod.WG_SCATTER, enable_pdl=enable_pdl)
-        op = CuteDslSm120MoeNvfp4Fc2ColBand(cfg, grid_x, num_bands)
+        op = CuteDslSm120MoeNvfp4Fc2ColBand(
+            cfg, grid_x, num_bands, early_exit_sms=early_exit_sms
+        )
         hit = (cfg, cute.compile(op, *sample_args))
         _COMPILED_FC2[key] = hit
     return hit

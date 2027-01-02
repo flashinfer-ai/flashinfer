@@ -33,6 +33,7 @@ from ....utils import ceil_div
 from ..config import is_ce_ring_plan, plan_row_bands
 from .kernel_fc2_colband import (
     FC2_COLBAND_RESERVE_SMS,
+    colband_early_exit_sms,
     get_compiled_band_pack_shared,
     get_compiled_colband_fc2,
     get_compiled_prepare_colband,
@@ -746,7 +747,7 @@ class Nvfp4Fc2TpFusionWorkspace:
             cfg = colband_make_cfg(
                 tile, ab_stage, EpiMethod.WG_SCATTER, enable_pdl=self.config.enable_pdl
             )
-            grid_x = max(1, self.num_sms - FC2_COLBAND_RESERVE_SMS)
+            early_exit = colband_early_exit_sms(self.world_size, self.num_sms)
             args = make_colband_fc2_args(
                 bucket.q1,
                 bucket.sf1,
@@ -770,9 +771,10 @@ class Nvfp4Fc2TpFusionWorkspace:
                 args,
                 tile=tile,
                 num_bands=num_bands,
-                grid_x=grid_x,
+                grid_x=self.num_sms,
                 enable_pdl=self.config.enable_pdl,
                 sm_version=self.sm_version,
+                early_exit_sms=early_exit,
             )
         return fn, args, routed_4d, num_bands
 
