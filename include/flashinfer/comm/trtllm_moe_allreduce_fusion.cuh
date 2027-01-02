@@ -818,34 +818,48 @@ __device__ __forceinline__ vec_t<T, VEC_SIZE> rms_norm(vec_t<T, VEC_SIZE> const&
 template <bool AllReduceOut, bool ResidualOut, bool NormOut, bool QuantOut, typename T,
           uint32_t VEC_SIZE>
 __device__ __forceinline__ void fused_op(vec_t<T, VEC_SIZE> const& val, int access_id, int token_id,
-                                         int access_id_in_token, AllReduceFusionParams<T>& params) {
+                                         int access_id_in_token, AllReduceFusionParams<T>& params,
+                                         bool valid = true) {
   if constexpr (AllReduceOut) {
-    val.store(reinterpret_cast<T*>(params.moe_allreduce_out) + access_id * VEC_SIZE);
+    if (valid) {
+      val.store(reinterpret_cast<T*>(params.moe_allreduce_out) + access_id * VEC_SIZE);
+    }
   }
   vec_t<T, VEC_SIZE> residual_val;
-  residual_val.load(reinterpret_cast<T*>(params.residual_in) + access_id * VEC_SIZE);
-
   vec_t<T, VEC_SIZE> gamma_val;
-  gamma_val.load(reinterpret_cast<T*>(params.rms_gamma) + access_id_in_token * VEC_SIZE);
-  residual_val = vec_add<T, VEC_SIZE>(val, residual_val);
-  if constexpr (ResidualOut) {
-    residual_val.store(reinterpret_cast<T*>(params.residual_out) + access_id * VEC_SIZE);
+  if (valid) {
+    residual_val.load(reinterpret_cast<T*>(params.residual_in) + access_id * VEC_SIZE);
+    gamma_val.load(reinterpret_cast<T*>(params.rms_gamma) + access_id_in_token * VEC_SIZE);
+    residual_val = vec_add<T, VEC_SIZE>(val, residual_val);
+    if constexpr (ResidualOut) {
+      residual_val.store(reinterpret_cast<T*>(params.residual_out) + access_id * VEC_SIZE);
+    }
+  } else {
+    residual_val.fill(0.f);
+    gamma_val.fill(0.f);
   }
   vec_t<T, VEC_SIZE> norm_val;
   norm_val = rms_norm<T, VEC_SIZE>(residual_val, gamma_val, params.rms_eps, params.hidden_dim,
                                    params.weight_bias);
   if constexpr (NormOut) {
-    norm_val.store(reinterpret_cast<T*>(params.norm_out) + access_id * VEC_SIZE);
+    if (valid) {
+      norm_val.store(reinterpret_cast<T*>(params.norm_out) + access_id * VEC_SIZE);
+    }
   }
 #if CUDA_VERSION >= 12080
   if constexpr (QuantOut) {
     constexpr int SF_VEC_SIZE = 16;
-    auto sf_out = utils::cvt_quant_to_fp4_get_sf_out_offset<uint32_t, 2>(
-        cuda::std::nullopt /* batchIdx */, token_id, access_id_in_token,
-        cuda::std::nullopt /* numRows */, params.hidden_dim,
-        reinterpret_cast<uint32_t*>(params.scale_out), params.layout);
-    reinterpret_cast<uint32_t*>(params.quant_out)[access_id] =
+    auto* sf_out =
+        valid ? utils::cvt_quant_to_fp4_get_sf_out_offset<uint32_t, 2>(
+                    cuda::std::nullopt /* batchIdx */, token_id, access_id_in_token,
+                    cuda::std::nullopt /* numRows */, params.hidden_dim,
+                    reinterpret_cast<uint32_t*>(params.scale_out), params.layout)
+              : nullptr;
+    uint32_t quant_val =
         utils::cvt_warp_fp16_to_fp4<T, VEC_SIZE>(norm_val, params.scale_factor, sf_out);
+    if (valid) {
+      reinterpret_cast<uint32_t*>(params.quant_out)[access_id] = quant_val;
+    }
   }
 #endif
 }
@@ -1056,39 +1070,45 @@ __global__ void moereduce_allreduce_fusion_kernel_oneshot_lamport(
   }
 
   // * Clear previous buffer
-  for (int idx = access_id; idx < clear_access; idx += access_stride) {
+  for (int idx = grid.thread_rank(); idx < clear_access; idx += grid.size()) {
     clear_vec.store(reinterpret_cast<float*>(comm.clear_buf) +
                     idx * details::kClearUnitsPerAccess / 2);
   }
 
   // * AR Load + Fusion
-  for (int idx = access_id, tidx = token_id; idx < tot_access;
-       idx += access_stride, tidx += token_stride) {
-    // * AR Load
-    vec_t<T, VEC_SIZE> vals[NRanks];
-    bool done = false;
-    while (!done) {
-      // printf("Rank %d poll AR Load with flag %d\n", params.rank, *comm.flag_ptr);
-      done = true;
+  int access_per_token = params.hidden_dim / VEC_SIZE;
+  bool valid_thread = access_id_in_token < access_per_token;
+  for (int tidx = token_id; tidx < num_token; tidx += token_stride) {
+    int idx = tidx * access_per_token + access_id_in_token;
+    vec_t<T, VEC_SIZE> sum_val;
+    sum_val.fill(0.f);
+    if (valid_thread) {
+      // * AR Load
+      vec_t<T, VEC_SIZE> vals[NRanks];
+      bool done = false;
+      while (!done) {
+        // printf("Rank %d poll AR Load with flag %d\n", params.rank, *comm.flag_ptr);
+        done = true;
 #pragma unroll
-      for (int r_i = 0; r_i < NRanks; ++r_i) {
-        int r = (r_i + params.rank) % NRanks;
-        // LDG.128 from local rank
-        vals[r].load_global_volatile(reinterpret_cast<T*>(comm.data_bufs[params.rank]) +
-                                     (r * tot_access + idx) * VEC_SIZE);
-        done &= !has_neg_zero<T, VEC_SIZE>(vals[r]);
+        for (int r_i = 0; r_i < NRanks; ++r_i) {
+          int r = (r_i + params.rank) % NRanks;
+          // LDG.128 from local rank
+          vals[r].load_global_volatile(reinterpret_cast<T*>(comm.data_bufs[params.rank]) +
+                                       (r * tot_access + idx) * VEC_SIZE);
+          done &= !has_neg_zero<T, VEC_SIZE>(vals[r]);
+        }
+      }
+
+      sum_val = vals[0];
+#pragma unroll
+      for (int r = 1; r < NRanks; ++r) {
+        sum_val = vec_add<T, VEC_SIZE>(sum_val, vals[r]);
       }
     }
 
-    vec_t<T, VEC_SIZE> sum_val = vals[0];
-#pragma unroll
-    for (int r = 1; r < NRanks; ++r) {
-      sum_val = vec_add<T, VEC_SIZE>(sum_val, vals[r]);
-    }
-
     // * Fuse
-    fused_op<AllReduceOut, ResidualOut, NormOut, QuantOut, T, VEC_SIZE>(sum_val, idx, tidx,
-                                                                        access_id_in_token, params);
+    fused_op<AllReduceOut, ResidualOut, NormOut, QuantOut, T, VEC_SIZE>(
+        sum_val, idx, tidx, access_id_in_token, params, valid_thread);
   }
   comm.update(params.size * NRanks * static_cast<int>(sizeof(T)) / 2);
   cudaTriggerProgrammaticLaunchCompletion();
@@ -1394,36 +1414,42 @@ __global__ void moefinalize_allreduce_fusion_kernel_oneshot_lamport(
   }
 
   // * Clear previous buffer
-  for (int idx = access_id; idx < clear_access; idx += access_stride) {
+  for (int idx = grid.thread_rank(); idx < clear_access; idx += grid.size()) {
     clear_vec.store(reinterpret_cast<float*>(comm.clear_buf) +
                     idx * details::kClearUnitsPerAccess / 2);
   }
 
   // * AR Load + Fusion
-  for (int idx = access_id, tidx = token_id; idx < tot_access;
-       idx += access_stride, tidx += token_stride) {
-    // * AR Load
-    vec_t<T, VEC_SIZE> vals[NRanks];
-    bool done = false;
-    while (!done) {
-      done = true;
+  int access_per_token = params.hidden_dim / VEC_SIZE;
+  bool valid_thread = access_id_in_token < access_per_token;
+  for (int tidx = token_id; tidx < num_token; tidx += token_stride) {
+    int idx = tidx * access_per_token + access_id_in_token;
+    vec_t<T, VEC_SIZE> sum_val;
+    sum_val.fill(0.f);
+    if (valid_thread) {
+      // * AR Load
+      vec_t<T, VEC_SIZE> vals[NRanks];
+      bool done = false;
+      while (!done) {
+        done = true;
 #pragma unroll
-      for (int r = 0; r < NRanks; ++r) {
-        // LDG.128 from local rank
-        vals[r].load_global_volatile(reinterpret_cast<T*>(comm.data_bufs[params.rank]) +
-                                     (r * tot_access + idx) * VEC_SIZE);
-        done &= !has_neg_zero<T, VEC_SIZE>(vals[r]);
+        for (int r = 0; r < NRanks; ++r) {
+          // LDG.128 from local rank
+          vals[r].load_global_volatile(reinterpret_cast<T*>(comm.data_bufs[params.rank]) +
+                                       (r * tot_access + idx) * VEC_SIZE);
+          done &= !has_neg_zero<T, VEC_SIZE>(vals[r]);
+        }
       }
-    }
-    vec_t<T, VEC_SIZE> sum_val = vals[0];
+      sum_val = vals[0];
 #pragma unroll
-    for (int r = 1; r < NRanks; ++r) {
-      sum_val = vec_add<T, VEC_SIZE>(sum_val, vals[r]);
+      for (int r = 1; r < NRanks; ++r) {
+        sum_val = vec_add<T, VEC_SIZE>(sum_val, vals[r]);
+      }
     }
 
     // * Fuse: AllReduceOut is always false in finalize_moe_allreduce
-    fused_op<false, ResidualOut, NormOut, QuantOut, T, VEC_SIZE>(sum_val, idx, tidx,
-                                                                 access_id_in_token, params);
+    fused_op<false, ResidualOut, NormOut, QuantOut, T, VEC_SIZE>(
+        sum_val, idx, tidx, access_id_in_token, params, valid_thread);
   }
   comm.update(params.size * NRanks * static_cast<int>(sizeof(T)) / 2);
   cudaTriggerProgrammaticLaunchCompletion();
