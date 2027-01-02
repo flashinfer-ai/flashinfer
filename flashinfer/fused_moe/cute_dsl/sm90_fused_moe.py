@@ -327,7 +327,8 @@ def cute_dsl_fused_moe_bf16(
 
     With Triton installed, the autotuner can also profile 16-row expert
     tiles for small, fully local deterministic BF16 SwiGLU calls (top-8,
-    5–16 tokens). These use ordinary CUDA stream ordering without PDL.
+    5–16 tokens). For 128 experts the 5–8 token bucket is restricted to
+    H100 80GB HBM3. These use ordinary CUDA stream ordering without PDL.
     The fixed default and fused finalize are unchanged.
 
     Tile selection goes through the FlashInfer AutoTuner. Under the

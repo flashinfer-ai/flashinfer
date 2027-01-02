@@ -94,8 +94,9 @@ def test_m16_replay(experts, hidden, inter, tokens):
             assert torch.equal(out, expected)
 
 
-def test_m16_tactic_guards():
+def test_m16_tactic_guards(monkeypatch):
     pytest.importorskip("triton")
+    from flashinfer.fused_moe.cute_dsl import sm90_tuner
     from flashinfer.fused_moe.cute_dsl.sm90_tuner import (
         _M16_TACTICS,
         CuteDslFusedMoESm90Runner,
@@ -128,7 +129,19 @@ def test_m16_tactic_guards():
         ]
 
     r = runner()
-    args = inputs(8)
+    # A cached M16 selection must also honor the small-bucket device guard.
+    with monkeypatch.context() as m:
+        m.setattr(sm90_tuner, "get_device_name", lambda device: "NVIDIA H200")
+        for n in (5, 8):
+            small = inputs(n)
+            assert not set(_M16_TACTICS).intersection(r.get_valid_tactics(small, None))
+            assert r(small, tactic=_M16_TACTICS[0]) == DEFAULT_SM90_MOE_TACTIC[0]
+        assert set(_M16_TACTICS).issubset(r.get_valid_tactics(inputs(9), None))
+        m.setattr(sm90_tuner, "get_device_name", lambda device: "NVIDIA H100 80GB HBM3")
+        for n in (5, 8):
+            assert set(_M16_TACTICS).issubset(r.get_valid_tactics(inputs(n), None))
+
+    args = inputs(16)
     valid = r.get_valid_tactics(args, None)
     ranked = r.rank_tactics_heuristic(args, None, valid)
     assert set(_M16_TACTICS).issubset(ranked[:4])
@@ -150,5 +163,5 @@ def test_m16_tactic_guards():
         r(args, tactic=tactic, intermediate_buffer=empty(128 * 128, 768))
         == DEFAULT_SM90_MOE_TACTIC[0]
     )
-    args[0] = empty(2048, 8).T
+    args[0] = empty(2048, 16).T
     assert r(args, tactic=tactic) == DEFAULT_SM90_MOE_TACTIC[0]

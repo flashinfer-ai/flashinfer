@@ -46,6 +46,7 @@ from ...tllm_enums import (
     DEFAULT_SWIGLU_LIMIT,
     ActivationType,
 )
+from ...utils import get_device_name
 from ..utils import (
     get_hybrid_num_tokens_buckets,
     map_to_hybrid_bucket_uncapped,
@@ -581,6 +582,13 @@ class CuteDslFusedMoESm90Runner(TunableRunner):
             and x.is_cuda
             and all(t.device == x.device and t.is_contiguous() for t in inputs)
             and torch.cuda.get_device_capability(x.device) == (9, 0)
+            # At 5–8 rows with 128 experts, repeated prompts regress on
+            # H200. Only offer this bucket on the measured H100 SKU.
+            and (
+                experts != 128
+                or tokens > 8
+                or get_device_name(x.device) == "NVIDIA H100 80GB HBM3"
+            )
             and importlib.util.find_spec("triton") is not None
         )
 
