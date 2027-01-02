@@ -647,7 +647,6 @@ def _moe_output_memset_on_stream(
 
 _moe_sort_module = None
 _moe_sort_func = None
-_device_major_cc_cache: Dict[Optional[int], int] = {}
 
 
 def _alloc_moe_sort_slab(
@@ -969,12 +968,7 @@ def moe_sort(
     # Required size: 2 * num_experts. The kernel zeros this internally via
     # launchInitExpertCounts before reading, so no Python-side init is needed
     # (matching trt-llm's torch::empty allocation pattern).
-    dev_idx = device.index
-    major_cc = _device_major_cc_cache.get(dev_idx)
-    if major_cc is None:
-        major_cc = get_compute_capability(device)[0]
-        _device_major_cc_cache[dev_idx] = major_cc
-    expert_counts_min_tokens = 1024 if major_cc >= 9 else 4
+    expert_counts_min_tokens = 1024 if get_compute_capability(device)[0] >= 9 else 4
     if num_tokens > expert_counts_min_tokens:
         expert_counts = torch.empty(
             (2 * num_experts,), dtype=torch.int32, device=device

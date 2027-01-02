@@ -102,6 +102,7 @@ def _backend_call(monkeypatch, module):
     if module.__name__.endswith("moe_finalize"):
         monkeypatch.setattr(module, "_kernel_cache", {})
         monkeypatch.setattr(module, "_MoeFinalizeKernel", Mock())
+        monkeypatch.setattr(module, "get_device_sm_count", lambda _: 128)
         x = tensor(torch.bfloat16, (128, 128))
         ids = tensor(torch.int32, (128, 1))
         scales = tensor(torch.float32, (128, 1))

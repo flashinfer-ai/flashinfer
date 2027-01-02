@@ -22,28 +22,9 @@ from flashinfer.utils import get_device_sm_count
 
 
 _kernel_cache: dict[tuple, Any] = {}
-_sm_count_cache: dict[int, int] = {}
 
 # CUDA hardware limit on gridDim.y (gridDim.x is 2^31 - 1, gridDim.y is 65535).
 _MAX_GRID_Y = 65535
-
-
-def _device_sm_count(device: torch.device) -> int:
-    dev_idx = device.index
-    if dev_idx is not None:
-        cached = _sm_count_cache.get(dev_idx)
-        if cached is not None:
-            return cached
-    if (
-        not torch.cuda.is_available()
-        or device.type != "cuda"
-        or not isinstance(torch.cuda.device, type)
-    ):
-        return 148
-    sm_count = get_device_sm_count(device)
-    if dev_idx is not None:
-        _sm_count_cache[dev_idx] = sm_count
-    return sm_count
 
 
 @dsl_user_op
@@ -637,9 +618,9 @@ def _select_finalize_config(
     num_tokens: int,
     hidden_size: int,
     top_k: int,
+    sm_count: int,
     expected_active_slots: int | None = None,
     align_32: bool = False,
-    sm_count: int = 148,
     enable_pdl: bool = False,
 ) -> tuple[int, int, int, int, bool]:
     """Choose (threads, vectors_per_thread, slot_batch, vector_bits, compact_slots)."""
@@ -847,15 +828,15 @@ def moe_unpermute(
         return
 
     align_32 = (in_ptr | out_ptr) % 32 == 0
-    sm_count = _device_sm_count(output.device)
+    sm_count = get_device_sm_count(output.device)
     threads, vectors_per_thread, slot_batch, vector_bits, compact_slots = (
         _select_finalize_config(
             num_tokens,
             hidden_size,
             top_k,
+            sm_count,
             expected_active_slots,
             align_32=align_32,
-            sm_count=sm_count,
             enable_pdl=enable_pdl,
         )
     )
