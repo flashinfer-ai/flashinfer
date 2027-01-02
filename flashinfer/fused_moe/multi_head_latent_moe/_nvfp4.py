@@ -118,6 +118,7 @@ def _encode_matrix(
     STEP: tl.constexpr,
     LANE: tl.constexpr,
     WEIGHT: tl.constexpr,
+    GROUP: tl.constexpr = 1,
 ):
     r = tl.program_id(0)
     base = (r // N).to(tl.int64) * stride_g + (r % N) * stride_r
@@ -126,7 +127,7 @@ def _encode_matrix(
     if not WEIGHT:
         y *= tl.load(gain)
     q, scale = _encode_blocks(y, K // 16, WEIGHT, False)
-    dst = r * STEP + LANE
+    dst = (r // GROUP) * (GROUP * STEP) + LANE * GROUP + (r % GROUP)
     tl.store(Q + dst.to(tl.int64) * (K // 2) + tl.arange(0, K // 2), q)
     group = tl.arange(0, K // 16)
     if WEIGHT:
@@ -135,14 +136,64 @@ def _encode_matrix(
         tl.store(S + dst * (K // 16) + group, scale)
 
 
-def _matrix(parts, *, weight, gain=None, num_warps=4):
+@triton.jit
+def _encode_weight_chunk256(
+    A,
+    Q,
+    S,
+    stride_g,
+    stride_r,
+    stride_k,
+    N: tl.constexpr,
+    K_FULL: tl.constexpr,
+    STEP: tl.constexpr,
+    LANE: tl.constexpr,
+):
+    r = tl.program_id(0)
+    k_blk = tl.program_id(1)
+    k_off = k_blk * 256
+    base = (r // N).to(tl.int64) * stride_g + (r % N) * stride_r
+    x = tl.load(A + base + (k_off + tl.arange(0, 256)) * stride_k).to(tl.float32)
+    q, scale = _encode_blocks(x * 1024.0, 16, True, False)
+    dst = r * STEP + LANE
+    tl.store(Q + dst.to(tl.int64) * (K_FULL // 2) + (k_off // 2) + tl.arange(0, 128), q)
+    group = (k_off // 16) + tl.arange(0, 16)
+    tl.store(S + _scale_address(dst, group, K_FULL), scale)
+
+
+def _matrix(parts, *, weight, gain=None, num_warps=4, interleave_group=1):
     """Pack [expert, out, in] views, optionally interleaving gate and up in place."""
     experts, rows, width = parts[0].shape
     count = experts * rows * len(parts)
     device = parts[0].device
     q = torch.empty((count, width // 2), dtype=torch.uint8, device=device)
     s = torch.empty((count, width // 16), dtype=torch.float8_e4m3fn, device=device)
+    chunked = weight and (width & (width - 1)) != 0
+    if chunked and width % 256 != 0:
+        raise ValueError(
+            f"non-power-of-two NVFP4 weight width {width} must be a multiple of 256"
+        )
+    if interleave_group < 1 or (
+        interleave_group > 1
+        and (not weight or chunked or len(parts) != 2 or rows % interleave_group != 0)
+    ):
+        raise ValueError(
+            f"interleave_group={interleave_group} requires a power-of-two weight pair with rows % interleave_group == 0, got rows={rows} width={width}"
+        )
     for lane, part in enumerate(parts):
+        if chunked:
+            _encode_weight_chunk256[(experts * rows, width // 256)](
+                part,
+                q,
+                s,
+                *part.stride(),
+                rows,
+                width,
+                len(parts),
+                lane,
+                num_warps=num_warps,
+            )
+            continue
         # A single activation matrix must not specialize the kernel by token count.
         strides = (
             part.stride()
@@ -160,6 +211,7 @@ def _matrix(parts, *, weight, gain=None, num_warps=4):
             len(parts),
             lane,
             weight,
+            GROUP=interleave_group,
             num_warps=num_warps,
         )
     if weight:
@@ -170,11 +222,11 @@ def _matrix(parts, *, weight, gain=None, num_warps=4):
 BLOCK_M = 128
 
 
-def prepare_weights(gate, up, down):
-    paired = _matrix((gate.mT, up.mT), weight=True)
+def prepare_weights(gate, up, down, *, interleave_group=1):
+    paired = _matrix((gate.mT, up.mT), weight=True, interleave_group=interleave_group)
     output = _matrix((down.mT,), weight=True)
     # Each E2M1 value is at most 6 times its block scale. Reduce
-    # K-blocks, preserving the 128 interleaved output rows in each tile.
+    # K-blocks, preserving the 128 output rows in each tile.
     bound = paired[1].float().sum((1, 4)).amax() * (16 * 6 / 1024)
     return paired + output + (bound.reshape(1),)
 
