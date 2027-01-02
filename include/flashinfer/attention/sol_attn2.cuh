@@ -2009,7 +2009,7 @@ __device__ __forceinline__ void wg_run_exact_v3(SmemT& sm, uint32_t tbase, int s
   asm volatile("barrier.cta.sync 5, 256;" ::: "memory");
 }
 
-template <bool SMOOTH_K, bool DUMP_ROUTE>
+template <bool SMOOTH_K, bool DUMP_ROUTE, bool INTERLEAVE_HEADS = false>
 __global__ void __launch_bounds__(512, 1) f4_sol_aas_true512_kernel(
     const uint8_t* __restrict__ Q4_PACK, const uint8_t* __restrict__ K64_DATA,
     const uint8_t* __restrict__ SFK64, const uint8_t* __restrict__ V64T_PACK,
@@ -2100,7 +2100,13 @@ __global__ void __launch_bounds__(512, 1) f4_sol_aas_true512_kernel(
         if (lane == 0) {
           mbar_wait((uint32_t)__cvta_generic_to_shared(&sm.mb_tfree[tb]), (ph >> tb) & 1u);
           int idx = atomicAdd(&CTR[0], 1);
-          t = (idx < total_tiles) ? idx : -1;
+          // Preserve KV traversal and all per-tile reductions. Only the
+          // persistent work queue is remapped for short 8:1 GQA inputs.
+          if constexpr (INTERLEAVE_HEADS) {
+            t = (idx < total_tiles) ? (idx & 7) * NQ + (idx >> 3) : -1;
+          } else {
+            t = (idx < total_tiles) ? idx : -1;
+          }
           sm.sTileId[tb] = t;
           asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
           mbar_arrive((uint32_t)__cvta_generic_to_shared(&sm.mb_trdy[tb]));

@@ -37,6 +37,7 @@ DevStateTrueV3& get_tv3_state(int dev) {
     };
     constexpr size_t sz_s = sizeof(SmemTrueV3<5, 4, 256>);
     set(f4_sol_aas_true512_kernel<true, true>, sz_s);
+    set(f4_sol_aas_true512_kernel<true, true, true>, sz_s);
     d.ok = true;
   }
   return d;
@@ -496,7 +497,12 @@ void f4_true512_run(torch::Tensor Q4_pack, torch::Tensor K64_data, torch::Tensor
                     Route_out.numel() == 4LL * H * (NQ * ((NB64 + 31LL) >> 5) + 2 * T_q),
                 "need aligned training state [uint32 mask, FP32 basis, FP32 denominator]");
   constexpr size_t sz = sizeof(SmemTrueV3<5, 4, 256>);
-  f4_sol_aas_true512_kernel<true, true><<<grid, 512, sz, st>>>(
+  // Prefix query tiles visit every KV block. When a head has at most
+  // two waves of work, run these heavy tiles for all heads early.
+  const bool interleave = sink_blks64 > 0 && sink_blks64 < NB64 && NQ <= 2 * grid;
+  auto kernel = interleave ? f4_sol_aas_true512_kernel<true, true, true>
+                           : f4_sol_aas_true512_kernel<true, true>;
+  kernel<<<grid, 512, sz, st>>>(
       Q4_pack.data_ptr<uint8_t>(), K64_data.data_ptr<uint8_t>(), SFK64.data_ptr<uint8_t>(),
       V64T_pack.data_ptr<uint8_t>(), KC256.data_ptr<uint8_t>(), VC4T.data_ptr<uint8_t>(),
       Q8_mu.data_ptr<float>(), HDEV.data_ptr<float>(),

@@ -53,6 +53,29 @@ def test_packed_forward_and_state(prefix):
     torch.testing.assert_close(out[:tokens], expected, rtol=2**-7, atol=1e-7)
 
 
+def test_short_schedule_matches_head_order_at_cutoff():
+    # At the two-wave cutoff, leave exactly one K64 outside the prefix.
+    # Every 128-row query tile still starts inside it, so both schedules
+    # visit every KV block in the same order for a given query.
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    tokens = 2 * sms * 128
+    prefix = tokens - 64
+    packed, sinks = _inputs(tokens)
+    options = dict(sinks=sinks, fp4_format=_FORMAT, return_state=True)
+    expected, ref = sol_attn2(*packed.split([8, 1, 1], dim=1), prefix=tokens, **options)
+    # Undo the input rotation so both calls see identical internal rows.
+    shifted = packed.roll(-prefix, 0)
+    out, state = sol_attn2(*shifted.split([8, 1, 1], dim=1), prefix=prefix, **options)
+    assert torch.equal(
+        out.roll(prefix, 0).view(torch.uint8), expected.view(torch.uint8)
+    )
+    assert torch.equal(state.words, ref.words)
+    assert torch.equal(state.basis.view(torch.uint8), ref.basis.view(torch.uint8))
+    assert torch.equal(
+        state.denominator.view(torch.uint8), ref.denominator.view(torch.uint8)
+    )
+
+
 def test_dense4_with_zero_value_sink():
     tokens = 256
     packed, sinks = _inputs(tokens)
