@@ -1249,7 +1249,11 @@ def _bfloat2_to_float2_scaled_packed(
     bf2: Uint32, scale: Float32, *, loc=None, ip=None
 ) -> tuple[Float32, Float32]:
     """Convert BFloat16x2 to Float2 and multiply by scale using mul.rn.f32x2 on SM100+."""
-    asm = (
+    if target_arch() < (10, 0):
+        return bfloat2_to_float2_scaled(bf2, scale, loc=loc, ip=ip)
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Uint32(bf2).ir_value(loc=loc, ip=ip), Float32(scale).ir_value(loc=loc, ip=ip)],
         """
         {
             .reg .b32 lo, hi;
@@ -1261,25 +1265,7 @@ def _bfloat2_to_float2_scaled_packed(
             mul.rn.f32x2 prod, pair, scales;
             mov.b64 {$0, $1}, prod;
         }
-        """
-        if target_arch() >= (10, 0)
-        else """
-        {
-            .reg .b32 lo, hi;
-            .reg .f32 f0, f1;
-            shl.b32 lo, $2, 16;
-            and.b32 hi, $2, 0xFFFF0000;
-            mov.b32 f0, lo;
-            mov.b32 f1, hi;
-            mul.f32 $0, f0, $3;
-            mul.f32 $1, f1, $3;
-        }
-        """
-    )
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32()]),
-        [Uint32(bf2).ir_value(loc=loc, ip=ip), Float32(scale).ir_value(loc=loc, ip=ip)],
-        asm,
+        """,
         "=f,=f,r,f",
         has_side_effects=False,
         is_align_stack=False,

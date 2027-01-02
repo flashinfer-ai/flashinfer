@@ -30,6 +30,7 @@ Key differences from MXFP4:
 - 3 layouts: 128x4, 8x4, linear (vs 128x4, linear for MXFP4)
 """
 
+import contextlib
 import functools
 import os
 from typing import Callable, Optional, Tuple, Union, cast
@@ -92,6 +93,16 @@ from ..quantization_cute_dsl_utils import (
 SF_LAYOUT_128x4 = 0
 SF_LAYOUT_8x4 = 1
 SF_LAYOUT_LINEAR = 2
+
+_NULL_CTX = contextlib.nullcontext()
+
+
+def _maybe_cuda_device(device: torch.device):
+    dev_idx = device.index
+    if dev_idx is None or dev_idx == torch.cuda.current_device():
+        return _NULL_CTX
+    return torch.cuda.device(dev_idx)
+
 
 # Blocks per SM for occupancy target
 _BLOCKS_PER_SM = 4
@@ -3053,12 +3064,7 @@ def nvfp4_quantize_cute_dsl(
 
         scale_output_size = padded_m * padded_sf_cols
 
-        dev_idx = input.device.index
-        prev_dev = torch.cuda.current_device()
-        switch_dev = dev_idx is not None and dev_idx != prev_dev
-        if switch_dev:
-            torch.cuda.set_device(dev_idx)
-        try:
+        with _maybe_cuda_device(input.device):
             kernel_fn, rows_per_block = _get_compiled_kernel_nvfp4_tma(
                 dtype_key,
                 k,
@@ -3087,9 +3093,6 @@ def nvfp4_quantize_cute_dsl(
                 num_blocks,
                 global_scale_arg,
             )
-        finally:
-            if switch_dev:
-                torch.cuda.set_device(prev_dev)
 
         if sf_layout == SF_LAYOUT_LINEAR:
             scale_output = scale_output[: m * num_sf_blocks_per_row]
@@ -3102,12 +3105,7 @@ def nvfp4_quantize_cute_dsl(
         return fp4_output, scale_output
 
     # Non-TMA path: dual-path dispatch
-    dev_idx = input.device.index
-    prev_dev = torch.cuda.current_device()
-    switch_dev = dev_idx is not None and dev_idx != prev_dev
-    if switch_dev:
-        torch.cuda.set_device(dev_idx)
-    try:
+    with _maybe_cuda_device(input.device):
         kernel_fn, block_unit = _get_compiled_kernel_nvfp4(
             dtype_key,
             k,
@@ -3225,9 +3223,6 @@ def nvfp4_quantize_cute_dsl(
                     global_scale_arg,
                     input[0],
                 )
-    finally:
-        if switch_dev:
-            torch.cuda.set_device(prev_dev)
 
     # Reshape using padded_sf_cols: for swizzled layouts the buffer includes
     # column padding; for linear layout padded_sf_cols == num_sf_blocks_per_row.
@@ -3795,12 +3790,7 @@ def _nvfp4_quantize_per_token_cute_dsl(
     )
     per_token_scale = torch.empty(m, dtype=torch.float32, device=input.device)
 
-    dev_idx = input.device.index
-    prev_dev = torch.cuda.current_device()
-    switch_dev = dev_idx is not None and dev_idx != prev_dev
-    if switch_dev:
-        torch.cuda.set_device(dev_idx)
-    try:
+    with _maybe_cuda_device(input.device):
         kernel_fn = _get_compiled_kernel_nvfp4_per_token(
             dtype_key,
             k,
@@ -3833,9 +3823,6 @@ def _nvfp4_quantize_per_token_cute_dsl(
             valid_rows,
             row_limits,
         )
-    finally:
-        if switch_dev:
-            torch.cuda.set_device(prev_dev)
 
     scale_output = scale_output.reshape(-1, padded_sf_cols)
     return fp4_output, scale_output, per_token_scale

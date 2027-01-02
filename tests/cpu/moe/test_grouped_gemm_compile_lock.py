@@ -130,7 +130,6 @@ def _backend_call(monkeypatch, module):
             use_dynamic_scheduler=False,
         )
     else:
-        monkeypatch.setattr(module, "current_cuda_stream", Mock())
         fn = module._get_compiled_kernel
         monkeypatch.setattr(module, "_kernel_cache", {})
         kernel = Mock()

@@ -142,51 +142,16 @@ def _ctz_u32(mask, loc=None, ip=None):
 
 
 @dsl_user_op
-def _ld_global_v2_u32(addr, loc=None, ip=None):
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32()]),
-        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.v2.u32 {$0, $1}, [$2];",
-        "=r,=r,l",
-        has_side_effects=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
-        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _ld_global_v4_u32(addr, loc=None, ip=None):
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
-        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.v4.u32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        has_side_effects=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(
-        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip))
-        for i in range(4)
-    )
-
-
-@dsl_user_op
-def _ld_global_v8_u32_evict(addr, loc=None, ip=None):
-    # Dead scratch expert rows are read once; avoid polluting L1/L2 so output
+def _ld_global_vec_u32(addr, words: int, evict: bool = False, loc=None, ip=None):
+    # Evict-first on 256-bit dead-scratch reads avoids polluting L1/L2 so output
     # write-combining and routing metadata stay resident in L2.
+    regs = ", ".join(f"${i}" for i in range(words))
+    cache = ".L1::no_allocate.L2::evict_first" if evict else ""
     res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32()] * 8),
+        llvm.StructType.get_literal([T.i32()] * words),
         [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.L1::no_allocate.L2::evict_first.v8.u32 "
-        "{$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
-        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        f"ld.global{cache}.v{words}.u32 {{{regs}}}, [${words}];",
+        ",".join(["=r"] * words) + ",l",
         has_side_effects=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -194,65 +159,20 @@ def _ld_global_v8_u32_evict(addr, loc=None, ip=None):
     )
     return tuple(
         cutlass.Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip))
-        for i in range(8)
+        for i in range(words)
     )
 
 
 @dsl_user_op
-def _st_global_v2_u32(addr, v0, v1, loc=None, ip=None):
+def _st_global_vec_u32(addr, vals, loc=None, ip=None):
+    words = len(vals)
+    regs = ", ".join(f"${i + 1}" for i in range(words))
     llvm.inline_asm(
         None,
-        [
-            cutlass.Int64(addr).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v0).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v1).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.v2.u32 [$0], {$1, $2};",
-        "l,r,r",
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _st_global_v4_u32(addr, v0, v1, v2, v3, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [
-            cutlass.Int64(addr).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v0).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v1).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v2).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v3).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r",
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _st_global_v8_u32(addr, v0, v1, v2, v3, v4, v5, v6, v7, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [
-            cutlass.Int64(addr).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v0).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v1).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v2).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v3).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v4).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v5).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v6).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(v7).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.v8.u32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
-        "l,r,r,r,r,r,r,r,r",
+        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)]
+        + [cutlass.Uint32(v).ir_value(loc=loc, ip=ip) for v in vals],
+        f"st.global.v{words}.u32 [$0], {{{regs}}};",
+        "l," + ",".join(["r"] * words),
         has_side_effects=True,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -300,31 +220,90 @@ class _MoeFinalizeKernel:
 
     @cute.jit
     def _load_vec(self, addr: cutlass.Int64):
-        if cutlass.const_expr(self.vector_bits == 64):
-            return _ld_global_v2_u32(addr)
-        elif cutlass.const_expr(self.vector_bits == 128):
-            return _ld_global_v4_u32(addr)
-        else:
-            return _ld_global_v8_u32_evict(addr)
+        return _ld_global_vec_u32(addr, self.words_per_vector, self.vector_bits == 256)
 
     @cute.jit
     def _store_vec(self, addr: cutlass.Int64, out_vals):
         if cutlass.const_expr(self.vector_bits == 64):
-            _st_global_v2_u32(addr, out_vals[0], out_vals[1])
+            _st_global_vec_u32(addr, (out_vals[0], out_vals[1]))
         elif cutlass.const_expr(self.vector_bits == 128):
-            _st_global_v4_u32(addr, out_vals[0], out_vals[1], out_vals[2], out_vals[3])
-        else:
-            _st_global_v8_u32(
-                addr,
-                out_vals[0],
-                out_vals[1],
-                out_vals[2],
-                out_vals[3],
-                out_vals[4],
-                out_vals[5],
-                out_vals[6],
-                out_vals[7],
+            _st_global_vec_u32(
+                addr, (out_vals[0], out_vals[1], out_vals[2], out_vals[3])
             )
+        else:
+            _st_global_vec_u32(
+                addr,
+                (
+                    out_vals[0],
+                    out_vals[1],
+                    out_vals[2],
+                    out_vals[3],
+                    out_vals[4],
+                    out_vals[5],
+                    out_vals[6],
+                    out_vals[7],
+                ),
+            )
+
+    @cute.jit
+    def _load_row_vectors(
+        self,
+        in_base_addr: cutlass.Int64,
+        row: cutlass.Int64,
+        column: cutlass.Int32,
+        dst,
+        batch_idx: cutlass.Constexpr[int],
+    ):
+        elems_per_vec: cutlass.Constexpr[int] = self.elems_per_vector
+        words_per_vec: cutlass.Constexpr[int] = self.words_per_vector
+        for vector in cutlass.range_constexpr(self.vectors_per_thread):
+            vector_column = column + vector * self.threads * elems_per_vec
+            if (
+                cutlass.const_expr(not self.check_column_bounds)
+                or vector_column < self.hidden_size
+            ):
+                addr = in_base_addr + (
+                    row * self.hidden_size + vector_column
+                ) * cutlass.Int64(2)
+                vals = self._load_vec(addr)
+                for e in cutlass.range_constexpr(words_per_vec):
+                    if cutlass.const_expr(batch_idx < 0):
+                        dst[e, vector] = vals[e]
+                    else:
+                        dst[e, vector, batch_idx] = vals[e]
+
+    @cute.jit
+    def _accum_row_vectors(
+        self,
+        src,
+        weight: cutlass.Float32,
+        accum,
+        column: cutlass.Int32,
+        first_mode: cutlass.Constexpr[int],
+        dyn_slot: cutlass.Int32,
+        batch_idx: cutlass.Constexpr[int],
+    ):
+        elems_per_vec: cutlass.Constexpr[int] = self.elems_per_vector
+        words_per_vec: cutlass.Constexpr[int] = self.words_per_vector
+        for vector in cutlass.range_constexpr(self.vectors_per_thread):
+            vector_column = column + vector * self.threads * elems_per_vec
+            if (
+                cutlass.const_expr(not self.check_column_bounds)
+                or vector_column < self.hidden_size
+            ):
+                for e in cutlass.range_constexpr(words_per_vec):
+                    if cutlass.const_expr(batch_idx < 0):
+                        val = src[e, vector]
+                    else:
+                        val = src[e, vector, batch_idx]
+                    if cutlass.const_expr(first_mode == 1):
+                        accum[e, vector] = _mul_bf16_pair(val, weight)
+                    elif cutlass.const_expr(first_mode == 0):
+                        accum[e, vector] = _fma_bf16_pair(val, weight, accum[e, vector])
+                    elif dyn_slot == cutlass.Int32(0):
+                        accum[e, vector] = _mul_bf16_pair(val, weight)
+                    else:
+                        accum[e, vector] = _fma_bf16_pair(val, weight, accum[e, vector])
 
     @cute.jit
     def _reduce_token(
@@ -341,6 +320,7 @@ class _MoeFinalizeKernel:
         elems_per_vec: cutlass.Constexpr[int] = self.elems_per_vector
         words_per_vec: cutlass.Constexpr[int] = self.words_per_vector
         route_base = cutlass.Int64(token_idx) * self.top_k
+        zero_i32 = cutlass.Int32(0)
 
         accum = cute.make_rmem_tensor(
             (words_per_vec, self.vectors_per_thread), cutlass.Uint64
@@ -348,9 +328,8 @@ class _MoeFinalizeKernel:
         accum.fill(0)
 
         if cutlass.const_expr(self.use_warp_meta):
-            # Coalesced warp load of routing metadata (1 mapping + 1 scale load
-            # per warp instead of 2*top_k redundant scalar loads per lane).
-            # Issued before PDL wait so metadata loads overlap with FC2 tail.
+            # Coalesced warp load of routing metadata issued before PDL wait so
+            # metadata loads overlap with FC2 tail.
             lane = tidx & cutlass.Int32(31)
             my_row = cutlass.Int32(-1)
             my_weight = cutlass.Float32(0.0)
@@ -363,309 +342,184 @@ class _MoeFinalizeKernel:
 
             # Match MegaMoE's first-slot multiply and subsequent ordered FP32 FMA.
             # Mask before loading: nonlocal routes have no initialized expert row.
-            if cutlass.const_expr(self.compact_slots):
-                active_mask = _ballot_nonneg(my_row)
-                if cutlass.const_expr(self.slot_batch > 1):
-                    # Sparse EP with batching: compact active slots via ballot+ctz
-                    # so scattered local routes overlap in flight while preserving
-                    # exact ascending FP32 FMA order.
+            if cutlass.const_expr(self.compact_slots and self.slot_batch > 1):
+                # Sparse EP with batching: compact active slots via ballot+ctz
+                # so scattered local routes overlap in flight in ascending order.
+                batch_vals = cute.make_rmem_tensor(
+                    (words_per_vec, self.vectors_per_thread, self.slot_batch),
+                    cutlass.Uint32,
+                )
+                b_slots = cute.make_rmem_tensor((self.slot_batch,), cutlass.Int32)
+                b_weights = cute.make_rmem_tensor((self.slot_batch,), cutlass.Float32)
+                mask = _ballot_nonneg(my_row)
+                while mask != cutlass.Uint32(0):
+                    for b in cutlass.range_constexpr(self.slot_batch):
+                        if mask != cutlass.Uint32(0):
+                            slot = _ctz_u32(mask)
+                            mask = mask & (mask - cutlass.Uint32(1))
+                            b_slots[b] = slot
+                            r_val = cute.arch.shuffle_sync(my_row, slot)
+                            b_weights[b] = cute.arch.shuffle_sync(my_weight, slot)
+                            row = (
+                                route_base + cutlass.Int64(slot)
+                                if cutlass.const_expr(self.input_is_expanded)
+                                else cutlass.Int64(r_val)
+                            )
+                            self._load_row_vectors(
+                                in_base_addr, row, column, batch_vals, b
+                            )
+                        else:
+                            b_slots[b] = cutlass.Int32(-1)
+                    for b in cutlass.range_constexpr(self.slot_batch):
+                        s = b_slots[b]
+                        if s >= zero_i32:
+                            self._accum_row_vectors(
+                                batch_vals,
+                                b_weights[b],
+                                accum,
+                                column,
+                                -1 if b == 0 else 0,
+                                s,
+                                b,
+                            )
+            elif cutlass.const_expr(
+                not self.compact_slots
+                and self.slot_batch > 1
+                and self.threads == 32
+                and self.top_k <= 8
+                and self.slot_batch >= self.top_k
+            ):
+                # Small single-batch top-k (decode): pre-shuffle rows/weights so
+                # all expert loads issue back-to-back without SHFL dependencies.
+                rows = cute.make_rmem_tensor((self.top_k,), cutlass.Int32)
+                weights = cute.make_rmem_tensor((self.top_k,), cutlass.Float32)
+                for slot in cutlass.range_constexpr(self.top_k):
+                    rows[slot] = cute.arch.shuffle_sync(my_row, slot)
+                    weights[slot] = cute.arch.shuffle_sync(my_weight, slot)
+                batch_vals = cute.make_rmem_tensor(
+                    (words_per_vec, self.vectors_per_thread, self.top_k),
+                    cutlass.Uint32,
+                )
+                for slot in cutlass.range_constexpr(self.top_k):
+                    if rows[slot] >= zero_i32:
+                        row = (
+                            route_base + slot
+                            if cutlass.const_expr(self.input_is_expanded)
+                            else cutlass.Int64(rows[slot])
+                        )
+                        self._load_row_vectors(
+                            in_base_addr, row, column, batch_vals, slot
+                        )
+                for slot in cutlass.range_constexpr(self.top_k):
+                    if rows[slot] >= zero_i32:
+                        self._accum_row_vectors(
+                            batch_vals,
+                            weights[slot],
+                            accum,
+                            column,
+                            1 if slot == 0 else 0,
+                            zero_i32,
+                            slot,
+                        )
+            elif cutlass.const_expr(not self.compact_slots and self.slot_batch > 1):
+                # Dense routing: compile-time unrolled slot batches with on-demand
+                # warp shuffles (saving 2*(top_k-1) regs/thread).
+                for slot_base in cutlass.range_constexpr(
+                    0, self.top_k, self.slot_batch
+                ):
+                    batch_len: cutlass.Constexpr[int] = min(
+                        self.slot_batch, self.top_k - slot_base
+                    )
                     batch_vals = cute.make_rmem_tensor(
-                        (words_per_vec, self.vectors_per_thread, self.slot_batch),
+                        (words_per_vec, self.vectors_per_thread, batch_len),
                         cutlass.Uint32,
                     )
-                    b_slots = cute.make_rmem_tensor((self.slot_batch,), cutlass.Int32)
-                    b_weights = cute.make_rmem_tensor(
-                        (self.slot_batch,), cutlass.Float32
+                    b_rows = cute.make_rmem_tensor((batch_len,), cutlass.Int32)
+                    for b in cutlass.range_constexpr(batch_len):
+                        slot: cutlass.Constexpr[int] = slot_base + b
+                        r_val = cute.arch.shuffle_sync(my_row, slot)
+                        b_rows[b] = r_val
+                        if r_val >= zero_i32:
+                            row = (
+                                route_base + slot
+                                if cutlass.const_expr(self.input_is_expanded)
+                                else cutlass.Int64(r_val)
+                            )
+                            self._load_row_vectors(
+                                in_base_addr, row, column, batch_vals, b
+                            )
+                    for b in cutlass.range_constexpr(batch_len):
+                        slot: cutlass.Constexpr[int] = slot_base + b
+                        w = cute.arch.shuffle_sync(my_weight, slot)
+                        if b_rows[b] >= zero_i32:
+                            self._accum_row_vectors(
+                                batch_vals,
+                                w,
+                                accum,
+                                column,
+                                1 if slot == 0 else 0,
+                                zero_i32,
+                                b,
+                            )
+            else:
+                # Single-slot path (sparse ballot early-exit or dense): issue all
+                # vectors_per_thread loads before FMA to maximize MLP.
+                active_mask = (
+                    _ballot_nonneg(my_row)
+                    if cutlass.const_expr(self.compact_slots)
+                    else cutlass.Uint32(1)
+                )
+                if cutlass.const_expr(
+                    not self.compact_slots
+                ) or active_mask != cutlass.Uint32(0):
+                    vec_vals = cute.make_rmem_tensor(
+                        (words_per_vec, self.vectors_per_thread), cutlass.Uint32
                     )
-                    mask = active_mask
-                    while mask != cutlass.Uint32(0):
-                        for b in cutlass.range_constexpr(self.slot_batch):
-                            if mask != cutlass.Uint32(0):
-                                slot = _ctz_u32(mask)
-                                mask = mask & (mask - cutlass.Uint32(1))
-                                b_slots[b] = slot
-                                r_val = cute.arch.shuffle_sync(my_row, slot)
-                                b_weights[b] = cute.arch.shuffle_sync(my_weight, slot)
-                                if cutlass.const_expr(self.input_is_expanded):
-                                    row = route_base + cutlass.Int64(slot)
-                                else:
-                                    row = cutlass.Int64(r_val)
-                                for vector in cutlass.range_constexpr(
-                                    self.vectors_per_thread
-                                ):
-                                    vector_column = (
-                                        column + vector * self.threads * elems_per_vec
-                                    )
-                                    if (
-                                        cutlass.const_expr(not self.check_column_bounds)
-                                        or vector_column < self.hidden_size
-                                    ):
-                                        addr = in_base_addr + (
-                                            row * self.hidden_size + vector_column
-                                        ) * cutlass.Int64(2)
-                                        vals = self._load_vec(addr)
-                                        for e in cutlass.range_constexpr(words_per_vec):
-                                            batch_vals[e, vector, b] = vals[e]
-                            else:
-                                b_slots[b] = cutlass.Int32(-1)
-                        for b in cutlass.range_constexpr(self.slot_batch):
-                            s = b_slots[b]
-                            if s >= cutlass.Int32(0):
-                                w = b_weights[b]
-                                for vector in cutlass.range_constexpr(
-                                    self.vectors_per_thread
-                                ):
-                                    vector_column = (
-                                        column + vector * self.threads * elems_per_vec
-                                    )
-                                    if (
-                                        cutlass.const_expr(not self.check_column_bounds)
-                                        or vector_column < self.hidden_size
-                                    ):
-                                        for e in cutlass.range_constexpr(words_per_vec):
-                                            if cutlass.const_expr(b == 0):
-                                                if s == cutlass.Int32(0):
-                                                    accum[e, vector] = _mul_bf16_pair(
-                                                        batch_vals[e, vector, b], w
-                                                    )
-                                                else:
-                                                    accum[e, vector] = _fma_bf16_pair(
-                                                        batch_vals[e, vector, b],
-                                                        w,
-                                                        accum[e, vector],
-                                                    )
-                                            else:
-                                                accum[e, vector] = _fma_bf16_pair(
-                                                    batch_vals[e, vector, b],
-                                                    w,
-                                                    accum[e, vector],
-                                                )
-                else:
-                    # Sparse EP single-slot: early-exit all-masked tokens and
-                    # skip masked slots using the warp-uniform bitmask. Issue
-                    # all vectors_per_thread loads before FMA to maximize MLP.
-                    if active_mask != cutlass.Uint32(0):
-                        vec_vals = cute.make_rmem_tensor(
-                            (words_per_vec, self.vectors_per_thread), cutlass.Uint32
-                        )
-                        for slot in cutlass.range_constexpr(self.top_k):
+                    for slot in cutlass.range_constexpr(self.top_k):
+                        if cutlass.const_expr(self.compact_slots):
                             if (
                                 active_mask & cutlass.Uint32(1 << slot)
                             ) != cutlass.Uint32(0):
                                 r_val = cute.arch.shuffle_sync(my_row, slot)
                                 w = cute.arch.shuffle_sync(my_weight, slot)
-                                if cutlass.const_expr(self.input_is_expanded):
-                                    row = route_base + slot
-                                else:
-                                    row = cutlass.Int64(r_val)
-                                for vector in cutlass.range_constexpr(
-                                    self.vectors_per_thread
-                                ):
-                                    vector_column = (
-                                        column + vector * self.threads * elems_per_vec
-                                    )
-                                    if (
-                                        cutlass.const_expr(not self.check_column_bounds)
-                                        or vector_column < self.hidden_size
-                                    ):
-                                        addr = in_base_addr + (
-                                            row * self.hidden_size + vector_column
-                                        ) * cutlass.Int64(2)
-                                        vals = self._load_vec(addr)
-                                        for e in cutlass.range_constexpr(words_per_vec):
-                                            vec_vals[e, vector] = vals[e]
-                                for vector in cutlass.range_constexpr(
-                                    self.vectors_per_thread
-                                ):
-                                    vector_column = (
-                                        column + vector * self.threads * elems_per_vec
-                                    )
-                                    if (
-                                        cutlass.const_expr(not self.check_column_bounds)
-                                        or vector_column < self.hidden_size
-                                    ):
-                                        for e in cutlass.range_constexpr(words_per_vec):
-                                            if cutlass.const_expr(slot == 0):
-                                                accum[e, vector] = _mul_bf16_pair(
-                                                    vec_vals[e, vector], w
-                                                )
-                                            else:
-                                                accum[e, vector] = _fma_bf16_pair(
-                                                    vec_vals[e, vector],
-                                                    w,
-                                                    accum[e, vector],
-                                                )
-            elif cutlass.const_expr(self.slot_batch > 1):
-                if cutlass.const_expr(
-                    self.threads == 32
-                    and self.top_k <= 8
-                    and self.slot_batch >= self.top_k
-                ):
-                    # Small single-batch top-k (e.g. top_k <= 8 at decode):
-                    # pre-shuffle rows/weights once so all expert loads issue
-                    # back-to-back without per-slot SHFL dependencies.
-                    rows = cute.make_rmem_tensor((self.top_k,), cutlass.Int32)
-                    weights = cute.make_rmem_tensor((self.top_k,), cutlass.Float32)
-                    for slot in cutlass.range_constexpr(self.top_k):
-                        rows[slot] = cute.arch.shuffle_sync(my_row, slot)
-                        weights[slot] = cute.arch.shuffle_sync(my_weight, slot)
-                    batch_vals = cute.make_rmem_tensor(
-                        (words_per_vec, self.vectors_per_thread, self.top_k),
-                        cutlass.Uint32,
-                    )
-                    for slot in cutlass.range_constexpr(self.top_k):
-                        if rows[slot] >= 0:
-                            if cutlass.const_expr(self.input_is_expanded):
-                                row = route_base + slot
-                            else:
-                                row = cutlass.Int64(rows[slot])
-                            for vector in cutlass.range_constexpr(
-                                self.vectors_per_thread
-                            ):
-                                vector_column = (
-                                    column + vector * self.threads * elems_per_vec
+                                row = (
+                                    route_base + slot
+                                    if cutlass.const_expr(self.input_is_expanded)
+                                    else cutlass.Int64(r_val)
                                 )
-                                if (
-                                    cutlass.const_expr(not self.check_column_bounds)
-                                    or vector_column < self.hidden_size
-                                ):
-                                    addr = in_base_addr + (
-                                        row * self.hidden_size + vector_column
-                                    ) * cutlass.Int64(2)
-                                    vals = self._load_vec(addr)
-                                    for e in cutlass.range_constexpr(words_per_vec):
-                                        batch_vals[e, vector, slot] = vals[e]
-                    for slot in cutlass.range_constexpr(self.top_k):
-                        if rows[slot] >= 0:
-                            w = weights[slot]
-                            for vector in cutlass.range_constexpr(
-                                self.vectors_per_thread
-                            ):
-                                vector_column = (
-                                    column + vector * self.threads * elems_per_vec
+                                self._load_row_vectors(
+                                    in_base_addr, row, column, vec_vals, -1
                                 )
-                                if (
-                                    cutlass.const_expr(not self.check_column_bounds)
-                                    or vector_column < self.hidden_size
-                                ):
-                                    for e in cutlass.range_constexpr(words_per_vec):
-                                        if cutlass.const_expr(slot == 0):
-                                            accum[e, vector] = _mul_bf16_pair(
-                                                batch_vals[e, vector, slot], w
-                                            )
-                                        else:
-                                            accum[e, vector] = _fma_bf16_pair(
-                                                batch_vals[e, vector, slot],
-                                                w,
-                                                accum[e, vector],
-                                            )
-                else:
-                    # Dense routing: compile-time unrolled slot batches using
-                    # on-demand warp shuffles (saving 2*(top_k-1) regs/thread).
-                    for slot_base in cutlass.range_constexpr(
-                        0, self.top_k, self.slot_batch
-                    ):
-                        batch_len: cutlass.Constexpr[int] = min(
-                            self.slot_batch, self.top_k - slot_base
-                        )
-                        batch_vals = cute.make_rmem_tensor(
-                            (words_per_vec, self.vectors_per_thread, batch_len),
-                            cutlass.Uint32,
-                        )
-                        b_rows = cute.make_rmem_tensor((batch_len,), cutlass.Int32)
-                        for b in cutlass.range_constexpr(batch_len):
-                            slot: cutlass.Constexpr[int] = slot_base + b
-                            r_val = cute.arch.shuffle_sync(my_row, slot)
-                            b_rows[b] = r_val
-                            if r_val >= 0:
-                                if cutlass.const_expr(self.input_is_expanded):
-                                    row = route_base + slot
-                                else:
-                                    row = cutlass.Int64(r_val)
-                                for vector in cutlass.range_constexpr(
-                                    self.vectors_per_thread
-                                ):
-                                    vector_column = (
-                                        column + vector * self.threads * elems_per_vec
-                                    )
-                                    if (
-                                        cutlass.const_expr(not self.check_column_bounds)
-                                        or vector_column < self.hidden_size
-                                    ):
-                                        addr = in_base_addr + (
-                                            row * self.hidden_size + vector_column
-                                        ) * cutlass.Int64(2)
-                                        vals = self._load_vec(addr)
-                                        for e in cutlass.range_constexpr(words_per_vec):
-                                            batch_vals[e, vector, b] = vals[e]
-                        for b in cutlass.range_constexpr(batch_len):
-                            slot: cutlass.Constexpr[int] = slot_base + b
-                            w = cute.arch.shuffle_sync(my_weight, slot)
-                            if b_rows[b] >= 0:
-                                for vector in cutlass.range_constexpr(
-                                    self.vectors_per_thread
-                                ):
-                                    vector_column = (
-                                        column + vector * self.threads * elems_per_vec
-                                    )
-                                    if (
-                                        cutlass.const_expr(not self.check_column_bounds)
-                                        or vector_column < self.hidden_size
-                                    ):
-                                        for e in cutlass.range_constexpr(words_per_vec):
-                                            if cutlass.const_expr(slot == 0):
-                                                accum[e, vector] = _mul_bf16_pair(
-                                                    batch_vals[e, vector, b], w
-                                                )
-                                            else:
-                                                accum[e, vector] = _fma_bf16_pair(
-                                                    batch_vals[e, vector, b],
-                                                    w,
-                                                    accum[e, vector],
-                                                )
-            else:
-                vec_vals = cute.make_rmem_tensor(
-                    (words_per_vec, self.vectors_per_thread), cutlass.Uint32
-                )
-                for slot in cutlass.range_constexpr(self.top_k):
-                    r_val = cute.arch.shuffle_sync(my_row, slot)
-                    w = cute.arch.shuffle_sync(my_weight, slot)
-                    if r_val >= 0:
-                        if cutlass.const_expr(self.input_is_expanded):
-                            row = route_base + slot
+                                self._accum_row_vectors(
+                                    vec_vals,
+                                    w,
+                                    accum,
+                                    column,
+                                    1 if slot == 0 else 0,
+                                    zero_i32,
+                                    -1,
+                                )
                         else:
-                            row = cutlass.Int64(r_val)
-                        for vector in cutlass.range_constexpr(self.vectors_per_thread):
-                            vector_column = (
-                                column + vector * self.threads * elems_per_vec
-                            )
-                            if (
-                                cutlass.const_expr(not self.check_column_bounds)
-                                or vector_column < self.hidden_size
-                            ):
-                                addr = in_base_addr + (
-                                    row * self.hidden_size + vector_column
-                                ) * cutlass.Int64(2)
-                                vals = self._load_vec(addr)
-                                for e in cutlass.range_constexpr(words_per_vec):
-                                    vec_vals[e, vector] = vals[e]
-                        for vector in cutlass.range_constexpr(self.vectors_per_thread):
-                            vector_column = (
-                                column + vector * self.threads * elems_per_vec
-                            )
-                            if (
-                                cutlass.const_expr(not self.check_column_bounds)
-                                or vector_column < self.hidden_size
-                            ):
-                                for e in cutlass.range_constexpr(words_per_vec):
-                                    if cutlass.const_expr(slot == 0):
-                                        accum[e, vector] = _mul_bf16_pair(
-                                            vec_vals[e, vector], w
-                                        )
-                                    else:
-                                        accum[e, vector] = _fma_bf16_pair(
-                                            vec_vals[e, vector], w, accum[e, vector]
-                                        )
+                            r_val = cute.arch.shuffle_sync(my_row, slot)
+                            w = cute.arch.shuffle_sync(my_weight, slot)
+                            if r_val >= zero_i32:
+                                row = (
+                                    route_base + slot
+                                    if cutlass.const_expr(self.input_is_expanded)
+                                    else cutlass.Int64(r_val)
+                                )
+                                self._load_row_vectors(
+                                    in_base_addr, row, column, vec_vals, -1
+                                )
+                                self._accum_row_vectors(
+                                    vec_vals,
+                                    w,
+                                    accum,
+                                    column,
+                                    1 if slot == 0 else 0,
+                                    zero_i32,
+                                    -1,
+                                )
         else:
             # Fallback for top_k > 32: scalar metadata load.
             rows = cute.make_rmem_tensor((self.top_k,), cutlass.Int32)
@@ -677,30 +531,26 @@ class _MoeFinalizeKernel:
             if cutlass.const_expr(do_pdl_wait):
                 cute.arch.griddepcontrol_wait()
 
+            vec_vals = cute.make_rmem_tensor(
+                (words_per_vec, self.vectors_per_thread), cutlass.Uint32
+            )
             for slot in cutlass.range_constexpr(self.top_k):
-                if rows[slot] >= 0:
-                    if cutlass.const_expr(self.input_is_expanded):
-                        row = route_base + slot
-                    else:
-                        row = cutlass.Int64(rows[slot])
-                    w = weights[slot]
-                    for vector in cutlass.range_constexpr(self.vectors_per_thread):
-                        vector_column = column + vector * self.threads * elems_per_vec
-                        if (
-                            cutlass.const_expr(not self.check_column_bounds)
-                            or vector_column < self.hidden_size
-                        ):
-                            addr = in_base_addr + (
-                                row * self.hidden_size + vector_column
-                            ) * cutlass.Int64(2)
-                            vals = self._load_vec(addr)
-                            for e in cutlass.range_constexpr(words_per_vec):
-                                if cutlass.const_expr(slot == 0):
-                                    accum[e, vector] = _mul_bf16_pair(vals[e], w)
-                                else:
-                                    accum[e, vector] = _fma_bf16_pair(
-                                        vals[e], w, accum[e, vector]
-                                    )
+                if rows[slot] >= zero_i32:
+                    row = (
+                        route_base + slot
+                        if cutlass.const_expr(self.input_is_expanded)
+                        else cutlass.Int64(rows[slot])
+                    )
+                    self._load_row_vectors(in_base_addr, row, column, vec_vals, -1)
+                    self._accum_row_vectors(
+                        vec_vals,
+                        weights[slot],
+                        accum,
+                        column,
+                        1 if slot == 0 else 0,
+                        zero_i32,
+                        -1,
+                    )
 
         out_values = cute.make_rmem_tensor((words_per_vec,), cutlass.Uint32)
         for vector in cutlass.range_constexpr(self.vectors_per_thread):
@@ -941,7 +791,6 @@ def moe_unpermute(
     input_is_expanded: bool = False,
     expected_active_slots: int | None = None,
     _main_stream: torch.cuda.Stream | None = None,
-    _stream_int: int | None = None,
     _cur_dev: int | None = None,
 ) -> None:
     """Reduce BF16 expert rows in ascending top-k order using FP32 FMA.
@@ -1044,12 +893,11 @@ def moe_unpermute(
     if switch_dev:
         torch.cuda.set_device(dev_idx)
     try:
-        if _stream_int is not None:
-            stream = _stream_int
-        elif _main_stream is not None:
-            stream = _main_stream.cuda_stream
-        else:
-            stream = torch.cuda.current_stream(output.device).cuda_stream
+        stream = (
+            torch.cuda.current_stream(output.device).cuda_stream
+            if _main_stream is None
+            else _main_stream.cuda_stream
+        )
         compiled = _kernel_cache.get(cache_key)
         if compiled is None:
             pointers = (

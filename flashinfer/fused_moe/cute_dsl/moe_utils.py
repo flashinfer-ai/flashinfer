@@ -912,48 +912,55 @@ def moe_sort(
         and out_num_non_exiting_tiles is None
     ):
         (
-            tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit,
-            expanded_idx_to_permuted_idx,
-            permuted_idx_to_expanded_idx,
-            total_num_padded_tokens_tensor,
-            num_non_exiting_tiles,
+            out_tile_idx_to_expert_idx,
+            out_tile_idx_to_mn_limit,
+            out_expanded_idx_to_permuted_idx,
+            out_permuted_idx_to_expanded_idx,
+            out_total_num_padded_tokens,
+            out_num_non_exiting_tiles,
         ) = _alloc_moe_sort_slab(
             num_tokens, top_k, max_num_tiles, max_num_permuted_tokens, device
         )
+
+    if out_tile_idx_to_expert_idx is not None:
+        tile_idx_to_expert_idx = out_tile_idx_to_expert_idx
     else:
-        tile_idx_to_expert_idx = (
-            out_tile_idx_to_expert_idx
-            if out_tile_idx_to_expert_idx is not None
-            else torch.empty((max_num_tiles,), dtype=torch.int32, device=device)
+        tile_idx_to_expert_idx = torch.empty(
+            (max_num_tiles,), dtype=torch.int32, device=device
         )
-        tile_idx_to_mn_limit = (
-            out_tile_idx_to_mn_limit
-            if out_tile_idx_to_mn_limit is not None
-            else torch.empty((max_num_tiles,), dtype=torch.int32, device=device)
+
+    if out_tile_idx_to_mn_limit is not None:
+        tile_idx_to_mn_limit = out_tile_idx_to_mn_limit
+    else:
+        tile_idx_to_mn_limit = torch.empty(
+            (max_num_tiles,), dtype=torch.int32, device=device
         )
-        expanded_idx_to_permuted_idx = (
-            out_expanded_idx_to_permuted_idx
-            if out_expanded_idx_to_permuted_idx is not None
-            else torch.empty((num_tokens, top_k), dtype=torch.int32, device=device)
+
+    if out_expanded_idx_to_permuted_idx is not None:
+        expanded_idx_to_permuted_idx = out_expanded_idx_to_permuted_idx
+    else:
+        expanded_idx_to_permuted_idx = torch.empty(
+            (num_tokens, top_k), dtype=torch.int32, device=device
         )
-        permuted_idx_to_expanded_idx = (
-            out_permuted_idx_to_expanded_idx
-            if out_permuted_idx_to_expanded_idx is not None
-            else torch.empty(
-                (max_num_permuted_tokens,), dtype=torch.int32, device=device
-            )
+
+    if out_permuted_idx_to_expanded_idx is not None:
+        permuted_idx_to_expanded_idx = out_permuted_idx_to_expanded_idx
+    else:
+        permuted_idx_to_expanded_idx = torch.empty(
+            (max_num_permuted_tokens,), dtype=torch.int32, device=device
         )
-        total_num_padded_tokens_tensor = (
-            out_total_num_padded_tokens
-            if out_total_num_padded_tokens is not None
-            else torch.empty((1,), dtype=torch.int32, device=device)
+
+    if out_total_num_padded_tokens is not None:
+        total_num_padded_tokens_tensor = out_total_num_padded_tokens
+    else:
+        total_num_padded_tokens_tensor = torch.empty(
+            (1,), dtype=torch.int32, device=device
         )
-        num_non_exiting_tiles = (
-            out_num_non_exiting_tiles
-            if out_num_non_exiting_tiles is not None
-            else torch.empty((1,), dtype=torch.int32, device=device)
-        )
+
+    if out_num_non_exiting_tiles is not None:
+        num_non_exiting_tiles = out_num_non_exiting_tiles
+    else:
+        num_non_exiting_tiles = torch.empty((1,), dtype=torch.int32, device=device)
 
     # Expert counts buffer, required by the cooperative and multi-kernel routing
     # paths. The block, dynamic-block and (SM90+ only) single-cluster kernels
