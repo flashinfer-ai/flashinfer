@@ -100,10 +100,12 @@ from flashinfer.gdn_kernels.cute_dsl_cache_naming import make_kernel_name
 from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
 import cutlass
+import cutlass.cute as cute
 import cutlass.experimental.cuda as cuda
 import cutlass.experimental.primitives as prims
-import cutlass.cute as cute
+from cutlass._mlir.dialects import llvm as _fi_llvm
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+from cutlass.cutlass_dsl import T as _fi_T, dsl_user_op as _fi_dsl_user_op
 
 from flashinfer.kda_prefill import _supports_cute_beta_layout
 
@@ -112,6 +114,150 @@ from ..kda_host_offsets import cast_source_of, host_cu_seqlens_for
 
 LOG2_E: float = 1.4426950408889634
 DEFAULT_GATE_LOWER_BOUND: float = -5.0
+
+
+@_fi_dsl_user_op
+def _load_bf16x16_256b_to_f32_and_raw(
+    src, dst_f32, dst_f32_off, dst_raw, dst_raw_off, *, loc=None, ip=None
+):
+    """Load 16 contiguous BF16 state values via Blackwell 256-bit L1-bypass LDG."""
+    addr_i64 = _fi_llvm.ptrtoint(
+        _fi_T.i64(), src.iterator.to_llvm_ptr(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    res_ty = _fi_llvm.StructType.get_literal([_fi_T.i32()] * 8)
+    packed = _fi_llvm.inline_asm(
+        res_ty,
+        [addr_i64],
+        "ld.global.L1::no_allocate.v8.u32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_fi_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    pair_ty = _fi_llvm.StructType.get_literal([_fi_T.f32(), _fi_T.f32()])
+    for i in range(8):
+        w = _fi_llvm.extractvalue(_fi_T.i32(), packed, [i], loc=loc, ip=ip)
+        dst_raw[dst_raw_off + i] = cutlass.Int32(w)
+        fpair = _fi_llvm.inline_asm(
+            pair_ty,
+            [w],
+            "{ .reg .b32 t0, t1; shl.b32 t0, $2, 16; and.b32 t1, $2, 0xffff0000; mov.b32 $0, t0; mov.b32 $1, t1; }",
+            "=f,=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_fi_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        dst_f32[dst_f32_off + 2 * i] = cutlass.Float32(
+            _fi_llvm.extractvalue(_fi_T.f32(), fpair, [0], loc=loc, ip=ip)
+        )
+        dst_f32[dst_f32_off + 2 * i + 1] = cutlass.Float32(
+            _fi_llvm.extractvalue(_fi_T.f32(), fpair, [1], loc=loc, ip=ip)
+        )
+
+
+@_fi_dsl_user_op
+def _store_u32x8_256b(dst, raw_u32, raw_off, *, loc=None, ip=None):
+    """Store 16 packed BF16 values via Blackwell 256-bit L1-bypass STG."""
+    addr_i64 = _fi_llvm.ptrtoint(
+        _fi_T.i64(), dst.iterator.to_llvm_ptr(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    ops = [addr_i64] + [raw_u32[raw_off + i].ir_value(loc=loc, ip=ip) for i in range(8)]
+    _fi_llvm.inline_asm(
+        None,
+        ops,
+        "st.global.L1::no_allocate.v8.u32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
+        "l,r,r,r,r,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_fi_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@_fi_dsl_user_op
+def _store_f32x16_as_bf16x16_256b(dst, vals_f32, vals_off, *, loc=None, ip=None):
+    """Pack 16 FP32 values to BF16x2 and store via Blackwell 256-bit L1-bypass STG."""
+    addr_i64 = _fi_llvm.ptrtoint(
+        _fi_T.i64(), dst.iterator.to_llvm_ptr(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    ops = [addr_i64]
+    for i in range(8):
+        v0 = vals_f32[vals_off + 2 * i].ir_value(loc=loc, ip=ip)
+        v1 = vals_f32[vals_off + 2 * i + 1].ir_value(loc=loc, ip=ip)
+        w = _fi_llvm.inline_asm(
+            _fi_T.i32(),
+            [v0, v1],
+            "cvt.rn.bf16x2.f32 $0, $2, $1;",
+            "=r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_fi_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        ops.append(w)
+    _fi_llvm.inline_asm(
+        None,
+        ops,
+        "st.global.L1::no_allocate.v8.u32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
+        "l,r,r,r,r,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_fi_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@_fi_dsl_user_op
+def _load_f32x8_256b(src, dst_f32, dst_f32_off, *, loc=None, ip=None):
+    """Load 8 contiguous FP32 state values via Blackwell 256-bit L1-bypass LDG."""
+    addr_i64 = _fi_llvm.ptrtoint(
+        _fi_T.i64(), src.iterator.to_llvm_ptr(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    res_ty = _fi_llvm.StructType.get_literal([_fi_T.f32()] * 8)
+    packed = _fi_llvm.inline_asm(
+        res_ty,
+        [addr_i64],
+        "ld.global.L1::no_allocate.v8.f32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=f,=f,=f,=f,=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_fi_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    for i in range(8):
+        dst_f32[dst_f32_off + i] = cutlass.Float32(
+            _fi_llvm.extractvalue(_fi_T.f32(), packed, [i], loc=loc, ip=ip)
+        )
+
+
+@_fi_dsl_user_op
+def _store_f32x8_256b(dst, vals_f32, vals_off, *, loc=None, ip=None):
+    """Store 8 contiguous FP32 state values via Blackwell 256-bit L1-bypass STG."""
+    addr_i64 = _fi_llvm.ptrtoint(
+        _fi_T.i64(), dst.iterator.to_llvm_ptr(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    ops = [addr_i64] + [
+        vals_f32[vals_off + i].ir_value(loc=loc, ip=ip) for i in range(8)
+    ]
+    _fi_llvm.inline_asm(
+        None,
+        ops,
+        "st.global.L1::no_allocate.v8.f32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
+        "l,f,f,f,f,f,f,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_fi_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 class CompiledKDA(Protocol):
@@ -3250,6 +3396,7 @@ def tcgen05_store_initial_state_tmem(
     warp_idx,
     lane,
     HALF: cutlass.Constexpr,
+    STATE_ALIGN_32: cutlass.Constexpr = True,
 ) -> None:
     """Initialize recurrent TMEM from the optional external VK state.
 
@@ -3282,33 +3429,235 @@ def tcgen05_store_initial_state_tmem(
             TCGEN05_FINAL_STATE_TMEM_LOAD_COLS,
             alignment=16,
         )
-        for col in cutlass.range_constexpr(TCGEN05_FINAL_STATE_TMEM_LOAD_COLS):
-            key_dim = key_block_start + col
-            state_value = cutlass.Float32(0.0)
+        if cutlass.const_expr(
+            STATE_ALIGN_32
+            and TCGEN05_FINAL_STATE_TMEM_LOAD_COLS == 32
+            and (
+                (
+                    initial_state is not None
+                    and initial_state.element_type == cutlass.BFloat16
+                )
+                or (
+                    initial_state is None
+                    and state_ckpt is not None
+                    and state_ckpt.element_type == cutlass.BFloat16
+                )
+            )
+        ):
+            raw_u32 = cutlass.Array(cutlass.Int32, 16, alignment=16)
+            for _i in cutlass.range_constexpr(16):
+                raw_u32[_i] = cutlass.Int32(0)
+            for _c in cutlass.range_constexpr(32):
+                state_block[_c] = cutlass.Float32(0.0)
             if cutlass.const_expr(initial_state is not None):
-                if cutlass.const_expr(HALF):
-                    if valid_lane:
-                        state_value = initial_state[
-                            state_slot, bidy, value_dim, key_dim
-                        ].to(cutlass.Float32)
-                else:
-                    state_value = initial_state[
-                        state_slot, bidy, value_dim, key_dim
-                    ].to(cutlass.Float32)
-            state_block[col] = state_value
+                for _sub in cutlass.range_constexpr(2):
+                    if cutlass.const_expr(HALF):
+                        if valid_lane:
+                            src_tile = cute.local_tile(
+                                initial_state,
+                                (1, 1, 1, 16),
+                                (
+                                    state_slot,
+                                    bidy,
+                                    value_dim,
+                                    (key_block_start // 16) + _sub,
+                                ),
+                            )
+                            _load_bf16x16_256b_to_f32_and_raw(
+                                src_tile,
+                                state_block,
+                                _sub * 16,
+                                raw_u32,
+                                _sub * 8,
+                            )
+                    else:
+                        src_tile = cute.local_tile(
+                            initial_state,
+                            (1, 1, 1, 16),
+                            (
+                                state_slot,
+                                bidy,
+                                value_dim,
+                                (key_block_start // 16) + _sub,
+                            ),
+                        )
+                        _load_bf16x16_256b_to_f32_and_raw(
+                            src_tile, state_block, _sub * 16, raw_u32, _sub * 8
+                        )
             if cutlass.const_expr(state_ckpt is not None):
                 if (ckpt_slot >= cutlass.Int32(0)) & (
                     ckpt_slot < cutlass.Int32(state_ckpt.shape[0])
                 ):
+                    if cutlass.const_expr(state_ckpt.element_type == cutlass.BFloat16):
+                        for _sub in cutlass.range_constexpr(2):
+                            if cutlass.const_expr(HALF):
+                                if valid_lane:
+                                    _store_u32x8_256b(
+                                        cute.local_tile(
+                                            state_ckpt,
+                                            (1, 1, 1, 16),
+                                            (
+                                                ckpt_slot,
+                                                bidy,
+                                                value_dim,
+                                                (key_block_start // 16) + _sub,
+                                            ),
+                                        ),
+                                        raw_u32,
+                                        _sub * 8,
+                                    )
+                            else:
+                                _store_u32x8_256b(
+                                    cute.local_tile(
+                                        state_ckpt,
+                                        (1, 1, 1, 16),
+                                        (
+                                            ckpt_slot,
+                                            bidy,
+                                            value_dim,
+                                            (key_block_start // 16) + _sub,
+                                        ),
+                                    ),
+                                    raw_u32,
+                                    _sub * 8,
+                                )
+                    else:
+                        for col in cutlass.range_constexpr(32):
+                            if cutlass.const_expr(HALF):
+                                if valid_lane:
+                                    state_ckpt[
+                                        ckpt_slot,
+                                        bidy,
+                                        value_dim,
+                                        key_block_start + col,
+                                    ] = state_block[col].to(state_ckpt.element_type)
+                            else:
+                                state_ckpt[
+                                    ckpt_slot, bidy, value_dim, key_block_start + col
+                                ] = state_block[col].to(state_ckpt.element_type)
+        elif cutlass.const_expr(
+            STATE_ALIGN_32
+            and TCGEN05_FINAL_STATE_TMEM_LOAD_COLS == 32
+            and (
+                (
+                    initial_state is not None
+                    and initial_state.element_type == cutlass.Float32
+                )
+                or (
+                    initial_state is None
+                    and state_ckpt is not None
+                    and state_ckpt.element_type == cutlass.Float32
+                )
+            )
+        ):
+            for _c in cutlass.range_constexpr(32):
+                state_block[_c] = cutlass.Float32(0.0)
+            if cutlass.const_expr(initial_state is not None):
+                for _sub in cutlass.range_constexpr(4):
                     if cutlass.const_expr(HALF):
                         if valid_lane:
+                            src_tile = cute.local_tile(
+                                initial_state,
+                                (1, 1, 1, 8),
+                                (
+                                    state_slot,
+                                    bidy,
+                                    value_dim,
+                                    (key_block_start // 8) + _sub,
+                                ),
+                            )
+                            _load_f32x8_256b(src_tile, state_block, _sub * 8)
+                    else:
+                        src_tile = cute.local_tile(
+                            initial_state,
+                            (1, 1, 1, 8),
+                            (
+                                state_slot,
+                                bidy,
+                                value_dim,
+                                (key_block_start // 8) + _sub,
+                            ),
+                        )
+                        _load_f32x8_256b(src_tile, state_block, _sub * 8)
+            if cutlass.const_expr(state_ckpt is not None):
+                if (ckpt_slot >= cutlass.Int32(0)) & (
+                    ckpt_slot < cutlass.Int32(state_ckpt.shape[0])
+                ):
+                    if cutlass.const_expr(state_ckpt.element_type == cutlass.Float32):
+                        for _sub in cutlass.range_constexpr(4):
+                            if cutlass.const_expr(HALF):
+                                if valid_lane:
+                                    _store_f32x8_256b(
+                                        cute.local_tile(
+                                            state_ckpt,
+                                            (1, 1, 1, 8),
+                                            (
+                                                ckpt_slot,
+                                                bidy,
+                                                value_dim,
+                                                (key_block_start // 8) + _sub,
+                                            ),
+                                        ),
+                                        state_block,
+                                        _sub * 8,
+                                    )
+                            else:
+                                _store_f32x8_256b(
+                                    cute.local_tile(
+                                        state_ckpt,
+                                        (1, 1, 1, 8),
+                                        (
+                                            ckpt_slot,
+                                            bidy,
+                                            value_dim,
+                                            (key_block_start // 8) + _sub,
+                                        ),
+                                    ),
+                                    state_block,
+                                    _sub * 8,
+                                )
+                    else:
+                        for col in cutlass.range_constexpr(32):
+                            if cutlass.const_expr(HALF):
+                                if valid_lane:
+                                    state_ckpt[
+                                        ckpt_slot,
+                                        bidy,
+                                        value_dim,
+                                        key_block_start + col,
+                                    ] = state_block[col].to(state_ckpt.element_type)
+                            else:
+                                state_ckpt[
+                                    ckpt_slot, bidy, value_dim, key_block_start + col
+                                ] = state_block[col].to(state_ckpt.element_type)
+        else:
+            for col in cutlass.range_constexpr(TCGEN05_FINAL_STATE_TMEM_LOAD_COLS):
+                key_dim = key_block_start + col
+                state_value = cutlass.Float32(0.0)
+                if cutlass.const_expr(initial_state is not None):
+                    if cutlass.const_expr(HALF):
+                        if valid_lane:
+                            state_value = initial_state[
+                                state_slot, bidy, value_dim, key_dim
+                            ].to(cutlass.Float32)
+                    else:
+                        state_value = initial_state[
+                            state_slot, bidy, value_dim, key_dim
+                        ].to(cutlass.Float32)
+                state_block[col] = state_value
+                if cutlass.const_expr(state_ckpt is not None):
+                    if (ckpt_slot >= cutlass.Int32(0)) & (
+                        ckpt_slot < cutlass.Int32(state_ckpt.shape[0])
+                    ):
+                        if cutlass.const_expr(HALF):
+                            if valid_lane:
+                                state_ckpt[ckpt_slot, bidy, value_dim, key_dim] = (
+                                    state_value.to(state_ckpt.element_type)
+                                )
+                        else:
                             state_ckpt[ckpt_slot, bidy, value_dim, key_dim] = (
                                 state_value.to(state_ckpt.element_type)
                             )
-                    else:
-                        state_ckpt[ckpt_slot, bidy, value_dim, key_dim] = (
-                            state_value.to(state_ckpt.element_type)
-                        )
 
         projection_col_id = base_col_id + KDA_TMEM_STATE_COL_OFFSET + key_block_start
         block_addr = (row_id << 16) | projection_col_id
@@ -4562,6 +4911,7 @@ def tcgen05_store_final_state_tmem(
     warp_idx,
     lane,
     HALF: cutlass.Constexpr,
+    STATE_ALIGN_32: cutlass.Constexpr = True,
 ) -> None:
     """Store the live recurrent TMEM state to the VK final_state tensor.
 
@@ -4598,17 +4948,62 @@ def tcgen05_store_final_state_tmem(
         )
         prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
 
-        for col in cutlass.range_constexpr(TCGEN05_FINAL_STATE_TMEM_LOAD_COLS):
-            key_dim = key_block_start + col
-            if cutlass.const_expr(HALF):
-                if valid_lane:
+        if cutlass.const_expr(
+            STATE_ALIGN_32
+            and TCGEN05_FINAL_STATE_TMEM_LOAD_COLS == 32
+            and final_state.element_type == cutlass.BFloat16
+        ):
+            for _sub in cutlass.range_constexpr(2):
+                _kt = (key_block_start // 16) + _sub
+                if cutlass.const_expr(HALF):
+                    if valid_lane:
+                        dst_tile = cute.local_tile(
+                            final_state,
+                            (1, 1, 1, 16),
+                            (bidx, bidy, value_dim, _kt),
+                        )
+                        _store_f32x16_as_bf16x16_256b(dst_tile, loaded, _sub * 16)
+                else:
+                    dst_tile = cute.local_tile(
+                        final_state,
+                        (1, 1, 1, 16),
+                        (bidx, bidy, value_dim, _kt),
+                    )
+                    _store_f32x16_as_bf16x16_256b(dst_tile, loaded, _sub * 16)
+        elif cutlass.const_expr(
+            STATE_ALIGN_32
+            and TCGEN05_FINAL_STATE_TMEM_LOAD_COLS == 32
+            and final_state.element_type == cutlass.Float32
+        ):
+            for _sub in cutlass.range_constexpr(4):
+                _kt = (key_block_start // 8) + _sub
+                if cutlass.const_expr(HALF):
+                    if valid_lane:
+                        dst_tile = cute.local_tile(
+                            final_state,
+                            (1, 1, 1, 8),
+                            (bidx, bidy, value_dim, _kt),
+                        )
+                        _store_f32x8_256b(dst_tile, loaded, _sub * 8)
+                else:
+                    dst_tile = cute.local_tile(
+                        final_state,
+                        (1, 1, 1, 8),
+                        (bidx, bidy, value_dim, _kt),
+                    )
+                    _store_f32x8_256b(dst_tile, loaded, _sub * 8)
+        else:
+            for col in cutlass.range_constexpr(TCGEN05_FINAL_STATE_TMEM_LOAD_COLS):
+                key_dim = key_block_start + col
+                if cutlass.const_expr(HALF):
+                    if valid_lane:
+                        final_state[bidx, bidy, value_dim, key_dim] = loaded[col].to(
+                            final_state.element_type
+                        )
+                else:
                     final_state[bidx, bidy, value_dim, key_dim] = loaded[col].to(
                         final_state.element_type
                     )
-            else:
-                final_state[bidx, bidy, value_dim, key_dim] = loaded[col].to(
-                    final_state.element_type
-                )
 
 
 PACKED_METADATA_THREADS: int = 256
@@ -4691,6 +5086,7 @@ def kernel(
     GATE_SCALE_LOG2: cutlass.Float32,
     gate_dtype: cutlass.Constexpr,
     strided_beta: cutlass.Constexpr,
+    state_align_32: cutlass.Constexpr = True,
 ) -> None:
     """BT=16 KDA forward kernel.
 
@@ -5784,6 +6180,7 @@ def kernel(
                 warp_idx,
                 lane,
                 HALF=False,
+                STATE_ALIGN_32=state_align_32,
             )
         else:
             tcgen05_store_initial_state_tmem(
@@ -5797,6 +6194,7 @@ def kernel(
                 warp_idx,
                 lane,
                 HALF=False,
+                STATE_ALIGN_32=state_align_32,
             )
         prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         state_input_ready_arrive(initial_state_ready_mbar)
@@ -5915,6 +6313,7 @@ def kernel(
                             warp_idx,
                             post_scale_lane,
                             HALF=False,
+                            STATE_ALIGN_32=state_align_32,
                         )
                         prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                     checkpoint_read_done_arrive(checkpoint_read_done_mbar)
@@ -6079,6 +6478,7 @@ def kernel(
                             warp_idx,
                             post_scale_lane,
                             HALF=False,
+                            STATE_ALIGN_32=state_align_32,
                         )
                         prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                     checkpoint_read_done_arrive(checkpoint_read_done_mbar)
@@ -6131,6 +6531,7 @@ def kernel(
                 warp_idx,
                 final_lane,
                 HALF=False,
+                STATE_ALIGN_32=state_align_32,
             )
         final_state_stored_arrive(final_state_stored_mbar)
 
@@ -6177,6 +6578,7 @@ def host(
     THREADS: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
     strided_beta: cutlass.Constexpr,
+    state_align_32: cutlass.Constexpr = True,
 ) -> None:
     num_sequences = cu_seqlens.shape[0] - 1
     heads = q.shape[2]
@@ -6283,6 +6685,7 @@ def host(
         GATE_SCALE_LOG2,
         gate_dtype,
         strided_beta,
+        state_align_32,
     ).launch(
         grid=(heads, num_sequences, 1),
         block=(THREADS, 1, 1),
@@ -8716,6 +9119,7 @@ def kernel_chain_dv2(
     cu_ckpts: cute.Tensor | None,
     checkpoint_state_indices: cute.Tensor | None,
     checkpoint_stride_chunks: cutlass.Int32,
+    state_align_32: cutlass.Constexpr = True,
 ) -> None:
     """kernel 2, DV-split: each CTA owns half the hidden dimension.
 
@@ -9162,6 +9566,7 @@ def kernel_chain_dv2(
                 warp_idx,
                 lane,
                 HALF=True,
+                STATE_ALIGN_32=state_align_32,
             )
         else:
             tcgen05_store_initial_state_tmem(
@@ -9175,6 +9580,7 @@ def kernel_chain_dv2(
                 warp_idx,
                 lane,
                 HALF=True,
+                STATE_ALIGN_32=state_align_32,
             )
         if cutlass.const_expr(
             state_ckpt is not None and checkpoint_state_indices is None
@@ -9254,6 +9660,7 @@ def kernel_chain_dv2(
                             warp_idx,
                             post_scale_lane,
                             HALF=True,
+                            STATE_ALIGN_32=state_align_32,
                         )
                     checkpoint_read_done_arrive(checkpoint_read_done_mbar)
                     ckpt_slot += cutlass.Int32(1)
@@ -9344,6 +9751,7 @@ def kernel_chain_dv2(
                             warp_idx,
                             post_scale_lane,
                             HALF=True,
+                            STATE_ALIGN_32=state_align_32,
                         )
                     checkpoint_read_done_arrive(checkpoint_read_done_mbar)
                     ckpt_slot += cutlass.Int32(1)
@@ -9369,6 +9777,7 @@ def kernel_chain_dv2(
                 warp_idx,
                 final_lane,
                 HALF=True,
+                STATE_ALIGN_32=state_align_32,
             )
         final_state_stored_arrive(final_state_stored_mbar)
     elif is_compute_group0_warp(warp_idx):
@@ -9475,6 +9884,7 @@ def host_chain_dv2(
     checkpoint_state_indices: cute.Tensor | None,
     checkpoint_stride_chunks: cutlass.Int32,
     THREADS: cutlass.Constexpr,
+    state_align_32: cutlass.Constexpr = True,
 ) -> None:
     """DV2 host: identical tensor maps to the base chain host, doubled grid-y."""
 
@@ -9576,6 +9986,7 @@ def host_chain_dv2(
         cu_ckpts,
         checkpoint_state_indices,
         checkpoint_stride_chunks,
+        state_align_32,
     ).launch(
         grid=(num_sequences, launch_heads * 2, 1),
         block=(THREADS, 1, 1),
@@ -9639,6 +10050,7 @@ def host_unified(
     MODE: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
     strided_beta: cutlass.Constexpr,
+    state_align_32: cutlass.Constexpr = True,
 ) -> None:
     n_seq = cu_seqlens.shape[0] - 1
     heads = q.shape[2]
@@ -9729,6 +10141,7 @@ def host_unified(
             checkpoint_state_indices,
             checkpoint_stride_chunks,
             THREADS,
+            state_align_32,
         )
     else:
         # ------------------------------ ENGINE ------------------------------
@@ -9757,6 +10170,7 @@ def host_unified(
             THREADS,
             gate_dtype,
             strided_beta,
+            state_align_32,
         )
 
 
@@ -10016,6 +10430,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
         spec.get("has_checkpoint_state_indices", False),
     )
     built_strided_beta = spec.get("strided_beta", False)
+    built_state_align_32 = spec.get("state_align_32", True)
     gate_scale_log2 = spec["gate_lower_bound"] * LOG2_E
 
     def call(
@@ -10057,7 +10472,24 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
             checkpoint_state_indices is not None,
         )
         strided_beta = not beta.is_contiguous()
-        if want != built_states or strided_beta != built_strided_beta:
+        state_align_32 = True
+        for st in (initial_state, final_state, state_ckpt):
+            if st is not None:
+                elem = st.element_size()
+                if (
+                    st.data_ptr() % 32 != 0
+                    or st.stride(-1) != 1
+                    or (st.stride(-2) * elem) % 32 != 0
+                    or (st.stride(-3) * elem) % 32 != 0
+                    or (st.stride(0) * elem) % 32 != 0
+                ):
+                    state_align_32 = False
+                    break
+        if (
+            want != built_states
+            or strided_beta != built_strided_beta
+            or (built_state_align_32 and not state_align_32)
+        ):
             sibling = compile(
                 dtype=spec["dtype"],
                 state_dtype=spec["state_dtype"],
@@ -10071,6 +10503,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
                 has_checkpoint_state_indices=want[4],
                 mode=spec["mode"],
                 strided_beta=strided_beta,
+                state_align_32=state_align_32,
             )
             return sibling(
                 q,
@@ -10394,7 +10827,9 @@ def _unified_kernel_name(
     has_checkpoint_state_indices,
     mode,
     strided_beta,
+    state_align_32: bool = True,
 ) -> str:
+    suffix = ("align16",) if not state_align_32 else ()
     return make_kernel_name(
         "unified",
         dtype,
@@ -10408,6 +10843,7 @@ def _unified_kernel_name(
         has_checkpoint_state_indices,
         mode,
         strided_beta,
+        *suffix,
     )
 
 
@@ -10423,6 +10859,7 @@ def _unified_spec_args(
     has_checkpoint_state_indices,
     mode,
     strided_beta,
+    state_align_32: bool = True,
 ):
     """``(kernel_name, compile_fn)`` of the unified kernel, shared with the
     jit-cache provider build. The gate lower bound is a runtime argument."""
@@ -10458,6 +10895,7 @@ def _unified_spec_args(
             mode,  # MODE constexpr (route specialization)
             gate_dtype,  # gate ABI dtype constexpr (32-bit vs 16-bit gate path)
             strided_beta,
+            state_align_32,
             options="--enable-tvm-ffi",
         )
 
@@ -10473,6 +10911,7 @@ def _unified_spec_args(
         has_checkpoint_state_indices,
         mode,
         strided_beta,
+        state_align_32,
     )
     return name, compile_unified
 
@@ -10490,6 +10929,7 @@ def _build_unified(
     has_checkpoint_state_indices: bool,
     mode,
     strided_beta: bool,
+    state_align_32: bool = True,
 ):
     """Build the one `host_unified` object shared by every gate lower bound."""
     kernel_name, compile_unified = _unified_spec_args(
@@ -10504,6 +10944,7 @@ def _build_unified(
         has_checkpoint_state_indices,
         mode,
         strided_beta,
+        state_align_32,
     )
     return build_and_load_cute_dsl_kernel(
         "kda_chunked_bt16",
@@ -10528,6 +10969,7 @@ def compile(  # noqa: A001
     mode=None,
     *,
     strided_beta: bool = False,
+    state_align_32: bool = True,
 ) -> CompiledKDA:
     """Compile KDA; the returned callable is the single host entry.
 
@@ -10558,6 +11000,8 @@ def compile(  # noqa: A001
         mode = None
     if mode not in (None, "engine", "decomp"):
         raise ValueError(f"Unknown mode: {mode}")
+    if not (has_state_in or has_state_out or has_state_ckpt):
+        state_align_32 = True
     unified = _build_unified(
         dtype,
         state_dtype,
@@ -10570,6 +11014,7 @@ def compile(  # noqa: A001
         has_checkpoint_state_indices,
         mode,
         strided_beta,
+        state_align_32,
     )
     fn = _make_call(
         unified,
@@ -10586,6 +11031,7 @@ def compile(  # noqa: A001
             has_checkpoint_state_indices=has_checkpoint_state_indices,
             mode=mode,
             strided_beta=strided_beta,
+            state_align_32=state_align_32,
         ),
     )
     # Eager device-module load: keep the module resident from build time with one

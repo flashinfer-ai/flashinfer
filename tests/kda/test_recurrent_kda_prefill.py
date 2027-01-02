@@ -1079,6 +1079,7 @@ def test_cute_dsl_prefill_adapter_preserves_indexed_in_place_state_semantics(
             "has_state_indices": True,
             "has_checkpoint_state_indices": False,
             "strided_beta": False,
+            "state_align_32": True,
         }
     ]
     args, kwargs = calls[0]
