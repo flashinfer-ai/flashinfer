@@ -645,9 +645,11 @@ __device__ __forceinline__ int advance_scratch_epoch(int32_t* state, int32_t* pe
   return load_volatile_i32(per_block_slot) & 1;
 #else
   (void)per_block_slot;
-  // Pack (epoch << 16) | arrived into state[0], leaving state[1] unused so the
-  // workspace layout is unchanged (supports gridDim.x <= 65535). Only thread 0
-  // touches *state; the epoch is broadcast to the CTA via shared memory.
+  // Pack (epoch << 31) | arrived into state[0], leaving state[1] unused so the
+  // workspace layout is unchanged. The arrived count spans the low 31 bits, so
+  // every legal gridDim.x (< 2^31) fits without overflowing the counter. Only
+  // thread 0 touches *state; the epoch is broadcast to the CTA via shared
+  // memory.
   //
   // The previous two-word protocol had every thread execute
   // load_volatile_i32(state) before __syncthreads(). On sm_120a, BAR.SYNC is
@@ -665,15 +667,15 @@ __device__ __forceinline__ int advance_scratch_epoch(int32_t* state, int32_t* pe
     if (g == 1u) {
       // Sole CTA: trivially the last arrival, arrived counter is already 0.
       prev = static_cast<uint32_t>(load_volatile_i32(state));
-      store_volatile_i32(state, static_cast<int32_t>(prev + (1u << 16)));
+      store_volatile_i32(state, static_cast<int32_t>(prev + (1u << 31)));
     } else {
       prev = atomicAdd(reinterpret_cast<uint32_t*>(state), 1u);
-      if ((prev & 0xffffu) == g - 1u) {
+      if ((prev & 0x7fffffffu) == g - 1u) {
         // Move the epoch bit forward and reset arrived from g back to 0.
-        atomicAdd(reinterpret_cast<uint32_t*>(state), (1u << 16) - g);
+        atomicAdd(reinterpret_cast<uint32_t*>(state), (1u << 31) - g);
       }
     }
-    s_epoch = static_cast<int>((prev >> 16) & 1u);
+    s_epoch = static_cast<int>(prev >> 31);
   }
   __syncthreads();
   return s_epoch;
