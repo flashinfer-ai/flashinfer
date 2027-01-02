@@ -30,86 +30,117 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(output);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(weight);
   CHECK_DEVICE(input, weight);
+  CHECK_DEVICE(input, output);
   CHECK_DIM(2, input);
   CHECK_DIM(2, output);
   CHECK_DIM(1, weight);
 
-  int rows = input.size(0);
-  int cols = input.size(1);
+  const int64_t rows = input.size(0);
+  const int64_t cols = input.size(1);
   TVM_FFI_ICHECK_EQ(cols, HIDDEN_SIZE) << "Input cols must match compiled HIDDEN_SIZE";
-  TVM_FFI_ICHECK_EQ(output.size(0), rows);
+  TVM_FFI_ICHECK_EQ(output.size(0), rows) << "Output rows must match input rows";
+  TVM_FFI_ICHECK_EQ(weight.size(0), cols) << "Weight size must match input cols";
+  TVM_FFI_ICHECK_GT(sm_count, 0) << "sm_count must be positive";
+  if constexpr (isFP4Out) {
+    TVM_FFI_ICHECK_EQ(output.size(1), cols / 2) << "NVFP4 output cols must equal input cols / 2";
+  } else {
+    TVM_FFI_ICHECK_EQ(output.size(1), cols) << "Output cols must match input cols";
+  }
+
+  if (rows == 0) {
+    return;
+  }
+
+  constexpr int kEltsPerLdg = Ktraits::ELTS_PER_LDG;
+  constexpr int kInVecBytes = Ktraits::BYTES_PER_LDG;
+  constexpr int kOutVecElems = isFP4Out ? (kEltsPerLdg / 2) : kEltsPerLdg;
+  TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(input.data_ptr()) % kInVecBytes == 0)
+      << "input pointer must be aligned to " << kInVecBytes << " bytes";
+  TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(weight.data_ptr()) % kInVecBytes == 0)
+      << "weight pointer must be aligned to " << kInVecBytes << " bytes";
+  TVM_FFI_ICHECK(rows == 1 || (input.stride(0) % kEltsPerLdg == 0))
+      << "input row stride must be divisible by " << kEltsPerLdg;
+  TVM_FFI_ICHECK(rows == 1 || (output.stride(0) % kOutVecElems == 0))
+      << "output row stride must be divisible by " << kOutVecElems;
 
   ffi::CUDADeviceGuard device_guard(input.device().device_id);
   const cudaStream_t stream = get_stream(input.device());
 
   // Grid dimensions (same logic as Sm100RmsNormSiluEngine::execute)
-  int ctas_per_col_max = (rows + WARPS_M - 1) / WARPS_M;
-  int ctas_per_col;
+  const int64_t ctas_per_col_max = (rows + WARPS_M - 1) / WARPS_M;
+  int64_t ctas_per_col;
   if (KERNEL_CFG == 2) {
     ctas_per_col = ctas_per_col_max;
   } else {
-    ctas_per_col =
-        std::min(static_cast<int>(sm_count) * DESIRED_OCCUPANCY / CTAS_PER_ROW, ctas_per_col_max);
+    ctas_per_col = std::min(static_cast<int64_t>(sm_count) * DESIRED_OCCUPANCY / CTAS_PER_ROW,
+                            ctas_per_col_max);
   }
-  ctas_per_col = std::max(ctas_per_col, 1);
+  ctas_per_col = std::max<int64_t>(ctas_per_col, 1);
 
-  dim3 grid(CTAS_PER_ROW * ctas_per_col);
+  dim3 grid(static_cast<unsigned int>(CTAS_PER_ROW * ctas_per_col));
   dim3 block(WARPS_M * WARPS_N * 32);
 
   // Pack kernel params
   PersistentLnFwdParams params{};
-  params.rows = rows;
-  params.cols = cols;
-  params.ctas_per_col = ctas_per_col;
+  params.rows = static_cast<int>(rows);
+  params.cols = static_cast<int>(cols);
+  params.ctas_per_col = static_cast<int>(ctas_per_col);
   params.isRMSNorm = true;
   params.noScale = false;
   params.noBias = true;
   params.isBatchFirst = true;
   params.batchSize = 1;
-  params.seqLen = rows;
+  params.seqLen = static_cast<int>(rows);
   params.epsilon = static_cast<float>(eps);
   params.x = input.data_ptr();
   params.z = output.data_ptr();
   params.gamma = weight.data_ptr();
+  params.x_row_stride_vecs = input.stride(0) / kEltsPerLdg;
+  params.z_row_stride_vecs = output.stride(0) / kOutVecElems;
+  // Forward inference kernel does not expose rs; leave nullptr to skip dead writes.
+  params.rs = nullptr;
 
-  // Workspace layout (128-byte aligned segments)
-  char* ws_ptr = static_cast<char*>(workspace.data_ptr());
-
-  // [0] rs: rows * sizeof(float)
-  params.rs = ws_ptr;
-  int64_t off = static_cast<int64_t>(rows) * sizeof(float);
-  off = ((off + 127) / 128) * 128;
-
-  // [aligned] fp8_scale: sizeof(float)
+  // FP8 output uses unit scale by default; kernel defaults scale = 1.0f when nullptr,
+  // avoiding a per-call pageable H2D cudaMemcpyAsync (and remaining CUDA-graph safe).
   if (isFP8Out) {
     params.fp8_out = true;
-    float* default_scale = reinterpret_cast<float*>(ws_ptr + off);
-    // Set scale = 1.0f via cudaMemcpyAsync from host
-    static const float one = 1.0f;
-    cudaMemcpyAsync(default_scale, &one, sizeof(float), cudaMemcpyHostToDevice, stream);
-    params.scale = default_scale;
+    params.scale = nullptr;
   }
-  off += sizeof(float);
-  off = ((off + 127) / 128) * 128;
 
   // scale_row: passed as separate output tensor (NVFP4 only)
   if (isFP4Out) {
+    CHECK_INPUT(scale_row_out);
+    CHECK_DEVICE(input, scale_row_out);
+    TVM_FFI_ICHECK(scale_row_out.ndim() == 2 && scale_row_out.size(0) == rows &&
+                   scale_row_out.size(1) == cols / 16)
+        << "scale_row_out shape mismatch for NVFP4";
     params.scale_row = scale_row_out.data_ptr();
   }
 
   // [aligned] cooperative workspace + barriers (multi-CTA only)
   if (CTAS_PER_ROW > 1) {
-    params.workspace = ws_ptr + off;
-    int64_t coop_ws_size =
-        static_cast<int64_t>(ctas_per_col) * WARPS_M * CTAS_PER_ROW * sizeof(float) * 2 * 2;
+    CHECK_INPUT(workspace);
+    CHECK_DEVICE(input, workspace);
+    int64_t off = 0;
+    const int64_t coop_ws_size =
+        ctas_per_col * WARPS_M * CTAS_PER_ROW * static_cast<int64_t>(sizeof(float)) * 2 * 2;
     off += coop_ws_size;
     off = ((off + 127) / 128) * 128;
+    const int64_t barrier_bytes = 2 * ctas_per_col * static_cast<int64_t>(sizeof(int32_t));
+    TVM_FFI_ICHECK_GE(static_cast<int64_t>(workspace.size(0)), off + barrier_bytes)
+        << "workspace buffer too small for multi-CTA rmsnorm_silu";
 
+    char* ws_ptr = static_cast<char*>(workspace.data_ptr());
+    params.workspace = ws_ptr;
     params.barrier = reinterpret_cast<int*>(ws_ptr + off);
-    cudaMemsetAsync(params.barrier, 0, 2 * ctas_per_col * sizeof(int32_t), stream);
+    cudaMemsetAsync(params.barrier, 0, barrier_bytes, stream);
   }
 
-  reduced_divisor divisor(rows);
+  // Skip host division computation when isAdaLN is false.
+  reduced_divisor divisor(Ktraits::isAdaLN ? static_cast<int32_t>(rows) : 1);
 
   ln_fwd_kernel<<<grid, block, 0, stream>>>(params, divisor);
+  const cudaError_t err = cudaGetLastError();
+  TVM_FFI_ICHECK(err == cudaSuccess)
+      << "rmsnorm_silu kernel launch failed: " << cudaGetErrorString(err);
 }

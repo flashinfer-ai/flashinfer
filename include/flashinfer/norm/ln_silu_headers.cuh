@@ -602,6 +602,10 @@ struct PersistentLnFwdParams : public PersistentLnParamsBase {
   void* scale_col = nullptr;  // only used in 1d2x2x
   void* z_col = nullptr;      // only used in 1d2x2x
   void* z_math = nullptr;     // only used when enabling the 1d2x2x colwise kernel
+
+  // Optional 64-bit row strides in units of Ivec/Ovec (0 defaults to VEC_COLS).
+  int64_t x_row_stride_vecs = 0;
+  int64_t z_row_stride_vecs = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1212,18 +1216,24 @@ struct Stats<T, 1, WARPS_M, WARPS_N, USE_CLUSTER, WHOLE_CTA> {
     }
     utils::namedBarrierSync(0, warps_m * WARPS_N * 32);
 
-    T n = Zeros<T>::get();
     T m = Zeros<T>::get();
     T m2 = Zeros<T>::get();
 
-    if (lane < WARPS_N) {
-      stats_t result = smem[lane];
-      n = N * THREADS_PER_WARP;
-      m = Get<0>::of<stats_t, T>(result);  // should be 0 for RMSNorm
-      m2 = Get<1>::of<stats_t, T>(result);
+    if constexpr (!isRMSNorm) {
+      T n = Zeros<T>::get();
+      if (lane < WARPS_N) {
+        stats_t result = smem[lane];
+        n = N * THREADS_PER_WARP;
+        m = Get<0>::of<stats_t, T>(result);
+        m2 = Get<1>::of<stats_t, T>(result);
+      }
+      warp_chan_upd_dynamic<isRMSNorm>(m, m2, n, WARPS_N);
+    } else {
+#pragma unroll
+      for (int it = 0; it < WARPS_N; it++) {
+        m2 += Get<1>::of<stats_t, T>(smem[it]);
+      }
     }
-
-    warp_chan_upd_dynamic<isRMSNorm>(m, m2, n, WARPS_N);
 
     return {m, m2};
   }

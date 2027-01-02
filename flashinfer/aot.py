@@ -235,6 +235,7 @@ from .jit.rmsnorm_silu import (
     select_knobs,
     _estimate_ctas_per_row,
     _compute_default_knobs,
+    _compute_default_warps_n,
     _SUPPORTED_C,
     _SUPPORTED_TOKENS,
 )
@@ -1442,9 +1443,12 @@ def gen_all_modules(
                     if knobs is None:
                         continue
                     wm, sc, kcfg, occ, bpl = knobs
-                    cpr = _estimate_ctas_per_row(C, sc, kcfg, bpl)
+                    wn = _compute_default_warps_n(C, bpl, dtype)
+                    cpr = _estimate_ctas_per_row(C, sc, kcfg, bpl, warps_n=wn)
                     jit_specs.append(
-                        gen_rmsnorm_silu_module(C, dtype, wm, cpr, bpl, kcfg, occ)
+                        gen_rmsnorm_silu_module(
+                            C, dtype, wm, cpr, bpl, kcfg, occ, warps_n=wn
+                        )
                     )
         # selective_state_update: one module per dtype combo per GPU arch
         _ssu_dtype_combos = [

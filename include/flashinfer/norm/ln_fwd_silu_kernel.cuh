@@ -152,7 +152,7 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
 
   constexpr compute_t rn = 1.f / compute_t(Ktraits::COLS);
 
-  index_t idx = c;
+  size_t idx = static_cast<size_t>(c);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n");
@@ -218,7 +218,9 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
   // Initialize scale and bias for FP8 output
   compute_t scale = 1.f;
   if constexpr (isFP8Out) {
-    scale = __ldg(params.scale);
+    if (params.scale != nullptr) {
+      scale = __ldg(params.scale);
+    }
   }
   compute_t amax = 0;
 
@@ -242,9 +244,14 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
     }
   }
 
-  for (int row = r; row < params.rows;
+  const int64_t x_row_stride_vecs =
+      (params.x_row_stride_vecs > 0) ? params.x_row_stride_vecs : static_cast<int64_t>(VEC_COLS);
+  const int64_t z_row_stride_vecs =
+      (params.z_row_stride_vecs > 0) ? params.z_row_stride_vecs : static_cast<int64_t>(VEC_COLS);
+
+  for (int64_t row = static_cast<int64_t>(r); row < static_cast<int64_t>(params.rows);
        row += row_increment_step, batch_idx += batch_increment_step, remainder += step_remainder) {
-    index_t idx = static_cast<index_t>(row) * VEC_COLS + c;
+    size_t idx = static_cast<size_t>(row * x_row_stride_vecs + static_cast<int64_t>(c));
 
     // Load x and convert to compute type per row per thread.
     // For partial tail LDG, OOB lanes skip the load and write zero into xf,
@@ -287,11 +294,11 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
     }
     compute_t rs = rsqrtf(rn * m2 + params.epsilon);
 
-    if (bidn == 0 && warp_n == 0 && lane == 0) {
+    if (params.rs != nullptr && bidn == 0 && warp_n == 0 && lane == 0) {
       rs_ptr[row] = rs;
     }
 
-    idx = row * VEC_COLS + c;
+    idx = static_cast<size_t>(row * z_row_stride_vecs + static_cast<int64_t>(c));
 
     if constexpr (isAdaLN) {
       if constexpr (isBatchFirst) {
@@ -305,7 +312,8 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
         }
       }
     }
-    index_t gamma_idx = c + (batch_idx * LDGS) * VEC_COLS_PER_LDG;
+    size_t gamma_idx =
+        static_cast<size_t>(c) + static_cast<size_t>(batch_idx * LDGS) * VEC_COLS_PER_LDG;
 #pragma unroll 128
     for (int it = 0; it < LDGS; it++) {
       bool iter_valid = true;
@@ -388,7 +396,7 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
         static_assert(!isBlockScaleOut ||
                       (Ktraits::COLS % mxfp8_block_size == 0));  // ensure cols divisable by 32
 
-        index_t sf_row_idx = idx / mxfp8_block_size;
+        size_t sf_row_idx = idx / mxfp8_block_size;
         [[maybe_unused]] NormOvec z_intermediate;
         if constexpr (std::is_same<compute_t, norm_output_t>::value) {
           rowwise_scale_helper.blockQuantizeStore(z_math, params.scale_row, sf_row_idx, params.z,
