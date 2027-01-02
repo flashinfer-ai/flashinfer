@@ -50,10 +50,9 @@ Backend choices
                        ``pre_idx`` accepted and ignored. Decode mode only.
 ``"auto"``           — runs the highest-ranked backend among those whose
                        admission checks pass; the ranking is a static table on
-                       dtype, ``top_k``, ``num_cols``, request count and hint
-                       presence. Every backend is exact, so ``auto`` only
-                       affects speed; see "Backend selection" in
-                       ``top_k_varlen``.
+                       dtype, ``top_k``, logits shape, request count and hint
+                       presence. See "Backend selection" in ``top_k_varlen``
+                       for exactness and CUDA graph warm-up requirements.
 """
 
 import functools
@@ -105,6 +104,9 @@ _BLACKWELL_PLUS_CCS = [100, 103, 107, 110, 120, 121]
 # lacks. Rubin keeps both (datacentre cluster shape, same PTX surface). radix
 # serves SM110+.
 _GVR_CCS = [100, 103, 107]
+
+# top_k values the gvr_2 backend admits (see ``_gvr2_top_k_varlen_check``).
+_GVR2_TOP_KS = (512, 1024, 2048, 4096, 8192, 16384)
 
 # DKG filtered-radix backend (vendored CuTe-DSL kernel, see
 # kernels/filtered_topk_util.py). Upstream's own arch table
@@ -330,8 +332,15 @@ def _gvr2_top_k_varlen_check(
     # follow-up (run_varlen raises on any other dtype).
     if logits.dtype != torch.float32:
         return False
-    # Validated K domain (matches the upstream dispatch tuning + dsa.py gate).
-    if top_k not in (512, 1024, 2048):
+    # Validated K domain: {512, 1024, 2048} is the upstream dispatch tuning (and
+    # the dsa.py gate), served in every mode. {4096, 8192, 16384} is the
+    # FlashInfer-local large-K plan of the gvr_2 host (``_largek_plan``:
+    # streaming engines only, exact for any k), validated in decode mode,
+    # hinted or not and with paged output; the windowed (prefill) engines keep
+    # the upstream domain.
+    if top_k not in _GVR2_TOP_KS:
+        return False
+    if top_k > 2048 and row_starts is not None:
         return False
     if row_starts is None and compress_ratio not in (1, 4):
         return False  # a decode-mode value; in windowed mode the body refuses any value
@@ -378,7 +387,7 @@ def _top_k_varlen_heuristic(
     Grounded in a 500+-cell B200 sweep (uniform/mixed/short lengths,
     K in {512, 1024, 2048}, B in [1, 256], N in [1K, 128K], fp32/bf16/fp16,
     cr in {1, 4}, next_n in {1, 2}; see PR #4811). Decision rules, using only
-    capture-stable host facts (dtype, logits width N, request count B):
+    capture-stable host facts (dtype, logits shape, request count B):
 
     1. fp32: gvr_2 first, hinted or not — hinted it won 211/213 measured
        cells (geomean 2.1-3.8x over every other backend) and ~1.00x vs its
@@ -467,8 +476,17 @@ def _top_k_varlen_heuristic(
     gvr2_tiny_loss = all_short or (
         (not hinted) and top_k >= 2048 and n_cols <= 4096 and batch == 1
     )
+    # On B200, radix_filter wins at N=4*K for K=8192 and can still win
+    # at N=5*K for large batches. Count all next_n logits rows per request.
+    # K=16384 leaves no staging headroom above K.
+    gvr2_large_k_loss = top_k > 8192
+    if top_k in (4096, 8192):
+        min_cols = (4 if top_k == 4096 else 5) * top_k
+        if logits.shape[0] >= 1024:
+            min_cols = 8 * top_k
+        gvr2_large_k_loss = n_cols < min_cols
 
-    order = [] if gvr2_tiny_loss else ["gvr_2"]
+    order = [] if (gvr2_tiny_loss or gvr2_large_k_loss) else ["gvr_2"]
     if fp32:
         # radix_filter beats gvr in every measured fp32 cell (1.2-3x)
         if rf_first:
@@ -493,6 +511,8 @@ def _top_k_varlen_heuristic(
         order = ["radix_filter", "gvr_2"] + [
             b for b in order if b not in ("radix_filter", "gvr_2")
         ]
+    elif gvr2_large_k_loss:
+        order.append("gvr_2")
     return [b for b in order if b in suitable_backends]
 
 
@@ -1328,11 +1348,17 @@ def _radix_top_k_varlen_check(
     workspace=None,
 ):
     """CuTe DSL multi-CTA radix: Blackwell-plus only, no pre_idx required.
-    Overlapping row layouts (stride(0) < shape[1]) fail the kernel's stride
-    contract, so they are gated here and ``auto`` falls through."""
+    The kernel is compiled for a compact row layout, so with more than one row
+    both overlapping (stride(0) < shape[1]) and padded (stride(0) > shape[1])
+    views fail its stride contract; they are gated here and ``auto`` falls
+    through."""
     if row_starts is not None or page_table is not None:
         return False  # windowed (prefill) and paged modes are served by gvr_2 only
-    if logits.dim() == 2 and logits.shape[0] > 1 and logits.stride(0) < logits.shape[1]:
+    if (
+        logits.dim() == 2
+        and logits.shape[0] > 1
+        and logits.stride(0) != logits.shape[1]
+    ):
         return False
     return _cute_dsl_ready(logits.device)
 
@@ -1636,11 +1662,12 @@ def top_k_varlen(
     whose admission checks pass for the call. The checks cover dtype,
     ``top_k``, layout and alignment, the mode arguments, the GPU and the
     installed CuTe DSL. The ranking is a static table over dtype, ``top_k``,
-    ``num_cols``, request count and whether a valid hint (``pre_idx``) is given; it never
-    reads the contents of ``seq_lens``, which would cost a device
-    synchronization. Every backend returns the exact top-k set of each row
+    ``num_cols``, logits row count, request count and whether a valid hint
+    (``pre_idx``) is given. It never reads ``seq_lens`` values, which would cost
+    a device synchronization. Every backend returns the exact top-k set of each row
     for finite and infinite scores (ties at the K-th value may be broken
-    differently), so ``auto`` only ever affects speed. The table is
+    differently). Each selected backend's workspace and graph warm-up
+    requirements apply to ``auto`` as well. The table is
     maintained from measurements, revised between releases, and not part of
     the contract. Force a backend with ``backend="radix"``, ``"gvr"``,
     ``"gvr_2"``, ``"radix_filter"`` or ``"radix_cutlass"``.
@@ -1858,7 +1885,9 @@ def top_k_varlen(
                               multiple of 4 elements (for a single row, the
                               width), 16-byte-aligned base, non-overlapping
                               rows (a row stride wider than ``num_cols`` is
-                              fine); ``top_k`` in {512, 1024, 2048};
+                              fine); ``top_k`` in {512, 1024, 2048}, and in
+                              decode mode also {4096, 8192, 16384} (streaming
+                              engines, see ``"auto"`` below for the crossover);
                               ``compress_ratio`` 1 or 4; ``pre_idx`` optional,
                               affecting only the speed; ``load_balance``
                               ignored; padded value slots hold
@@ -1915,7 +1944,20 @@ def top_k_varlen(
                               only.
         ``"auto"``          — Automatic selection.
                               Picks among the entries above as described
-                              under "Backend selection".
+                              under "Backend selection". For eligible fp32
+                              decode calls below 1024 logits rows, ``gvr_2``
+                              is preferred from ``num_cols >= 4 * top_k`` for
+                              ``top_k=4096`` and ``num_cols >= 5 * top_k`` for
+                              ``top_k=8192``. At 1024 logits rows or more,
+                              both require ``num_cols >= 8 * top_k`` for
+                              priority. Below these thresholds and for
+                              ``top_k=16384``, radix backends take priority
+                              when available. Warm up each geometry on the stream
+                              that will capture the CUDA graph. Warming up
+                              on a different stream compiles the kernel but
+                              does not create the capture stream's default
+                              workspace slab. Alternatively, supply a
+                              dedicated ``gvr2_workspace`` after compilation.
     load_balance : bool, optional
         ``"gvr"`` only: chooses between its two kernel paths (see
         ``backend``). Every other backend ignores it. Default ``True``.

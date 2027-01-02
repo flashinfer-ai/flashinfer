@@ -1154,7 +1154,10 @@ def gather_hint(
     identity: cutlass.Constexpr = False,
     base: cutlass.Int32 = 0,
 ):
-    """Hint bracket [GMIN, GMAX] over the k hinted row positions (block-uniform).
+    """Hint bracket [GMIN, GMAX] over up to k row positions (block-uniform).
+
+    For k=16384 the streaming plan samples only the first blk * kpt = 8192
+    hints. The bracket steers sampling only; the count still covers the row.
 
     ``base`` (identity mode only): first sampled position. The prefill engines
     read the row from a float4-rounded base, so positions 0..lead-1 are the
@@ -1474,6 +1477,7 @@ class GvrMainKernel:
         pt_smem: int = 0,
         pdl: bool = False,
         reg_vpt: int = 0,
+        aim_cap: int = 0,
     ):
         assert nbs == 256, "SNB must stay 256"
         assert blk in (256, 512, 1024) and u in (1, 2, 4, 8)
@@ -1555,6 +1559,13 @@ class GvrMainKernel:
         self.pfd = (u if u < 4 else 4) if minb <= 2 else 0
         self.pf = self.pfd > 0
         self.natt = 1 if split else 3
+        # A large-K launch may target more candidates than the usual SCPB/2.
+        # Only the sampling rung changes. Acceptance still checks the count.
+        self.aim_cap = int(aim_cap)
+        # (SPLIT stages the aim across the row's R CTAs into the GCAP slab.)
+        assert self.aim_cap == 0 or (
+            self.varlen and 0 < self.aim_cap <= (GCAP__main if split else self.scpb)
+        )
         # smem blob byte map: cbuf/cbuf2 alias @0,
         # ck64 @ 4*(VSTG ? 2*(SCPB+4) : SCPB+4), size (CMPB+1)*8
         self.ck_off = 4 * ((2 * (self.scpb + 4)) if self.vstg else (self.scpb + 4))
@@ -2130,8 +2141,13 @@ class GvrMainKernel:
                         if aim < amin:
                             aim = amin
                     scap_c = cutlass.Int32(SCPB)  # SCAP == SCPB for gvr_main (proven identity)
-                    if aim > (scap_c >> cutlass.Int32(1)):
-                        aim = scap_c >> cutlass.Int32(1)
+                    if cutlass.const_expr(self.aim_cap > 0):
+                        # top_k > 2048 compiles: host-chosen ceiling (see ctor)
+                        if aim > cutlass.Int32(self.aim_cap):
+                            aim = cutlass.Int32(self.aim_cap)
+                    else:
+                        if aim > (scap_c >> cutlass.Int32(1)):
+                            aim = scap_c >> cutlass.Int32(1)
                     if aim < k:
                         aim = k
                     n4w = n >> cutlass.Int32(2)
@@ -3511,6 +3527,7 @@ def get_compiled(
     pt_smem: int = 0,
     pdl: bool = False,
     reg_vpt: int = 0,
+    aim_cap: int = 0,
 ):
     """Compile (or fetch) the gvr_main variant for constexpr tuple
     tpl = (BLK, U, MINB, NBS, KPT, SPLIT, TSHG)                — legacy, or
@@ -3527,13 +3544,17 @@ def get_compiled(
     device).
 
     ``reg_vpt`` (decode tuple only) compiles in the per-row register path for
-    rows of at most BLK * reg_vpt * 4 columns (``GvrMainKernel``); 0 = off."""
+    rows of at most BLK * reg_vpt * 4 columns (``GvrMainKernel``); 0 = off.
+    ``aim_cap`` is the large-K streaming plan's sampling ceiling; 0 keeps
+    the usual SCPB/2 ceiling."""
     prefill_abs = bool(prefill_abs) and bool(prefill)
     paged = bool(paged)
     if paged and not (hint_free and len(tpl) == 10 and not prefill):
         raise RuntimeError("paged compile requires the hint-free varlen (decode) tuple")
     if reg_vpt and (len(tpl) != 10 or prefill):
         raise RuntimeError("the register path needs the varlen decode tuple")
+    if aim_cap and (len(tpl) != 10 or prefill or reg_vpt):
+        raise RuntimeError("aim_cap requires a streaming-only decode tuple")
     key = (
         tuple(tpl),
         options_extra,
@@ -3545,6 +3566,7 @@ def get_compiled(
         int(pt_smem) if paged else 0,
         bool(pdl),
         int(reg_vpt),
+        int(aim_cap),
         C._compile_arch_token(),
     )
     if prefill and len(tpl) != 10:
@@ -3579,6 +3601,7 @@ def get_compiled(
             pt_smem=int(pt_smem) if paged else 0,
             pdl=bool(pdl),
             reg_vpt=int(reg_vpt),
+            aim_cap=int(aim_cap),
         )
     r0, c0 = cute.sym_int(), cute.sym_int()
     r1, c1 = cute.sym_int(), cute.sym_int()
@@ -3644,6 +3667,8 @@ def get_compiled(
         name += "_pdl1"
     if reg_vpt:
         name += f"_rg{int(reg_vpt)}"
+    if aim_cap:
+        name += f"_ac{int(aim_cap)}"
     compiled = C._persist(name, _compile_fn)
     _COMPILE_CACHE[key] = compiled
     return compiled
