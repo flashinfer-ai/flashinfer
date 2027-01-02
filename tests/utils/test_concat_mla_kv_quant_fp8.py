@@ -396,6 +396,64 @@ def test_byte_exact_odd_head_counts(T, H):
     _assert_fused_byte_exact(T, H)
 
 
+@requires_specialized
+@pytest.mark.parametrize(
+    ("T", "H"),
+    [
+        # 2D head-split path (Split<4,4,4>): small T with even and odd H,
+        # including odd head_end at a kBatch boundary (T=512, H in {15, 17, 31, 33}).
+        (16, 12),
+        (16, 17),
+        (16, 96),
+        (16, 128),
+        (64, 96),
+        (256, 12),
+        (256, 128),
+        (512, 15),
+        (512, 17),
+        (512, 31),
+        (512, 33),
+        # Single-warp H12<4,4> / H12<8,2> and Split<8,2,2> / Split<8,2,8>.
+        (512, 12),
+        (1024, 24),
+        (2048, 12),
+        (1024, 96),
+        (4096, 128),
+    ],
+)
+def test_specialized_head_split_and_batched_exact(T, H):
+    """Byte-exactness across every specialized launch-plan regime (2D head-split,
+    unrolled H12, 2-pair and 8-pair batched loops), including odd head counts at
+    exact kBatch boundaries so the final odd head never reads or writes OOB."""
+    _assert_fused_byte_exact(T, H, backend="specialized")
+
+
+@requires_specialized
+def test_specialized_head_split_cuda_graph_capture():
+    """CUDA Graph capture and replay on the 2D head-split specialized path."""
+    for T, H in ((16, 128), (512, 17)):
+        kv, pe = _inputs(T, H)
+        ref_key, ref_value = _reference(kv, pe)
+        flashinfer.concat_mla_kv_quant_fp8(kv, pe, backend="specialized")
+        key = torch.empty(T, H, NOPE + ROPE, dtype=torch.float8_e4m3fn, device="cuda")
+        value = torch.empty(T, H, V, dtype=torch.float8_e4m3fn, device="cuda")
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                flashinfer.concat_mla_kv_quant_fp8(
+                    kv, pe, key, value, backend="specialized"
+                )
+        torch.cuda.current_stream().wait_stream(s)
+        key.view(torch.uint8).fill_(0x55)
+        value.view(torch.uint8).fill_(0x55)
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(key.view(torch.uint8), ref_key)
+        assert torch.equal(value.view(torch.uint8), ref_value)
+
+
 @requires_fused_dispatch
 @pytest.mark.parametrize("H", [1, 6, 12, 24])
 def test_byte_exact_every_head_group(H):
