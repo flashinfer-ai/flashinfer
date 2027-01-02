@@ -106,6 +106,19 @@ __device__ __forceinline__ float get_alibi_slope(uint32_t head_idx, uint32_t num
  * \param freq A vector of float indicates the thread-local rope frequency
  * \param offset A integer indicates the offset of the position in RoPE
  */
+template <uint32_t vec_size>
+__device__ __forceinline__ void sync_rope_warp_lanes(uint32_t rotary_dim) {
+  // In-place non-interleaved RoPE has each lane read its partner half before the
+  // partner overwrites it. Synchronize the token's rotary lanes when the token
+  // stays within a single warp (guaranteed for all in-place vector paths).
+  if (blockDim.x <= 32 && (blockDim.x & (blockDim.x - 1)) == 0) {
+    const uint32_t active_lanes = min(blockDim.x, (rotary_dim + vec_size - 1) / vec_size);
+    const uint32_t mask = (active_lanes == 32u ? 0xffffffffu : ((1u << active_lanes) - 1u))
+                          << ((threadIdx.y * blockDim.x) & 31u);
+    __syncwarp(mask);
+  }
+}
+
 template <uint32_t vec_size, uint32_t bdx, typename T>
 __device__ __forceinline__ vec_t<float, vec_size> vec_apply_llama_rope(
     const T* x, const vec_t<float, vec_size>& freq, int32_t offset,
@@ -117,6 +130,7 @@ __device__ __forceinline__ vec_t<float, vec_size> vec_apply_llama_rope(
     permuted_vec.cast_load(x + ((threadIdx.x * vec_size < rotary_dim / 2)
                                     ? threadIdx.x * vec_size + rotary_dim / 2
                                     : threadIdx.x * vec_size - rotary_dim / 2));
+    sync_rope_warp_lanes<vec_size>(rotary_dim);
 #pragma unroll
     for (uint32_t i = 0; i < vec_size; ++i) {
       float embed = float(offset) * freq[i];
@@ -141,6 +155,7 @@ __device__ __forceinline__ vec_t<float, vec_size> vec_apply_llama_rope_cos_sin(
     permuted_vec.cast_load(x + ((threadIdx.x * vec_size < rotary_dim / 2)
                                     ? threadIdx.x * vec_size + rotary_dim / 2
                                     : threadIdx.x * vec_size - rotary_dim / 2));
+    sync_rope_warp_lanes<vec_size>(rotary_dim);
 #pragma unroll
     for (uint32_t i = 0; i < vec_size; ++i) {
       vec[i] =
