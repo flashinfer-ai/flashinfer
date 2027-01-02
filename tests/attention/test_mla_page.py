@@ -448,7 +448,7 @@ def test_dense_mla_decode_rejects_packed_uint8_cache():
         )
 
 
-@pytest.mark.parametrize("kv_len", [48, 4096])
+@pytest.mark.parametrize("kv_len", [16, 48, 4096])
 @pytest.mark.parametrize("lse_mode", ["base2", "basee"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_batch_mla_fa2_lse_single_owner_split_and_nonsplit(kv_len, lse_mode, dtype):
