@@ -17,13 +17,10 @@
 //
 // Adapted from NVIDIA/TensorRT-LLM:
 //   cpp/tensorrt_llm/kernels/fusedQKNormRopeKernel.cu
-// One warp processes one (token, qk_head). Elements are held in registers,
-// a warp-wide reduction computes the RMSNorm scale, and RoPE (with optional
-// YaRN frequency correction) is applied before writing the result back in
-// place. Relative to the upstream kernel, this version:
-//   - takes separate q / k pointers with runtime strides (matches flashinfer's
-//     3D ragged layout) instead of a packed 2D qkv buffer,
-//   - is templated over DType so both __nv_bfloat16 and __half are supported.
+// Each warp processes one or more consecutive heads of the same token (pure Q or pure K).
+// Head loads, pos_ids, weights, and cos/sin are overlapped to hide memory latency, and
+// multi-head warps amortize pos_ids, cos/sin, and weight loads across heads while holding
+// only one head's elements in registers at a time.
 #ifndef FLASHINFER_FUSED_QK_NORM_ROPE_CUH_
 #define FLASHINFER_FUSED_QK_NORM_ROPE_CUH_
 
@@ -88,11 +85,11 @@ __device__ __forceinline__ float WarpReduceSum(float val) {
   return val;
 }
 
-// YaRN inverse-frequency ramp (from TRT-LLM).  When factor == 1 the YaRN
-// branch is skipped and we fall back to the standard RoPE frequency.
-__device__ __forceinline__ float ComputeFreqYarn(float base, int rotary_dim, int half_dim,
-                                                 float factor, float low, float high) {
-  float freq = powf(base, -2.0f * static_cast<float>(half_dim) / static_cast<float>(rotary_dim));
+// YaRN inverse-frequency ramp (from TRT-LLM). Uses exp2f(neg2_log2_over_rdim * half_dim)
+// in place of powf(base, -2 * half_dim / rotary_dim), lowering transcendental overhead.
+__device__ __forceinline__ float ComputeFreqYarnFast(float neg2_log2_over_rdim, int half_dim,
+                                                     float factor, float low, float high) {
+  float freq = exp2f(neg2_log2_over_rdim * static_cast<float>(half_dim));
   if (factor != 1.0f) {
     float inv_freq_extrapolation = freq;
     float inv_freq_interpolation = freq / factor;
@@ -111,6 +108,140 @@ __device__ __forceinline__ float ComputeFreqYarn(float base, int rotary_dim, int
   return freq;
 }
 
+template <int kWidth, bool kInterleave>
+__device__ __forceinline__ void LoadOrComputeCosSin(
+    float const* __restrict__ cache_row, bool const aligned_cache, int const lane_id,
+    float const pid, int const rotary_dim, int const half_rot, float const rope_theta,
+    float const yarn_factor, float const yarn_low, float const yarn_high, int const pair_offset,
+    float (&cos_reg)[kWidth], float (&sin_reg)[kWidth]) {
+  if constexpr (kInterleave) {
+    bool const vec_cache_ok =
+        (cache_row != nullptr) && aligned_cache && ((half_rot % kWidth) == 0);
+    int const active_rot_lanes = half_rot / kWidth;
+    if (vec_cache_ok) {
+      if (lane_id < active_rot_lanes) {
+        if constexpr (kWidth == 1) {
+          cos_reg[0] = __ldg(cache_row + lane_id);
+          sin_reg[0] = __ldg(cache_row + half_rot + lane_id);
+        } else if constexpr (kWidth == 2) {
+          float2 const cv = __ldg(reinterpret_cast<float2 const*>(cache_row) + lane_id);
+          float2 const sv = __ldg(reinterpret_cast<float2 const*>(cache_row + half_rot) + lane_id);
+          cos_reg[0] = cv.x;
+          cos_reg[1] = cv.y;
+          sin_reg[0] = sv.x;
+          sin_reg[1] = sv.y;
+        } else {
+          float4 const cv0 = __ldg(reinterpret_cast<float4 const*>(cache_row) + lane_id);
+          float4 const cv1 = __ldg(reinterpret_cast<float4 const*>(cache_row) + lane_id + 32);
+          float4 const sv0 = __ldg(reinterpret_cast<float4 const*>(cache_row + half_rot) + lane_id);
+          float4 const sv1 =
+              __ldg(reinterpret_cast<float4 const*>(cache_row + half_rot) + lane_id + 32);
+          cos_reg[0] = cv0.x;
+          cos_reg[1] = cv0.y;
+          cos_reg[2] = cv0.z;
+          cos_reg[3] = cv0.w;
+          cos_reg[4] = cv1.x;
+          cos_reg[5] = cv1.y;
+          cos_reg[6] = cv1.z;
+          cos_reg[7] = cv1.w;
+          sin_reg[0] = sv0.x;
+          sin_reg[1] = sv0.y;
+          sin_reg[2] = sv0.z;
+          sin_reg[3] = sv0.w;
+          sin_reg[4] = sv1.x;
+          sin_reg[5] = sv1.y;
+          sin_reg[6] = sv1.z;
+          sin_reg[7] = sv1.w;
+        }
+      }
+    } else {
+      int const hdim_base = lane_id * kWidth;
+      float const neg2_log2_over_rdim = (-2.0f / static_cast<float>(rotary_dim)) * log2f(rope_theta);
+#pragma unroll
+      for (int p = 0; p < kWidth; p++) {
+        int const hdim = hdim_base + p;
+        if (hdim < half_rot) {
+          if (cache_row != nullptr) {
+            cos_reg[p] = __ldg(cache_row + hdim);
+            sin_reg[p] = __ldg(cache_row + half_rot + hdim);
+          } else {
+            float const freq =
+                ComputeFreqYarnFast(neg2_log2_over_rdim, hdim, yarn_factor, yarn_low, yarn_high);
+            __sincosf(pid * freq, &sin_reg[p], &cos_reg[p]);
+          }
+        }
+      }
+    }
+  } else {
+    int const active_lanes = 2 * pair_offset;
+    if (lane_id < active_lanes) {
+      bool const vec_cache_ok =
+          (cache_row != nullptr) && aligned_cache && ((half_rot % kWidth) == 0);
+      if (vec_cache_ok) {
+        int const half_lane = lane_id & (pair_offset - 1);
+        if constexpr (kWidth == 2) {
+          float2 const cv = __ldg(reinterpret_cast<float2 const*>(cache_row) + half_lane);
+          float2 const sv = __ldg(reinterpret_cast<float2 const*>(cache_row + half_rot) + half_lane);
+          cos_reg[0] = cv.x;
+          cos_reg[1] = cv.y;
+          sin_reg[0] = sv.x;
+          sin_reg[1] = sv.y;
+        } else if constexpr (kWidth == 4) {
+          float4 const cv = __ldg(reinterpret_cast<float4 const*>(cache_row) + half_lane);
+          float4 const sv = __ldg(reinterpret_cast<float4 const*>(cache_row + half_rot) + half_lane);
+          cos_reg[0] = cv.x;
+          cos_reg[1] = cv.y;
+          cos_reg[2] = cv.z;
+          cos_reg[3] = cv.w;
+          sin_reg[0] = sv.x;
+          sin_reg[1] = sv.y;
+          sin_reg[2] = sv.z;
+          sin_reg[3] = sv.w;
+        } else {
+          float4 const cv0 = __ldg(reinterpret_cast<float4 const*>(cache_row) + half_lane * 2);
+          float4 const cv1 = __ldg(reinterpret_cast<float4 const*>(cache_row) + half_lane * 2 + 1);
+          float4 const sv0 =
+              __ldg(reinterpret_cast<float4 const*>(cache_row + half_rot) + half_lane * 2);
+          float4 const sv1 =
+              __ldg(reinterpret_cast<float4 const*>(cache_row + half_rot) + half_lane * 2 + 1);
+          cos_reg[0] = cv0.x;
+          cos_reg[1] = cv0.y;
+          cos_reg[2] = cv0.z;
+          cos_reg[3] = cv0.w;
+          cos_reg[4] = cv1.x;
+          cos_reg[5] = cv1.y;
+          cos_reg[6] = cv1.z;
+          cos_reg[7] = cv1.w;
+          sin_reg[0] = sv0.x;
+          sin_reg[1] = sv0.y;
+          sin_reg[2] = sv0.z;
+          sin_reg[3] = sv0.w;
+          sin_reg[4] = sv1.x;
+          sin_reg[5] = sv1.y;
+          sin_reg[6] = sv1.z;
+          sin_reg[7] = sv1.w;
+        }
+      } else {
+        int const hdim_base =
+            (lane_id < pair_offset ? lane_id : (lane_id - pair_offset)) * kWidth;
+        float const neg2_log2_over_rdim = (-2.0f / static_cast<float>(rotary_dim)) * log2f(rope_theta);
+#pragma unroll
+        for (int i = 0; i < kWidth; i++) {
+          int const hdim = hdim_base + i;
+          if (cache_row != nullptr) {
+            cos_reg[i] = __ldg(cache_row + hdim);
+            sin_reg[i] = __ldg(cache_row + half_rot + hdim);
+          } else {
+            float const freq =
+                ComputeFreqYarnFast(neg2_log2_over_rdim, hdim, yarn_factor, yarn_low, yarn_high);
+            __sincosf(pid * freq, &sin_reg[i], &cos_reg[i]);
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace fused_qk_norm_rope_impl
 
 // ------------------ Kernel ------------------------------------------
@@ -119,15 +250,10 @@ __device__ __forceinline__ float ComputeFreqYarn(float base, int rotary_dim, int
  * \brief Fused per-head QK RMSNorm + Rotary Position Embedding kernel.
  *
  * \tparam DType Element dtype (__nv_bfloat16 or __half).
+ * \tparam PosT Position ID integer type (int32_t or int64_t).
  * \tparam head_dim Dimension per head. Must be a multiple of 64.
  * \tparam interleave If true, RoPE operates on even/odd pairs (GPT-J style).
  *                    If false, RoPE operates on the first/second half (Neox / Llama style).
- *
- * Each warp processes one (token, qk_head) pair. The warp first loads the
- * entire head into registers (1 element per lane iteration, numElemsPerThread
- * iterations), performs an optional warp-level RMSNorm with the per-dim
- * weight, then applies RoPE with cos/sin read from ``cos_sin_cache`` or derived
- * on the fly from ``position_ids`` and ``rope_theta``, and writes the result back in place.
  */
 template <typename DType, typename PosT, int head_dim, bool interleave>
 __global__ void FusedQKNormRopeKernel(
@@ -140,29 +266,34 @@ __global__ void FusedQKNormRopeKernel(
     float const weight_offset, int const num_q_heads, int const num_kv_heads, int const rotary_dim,
     float const eps, float const rope_theta, float const yarn_factor, float const yarn_low,
     float const yarn_high, float const yarn_attention_factor, int const num_tokens,
-    bool const is_qk_norm, size_t const q_stride_n, size_t const q_stride_h,
+    bool const is_qk_norm, bool const aligned_weights, bool const aligned_cache,
+    int const heads_per_warp, size_t const q_stride_n, size_t const q_stride_h,
     size_t const k_stride_n, size_t const k_stride_h) {
   using namespace fused_qk_norm_rope_impl;
   using Traits = DTypeTraits<DType>;
   using pack2_t = typename Traits::pack2_t;
 
-  int const warps_per_block = blockDim.x / 32;
-  int const warp_id = threadIdx.x / 32;
-  int const lane_id = threadIdx.x % 32;
+  int const warps_per_block = blockDim.x >> 5;
+  int const warp_id = threadIdx.x >> 5;
+  int const lane_id = threadIdx.x & 31;
 
   int const global_warp_idx = blockIdx.x * warps_per_block + warp_id;
-  int const total_qk_heads = num_q_heads + num_kv_heads;
-  int const token_idx = global_warp_idx / total_qk_heads;
-  int const local_head_idx = global_warp_idx % total_qk_heads;
+  int const q_groups = (num_q_heads + heads_per_warp - 1) / heads_per_warp;
+  int const k_groups = (num_kv_heads + heads_per_warp - 1) / heads_per_warp;
+  int const total_groups = q_groups + k_groups;
 
+  int const token_idx = global_warp_idx / total_groups;
+  int const group_idx = global_warp_idx - token_idx * total_groups;
   if (token_idx >= num_tokens) return;
 
-  bool const is_q = local_head_idx < num_q_heads;
-  int const head_idx = is_q ? local_head_idx : local_head_idx - num_q_heads;
+  bool const is_q = group_idx < q_groups;
+  int const local_group = is_q ? group_idx : (group_idx - q_groups);
+  int const head_limit = is_q ? num_q_heads : num_kv_heads;
+  int const head_start = local_group * heads_per_warp;
+  if (head_start >= head_limit) return;
+  int const head_end = (head_start + heads_per_warp < head_limit) ? (head_start + heads_per_warp)
+                                                                  : head_limit;
 
-  // head_dim must be divisible by 64 so each lane owns an even number of elements,
-  // which is required for the packed (pair-wise) load and for the interleaved /
-  // half-split RoPE variants to line up with the warp's 32 lanes.
   static_assert(head_dim % 64 == 0, "head_dim must be a multiple of 64");
   constexpr int numElemsPerThread = head_dim / 32;
   constexpr int elemSizeBytes = numElemsPerThread * sizeof(DType);
@@ -171,147 +302,156 @@ __global__ void FusedQKNormRopeKernel(
   constexpr int vecSize = elemSizeBytes / 4;
   using vec_T = typename PackedVec<vecSize>::type;
 
-  float elements[numElemsPerThread];
+  DType* base_ptr = is_q ? q : k;
+  size_t const stride_n = is_q ? q_stride_n : k_stride_n;
+  size_t const stride_h = is_q ? q_stride_h : k_stride_h;
+  size_t const token_base_offset =
+      static_cast<size_t>(token_idx) * stride_n + static_cast<size_t>(lane_id) * numElemsPerThread;
+  DType const* weight_ptr = is_q ? q_weight : k_weight;
 
-  // Select the tensor (q vs k) and compute this warp's offset into it.
-  DType* head_ptr;
-  size_t offset_warp;
-  if (is_q) {
-    head_ptr = q;
-    offset_warp =
-        static_cast<size_t>(token_idx) * q_stride_n + static_cast<size_t>(head_idx) * q_stride_h;
-  } else {
-    head_ptr = k;
-    offset_warp =
-        static_cast<size_t>(token_idx) * k_stride_n + static_cast<size_t>(head_idx) * k_stride_h;
+  // Issue independent global loads FIRST (pos_ids, weight, and head_start data) in parallel
+  // so the first head never stalls behind a serial pos_ids -> cos_sin_cache pointer chase.
+  PosT const pos = __ldg(pos_ids + token_idx);
+  vec_T w_vec;
+  if (is_qk_norm && aligned_weights) {
+    w_vec = __ldg(reinterpret_cast<vec_T const*>(weight_ptr) + lane_id);
   }
-  size_t offset_thread = offset_warp + static_cast<size_t>(lane_id) * numElemsPerThread;
+  DType* head0_ptr = base_ptr + token_base_offset + static_cast<size_t>(head_start) * stride_h;
+  vec_T cur_x_vec = *reinterpret_cast<vec_T const*>(head0_ptr);
 
-  // --- Load into registers and (if RMSNorm is enabled) accumulate sum of squares ---
-  // is_qk_norm is a runtime arg, but it's uniform across the warp and loop-
-  // invariant inside this unrolled block, so the branch hoists out and the
-  // no-norm path drops the FMAs entirely.
+  int const half_rot = rotary_dim >> 1;
+  float const* cache_row =
+      cos_sin_cache == nullptr ? nullptr : cos_sin_cache + static_cast<size_t>(pos) * rotary_dim;
+  bool const has_attn_scale = (yarn_attention_factor != 1.0f);
+  float const pid = static_cast<float>(pos);
+
+  constexpr int kCosSinWidth = interleave ? (numElemsPerThread / 2) : numElemsPerThread;
+  float cos_reg[kCosSinWidth];
+  float sin_reg[kCosSinWidth];
+
+  int pair_offset = 0;
+  int active_lanes = 0;
+  unsigned int active_mask = 0u;
+  float rot_sign = 1.0f;
+  if constexpr (!interleave) {
+    pair_offset = half_rot / numElemsPerThread;
+    active_lanes = 2 * pair_offset;
+    active_mask = (active_lanes == 32) ? 0xffffffffu : ((1u << active_lanes) - 1u);
+    rot_sign = (lane_id < pair_offset) ? -1.0f : 1.0f;
+  }
+
+  // Unpack first head and run warp reduction BEFORE waiting on cos/sin when heads_per_warp > 1,
+  // overlapping the cache_row / __sincosf latency with the shuffle reduction!
+  float elements[numElemsPerThread];
   float sum_of_squares = 0.0f;
-  {
-    vec_T vec = *reinterpret_cast<vec_T const*>(head_ptr + offset_thread);
+#pragma unroll
+  for (int i = 0; i < vecSize; i++) {
+    float2 vals = Traits::unpack(*(reinterpret_cast<pack2_t const*>(&cur_x_vec) + i));
+    if (is_qk_norm) {
+      sum_of_squares = fmaf(vals.x, vals.x, sum_of_squares);
+      sum_of_squares = fmaf(vals.y, vals.y, sum_of_squares);
+    }
+    elements[2 * i] = vals.x;
+    elements[2 * i + 1] = vals.y;
+  }
+
+  float weight_reg[numElemsPerThread];
+  if (is_qk_norm) {
+    sum_of_squares = WarpReduceSum(sum_of_squares);
+    if (aligned_weights) {
+#pragma unroll
+      for (int i = 0; i < vecSize; i++) {
+        float2 wv = Traits::unpack(*(reinterpret_cast<pack2_t const*>(&w_vec) + i));
+        weight_reg[2 * i] = wv.x + weight_offset;
+        weight_reg[2 * i + 1] = wv.y + weight_offset;
+      }
+    } else {
+      int const dim_base = lane_id * numElemsPerThread;
+#pragma unroll
+      for (int i = 0; i < numElemsPerThread; i++) {
+        weight_reg[i] = Traits::to_float(__ldg(weight_ptr + dim_base + i)) + weight_offset;
+      }
+    }
+  }
+
+  LoadOrComputeCosSin<kCosSinWidth, interleave>(cache_row, aligned_cache, lane_id, pid, rotary_dim,
+                                                half_rot, rope_theta, yarn_factor, yarn_low,
+                                                yarn_high, pair_offset, cos_reg, sin_reg);
+
+  auto apply_rope_and_store = [&](DType* dst_ptr) __attribute__((always_inline)) {
+    if constexpr (interleave) {
+#pragma unroll
+      for (int p = 0; p < kCosSinWidth; p++) {
+        int const hdim = lane_id * kCosSinWidth + p;
+        if (hdim < half_rot) {
+          float const c = cos_reg[p];
+          float const s = sin_reg[p];
+          float const x0 = elements[2 * p];
+          float const x1 = elements[2 * p + 1];
+          elements[2 * p] = fmaf(x0, c, -x1 * s);
+          elements[2 * p + 1] = fmaf(x1, c, x0 * s);
+          if (has_attn_scale) {
+            elements[2 * p] *= yarn_attention_factor;
+            elements[2 * p + 1] *= yarn_attention_factor;
+          }
+        }
+      }
+    } else {
+      if (lane_id < active_lanes) {
+#pragma unroll
+        for (int i = 0; i < numElemsPerThread; i++) {
+          float partner = __shfl_xor_sync(active_mask, elements[i], pair_offset);
+          float const out = fmaf(elements[i], cos_reg[i], (rot_sign * partner) * sin_reg[i]);
+          elements[i] = has_attn_scale ? (out * yarn_attention_factor) : out;
+        }
+      }
+    }
+
+    vec_T out_vec;
 #pragma unroll
     for (int i = 0; i < vecSize; i++) {
-      pack2_t packed = *(reinterpret_cast<pack2_t*>(&vec) + i);
-      float2 vals = Traits::unpack(packed);
+      pack2_t packed = Traits::pack(make_float2(elements[2 * i], elements[2 * i + 1]));
+      *(reinterpret_cast<pack2_t*>(&out_vec) + i) = packed;
+    }
+    *reinterpret_cast<vec_T*>(dst_ptr) = out_vec;
+  };
+
+  // Finish first head
+  if (is_qk_norm) {
+    float const rms_rcp = rsqrtf(sum_of_squares / static_cast<float>(head_dim) + eps);
+#pragma unroll
+    for (int i = 0; i < numElemsPerThread; i++) {
+      elements[i] *= rms_rcp * weight_reg[i];
+    }
+  }
+  apply_rope_and_store(head0_ptr);
+
+  // Remaining heads in [head_start + 1, head_end) reuse cached cos_reg, sin_reg, weight_reg!
+  for (int h = head_start + 1; h < head_end; ++h) {
+    DType* head_ptr = base_ptr + token_base_offset + static_cast<size_t>(h) * stride_h;
+    vec_T const x_vec = *reinterpret_cast<vec_T const*>(head_ptr);
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < vecSize; i++) {
+      float2 vals = Traits::unpack(*(reinterpret_cast<pack2_t const*>(&x_vec) + i));
       if (is_qk_norm) {
-        sum_of_squares += vals.x * vals.x;
-        sum_of_squares += vals.y * vals.y;
+        ss = fmaf(vals.x, vals.x, ss);
+        ss = fmaf(vals.y, vals.y, ss);
       }
       elements[2 * i] = vals.x;
       elements[2 * i + 1] = vals.y;
     }
-  }
 
-  // --- RMSNorm (optional) ---
-  if (is_qk_norm) {
-    sum_of_squares = WarpReduceSum(sum_of_squares);
-    float rms_rcp = rsqrtf(sum_of_squares / static_cast<float>(head_dim) + eps);
+    if (is_qk_norm) {
+      ss = WarpReduceSum(ss);
+      float const rms_rcp = rsqrtf(ss / static_cast<float>(head_dim) + eps);
 #pragma unroll
-    for (int i = 0; i < numElemsPerThread; i++) {
-      int dim = lane_id * numElemsPerThread + i;
-      float weight = is_q ? Traits::to_float(q_weight[dim]) : Traits::to_float(k_weight[dim]);
-      elements[i] *= rms_rcp * (weight + weight_offset);
-    }
-  }
-
-  // --- RoPE ---
-  float elements2[numElemsPerThread];
-  float cos_vals[numElemsPerThread];
-  float sin_vals[numElemsPerThread];
-  PosT const pos = pos_ids[token_idx];
-  float const pos_id = static_cast<float>(pos);
-  float const* cache_row =
-      cos_sin_cache == nullptr ? nullptr : cos_sin_cache + static_cast<size_t>(pos) * rotary_dim;
-  int const half_rot = rotary_dim / 2;
-
-  if constexpr (interleave) {
-    // GPT-J style: rotate even/odd pairs (elements[2i], elements[2i+1]).
-#pragma unroll
-    for (int i = 0; i < numElemsPerThread; i++) {
-      elements2[i] = (i % 2 == 0) ? -elements[i + 1] : elements[i - 1];
-      int dim_idx = lane_id * numElemsPerThread + i;
-      int half_dim = dim_idx / 2;
-      if (cache_row != nullptr) {
-        if (dim_idx < rotary_dim) {
-          cos_vals[i] = cache_row[half_dim];
-          sin_vals[i] = cache_row[half_rot + half_dim];
-        } else {
-          cos_vals[i] = 1.0f;
-          sin_vals[i] = 0.0f;
-        }
-      } else {
-        float freq =
-            ComputeFreqYarn(rope_theta, rotary_dim, half_dim, yarn_factor, yarn_low, yarn_high);
-        float theta = pos_id * freq;
-        __sincosf(theta, &sin_vals[i], &cos_vals[i]);
+      for (int i = 0; i < numElemsPerThread; i++) {
+        elements[i] *= rms_rcp * weight_reg[i];
       }
     }
-  } else {
-    // Neox / Llama style: rotate (x[i], x[i + rotary_dim/2]).
-    // Lanes in [0, pair_offset) exchange elements with lanes in
-    // [pair_offset, 2*pair_offset) via __shfl_xor_sync.
-    // pair_offset must be a power of 2 for this exchange to be correct; we
-    // enforce that in the C++ launcher / Python API.
-    //
-    // __shfl_xor_sync with a full mask (0xffffffff) is itself a warp-wide
-    // barrier, and this kernel only touches registers (no shared/global
-    // memory) between the prior writes and the shuffle, so no explicit
-    // __syncwarp() is needed -- see `QKRMSNormKernel` in flashinfer/norm.cuh
-    // for the same convention.
-    int const pair_offset = (rotary_dim / 2) / numElemsPerThread;
-#pragma unroll
-    for (int i = 0; i < numElemsPerThread; i++) {
-      elements2[i] = __shfl_xor_sync(0xffffffff, elements[i], pair_offset);
-      if (lane_id < pair_offset) {
-        elements2[i] = -elements2[i];
-      }
-      int dim_idx = lane_id * numElemsPerThread + i;
-      dim_idx = (dim_idx * 2) % rotary_dim;
-      int half_dim = dim_idx / 2;
-      if (cache_row != nullptr) {
-        cos_vals[i] = cache_row[half_dim];
-        sin_vals[i] = cache_row[half_rot + half_dim];
-      } else {
-        float freq =
-            ComputeFreqYarn(rope_theta, rotary_dim, half_dim, yarn_factor, yarn_low, yarn_high);
-        float theta = pos_id * freq;
-        __sincosf(theta, &sin_vals[i], &cos_vals[i]);
-      }
-    }
-  }
 
-  bool const is_full_rope = (rotary_dim == head_dim);
-  if (is_full_rope) {
-#pragma unroll
-    for (int i = 0; i < numElemsPerThread; i++) {
-      elements[i] =
-          (elements[i] * cos_vals[i] + elements2[i] * sin_vals[i]) * yarn_attention_factor;
-    }
-  } else {
-#pragma unroll
-    for (int i = 0; i < numElemsPerThread; i++) {
-      int dim_idx = lane_id * numElemsPerThread + i;
-      if (dim_idx < rotary_dim) {
-        elements[i] =
-            (elements[i] * cos_vals[i] + elements2[i] * sin_vals[i]) * yarn_attention_factor;
-      }
-    }
-  }
-
-  // --- Store ---
-  {
-    vec_T vec;
-#pragma unroll
-    for (int i = 0; i < vecSize; i++) {
-      pack2_t packed = Traits::pack(make_float2(elements[2 * i], elements[2 * i + 1]));
-      *(reinterpret_cast<pack2_t*>(&vec) + i) = packed;
-    }
-    *reinterpret_cast<vec_T*>(head_ptr + offset_thread) = vec;
+    apply_rope_and_store(head_ptr);
   }
 }
 
@@ -337,15 +477,35 @@ cudaError_t FusedQKNormRopeLauncher(DType* q, DType* k, DType const* q_weight,
     return cudaSuccess;
   }
 
-  constexpr int block_size = 256;
-  int const warps_per_block = block_size / 32;
   int const total_qk_heads = num_q_heads + num_kv_heads;
-  // Use int64_t for the intermediate so num_tokens * total_qk_heads cannot
-  // silently overflow int32 (e.g., ~54M tokens with H_q+H_k = 40 already
-  // approaches INT_MAX). CUDA's x-grid limit is still INT_MAX, so the
-  // resulting grid_size must fit in int.
-  int64_t const total_warps =
+  int64_t const total_head_warps =
       static_cast<int64_t>(num_tokens) * static_cast<int64_t>(total_qk_heads);
+
+  // Amortize pos_ids, cos/sin, and weight loads across consecutive same-tensor heads when
+  // enough warps remain to keep all SMs saturated.
+  int heads_per_warp = 1;
+  if (head_dim == 64) {
+    if (total_head_warps >= 4096 && num_q_heads >= 4 && num_kv_heads >= 4) {
+      heads_per_warp = 4;
+    } else if (total_head_warps >= 1024 && num_q_heads >= 2 && num_kv_heads >= 2) {
+      heads_per_warp = 2;
+    }
+  } else if (head_dim == 128) {
+    if (total_head_warps >= 8192 && num_q_heads >= 2 && num_kv_heads >= 2) {
+      heads_per_warp = 2;
+    }
+  }
+
+  int const q_groups = (num_q_heads + heads_per_warp - 1) / heads_per_warp;
+  int const k_groups = (num_kv_heads + heads_per_warp - 1) / heads_per_warp;
+  int const total_groups = q_groups + k_groups;
+  int64_t const total_warps = static_cast<int64_t>(num_tokens) * static_cast<int64_t>(total_groups);
+
+  // Use smaller CTAs (128 threads = 4 warps) for small token counts to spread work across SMs.
+  int const block_size = (total_warps <= 128 * 4) ? 128 : 256;
+  int const warps_per_block = block_size >> 5;
+  // Use int64_t for the intermediate so num_tokens * total_groups cannot silently overflow int32.
+  // CUDA's x-grid limit is INT_MAX.
   int64_t const grid_size_i64 = (total_warps + warps_per_block - 1) / warps_per_block;
   if (grid_size_i64 > static_cast<int64_t>(INT_MAX)) {
     return cudaErrorInvalidConfiguration;
@@ -356,11 +516,24 @@ cudaError_t FusedQKNormRopeLauncher(DType* q, DType* k, DType const* q_weight,
 
 #define LAUNCH_IMPL(HEAD_DIM_VAL)                                                                  \
   DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {                                                    \
+    constexpr int kNumElems = HEAD_DIM_VAL / 32;                                                   \
+    constexpr uintptr_t kWeightAlign = kNumElems * sizeof(DType);                                  \
+    constexpr uintptr_t kCacheAlign = INTERLEAVE ? ((kNumElems / 2) * sizeof(float))               \
+                                                 : (kNumElems * sizeof(float));                    \
+    constexpr int kCacheDiv = INTERLEAVE ? kNumElems : (2 * kNumElems);                            \
+    bool const aligned_weights =                                                                   \
+        ((reinterpret_cast<uintptr_t>(q_weight) | reinterpret_cast<uintptr_t>(k_weight)) &         \
+         (kWeightAlign - 1u)) == 0;                                                                \
+    bool const aligned_cache =                                                                     \
+        (cos_sin_cache != nullptr) &&                                                              \
+        ((reinterpret_cast<uintptr_t>(cos_sin_cache) & (kCacheAlign - 1u)) == 0) &&                \
+        ((rotary_dim % kCacheDiv) == 0);                                                           \
     FusedQKNormRopeKernel<DType, PosT, HEAD_DIM_VAL, INTERLEAVE>                                   \
         <<<grid_dim, block_dim, 0, stream>>>(q, k, q_weight, k_weight, pos_ids, cos_sin_cache,     \
                                              weight_offset, num_q_heads, num_kv_heads, rotary_dim, \
                                              eps, rope_theta, yarn_factor, yarn_low, yarn_high,    \
                                              yarn_attention_factor, num_tokens, is_qk_norm,        \
+                                             aligned_weights, aligned_cache, heads_per_warp,       \
                                              q_stride_n, q_stride_h, k_stride_n, k_stride_h);      \
   })
 

@@ -645,3 +645,62 @@ def test_fused_qk_norm_rope_cache_matches_apply_rope_with_cos_sin_cache(interlea
         cos_sin_cache=cache,
     )
     torch.testing.assert_close(qk, ref, rtol=3e-2, atol=3e-2)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("interleave", [True, False])
+@pytest.mark.parametrize("partial_rotary_factor", [1.0, 0.5])
+def test_fused_qk_norm_rope_unaligned_weights_and_cache(
+    dtype, head_dim, interleave, partial_rotary_factor
+):
+    """Verify safe fallback for unaligned weights and unaligned cos_sin_cache views."""
+    _skip_if_unsupported()
+    torch.manual_seed(7)
+    device = "cuda:0"
+    nnz, hq, hk = 19, 8, 2
+    rotary_dim = int(head_dim * partial_rotary_factor)
+    q = torch.randn(nnz, hq, head_dim, dtype=dtype, device=device)
+    k = torch.randn(nnz, hk, head_dim, dtype=dtype, device=device)
+
+    # storage_offset=1 weights (only 2B aligned, exercises scalar weight fallback)
+    qw_buf = torch.randn(head_dim + 3, dtype=dtype, device=device)
+    kw_buf = torch.randn(head_dim + 3, dtype=dtype, device=device)
+    qw = qw_buf[1 : 1 + head_dim]
+    kw = kw_buf[1 : 1 + head_dim]
+
+    pos = torch.randint(0, 1024, (nnz,), dtype=torch.int32, device=device)
+    # storage_offset=1 contiguous cos_sin_cache (4B aligned, exercises scalar cache fallback)
+    cache_flat = torch.empty(1024 * rotary_dim + 3, dtype=torch.float32, device=device)
+    cache = cache_flat[1 : 1 + 1024 * rotary_dim].view(1024, rotary_dim)
+    cache.copy_(_cos_sin_cache(rotary_dim, 1024, 1e4, device))
+
+    q_ref, k_ref = ref_fused_qk_norm_rope(
+        q.clone(),
+        k.clone(),
+        qw,
+        kw,
+        pos,
+        rotary_dim,
+        1e-6,
+        1e4,
+        interleave,
+        True,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+    )
+    flashinfer.fused_qk_norm_rope(
+        q,
+        k,
+        qw,
+        kw,
+        pos,
+        rotary_dim=rotary_dim,
+        interleave=interleave,
+        cos_sin_cache=cache,
+    )
+    rtol, atol = _tolerances(dtype)
+    torch.testing.assert_close(q, q_ref, rtol=rtol, atol=atol)
+    torch.testing.assert_close(k, k_ref, rtol=rtol, atol=atol)
