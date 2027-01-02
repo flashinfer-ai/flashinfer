@@ -1090,7 +1090,9 @@ def _moe_core_impl(
     # Reuse the caller's stream only within this invocation. Any temporary
     # stream switch must restore it before the next main-stream operation.
     main_stream = (
-        torch.cuda.current_stream(x.device) if not use_localized_path else None
+        torch.cuda.current_stream(x.device)
+        if x.is_cuda and not use_localized_path
+        else None
     )
     if main_stream is not None:
         gemm1_options["_main_stream"] = main_stream
