@@ -704,3 +704,55 @@ def test_fused_qk_norm_rope_unaligned_weights_and_cache(
     rtol, atol = _tolerances(dtype)
     torch.testing.assert_close(q, q_ref, rtol=rtol, atol=atol)
     torch.testing.assert_close(k, k_ref, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("rotary_dim", [128, 256])
+def test_fused_qk_norm_rope_d256_interleaved_exact_cache_bounds(dtype, rotary_dim):
+    """Verify head_dim=256 interleaved aligned cache accesses stay strictly within [P, rotary_dim]."""
+    _skip_if_unsupported()
+    torch.manual_seed(11)
+    device = "cuda:0"
+    nnz, hq, hk, head_dim, num_positions = 17, 16, 4, 256, 32
+    q = torch.randn(nnz, hq, head_dim, dtype=dtype, device=device)
+    k = torch.randn(nnz, hk, head_dim, dtype=dtype, device=device)
+    qw = torch.randn(head_dim, dtype=dtype, device=device)
+    kw = torch.randn(head_dim, dtype=dtype, device=device)
+    # Include the exact last row (pos == num_positions - 1) with zero trailing padding.
+    pos = torch.tensor(
+        [num_positions - 1] * 4 + list(range(nnz - 4)),
+        dtype=torch.int32,
+        device=device,
+    )
+    cache = _cos_sin_cache(rotary_dim, num_positions, 1e4, device).contiguous()
+    assert cache.shape == (num_positions, rotary_dim)
+
+    q_ref, k_ref = ref_fused_qk_norm_rope(
+        q.clone(),
+        k.clone(),
+        qw,
+        kw,
+        pos,
+        rotary_dim,
+        1e-6,
+        1e4,
+        True,
+        True,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+    )
+    flashinfer.fused_qk_norm_rope(
+        q,
+        k,
+        qw,
+        kw,
+        pos,
+        rotary_dim=rotary_dim,
+        interleave=True,
+        cos_sin_cache=cache,
+    )
+    rtol, atol = _tolerances(dtype)
+    torch.testing.assert_close(q, q_ref, rtol=rtol, atol=atol)
+    torch.testing.assert_close(k, k_ref, rtol=rtol, atol=atol)

@@ -115,11 +115,12 @@ __device__ __forceinline__ void LoadOrComputeCosSin(
     float const yarn_factor, float const yarn_low, float const yarn_high, int const pair_offset,
     float (&cos_reg)[kWidth], float (&sin_reg)[kWidth]) {
   if constexpr (kInterleave) {
-    bool const vec_cache_ok =
-        (cache_row != nullptr) && aligned_cache && ((half_rot % kWidth) == 0);
+    bool const vec_cache_ok = (cache_row != nullptr) && aligned_cache && ((half_rot % kWidth) == 0);
     int const active_rot_lanes = half_rot / kWidth;
     if (vec_cache_ok) {
       if (lane_id < active_rot_lanes) {
+        static_assert(kWidth == 1 || kWidth == 2 || kWidth == 4,
+                      "Interleaved cos/sin register width must be 1, 2, or 4");
         if constexpr (kWidth == 1) {
           cos_reg[0] = __ldg(cache_row + lane_id);
           sin_reg[0] = __ldg(cache_row + half_rot + lane_id);
@@ -130,33 +131,23 @@ __device__ __forceinline__ void LoadOrComputeCosSin(
           cos_reg[1] = cv.y;
           sin_reg[0] = sv.x;
           sin_reg[1] = sv.y;
-        } else {
+        } else if constexpr (kWidth == 4) {
           float4 const cv0 = __ldg(reinterpret_cast<float4 const*>(cache_row) + lane_id);
-          float4 const cv1 = __ldg(reinterpret_cast<float4 const*>(cache_row) + lane_id + 32);
           float4 const sv0 = __ldg(reinterpret_cast<float4 const*>(cache_row + half_rot) + lane_id);
-          float4 const sv1 =
-              __ldg(reinterpret_cast<float4 const*>(cache_row + half_rot) + lane_id + 32);
           cos_reg[0] = cv0.x;
           cos_reg[1] = cv0.y;
           cos_reg[2] = cv0.z;
           cos_reg[3] = cv0.w;
-          cos_reg[4] = cv1.x;
-          cos_reg[5] = cv1.y;
-          cos_reg[6] = cv1.z;
-          cos_reg[7] = cv1.w;
           sin_reg[0] = sv0.x;
           sin_reg[1] = sv0.y;
           sin_reg[2] = sv0.z;
           sin_reg[3] = sv0.w;
-          sin_reg[4] = sv1.x;
-          sin_reg[5] = sv1.y;
-          sin_reg[6] = sv1.z;
-          sin_reg[7] = sv1.w;
         }
       }
     } else {
       int const hdim_base = lane_id * kWidth;
-      float const neg2_log2_over_rdim = (-2.0f / static_cast<float>(rotary_dim)) * log2f(rope_theta);
+      float const neg2_log2_over_rdim =
+          (-2.0f / static_cast<float>(rotary_dim)) * log2f(rope_theta);
 #pragma unroll
       for (int p = 0; p < kWidth; p++) {
         int const hdim = hdim_base + p;
@@ -181,14 +172,16 @@ __device__ __forceinline__ void LoadOrComputeCosSin(
         int const half_lane = lane_id & (pair_offset - 1);
         if constexpr (kWidth == 2) {
           float2 const cv = __ldg(reinterpret_cast<float2 const*>(cache_row) + half_lane);
-          float2 const sv = __ldg(reinterpret_cast<float2 const*>(cache_row + half_rot) + half_lane);
+          float2 const sv =
+              __ldg(reinterpret_cast<float2 const*>(cache_row + half_rot) + half_lane);
           cos_reg[0] = cv.x;
           cos_reg[1] = cv.y;
           sin_reg[0] = sv.x;
           sin_reg[1] = sv.y;
         } else if constexpr (kWidth == 4) {
           float4 const cv = __ldg(reinterpret_cast<float4 const*>(cache_row) + half_lane);
-          float4 const sv = __ldg(reinterpret_cast<float4 const*>(cache_row + half_rot) + half_lane);
+          float4 const sv =
+              __ldg(reinterpret_cast<float4 const*>(cache_row + half_rot) + half_lane);
           cos_reg[0] = cv.x;
           cos_reg[1] = cv.y;
           cos_reg[2] = cv.z;
@@ -222,9 +215,9 @@ __device__ __forceinline__ void LoadOrComputeCosSin(
           sin_reg[7] = sv1.w;
         }
       } else {
-        int const hdim_base =
-            (lane_id < pair_offset ? lane_id : (lane_id - pair_offset)) * kWidth;
-        float const neg2_log2_over_rdim = (-2.0f / static_cast<float>(rotary_dim)) * log2f(rope_theta);
+        int const hdim_base = (lane_id < pair_offset ? lane_id : (lane_id - pair_offset)) * kWidth;
+        float const neg2_log2_over_rdim =
+            (-2.0f / static_cast<float>(rotary_dim)) * log2f(rope_theta);
 #pragma unroll
         for (int i = 0; i < kWidth; i++) {
           int const hdim = hdim_base + i;
@@ -291,8 +284,8 @@ __global__ void FusedQKNormRopeKernel(
   int const head_limit = is_q ? num_q_heads : num_kv_heads;
   int const head_start = local_group * heads_per_warp;
   if (head_start >= head_limit) return;
-  int const head_end = (head_start + heads_per_warp < head_limit) ? (head_start + heads_per_warp)
-                                                                  : head_limit;
+  int const head_end =
+      (head_start + heads_per_warp < head_limit) ? (head_start + heads_per_warp) : head_limit;
 
   static_assert(head_dim % 64 == 0, "head_dim must be a multiple of 64");
   constexpr int numElemsPerThread = head_dim / 32;
@@ -514,27 +507,26 @@ cudaError_t FusedQKNormRopeLauncher(DType* q, DType* k, DType const* q_weight,
   dim3 grid_dim(grid_size);
   dim3 block_dim(block_size);
 
-#define LAUNCH_IMPL(HEAD_DIM_VAL)                                                                  \
-  DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {                                                    \
-    constexpr int kNumElems = HEAD_DIM_VAL / 32;                                                   \
-    constexpr uintptr_t kWeightAlign = kNumElems * sizeof(DType);                                  \
-    constexpr uintptr_t kCacheAlign = INTERLEAVE ? ((kNumElems / 2) * sizeof(float))               \
-                                                 : (kNumElems * sizeof(float));                    \
-    constexpr int kCacheDiv = INTERLEAVE ? kNumElems : (2 * kNumElems);                            \
-    bool const aligned_weights =                                                                   \
-        ((reinterpret_cast<uintptr_t>(q_weight) | reinterpret_cast<uintptr_t>(k_weight)) &         \
-         (kWeightAlign - 1u)) == 0;                                                                \
-    bool const aligned_cache =                                                                     \
-        (cos_sin_cache != nullptr) &&                                                              \
-        ((reinterpret_cast<uintptr_t>(cos_sin_cache) & (kCacheAlign - 1u)) == 0) &&                \
-        ((rotary_dim % kCacheDiv) == 0);                                                           \
-    FusedQKNormRopeKernel<DType, PosT, HEAD_DIM_VAL, INTERLEAVE>                                   \
-        <<<grid_dim, block_dim, 0, stream>>>(q, k, q_weight, k_weight, pos_ids, cos_sin_cache,     \
-                                             weight_offset, num_q_heads, num_kv_heads, rotary_dim, \
-                                             eps, rope_theta, yarn_factor, yarn_low, yarn_high,    \
-                                             yarn_attention_factor, num_tokens, is_qk_norm,        \
-                                             aligned_weights, aligned_cache, heads_per_warp,       \
-                                             q_stride_n, q_stride_h, k_stride_n, k_stride_h);      \
+#define LAUNCH_IMPL(HEAD_DIM_VAL)                                                          \
+  DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {                                            \
+    constexpr int kNumElems = HEAD_DIM_VAL / 32;                                           \
+    constexpr uintptr_t kWeightAlign = kNumElems * sizeof(DType);                          \
+    constexpr uintptr_t kCacheAlign =                                                      \
+        INTERLEAVE ? ((kNumElems / 2) * sizeof(float)) : (kNumElems * sizeof(float));      \
+    constexpr int kCacheDiv = INTERLEAVE ? kNumElems : (2 * kNumElems);                    \
+    bool const aligned_weights =                                                           \
+        ((reinterpret_cast<uintptr_t>(q_weight) | reinterpret_cast<uintptr_t>(k_weight)) & \
+         (kWeightAlign - 1u)) == 0;                                                        \
+    bool const aligned_cache =                                                             \
+        (cos_sin_cache != nullptr) &&                                                      \
+        ((reinterpret_cast<uintptr_t>(cos_sin_cache) & (kCacheAlign - 1u)) == 0) &&        \
+        ((rotary_dim % kCacheDiv) == 0);                                                   \
+    FusedQKNormRopeKernel<DType, PosT, HEAD_DIM_VAL, INTERLEAVE>                           \
+        <<<grid_dim, block_dim, 0, stream>>>(                                              \
+            q, k, q_weight, k_weight, pos_ids, cos_sin_cache, weight_offset, num_q_heads,  \
+            num_kv_heads, rotary_dim, eps, rope_theta, yarn_factor, yarn_low, yarn_high,   \
+            yarn_attention_factor, num_tokens, is_qk_norm, aligned_weights, aligned_cache, \
+            heads_per_warp, q_stride_n, q_stride_h, k_stride_n, k_stride_h);               \
   })
 
   switch (head_dim) {
