@@ -216,3 +216,175 @@ def test_fused_rmsnorm_silu_knob_invariants():
             assert len(select_knobs(C, 24960, dtype, sm_version=100)) == 5
     assert _is_lut_hit(1024, 24960, "bf16", sm_version=100)
     assert not _is_lut_hit(1024, 24960, "bf16", sm_version=89)
+
+
+@pytest.mark.parametrize("hidden_size", [32, 96, 160])
+def test_fused_rmsnorm_silu_nvfp4_single_elt_wrapper(monkeypatch, hidden_size):
+    """NVFP4 num_elts == 1 (bytes_per_ldg == 2) must not divide by zero."""
+    if not torch.cuda.is_available() or _get_cc() < 80:
+        pytest.skip("Requires SM80+ GPU")
+    import flashinfer
+    import flashinfer.norm as norm_mod
+
+    captured = {}
+
+    class _FakeMod:
+        def rmsnorm_silu(
+            self, out_arg, x_in, w_in, eps, workspace, scale_row_out, sm_count
+        ):
+            captured["out_arg"] = out_arg
+            captured["scale_row_out"] = scale_row_out
+
+    monkeypatch.setattr(norm_mod, "get_compute_capability", lambda _dev: (10, 0))
+    monkeypatch.setattr(
+        norm_mod, "_get_rmsnorm_silu_module", lambda *a, **kw: _FakeMod()
+    )
+
+    torch.manual_seed(11)
+    rows = 2
+    x = torch.randn(rows, hidden_size, dtype=torch.bfloat16, device="cuda")
+    w = torch.ones(hidden_size, dtype=torch.bfloat16, device="cuda")
+
+    # Contiguous NVFP4 output
+    out = torch.empty(
+        rows, hidden_size // 2, dtype=torch.float4_e2m1fn_x2, device="cuda"
+    )
+    res_out, res_sf = flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out)
+    assert res_out is out
+    assert res_sf.shape == (rows, hidden_size // 16)
+    assert captured["out_arg"].data_ptr() == out.data_ptr()
+
+    # Odd byte stride is valid for num_elts == 1 (z_row_stride_vecs = 2 * stride is even).
+    out_pad = torch.empty(
+        rows, hidden_size // 2 + 1, dtype=torch.float4_e2m1fn_x2, device="cuda"
+    )[:, : hidden_size // 2]
+    flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out_pad)
+    assert captured["out_arg"].data_ptr() == out_pad.data_ptr()
+
+
+def test_fused_rmsnorm_silu_nvfp4_alignment_and_padded_strides(monkeypatch):
+    """Verify NVFP4 pointer and stride alignment fallback decisions for num_elts == 8."""
+    if not torch.cuda.is_available() or _get_cc() < 80:
+        pytest.skip("Requires SM80+ GPU")
+    import flashinfer
+    import flashinfer.norm as norm_mod
+
+    captured = {}
+
+    class _FakeMod:
+        def rmsnorm_silu(
+            self, out_arg, x_in, w_in, eps, workspace, scale_row_out, sm_count
+        ):
+            captured["out_arg"] = out_arg
+            captured["scale_row_out"] = scale_row_out
+
+    monkeypatch.setattr(norm_mod, "get_compute_capability", lambda _dev: (10, 0))
+    monkeypatch.setattr(
+        norm_mod, "_get_rmsnorm_silu_module", lambda *a, **kw: _FakeMod()
+    )
+
+    rows, hidden = 2, 1024
+    x = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+    w = torch.ones(hidden, dtype=torch.bfloat16, device="cuda")
+
+    # C=1024 -> fallback selects bytes_per_ldg=16 -> num_elts=8.
+    # stride=520 and stride=768 are multiples of 8 -> direct write (z_row_stride_vecs even).
+    for stride in (520, 768):
+        out_view = torch.empty(
+            rows, stride, dtype=torch.float4_e2m1fn_x2, device="cuda"
+        )[:, : hidden // 2]
+        flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out_view)
+        assert captured["out_arg"].data_ptr() == out_view.data_ptr()
+        assert captured["out_arg"].stride(0) == stride
+
+    # stride=516 and stride=521 are not multiples of 8 -> must use contiguous temp buffer.
+    for stride in (516, 521):
+        out_view = torch.empty(
+            rows, stride, dtype=torch.float4_e2m1fn_x2, device="cuda"
+        )[:, : hidden // 2]
+        flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out_view)
+        assert captured["out_arg"].is_contiguous()
+        assert captured["out_arg"].stride(0) == hidden // 2
+
+    # 4B-aligned (non-8B-aligned) NVFP4 output pointer -> must use aligned temp buffer.
+    buf = torch.empty(rows * (hidden // 2) + 4, dtype=torch.uint8, device="cuda")
+    out_unaligned_ptr = buf[4:].view(torch.float4_e2m1fn_x2).view(rows, hidden // 2)
+    assert out_unaligned_ptr.data_ptr() % 8 == 4
+    flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out_unaligned_ptr)
+    assert captured["out_arg"].data_ptr() % 8 == 0
+
+
+def test_fused_rmsnorm_silu_nvfp4_zero_tokens_validates_block_scale(monkeypatch):
+    """Zero-token NVFP4 must still validate supplied block_scale and launch no kernel."""
+    if not torch.cuda.is_available() or _get_cc() < 80:
+        pytest.skip("Requires SM80+ GPU")
+    import flashinfer
+    import flashinfer.norm as norm_mod
+
+    def _should_not_build(*_args, **_kwargs):
+        raise AssertionError("kernel module must not be built for zero tokens")
+
+    monkeypatch.setattr(norm_mod, "get_compute_capability", lambda _dev: (10, 0))
+    monkeypatch.setattr(norm_mod, "_get_rmsnorm_silu_module", _should_not_build)
+
+    x = torch.empty(0, 1024, dtype=torch.bfloat16, device="cuda")
+    w = torch.ones(1024, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty(0, 512, dtype=torch.float4_e2m1fn_x2, device="cuda")
+
+    bad_shape = torch.empty(1, 1, dtype=torch.float8_e4m3fn, device="cuda")
+    with pytest.raises(ValueError, match="block_scale shape mismatch"):
+        flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out, block_scale=bad_shape)
+
+    bad_dtype = torch.empty(0, 64, dtype=torch.float32, device="cuda")
+    with pytest.raises(ValueError, match="block_scale must be float8_e4m3fn"):
+        flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out, block_scale=bad_dtype)
+
+    bad_device = torch.empty(0, 64, dtype=torch.float8_e4m3fn, device="cpu")
+    with pytest.raises(ValueError, match="same device"):
+        flashinfer.fused_rmsnorm_silu(x, w, eps=1e-6, out=out, block_scale=bad_device)
+
+    good_sf = torch.empty(0, 64, dtype=torch.float8_e4m3fn, device="cuda")
+    ret_out, sf = flashinfer.fused_rmsnorm_silu(
+        x, w, eps=1e-6, out=out, block_scale=good_sf
+    )
+    assert ret_out is out
+    assert sf is good_sf
+
+
+@pytest.mark.parametrize(
+    "hidden_size,bytes_per_ldg",
+    [(32, 2), (64, 4), (128, 8), (1024, 16)],
+)
+def test_fused_rmsnorm_silu_nvfp4_addressing_invariants(hidden_size, bytes_per_ldg):
+    """Verify NVFP4 z/sf address formulas stay aligned and in-bounds for padded strides."""
+    num_elts = bytes_per_ldg // 2
+    vec_cols = hidden_size // num_elts
+    rows = 2
+    sf_total_bytes = rows * (hidden_size // 16)
+    sf_count = 2 * num_elts
+    contiguous_stride = hidden_size // 2
+
+    for stride in (
+        contiguous_stride,
+        contiguous_stride + 4,
+        contiguous_stride + 8,
+        768,
+    ):
+        if stride % num_elts != 0:
+            continue
+        z_row_stride_vecs = (stride // num_elts) * 2
+        assert z_row_stride_vecs % 2 == 0
+        for row in range(rows):
+            for c in range(0, vec_cols, 2):
+                z_idx = row * z_row_stride_vecs + c
+                byte_off = (z_idx // 2) * num_elts
+                assert byte_off == row * stride + (c // 2) * num_elts
+
+            # BlockScaleRowHelper stores sf_out on lane == 0 (c % 32 == 0).
+            for c in range(0, vec_cols, 32):
+                sf_row_idx = (row * vec_cols + c) // 32
+                sf_byte_off = sf_row_idx * sf_count
+                assert sf_byte_off + sf_count <= sf_total_bytes
+                assert sf_byte_off == (row * (hidden_size // 16)) + (
+                    (c * num_elts) // 16
+                )

@@ -396,7 +396,9 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
         static_assert(!isBlockScaleOut ||
                       (Ktraits::COLS % mxfp8_block_size == 0));  // ensure cols divisable by 32
 
-        size_t sf_row_idx = idx / mxfp8_block_size;
+        size_t sf_row_idx =
+            static_cast<size_t>(row * static_cast<int64_t>(VEC_COLS) + static_cast<int64_t>(c)) /
+            mxfp8_block_size;
         [[maybe_unused]] NormOvec z_intermediate;
         if constexpr (std::is_same<compute_t, norm_output_t>::value) {
           rowwise_scale_helper.blockQuantizeStore(z_math, params.scale_row, sf_row_idx, params.z,

@@ -17,6 +17,7 @@
 // clang-format off
 // Include order matters: headers → config (defines Ktraits) → kernel (uses Ktraits)
 #include <algorithm>
+#include <limits>
 #include <flashinfer/norm/ln_silu_headers.cuh>
 #include "rmsnorm_silu_config.inc"
 #include <flashinfer/norm/ln_fwd_silu_kernel.cuh>
@@ -37,6 +38,8 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
 
   const int64_t rows = input.size(0);
   const int64_t cols = input.size(1);
+  TVM_FFI_ICHECK_LE(rows, std::numeric_limits<int>::max()) << "rows exceeds INT_MAX";
+  TVM_FFI_ICHECK_LE(cols, std::numeric_limits<int>::max()) << "cols exceeds INT_MAX";
   TVM_FFI_ICHECK_EQ(cols, HIDDEN_SIZE) << "Input cols must match compiled HIDDEN_SIZE";
   TVM_FFI_ICHECK_EQ(output.size(0), rows) << "Output rows must match input rows";
   TVM_FFI_ICHECK_EQ(weight.size(0), cols) << "Weight size must match input cols";
@@ -53,15 +56,17 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
 
   constexpr int kEltsPerLdg = Ktraits::ELTS_PER_LDG;
   constexpr int kInVecBytes = Ktraits::BYTES_PER_LDG;
-  constexpr int kOutVecElems = isFP4Out ? (kEltsPerLdg / 2) : kEltsPerLdg;
+  constexpr int kOutVecBytes = isFP4Out ? kEltsPerLdg : kInVecBytes;
   TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(input.data_ptr()) % kInVecBytes == 0)
       << "input pointer must be aligned to " << kInVecBytes << " bytes";
   TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(weight.data_ptr()) % kInVecBytes == 0)
       << "weight pointer must be aligned to " << kInVecBytes << " bytes";
+  TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(output.data_ptr()) % kOutVecBytes == 0)
+      << "output pointer must be aligned to " << kOutVecBytes << " bytes";
   TVM_FFI_ICHECK(rows == 1 || (input.stride(0) % kEltsPerLdg == 0))
       << "input row stride must be divisible by " << kEltsPerLdg;
-  TVM_FFI_ICHECK(rows == 1 || (output.stride(0) % kOutVecElems == 0))
-      << "output row stride must be divisible by " << kOutVecElems;
+  TVM_FFI_ICHECK(rows == 1 || (output.stride(0) % kEltsPerLdg == 0))
+      << "output row stride must be divisible by " << kEltsPerLdg;
 
   ffi::CUDADeviceGuard device_guard(input.device().device_id);
   const cudaStream_t stream = get_stream(input.device());
@@ -76,6 +81,8 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
                             ctas_per_col_max);
   }
   ctas_per_col = std::max<int64_t>(ctas_per_col, 1);
+  TVM_FFI_ICHECK_LE(ctas_per_col, std::numeric_limits<int>::max() / CTAS_PER_ROW)
+      << "grid size exceeds INT_MAX";
 
   dim3 grid(static_cast<unsigned int>(CTAS_PER_ROW * ctas_per_col));
   dim3 block(WARPS_M * WARPS_N * 32);
@@ -95,8 +102,11 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
   params.x = input.data_ptr();
   params.z = output.data_ptr();
   params.gamma = weight.data_ptr();
-  params.x_row_stride_vecs = input.stride(0) / kEltsPerLdg;
-  params.z_row_stride_vecs = output.stride(0) / kOutVecElems;
+  params.x_row_stride_vecs = (rows > 1) ? (input.stride(0) / kEltsPerLdg) : Ktraits::VEC_COLS;
+  params.z_row_stride_vecs =
+      (rows > 1) ? (isFP4Out ? (output.stride(0) / kEltsPerLdg) * 2
+                             : (output.stride(0) / kEltsPerLdg))
+                 : Ktraits::VEC_COLS;
   // Forward inference kernel does not expose rs; leave nullptr to skip dead writes.
   params.rs = nullptr;
 

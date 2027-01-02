@@ -2214,13 +2214,28 @@ def fused_rmsnorm_silu(
     if output_dtype_str == "nvfp4" and sm_version < 100:
         raise RuntimeError("NVFP4 output requires SM100+ (Blackwell)")
 
+    if output_dtype_str == "nvfp4":
+        num_blocks = C // 16
+        if block_scale is None:
+            block_scale = torch.empty(
+                num_tokens, num_blocks, dtype=torch.float8_e4m3fn, device=input.device
+            )
+        else:
+            expected_shape = (num_tokens, num_blocks)
+            if tuple(block_scale.shape) != expected_shape:
+                raise ValueError(
+                    f"block_scale shape mismatch: expected {expected_shape}, "
+                    f"got {tuple(block_scale.shape)}"
+                )
+            if block_scale.dtype != torch.float8_e4m3fn:
+                raise ValueError(
+                    f"block_scale must be float8_e4m3fn, got {block_scale.dtype}"
+                )
+            if block_scale.device != input.device:
+                raise ValueError("block_scale must be on the same device as input")
+
     if num_tokens == 0:
         if output_dtype_str == "nvfp4":
-            num_blocks = C // 16
-            if block_scale is None:
-                block_scale = torch.empty(
-                    0, num_blocks, dtype=torch.float8_e4m3fn, device=input.device
-                )
             return out, block_scale
         return out
 
@@ -2275,35 +2290,17 @@ def fused_rmsnorm_silu(
     )
 
     if output_dtype_str == "nvfp4":
-        num_blocks = C // 16
-        if block_scale is None:
-            block_scale = torch.empty(
-                num_tokens, num_blocks, dtype=torch.float8_e4m3fn, device=input.device
-            )
-        else:
-            expected_shape = (num_tokens, num_blocks)
-            if tuple(block_scale.shape) != expected_shape:
-                raise ValueError(
-                    f"block_scale shape mismatch: expected {expected_shape}, "
-                    f"got {tuple(block_scale.shape)}"
-                )
-            if block_scale.dtype != torch.float8_e4m3fn:
-                raise ValueError(
-                    f"block_scale must be float8_e4m3fn, got {block_scale.dtype}"
-                )
-            if block_scale.device != input.device:
-                raise ValueError("block_scale must be on the same device as input")
         scale_row_out = block_scale.view(torch.uint8)
     else:
         scale_row_out = empty_u8
 
     # Ensure pointer and row-stride alignment for vectorized loads/stores.
     num_elts = bytes_per_ldg // 2
-    out_elem_bytes = 2 if output_dtype_str == "bf16" else 1
     out_vec_bytes = (
-        (num_elts // 2) if output_dtype_str == "nvfp4" else (num_elts * out_elem_bytes)
+        num_elts
+        if output_dtype_str == "nvfp4"
+        else (num_elts * 2 if output_dtype_str == "bf16" else num_elts)
     )
-    out_vec_elems = (num_elts // 2) if output_dtype_str == "nvfp4" else num_elts
 
     x_in = input
     if x_in.data_ptr() % bytes_per_ldg != 0 or (
@@ -2317,15 +2314,18 @@ def fused_rmsnorm_silu(
 
     out_work = out
     need_copy_back = out.data_ptr() % out_vec_bytes != 0 or (
-        num_tokens > 1 and out.stride(0) % out_vec_elems != 0
+        num_tokens > 1 and out.stride(0) % num_elts != 0
     )
     if need_copy_back:
-        out_work = torch.empty_like(out, memory_format=torch.contiguous_format)
+        out_work = torch.empty(out.shape, dtype=out.dtype, device=out.device)
 
     out_arg = out_work.view(torch.uint8) if output_dtype_str == "fp8" else out_work
     module.rmsnorm_silu(out_arg, x_in, w_in, eps, workspace, scale_row_out, sm_count)
     if need_copy_back:
-        out.copy_(out_work)
+        if output_dtype_str == "nvfp4":
+            out.view(torch.uint8).copy_(out_work.view(torch.uint8))
+        else:
+            out.copy_(out_work)
 
     if output_dtype_str == "nvfp4":
         return out, block_scale
