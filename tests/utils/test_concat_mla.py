@@ -285,6 +285,67 @@ def test_concat_mla_k_strided_inputs(dtype):
         assert torch.equal(k, ref)
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.bfloat16, torch.float16, torch.float8_e4m3fn, torch.float8_e5m2],
+)
+def test_concat_mla_k_unaligned_views(dtype):
+    """Verify bit-exact correctness when tensor offsets or head strides are not 16B-aligned."""
+    if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        major, minor = get_compute_capability(torch.device("cuda"))
+        if (major, minor) < (8, 9):
+            pytest.skip("FP8 requires SM >= 89")
+
+    num_tokens = 37
+    nope_buf = torch.randn(
+        num_tokens,
+        NUM_LOCAL_HEADS,
+        QK_NOPE_HEAD_DIM + 3,
+        device="cuda",
+        dtype=torch.bfloat16,
+    ).to(dtype)
+    k_nope = nope_buf[:, :, 1 : 1 + QK_NOPE_HEAD_DIM]
+
+    rope_buf = torch.randn(
+        num_tokens, 1, QK_ROPE_HEAD_DIM + 5, device="cuda", dtype=torch.bfloat16
+    ).to(dtype)
+    k_rope = rope_buf[:, :, 1 : 1 + QK_ROPE_HEAD_DIM]
+
+    k_buf = torch.empty(
+        num_tokens, NUM_LOCAL_HEADS, K_HEAD_DIM + 5, device="cuda", dtype=dtype
+    )
+    k = k_buf[:, :, 1 : 1 + K_HEAD_DIM]
+
+    concat_mla_k(k, k_nope, k_rope)
+    ref = _reference_concat(k_nope, k_rope)
+    if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        assert torch.equal(k.view(torch.uint8), ref.view(torch.uint8))
+    else:
+        assert torch.equal(k, ref)
+
+
+@pytest.mark.parametrize("head_stride", [17_000_000, 17_000_008])
+def test_concat_mla_k_large_head_stride(head_stride):
+    """Verify 64-bit head-offset indexing when head * stride exceeds INT_MAX."""
+    free_bytes, _ = torch.cuda.mem_get_info()
+    required_bytes = NUM_LOCAL_HEADS * head_stride * 2 * 2 + (1 << 30)
+    if free_bytes < required_bytes:
+        pytest.skip("Insufficient free GPU memory for >2GiB stride regression test")
+
+    torch.manual_seed(29)
+    k_nope = torch.randn(
+        1, NUM_LOCAL_HEADS, QK_NOPE_HEAD_DIM, device="cuda", dtype=torch.bfloat16
+    )
+    k_rope = torch.randn(1, 1, QK_ROPE_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    k_buf = torch.empty(
+        1, NUM_LOCAL_HEADS, head_stride, device="cuda", dtype=torch.bfloat16
+    )
+    k = k_buf[:, :, :K_HEAD_DIM]
+    concat_mla_k(k, k_nope, k_rope)
+    ref = _reference_concat(k_nope, k_rope)
+    assert torch.equal(k, ref)
+
+
 # ────────────────────────── Cross-dtype guard ──────────────────────────
 
 

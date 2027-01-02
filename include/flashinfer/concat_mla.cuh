@@ -21,6 +21,8 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <cstdint>
+
 #include "utils.cuh"
 
 namespace flashinfer {
@@ -31,183 +33,179 @@ constexpr int MLA_QK_NOPE_HEAD_DIM = 128;  // k_nope dimension per head
 constexpr int MLA_QK_ROPE_HEAD_DIM = 64;   // k_rope dimension (shared)
 constexpr int MLA_K_HEAD_DIM = MLA_QK_NOPE_HEAD_DIM + MLA_QK_ROPE_HEAD_DIM;
 
-constexpr int MLA_HEAD_CHUNK_SIZE = 16;
-constexpr int MLA_NUM_HEAD_CHUNKS = MLA_NUM_LOCAL_HEADS / MLA_HEAD_CHUNK_SIZE;
+// ======================= 16-Byte Vector PTX Helpers =======================
+// 16-byte (uint4) transactions deliver 512B per warp for k_nope (read-once, cache-streaming
+// load) and k (L1/L2 write-combining store), while shared k_rope uses read-only L1/L2 caching.
 
-// ======================= Vec Traits for DType dispatch =======================
-// BF16/FP16: int2 (8B) for nope, int (4B) for rope  → ld/st_v2 / ld/st_v1
-// FP8:       int  (4B) for nope, short (2B) for rope → ld/st_v1 / ld/st_s16
-// Elements-per-vec is always 4 (nope) and 2 (rope), so stride arithmetic is
-// identical across all DTypes; only the vector width and PTX instructions differ.
+__forceinline__ __device__ uint4 ld_mla_v4_cs(const uint4* addr) {
+  uint4 val;
+  asm volatile("ld.global.cs.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w)
+               : "l"(addr));
+  return val;
+}
+
+__forceinline__ __device__ uint4 ld_mla_v4_nc(const uint4* addr) {
+  uint4 val;
+  asm volatile("ld.global.nc.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w)
+               : "l"(addr));
+  return val;
+}
+
+__forceinline__ __device__ void st_mla_v4_wb(uint4* addr, uint4 val) {
+  asm volatile("st.global.v4.b32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(addr), "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w));
+}
+
+// ======================= Compile-Time 16B Layout Traits =======================
+// Each warp handles one 512B contiguous k_nope group (2 heads for BF16/FP16, 4 heads for FP8)
+// and broadcasts the shared 16B-vectorized k_rope to those heads in a single store instruction:
+// - BF16/FP16 (2B): nope = 16 uint4/head -> 2 heads/warp (64 warps/token); rope = 8 uint4/head
+//   (lanes 0..15 write 2 heads = 256B = 2 cache lines in one STG.E.128).
+// - FP8 (1B):       nope =  8 uint4/head -> 4 heads/warp (32 warps/token); rope = 4 uint4/head
+//   (lanes 0..15 write 4 heads = 256B = 2 cache lines in one STG.E.128).
+// Holding only one k_nope uint4 and one k_rope uint4 per thread keeps register pressure minimal
+// for full occupancy across both L2-resident and DRAM-bound token counts.
 
 template <typename DType>
-struct ConcatMLAVecTraits;
+struct ConcatMLAVec16Traits;
 
 template <>
-struct ConcatMLAVecTraits<nv_half> {
-  using NopeVec = int2;
-  using RopeVec = int;
-
-  static __forceinline__ __device__ NopeVec load_nope(const NopeVec* ptr) {
-    return ld_na_global_v2(reinterpret_cast<const int2*>(ptr));
-  }
-  static __forceinline__ __device__ RopeVec load_rope(const RopeVec* ptr) {
-    return ld_na_global_v1(reinterpret_cast<const int*>(ptr));
-  }
-  static __forceinline__ __device__ void store_nope(NopeVec* ptr, NopeVec val) {
-    st_na_global_v2(reinterpret_cast<int2*>(ptr), val);
-  }
-  static __forceinline__ __device__ void store_rope(RopeVec* ptr, RopeVec val) {
-    st_na_global_v1(reinterpret_cast<int*>(ptr), val);
-  }
+struct ConcatMLAVec16Traits<nv_half> {
+  static constexpr int kHeadShift = 1;   // 2 heads per warp
+  static constexpr int kTokenShift = 6;  // 64 warps per token
+  static constexpr int kChunkMask = 63;
+  static constexpr int kNopeLaneMask = 15;  // 16 uint4 per head
+  static constexpr int kNopeHeadShift = 4;  // 2 heads per 32-lane warp
+  static constexpr int kNopeStrideShift = 3;
+  static constexpr int kRopeLaneMask = 7;   // 8 uint4 per head
+  static constexpr int kRopeHeadShift = 3;  // 2 heads across lanes 0..15
 };
 
 template <>
-struct ConcatMLAVecTraits<nv_bfloat16> {
-  using NopeVec = int2;
-  using RopeVec = int;
-
-  static __forceinline__ __device__ NopeVec load_nope(const NopeVec* ptr) {
-    return ld_na_global_v2(reinterpret_cast<const int2*>(ptr));
-  }
-  static __forceinline__ __device__ RopeVec load_rope(const RopeVec* ptr) {
-    return ld_na_global_v1(reinterpret_cast<const int*>(ptr));
-  }
-  static __forceinline__ __device__ void store_nope(NopeVec* ptr, NopeVec val) {
-    st_na_global_v2(reinterpret_cast<int2*>(ptr), val);
-  }
-  static __forceinline__ __device__ void store_rope(RopeVec* ptr, RopeVec val) {
-    st_na_global_v1(reinterpret_cast<int*>(ptr), val);
-  }
+struct ConcatMLAVec16Traits<nv_bfloat16> {
+  static constexpr int kHeadShift = 1;
+  static constexpr int kTokenShift = 6;
+  static constexpr int kChunkMask = 63;
+  static constexpr int kNopeLaneMask = 15;
+  static constexpr int kNopeHeadShift = 4;
+  static constexpr int kNopeStrideShift = 3;
+  static constexpr int kRopeLaneMask = 7;
+  static constexpr int kRopeHeadShift = 3;
 };
 
 template <>
-struct ConcatMLAVecTraits<__nv_fp8_e4m3> {
-  using NopeVec = int;
-  using RopeVec = short;
-
-  static __forceinline__ __device__ NopeVec load_nope(const NopeVec* ptr) {
-    return ld_na_global_v1(reinterpret_cast<const int*>(ptr));
-  }
-  static __forceinline__ __device__ RopeVec load_rope(const RopeVec* ptr) {
-    return ld_na_global_s16(reinterpret_cast<const short*>(ptr));
-  }
-  static __forceinline__ __device__ void store_nope(NopeVec* ptr, NopeVec val) {
-    st_na_global_v1(reinterpret_cast<int*>(ptr), val);
-  }
-  static __forceinline__ __device__ void store_rope(RopeVec* ptr, RopeVec val) {
-    st_na_global_s16(reinterpret_cast<short*>(ptr), val);
-  }
+struct ConcatMLAVec16Traits<__nv_fp8_e4m3> {
+  static constexpr int kHeadShift = 2;   // 4 heads per warp
+  static constexpr int kTokenShift = 5;  // 32 warps per token
+  static constexpr int kChunkMask = 31;
+  static constexpr int kNopeLaneMask = 7;   // 8 uint4 per head
+  static constexpr int kNopeHeadShift = 3;  // 4 heads per 32-lane warp
+  static constexpr int kNopeStrideShift = 4;
+  static constexpr int kRopeLaneMask = 3;   // 4 uint4 per head
+  static constexpr int kRopeHeadShift = 2;  // 4 heads across lanes 0..15
 };
 
 template <>
-struct ConcatMLAVecTraits<__nv_fp8_e5m2> {
-  using NopeVec = int;
-  using RopeVec = short;
-
-  static __forceinline__ __device__ NopeVec load_nope(const NopeVec* ptr) {
-    return ld_na_global_v1(reinterpret_cast<const int*>(ptr));
-  }
-  static __forceinline__ __device__ RopeVec load_rope(const RopeVec* ptr) {
-    return ld_na_global_s16(reinterpret_cast<const short*>(ptr));
-  }
-  static __forceinline__ __device__ void store_nope(NopeVec* ptr, NopeVec val) {
-    st_na_global_v1(reinterpret_cast<int*>(ptr), val);
-  }
-  static __forceinline__ __device__ void store_rope(RopeVec* ptr, RopeVec val) {
-    st_na_global_s16(reinterpret_cast<short*>(ptr), val);
-  }
+struct ConcatMLAVec16Traits<__nv_fp8_e5m2> {
+  static constexpr int kHeadShift = 2;
+  static constexpr int kTokenShift = 5;
+  static constexpr int kChunkMask = 31;
+  static constexpr int kNopeLaneMask = 7;
+  static constexpr int kNopeHeadShift = 3;
+  static constexpr int kNopeStrideShift = 4;
+  static constexpr int kRopeLaneMask = 3;
+  static constexpr int kRopeHeadShift = 2;
 };
 
-// ======================= Optimized Kernel =======================
+// ======================= Vectorized 16B Kernel =======================
 /*!
- * \brief Optimized CUDA kernel for concatenating k_nope and k_rope for MLA
+ * \brief 16-byte vectorized CUDA kernel for concatenating k_nope and k_rope for MLA
  *
- * This kernel efficiently concatenates:
+ * Concatenates:
  *   - k_nope: [num_tokens, num_heads, nope_dim]
  *   - k_rope: [num_tokens, 1, rope_dim] (shared across heads)
  * into:
  *   - k: [num_tokens, num_heads, nope_dim + rope_dim]
  *
- * Key optimizations:
- * - Warp-based processing: each warp handles one (token, head_chunk) pair
- * - Vectorized memory access via ConcatMLAVecTraits (compile-time dispatch)
- * - L2 prefetching: prefetch next row while processing current
- * - Register reuse: rope is loaded once and written to all heads in chunk
- *
  * \tparam DType Data type (nv_bfloat16, nv_half, __nv_fp8_e4m3, __nv_fp8_e5m2)
  */
-template <typename DType>
-__global__ void ConcatMLAKKernel(DType* __restrict__ k, const DType* __restrict__ k_nope,
-                                 const DType* __restrict__ k_rope, const int num_tokens,
-                                 const int64_t k_stride_0, const int k_stride_1,
-                                 const int64_t k_nope_stride_0, const int k_nope_stride_1,
-                                 const int64_t k_rope_stride_0) {
-  constexpr int NUM_LOCAL_HEADS = MLA_NUM_LOCAL_HEADS;
-  constexpr int QK_NOPE_HEAD_DIM = MLA_QK_NOPE_HEAD_DIM;
-  constexpr int QK_ROPE_HEAD_DIM = MLA_QK_ROPE_HEAD_DIM;
-  constexpr int HEAD_CHUNK_SIZE = MLA_HEAD_CHUNK_SIZE;
-  constexpr int NUM_HEAD_CHUNKS = MLA_NUM_HEAD_CHUNKS;
+template <typename DType, int WARPS_PER_BLOCK = 8>
+__global__ __launch_bounds__(WARPS_PER_BLOCK * 32) void ConcatMLAKKernel(
+    DType* __restrict__ k, const DType* __restrict__ k_nope, const DType* __restrict__ k_rope,
+    const int num_tokens, const int64_t k_stride_0, const int k_stride_1,
+    const int64_t k_nope_stride_0, const int k_nope_stride_1, const int64_t k_rope_stride_0) {
+  using Traits = ConcatMLAVec16Traits<DType>;
 
-  const int flat_warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-  const int token_id = flat_warp_id / NUM_HEAD_CHUNKS;
-  const int head_chunk_id = flat_warp_id % NUM_HEAD_CHUNKS;
-  const int lane_id = get_lane_id();
-
+  const int64_t flat_warp_id =
+      static_cast<int64_t>(blockIdx.x) * WARPS_PER_BLOCK + (threadIdx.x >> 5);
+  const int64_t token_id = flat_warp_id >> Traits::kTokenShift;
+  const int chunk_id = static_cast<int>(flat_warp_id & Traits::kChunkMask);
   if (token_id >= num_tokens) return;
 
-  using Traits = ConcatMLAVecTraits<DType>;
-  using NopeVec = typename Traits::NopeVec;
-  using RopeVec = typename Traits::RopeVec;
-  static_assert(sizeof(NopeVec) * 32 == QK_NOPE_HEAD_DIM * sizeof(DType), "nope vec mismatch");
-  static_assert(sizeof(RopeVec) * 32 == QK_ROPE_HEAD_DIM * sizeof(DType), "rope vec mismatch");
+  const int lane_id = threadIdx.x & 31;
+  const int head_row0 = chunk_id << Traits::kHeadShift;
+  const int nope_lane = lane_id & Traits::kNopeLaneMask;
+  const int64_t nope_head = static_cast<int64_t>(head_row0 + (lane_id >> Traits::kNopeHeadShift));
+  const int rope_lane = lane_id & Traits::kRopeLaneMask;
+  const int64_t rope_head = static_cast<int64_t>(head_row0 + (lane_id >> Traits::kRopeHeadShift));
 
-  const int head_row0 = head_chunk_id * HEAD_CHUNK_SIZE;
+  const uint4 rope_val =
+      ld_mla_v4_nc(reinterpret_cast<const uint4*>(k_rope + token_id * k_rope_stride_0) + rope_lane);
 
-  const NopeVec* __restrict__ nope_src =
-      reinterpret_cast<const NopeVec*>(k_nope + token_id * k_nope_stride_0 +
-                                       head_row0 * k_nope_stride_1) +
-      lane_id;
+  const uint4* __restrict__ nope_src =
+      reinterpret_cast<const uint4*>(k_nope + token_id * k_nope_stride_0 +
+                                     nope_head * static_cast<int64_t>(k_nope_stride_1)) +
+      nope_lane;
+  uint4* __restrict__ nope_dst =
+      reinterpret_cast<uint4*>(k + token_id * k_stride_0 +
+                               nope_head * static_cast<int64_t>(k_stride_1)) +
+      nope_lane;
 
-  NopeVec* __restrict__ nope_dst =
-      reinterpret_cast<NopeVec*>(k + token_id * k_stride_0 + head_row0 * k_stride_1) + lane_id;
+  const uint4 nope_val = ld_mla_v4_cs(nope_src);
+  st_mla_v4_wb(nope_dst, nope_val);
 
-  RopeVec* __restrict__ rope_dst =
-      reinterpret_cast<RopeVec*>(k + token_id * k_stride_0 + head_row0 * k_stride_1 +
-                                 QK_NOPE_HEAD_DIM) +
-      lane_id;
+  if (lane_id < 16) {
+    uint4* __restrict__ rope_dst =
+        reinterpret_cast<uint4*>(k + token_id * k_stride_0 +
+                                 rope_head * static_cast<int64_t>(k_stride_1) +
+                                 MLA_QK_NOPE_HEAD_DIM) +
+        rope_lane;
+    st_mla_v4_wb(rope_dst, rope_val);
+  }
+}
 
-  const int nope_src_stride_v = (k_nope_stride_1 >> 2);  // 4 elements per vec for all DTypes
-  const int nope_dst_stride_v = (k_stride_1 >> 2);
-  const int rope_dst_stride_v = (k_stride_1 >> 1);  // 2 elements per vec for all DTypes
+// ======================= Alignment-Safe Fallback Kernel =======================
+// Handles arbitrary non-16B-aligned base pointers or non-16B-multiple token/head strides.
+template <typename DType>
+__global__ __launch_bounds__(256) void ConcatMLAKUnalignedKernel(
+    DType* __restrict__ k, const DType* __restrict__ k_nope, const DType* __restrict__ k_rope,
+    const int num_tokens, const int64_t k_stride_0, const int k_stride_1,
+    const int64_t k_nope_stride_0, const int k_nope_stride_1, const int64_t k_rope_stride_0) {
+  const int64_t flat_warp_id = static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+  const int64_t token_id = flat_warp_id >> 3;
+  const int chunk_id = static_cast<int>(flat_warp_id & 7);
+  const int lane_id = threadIdx.x & 31;
+  if (token_id >= num_tokens) return;
 
-  // Load rope value once - shared across all heads
-  const RopeVec* rope_ptr =
-      reinterpret_cast<const RopeVec*>(k_rope + token_id * k_rope_stride_0) + lane_id;
-  RopeVec rope_val = Traits::load_rope(rope_ptr);
+  const int head_row0 = chunk_id * 16;
+  const DType* __restrict__ rope_src = k_rope + token_id * k_rope_stride_0;
+  const DType r0 = rope_src[lane_id];
+  const DType r1 = rope_src[lane_id + 32];
 
-  // Prefetch first nope row and load it
-  prefetch_L2(nope_src);
-  NopeVec cur = Traits::load_nope(nope_src);
-
-// Process all heads in this chunk with software pipelining
-#pragma unroll
-  for (int i = 0; i < HEAD_CHUNK_SIZE; ++i) {
-    NopeVec next;
-    if (i + 1 < HEAD_CHUNK_SIZE) {
-      const NopeVec* next_src = nope_src + nope_src_stride_v;
-      prefetch_L2(next_src);
-      next = Traits::load_nope(next_src);
-    }
-
-    Traits::store_nope(nope_dst, cur);
-    Traits::store_rope(rope_dst, rope_val);
-
-    nope_src += nope_src_stride_v;
-    nope_dst += nope_dst_stride_v;
-    rope_dst += rope_dst_stride_v;
-
-    cur = next;
+  for (int h = 0; h < 16; ++h) {
+    const int64_t head = static_cast<int64_t>(head_row0 + h);
+    const DType* __restrict__ nsrc =
+        k_nope + token_id * k_nope_stride_0 + head * static_cast<int64_t>(k_nope_stride_1);
+    DType* __restrict__ dst = k + token_id * k_stride_0 + head * static_cast<int64_t>(k_stride_1);
+    dst[lane_id] = nsrc[lane_id];
+    dst[lane_id + 32] = nsrc[lane_id + 32];
+    dst[lane_id + 64] = nsrc[lane_id + 64];
+    dst[lane_id + 96] = nsrc[lane_id + 96];
+    dst[MLA_QK_NOPE_HEAD_DIM + lane_id] = r0;
+    dst[MLA_QK_NOPE_HEAD_DIM + lane_id + 32] = r1;
   }
 }
 
@@ -236,14 +234,30 @@ cudaError_t ConcatMLAK(DType* k, const DType* k_nope, const DType* k_rope, int n
     return cudaSuccess;
   }
 
-  constexpr int NUM_HEAD_CHUNKS = MLA_NUM_HEAD_CHUNKS;
-  constexpr int num_warps_per_block = 32;
-  const int grid_size = ceil_div(num_tokens * NUM_HEAD_CHUNKS, num_warps_per_block);
-  const int block_size = num_warps_per_block * 32;
+  constexpr int64_t kElemBytes = static_cast<int64_t>(sizeof(DType));
+  const bool aligned_16B = ((reinterpret_cast<uintptr_t>(k) & 15u) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(k_nope) & 15u) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(k_rope) & 15u) == 0) &&
+                           (((k_stride_0 * kElemBytes) & 15) == 0) &&
+                           (((static_cast<int64_t>(k_stride_1) * kElemBytes) & 15) == 0) &&
+                           (((k_nope_stride_0 * kElemBytes) & 15) == 0) &&
+                           (((static_cast<int64_t>(k_nope_stride_1) * kElemBytes) & 15) == 0) &&
+                           (((k_rope_stride_0 * kElemBytes) & 15) == 0);
 
-  ConcatMLAKKernel<DType>
-      <<<grid_size, block_size, 0, stream>>>(k, k_nope, k_rope, num_tokens, k_stride_0, k_stride_1,
-                                             k_nope_stride_0, k_nope_stride_1, k_rope_stride_0);
+  constexpr int num_warps_per_block = 8;
+  constexpr int block_size = num_warps_per_block * 32;
+  if (aligned_16B) {
+    constexpr int warps_per_token = 128 >> ConcatMLAVec16Traits<DType>::kHeadShift;
+    const int grid_size = ceil_div(num_tokens * warps_per_token, num_warps_per_block);
+    ConcatMLAKKernel<DType, num_warps_per_block><<<grid_size, block_size, 0, stream>>>(
+        k, k_nope, k_rope, num_tokens, k_stride_0, k_stride_1, k_nope_stride_0, k_nope_stride_1,
+        k_rope_stride_0);
+  } else {
+    const int grid_size = ceil_div(num_tokens * 8, num_warps_per_block);
+    ConcatMLAKUnalignedKernel<DType><<<grid_size, block_size, 0, stream>>>(
+        k, k_nope, k_rope, num_tokens, k_stride_0, k_stride_1, k_nope_stride_0, k_nope_stride_1,
+        k_rope_stride_0);
+  }
 
   return cudaGetLastError();
 }
