@@ -134,10 +134,8 @@ def bfloat2_hmax_reduce_to_f32(x: Uint32, *, loc=None, ip=None) -> Float32:
             {
                 .reg .b32 lo, hi;
                 .reg .f32 f0, f1;
-                and.b32 lo, $1, 0xFFFF;
-                shr.b32 hi, $1, 16;
-                shl.b32 lo, lo, 16;
-                shl.b32 hi, hi, 16;
+                shl.b32 lo, $1, 16;
+                and.b32 hi, $1, 0xFFFF0000;
                 mov.b32 f0, lo;
                 mov.b32 f1, hi;
                 max.f32 $0, f0, f1;
@@ -174,6 +172,21 @@ def float_to_ue8m0_fast(value: Float32, *, loc=None, ip=None) -> Uint32:
             T.i32(),
             [Float32(value).ir_value(loc=loc, ip=ip)],
             """
+            {
+                .reg .b16 e8m0_pair;
+                .reg .u32 out_u32;
+                .reg .pred p_zero;
+
+                setp.le.f32 p_zero, $1, 0f00000000;
+                cvt.rp.satfinite.ue8m0x2.f32 e8m0_pair, 0f00000000, $1;
+                cvt.u32.u16 out_u32, e8m0_pair;
+                and.b32 out_u32, out_u32, 0xFF;
+                min.u32 out_u32, out_u32, 254;
+                selp.u32 $0, 0, out_u32, p_zero;
+            }
+            """
+            if target_arch() >= (10, 0)
+            else """
             {
                 .reg .pred p_zero, p_has_mant, p_exp_zero, p_tiny_sub, p_ovf;
                 .reg .u32 bits, exp_biased, mantissa, bump, result;
@@ -308,19 +321,39 @@ def bfloat2_to_fp8x2_scaled(
             """
             {
                 .reg .b32 lo, hi;
+                .reg .b64 pair, scales, prod;
                 .reg .f32 f0, f1;
                 .reg .b16 fp8_pair;
 
-                and.b32 lo, $1, 0xFFFF;
-                shr.b32 hi, $1, 16;
-                shl.b32 lo, lo, 16;
-                shl.b32 hi, hi, 16;
+                shl.b32 lo, $1, 16;
+                and.b32 hi, $1, 0xFFFF0000;
+                mov.b64 pair, {lo, hi};
+                mov.b64 scales, {$2, $2};
+                mul.rn.f32x2 prod, pair, scales;
+                mov.b64 {f0, f1}, prod;
+                // Saturate to +/-448 (E4M3 max) so inf/overflow -> max finite,
+                // not NaN, matching torch's saturating float8_e4m3fn cast.
+                min.f32 f0, f0, 0f43E00000;
+                max.f32 f0, f0, 0fC3E00000;
+                min.f32 f1, f1, 0f43E00000;
+                max.f32 f1, f1, 0fC3E00000;
+                cvt.rn.satfinite.e4m3x2.f32 fp8_pair, f1, f0;
+                cvt.u32.u16 $0, fp8_pair;
+            }
+            """
+            if target_arch() >= (10, 0)
+            else """
+            {
+                .reg .b32 lo, hi;
+                .reg .f32 f0, f1;
+                .reg .b16 fp8_pair;
+
+                shl.b32 lo, $1, 16;
+                and.b32 hi, $1, 0xFFFF0000;
                 mov.b32 f0, lo;
                 mov.b32 f1, hi;
                 mul.f32 f0, f0, $2;
                 mul.f32 f1, f1, $2;
-                // Saturate to +/-448 (E4M3 max) so inf/overflow -> max finite,
-                // not NaN, matching torch's saturating float8_e4m3fn cast.
                 min.f32 f0, f0, 0f43E00000;
                 max.f32 f0, f0, 0fC3E00000;
                 min.f32 f1, f1, 0f43E00000;
@@ -1211,6 +1244,41 @@ def half2x8_to_e2m1x16_packed(
     return (Uint64(packed_hi) << Uint64(32)) | Uint64(packed_lo)
 
 
+@dsl_user_op
+def _bfloat2_to_float2_scaled_packed(
+    bf2: Uint32, scale: Float32, *, loc=None, ip=None
+) -> tuple[Float32, Float32]:
+    """Convert BFloat16x2 to Float2 and multiply by scale using mul.rn.f32x2 on SM100+."""
+    if target_arch() < (10, 0):
+        return bfloat2_to_float2_scaled(bf2, scale, loc=loc, ip=ip)
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Uint32(bf2).ir_value(loc=loc, ip=ip), Float32(scale).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 lo, hi;
+            .reg .b64 pair, scales, prod;
+            shl.b32 lo, $2, 16;
+            and.b32 hi, $2, 0xFFFF0000;
+            mov.b64 pair, {lo, hi};
+            mov.b64 scales, {$3, $3};
+            mul.rn.f32x2 prod, pair, scales;
+            mov.b64 {$0, $1}, prod;
+        }
+        """,
+        "=f,=f,r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
 @cute.jit
 def bfloat2x8_to_e2m1x16_packed(
     h0: Uint32,
@@ -1229,14 +1297,14 @@ def bfloat2x8_to_e2m1x16_packed(
     Returns:
         Uint64 containing 16 E2M1 values (8 bytes)
     """
-    s0, s1 = bfloat2_to_float2_scaled(h0, inv_scale)
-    s2, s3 = bfloat2_to_float2_scaled(h1, inv_scale)
-    s4, s5 = bfloat2_to_float2_scaled(h2, inv_scale)
-    s6, s7 = bfloat2_to_float2_scaled(h3, inv_scale)
-    s8, s9 = bfloat2_to_float2_scaled(h4, inv_scale)
-    s10, s11 = bfloat2_to_float2_scaled(h5, inv_scale)
-    s12, s13 = bfloat2_to_float2_scaled(h6, inv_scale)
-    s14, s15 = bfloat2_to_float2_scaled(h7, inv_scale)
+    s0, s1 = _bfloat2_to_float2_scaled_packed(h0, inv_scale)
+    s2, s3 = _bfloat2_to_float2_scaled_packed(h1, inv_scale)
+    s4, s5 = _bfloat2_to_float2_scaled_packed(h2, inv_scale)
+    s6, s7 = _bfloat2_to_float2_scaled_packed(h3, inv_scale)
+    s8, s9 = _bfloat2_to_float2_scaled_packed(h4, inv_scale)
+    s10, s11 = _bfloat2_to_float2_scaled_packed(h5, inv_scale)
+    s12, s13 = _bfloat2_to_float2_scaled_packed(h6, inv_scale)
+    s14, s15 = _bfloat2_to_float2_scaled_packed(h7, inv_scale)
 
     packed_lo = cvt_e2m1x8_f32(s0, s1, s2, s3, s4, s5, s6, s7)
     packed_hi = cvt_e2m1x8_f32(s8, s9, s10, s11, s12, s13, s14, s15)
@@ -2015,6 +2083,7 @@ def process_nvfp4_block_half(
     disable_fp4_quant_fast_math: bool = False,
     nvfp4_4over6_config: NVFP44Over6Config | None = None,
     row_amax: Float32 | None = None,
+    use_ld256: bool = False,
 ) -> tuple:
     """
     Process a 16-element NVFP4 block for half precision input.
@@ -2039,10 +2108,12 @@ def process_nvfp4_block_half(
 
     # Load 16 elements (2 x 128-bit = 8 half2 values)
     ptr0 = get_ptr_as_int64(row_tensor, elem_base)
-    ptr1 = get_ptr_as_int64(row_tensor, elem_base + Int32(8))
-
-    h0, h1, h2, h3 = ld_global_v4_u32(ptr0)
-    h4, h5, h6, h7 = ld_global_v4_u32(ptr1)
+    if cutlass.const_expr(use_ld256):
+        h0, h1, h2, h3, h4, h5, h6, h7 = ld_global_v8_u32(ptr0)
+    else:
+        ptr1 = get_ptr_as_int64(row_tensor, elem_base + Int32(8))
+        h0, h1, h2, h3 = ld_global_v4_u32(ptr0)
+        h4, h5, h6, h7 = ld_global_v4_u32(ptr1)
 
     return _quantize_nvfp4_from_h2x8_half(
         h0,
@@ -2068,6 +2139,7 @@ def process_nvfp4_block_bfloat(
     disable_fp4_quant_fast_math: bool = False,
     nvfp4_4over6_config: NVFP44Over6Config | None = None,
     row_amax: Float32 | None = None,
+    use_ld256: bool = False,
 ) -> tuple:
     """
     Process a 16-element NVFP4 block for bfloat16 precision input.
@@ -2092,10 +2164,12 @@ def process_nvfp4_block_bfloat(
 
     # Load 16 elements (2 x 128-bit = 8 bfloat2 values)
     ptr0 = get_ptr_as_int64(row_tensor, elem_base)
-    ptr1 = get_ptr_as_int64(row_tensor, elem_base + Int32(8))
-
-    h0, h1, h2, h3 = ld_global_v4_u32(ptr0)
-    h4, h5, h6, h7 = ld_global_v4_u32(ptr1)
+    if cutlass.const_expr(use_ld256):
+        h0, h1, h2, h3, h4, h5, h6, h7 = ld_global_v8_u32(ptr0)
+    else:
+        ptr1 = get_ptr_as_int64(row_tensor, elem_base + Int32(8))
+        h0, h1, h2, h3 = ld_global_v4_u32(ptr0)
+        h4, h5, h6, h7 = ld_global_v4_u32(ptr1)
 
     return _quantize_nvfp4_from_h2x8_bfloat(
         h0,
