@@ -2301,10 +2301,11 @@ def fused_rmsnorm_silu(
         if output_dtype_str == "nvfp4"
         else (num_elts * 2 if output_dtype_str == "bf16" else num_elts)
     )
+    expected_out_cols = C // 2 if output_dtype_str == "nvfp4" else C
 
     x_in = input
     if x_in.data_ptr() % bytes_per_ldg != 0 or (
-        num_tokens > 1 and x_in.stride(0) % num_elts != 0
+        num_tokens > 1 and (x_in.stride(0) < C or x_in.stride(0) % num_elts != 0)
     ):
         x_in = x_in.clone(memory_format=torch.contiguous_format)
 
@@ -2314,7 +2315,8 @@ def fused_rmsnorm_silu(
 
     out_work = out
     need_copy_back = out.data_ptr() % out_vec_bytes != 0 or (
-        num_tokens > 1 and out.stride(0) % num_elts != 0
+        num_tokens > 1
+        and (out.stride(0) < expected_out_cols or out.stride(0) % num_elts != 0)
     )
     if need_copy_back:
         out_work = torch.empty(out.shape, dtype=out.dtype, device=out.device)

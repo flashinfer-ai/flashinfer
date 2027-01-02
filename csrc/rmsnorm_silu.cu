@@ -44,10 +44,11 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
   TVM_FFI_ICHECK_EQ(output.size(0), rows) << "Output rows must match input rows";
   TVM_FFI_ICHECK_EQ(weight.size(0), cols) << "Weight size must match input cols";
   TVM_FFI_ICHECK_GT(sm_count, 0) << "sm_count must be positive";
+  const int64_t out_cols = isFP4Out ? (cols / 2) : cols;
   if constexpr (isFP4Out) {
-    TVM_FFI_ICHECK_EQ(output.size(1), cols / 2) << "NVFP4 output cols must equal input cols / 2";
+    TVM_FFI_ICHECK_EQ(output.size(1), out_cols) << "NVFP4 output cols must equal input cols / 2";
   } else {
-    TVM_FFI_ICHECK_EQ(output.size(1), cols) << "Output cols must match input cols";
+    TVM_FFI_ICHECK_EQ(output.size(1), out_cols) << "Output cols must match input cols";
   }
 
   if (rows == 0) {
@@ -56,17 +57,18 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
 
   constexpr int kEltsPerLdg = Ktraits::ELTS_PER_LDG;
   constexpr int kInVecBytes = Ktraits::BYTES_PER_LDG;
-  constexpr int kOutVecBytes = isFP4Out ? kEltsPerLdg : kInVecBytes;
+  constexpr int kOutVecBytes = (isFP4Out || isFP8Out) ? kEltsPerLdg : kInVecBytes;
   TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(input.data_ptr()) % kInVecBytes == 0)
       << "input pointer must be aligned to " << kInVecBytes << " bytes";
   TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(weight.data_ptr()) % kInVecBytes == 0)
       << "weight pointer must be aligned to " << kInVecBytes << " bytes";
   TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(output.data_ptr()) % kOutVecBytes == 0)
       << "output pointer must be aligned to " << kOutVecBytes << " bytes";
-  TVM_FFI_ICHECK(rows == 1 || (input.stride(0) % kEltsPerLdg == 0))
-      << "input row stride must be divisible by " << kEltsPerLdg;
-  TVM_FFI_ICHECK(rows == 1 || (output.stride(0) % kEltsPerLdg == 0))
-      << "output row stride must be divisible by " << kEltsPerLdg;
+  TVM_FFI_ICHECK(rows == 1 || (input.stride(0) >= cols && input.stride(0) % kEltsPerLdg == 0))
+      << "input row stride must be at least cols and divisible by " << kEltsPerLdg;
+  TVM_FFI_ICHECK(rows == 1 ||
+                 (output.stride(0) >= out_cols && output.stride(0) % kEltsPerLdg == 0))
+      << "output row stride must be at least out_cols and divisible by " << kEltsPerLdg;
 
   ffi::CUDADeviceGuard device_guard(input.device().device_id);
   const cudaStream_t stream = get_stream(input.device());

@@ -1599,8 +1599,8 @@ class BlockScaleRowHelper<Cvec, Ovec, 32> : private BlockScaleHelperBase<Cvec, O
   __device__ BlockScaleRowHelper() = default;
 
   template <typename IOvec>
-  __device__ void blockQuantizeStore(const IOvec& z_math, void* sf_ptr, index_t sf_idx, void* z_ptr,
-                                     index_t z_idx) {
+  __device__ void blockQuantizeStore(const IOvec& z_math, void* sf_ptr, size_t sf_idx,
+                                     void* z_ptr, size_t z_idx) {
     const index_t group_id = lane / GROUP_SIZE;
 
     // 1. compute scaling factor
@@ -1868,8 +1868,8 @@ class BlockScaleRowHelper<Cvec, Ovec, 16> : private BlockScaleHelperBase<Cvec, O
  public:
   __device__ BlockScaleRowHelper() = default;
 
-  __device__ void blockQuantizeStore(const Cvec& z_math, void* sf_ptr, index_t sf_idx, void* z_ptr,
-                                     index_t z_idx) {
+  __device__ void blockQuantizeStore(const Cvec& z_math, void* sf_ptr, size_t sf_idx,
+                                     void* z_ptr, size_t z_idx) {
     // 1. compute scaling factor
     compute_t sf = 0;
 #pragma unroll
