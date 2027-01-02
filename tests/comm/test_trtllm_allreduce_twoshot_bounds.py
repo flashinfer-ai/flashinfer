@@ -1,3 +1,4 @@
+import os
 import pathlib
 
 import pytest
@@ -40,7 +41,6 @@ template <typename T, int RANKS_PER_NODE, bool PUSH_MODE>
 torch::Tensor launch_twoshot_impl(torch::Tensor inputs, int64_t iters) {
   auto const num_elts = static_cast<size_t>(inputs.size(1));
   constexpr size_t kVecSize = 16 / sizeof(T);
-  auto outputs = torch::empty_like(inputs);
 
   AllReduceParams<T> probe{};
   probe.elts_total = num_elts;
@@ -62,6 +62,10 @@ torch::Tensor launch_twoshot_impl(torch::Tensor inputs, int64_t iters) {
   if (RANKS_PER_NODE * blocks > sm_count * max_blocks_per_sm) {
     return torch::empty({0}, inputs.options());
   }
+
+  // Retain every iteration's output so callers can validate each iteration
+  // independently rather than only observing the final iteration.
+  auto outputs = torch::empty({iters, RANKS_PER_NODE, inputs.size(1)}, inputs.options());
 
   T* d_comm[RANKS_PER_NODE] = {};
   uint32_t* d_bi[RANKS_PER_NODE] = {};
@@ -89,15 +93,16 @@ torch::Tensor launch_twoshot_impl(torch::Tensor inputs, int64_t iters) {
   auto const* in_base = reinterpret_cast<T const*>(inputs.data_ptr());
   auto* out_base = reinterpret_cast<T*>(outputs.data_ptr());
 
-  for (int64_t it = 1; it <= iters; ++it) {
+  for (int64_t it = 0; it < iters; ++it) {
+    size_t const iter_base = static_cast<size_t>(it) * RANKS_PER_NODE * num_elts;
     for (int r = 0; r < RANKS_PER_NODE; ++r) {
       AllReduceParams<T> p{};
       p.elts_total = num_elts;
       p.ranks_per_node = RANKS_PER_NODE;
       p.local_rank = r;
-      p.barrier_flag = static_cast<uint32_t>(it);
+      p.barrier_flag = static_cast<uint32_t>(it + 1);
       p.local_input_buffer_ptr = in_base + static_cast<size_t>(r) * num_elts;
-      p.local_output_buffer_ptr = out_base + static_cast<size_t>(r) * num_elts;
+      p.local_output_buffer_ptr = out_base + iter_base + static_cast<size_t>(r) * num_elts;
       for (int k = 0; k < RANKS_PER_NODE; ++k) {
         p.peer_comm_buffer_ptrs[k] = d_comm[k];
         p.peer_barrier_ptrs_in[k] = d_bi[k];
@@ -152,6 +157,7 @@ torch::Tensor run_twoshot_multirank(
   TORCH_CHECK(inputs.is_cuda() && inputs.is_contiguous(),
               "inputs must be a contiguous CUDA tensor");
   TORCH_CHECK(inputs.dim() == 2, "inputs must have shape [ranks, num_elts]");
+  TORCH_CHECK(iters > 0, "iters must be positive");
   c10::cuda::CUDAGuard device_guard(inputs.device());
   switch (inputs.scalar_type()) {
     case torch::kFloat16:
@@ -171,6 +177,10 @@ torch::Tensor run_twoshot_multirank(
 def twoshot_module():
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
+    if os.environ.get("CUDA_LAUNCH_BLOCKING", "0") not in ("", "0"):
+        pytest.skip(
+            "CUDA_LAUNCH_BLOCKING serializes launches; multi-rank block_barrier cannot run on one GPU"
+        )
     major, minor = torch.cuda.get_device_capability()
     gencode = f"-gencode=arch=compute_{major}{minor},code=sm_{major}{minor}"
     return load_inline(
@@ -190,6 +200,29 @@ def _make_exact_inputs(ranks: int, num_elts: int, dtype: torch.dtype) -> torch.T
     return torch.stack(per_rank, dim=0).contiguous()
 
 
+def _run_and_validate_all_iters(
+    twoshot_module,
+    ranks: int,
+    num_elts: int,
+    dtype: torch.dtype,
+    push_mode: bool,
+    iters: int,
+) -> None:
+    inputs = _make_exact_inputs(ranks, num_elts, dtype)
+    expected = inputs.float().sum(dim=0).to(dtype)
+
+    outputs = twoshot_module.run_twoshot_multirank(inputs, push_mode, iters)
+    if outputs.numel() == 0:
+        pytest.skip(
+            "GPU lacks concurrent CTA slots for single-GPU multi-rank simulation"
+        )
+
+    assert outputs.shape == (iters, ranks, num_elts)
+    torch.testing.assert_close(
+        outputs, expected.view(1, 1, num_elts).expand_as(outputs), rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("push_mode", [False, True])
 def test_twoshot_allreduce_disjoint_blocks_small_grid(twoshot_module, dtype, push_mode):
@@ -204,51 +237,33 @@ def test_twoshot_allreduce_disjoint_blocks_small_grid(twoshot_module, dtype, pus
     # 513 vectors per rank -> total_threads = 544 -> blocks = 2, threads = 272,
     # elts_per_block = 257 * vec_size (not divisible by 272 * vec_size).
     num_elts = ranks * 513 * vec_size
-    inputs = _make_exact_inputs(ranks, num_elts, dtype)
-    expected = inputs.float().sum(dim=0).to(dtype)
-
-    outputs = twoshot_module.run_twoshot_multirank(inputs, push_mode, 10)
-    if outputs.numel() == 0:
-        pytest.skip(
-            "GPU lacks concurrent CTA slots for single-GPU multi-rank simulation"
-        )
-
-    for r in range(ranks):
-        torch.testing.assert_close(outputs[r], expected, rtol=0, atol=0)
+    _run_and_validate_all_iters(
+        twoshot_module, ranks, num_elts, dtype, push_mode, iters=10
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("push_mode", [False, True])
 def test_twoshot_allreduce_qwen_hidden_3584_tp4(twoshot_module, dtype, push_mode):
     """Regression for #11702: 129 x 3584 on TP=4 (blocks=16, threads=452, elts_per_block=7224)."""
-    ranks = 4
-    num_elts = 129 * 3584
-    inputs = _make_exact_inputs(ranks, num_elts, dtype)
-    expected = inputs.float().sum(dim=0).to(dtype)
-
-    outputs = twoshot_module.run_twoshot_multirank(inputs, push_mode, 20)
-    if outputs.numel() == 0:
-        pytest.skip(
-            "GPU lacks concurrent CTA slots for single-GPU multi-rank simulation"
-        )
-
-    for r in range(ranks):
-        torch.testing.assert_close(outputs[r], expected, rtol=0, atol=0)
+    _run_and_validate_all_iters(
+        twoshot_module,
+        ranks=4,
+        num_elts=129 * 3584,
+        dtype=dtype,
+        push_mode=push_mode,
+        iters=20,
+    )
 
 
 @pytest.mark.parametrize("push_mode", [False, True])
 def test_twoshot_allreduce_block_aligned(twoshot_module, push_mode):
     """Control case where elts_per_block is evenly covered by threads_per_block * VEC_SIZE."""
-    ranks = 4
-    num_elts = 16 * 4096
-    inputs = _make_exact_inputs(ranks, num_elts, torch.float16)
-    expected = inputs.float().sum(dim=0).to(torch.float16)
-
-    outputs = twoshot_module.run_twoshot_multirank(inputs, push_mode, 5)
-    if outputs.numel() == 0:
-        pytest.skip(
-            "GPU lacks concurrent CTA slots for single-GPU multi-rank simulation"
-        )
-
-    for r in range(ranks):
-        torch.testing.assert_close(outputs[r], expected, rtol=0, atol=0)
+    _run_and_validate_all_iters(
+        twoshot_module,
+        ranks=4,
+        num_elts=16 * 4096,
+        dtype=torch.float16,
+        push_mode=push_mode,
+        iters=5,
+    )
