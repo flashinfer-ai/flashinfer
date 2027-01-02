@@ -146,6 +146,7 @@ template <typename T>
 cudaError_t RMSNorm(T* input, T* weight, T* output, uint32_t batch_size, uint32_t d,
                     uint32_t stride_input, uint32_t stride_output, float eps = 1e-5,
                     bool enable_pdl = false, cudaStream_t stream = 0) {
+  if (batch_size == 0) return cudaSuccess;
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
@@ -269,6 +270,7 @@ template <typename T, typename O>
 cudaError_t RMSNormQuant(T* input, T* weight, O* output, uint32_t batch_size, uint32_t d,
                          uint32_t stride_input, uint32_t stride_output, float* scale,
                          float eps = 1e-5, bool enable_pdl = false, cudaStream_t stream = 0) {
+  if (batch_size == 0) return cudaSuccess;
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
@@ -383,6 +385,7 @@ cudaError_t QKRMSNorm(T* input, T* weight, T* output, uint32_t batch_size, uint3
                       uint32_t d, uint32_t stride_input_n, uint32_t stride_input_h,
                       uint32_t stride_output_n, uint32_t stride_output_h, float eps = 1e-5,
                       bool enable_pdl = false, cudaStream_t stream = 0) {
+  if (batch_size == 0 || num_heads == 0) return cudaSuccess;
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
   const uint32_t num_warps = 4;
   const uint32_t smem_size = 0;
@@ -523,6 +526,7 @@ template <typename T>
 cudaError_t FusedAddRMSNorm(T* input, T* residual, T* weight, uint32_t batch_size, uint32_t d,
                             uint32_t stride_input, uint32_t stride_residual, float eps = 1e-5,
                             bool enable_pdl = false, cudaStream_t stream = 0) {
+  if (batch_size == 0) return cudaSuccess;
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
@@ -665,6 +669,7 @@ cudaError_t FusedAddRMSNormQuant(T* input, T* residual, T* weight, O* output, ui
                                  uint32_t d, uint32_t stride_input, uint32_t stride_residual,
                                  uint32_t stride_output, float* scale, float eps = 1e-5,
                                  bool enable_pdl = false, cudaStream_t stream = 0) {
+  if (batch_size == 0) return cudaSuccess;
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
@@ -812,6 +817,7 @@ cudaError_t FusedAddRMSNormFP8BlockQuant(T* input, T* residual, T* weight, O* ou
   const uint32_t vec_size = (d <= 8192) ? 8 : 16;  // num_threads = d/vec_size <= 1024
   if (d == 0 || d > 16384 || d % (32 * vec_size) != 0)
     return cudaErrorInvalidValue;  // kernel covers the row single-wave with no bounds guard
+  if (batch_size == 0) return cudaSuccess;
   const uint32_t num_threads = d / vec_size;
   const uint32_t num_warps = ceil_div(num_threads, 32);
   dim3 nblks(batch_size);
@@ -842,6 +848,7 @@ template <typename T>
 cudaError_t GemmaRMSNorm(T* input, T* weight, T* output, uint32_t batch_size, uint32_t d,
                          uint32_t stride_input, uint32_t stride_output, float eps = 1e-5,
                          bool enable_pdl = false, cudaStream_t stream = 0) {
+  if (batch_size == 0) return cudaSuccess;
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
@@ -877,6 +884,7 @@ template <typename T>
 cudaError_t GemmaFusedAddRMSNorm(T* input, T* residual, T* weight, uint32_t batch_size, uint32_t d,
                                  uint32_t stride_input, uint32_t stride_residual, float eps = 1e-5,
                                  bool enable_pdl = false, cudaStream_t stream = 0) {
+  if (batch_size == 0) return cudaSuccess;
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
@@ -1156,6 +1164,7 @@ void dispatch_layernorm_type(T const* input, Tw const* gemma, Tw const* beta, T*
 template <typename T, typename Tw>
 cudaError_t LayerNorm(T* input, Tw* gemma, Tw* beta, T* out, uint32_t tokens, uint32_t hidden_dim,
                       int64_t input_stride, int64_t output_stride, float eps, cudaStream_t stream) {
+  if (tokens == 0) return cudaSuccess;
   dim3 grid(tokens);
   dim3 block(min(hidden_dim, 1024));
   // Make sure block.x is multiple of 32 for warp shuffle to work
@@ -1210,6 +1219,7 @@ template <typename T, typename Tw, typename QuantT>
 cudaError_t LayerNormQuant(T* input, Tw* gemma, Tw* beta, QuantT* out_quant, float* scale,
                            uint32_t tokens, uint32_t hidden_dim, float eps = 1e-5,
                            cudaStream_t stream = 0) {
+  if (tokens == 0) return cudaSuccess;
   dim3 grid(tokens);
   dim3 block(min(hidden_dim, 1024));
   // Make sure block.x is multiple of 32 for warp shuffle to work

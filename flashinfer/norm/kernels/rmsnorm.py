@@ -1355,6 +1355,9 @@ def rmsnorm_cute(
         input_2d = input
         out_2d = out
 
+    if M == 0:
+        return
+
     is_contiguous = input_2d.is_contiguous() and out_2d.is_contiguous()
     # When M*H exceeds INT32_MAX, use the strided compile path: its row stride
     # is a dynamic int64 so the offset arithmetic widens to int64. The compact
@@ -1391,6 +1394,8 @@ def qk_rmsnorm_cute(
     assert len(shape) == 3, "QKRMSNorm expects 3D input [batch, heads, head_dim]"
 
     batch_size, num_heads, head_dim = shape
+    if batch_size == 0 or num_heads == 0:
+        return
 
     dtype_str = _torch_dtype_to_str(input.dtype)
     kernel = _get_compiled_qk_rmsnorm_kernel(
@@ -1417,6 +1422,8 @@ def rmsnorm_quant_cute(
     shape = input.shape
     H = shape[-1]
     M = shape[0]
+    if M == 0:
+        return
 
     is_contiguous = input.is_contiguous() and out.is_contiguous()
     # When M*H exceeds INT32_MAX, fall back to the strided path so its dynamic
