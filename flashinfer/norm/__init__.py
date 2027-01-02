@@ -2010,6 +2010,7 @@ from ..jit.rmsnorm_silu import (
     gen_rmsnorm_silu_module,
     select_knobs,
     _estimate_ctas_per_row,
+    _compute_default_warps_n,
 )
 
 
@@ -2028,37 +2029,59 @@ def _get_rmsnorm_silu_max_threads_per_sm(device_id: int):
 
 
 @functools.cache
+def _get_rmsnorm_silu_empty_u8(device: torch.device) -> torch.Tensor:
+    """Cache a 0-byte uint8 tensor per CUDA device for zero-alloc empty args."""
+    return torch.empty(0, dtype=torch.uint8, device=device)
+
+
+@functools.cache
 def _get_rmsnorm_silu_module(
-    C, output_dtype, warps_m, ctas_per_row, bytes_per_ldg, kernel_cfg, occupancy
+    C,
+    output_dtype,
+    warps_m,
+    ctas_per_row,
+    bytes_per_ldg,
+    kernel_cfg,
+    occupancy,
+    warps_n=1,
 ):
     return gen_rmsnorm_silu_module(
-        C, output_dtype, warps_m, ctas_per_row, bytes_per_ldg, kernel_cfg, occupancy
+        C,
+        output_dtype,
+        warps_m,
+        ctas_per_row,
+        bytes_per_ldg,
+        kernel_cfg,
+        occupancy,
+        warps_n=warps_n,
     ).build_and_load()
 
 
 def _compute_rmsnorm_silu_workspace_size(
-    rows, cols, output_dtype, warps_m, ctas_per_row, kernel_cfg, occupancy, sm_count
+    rows,
+    cols,
+    output_dtype,
+    warps_m,
+    ctas_per_row,
+    kernel_cfg,
+    occupancy,
+    sm_count,
+    warps_n=1,
 ):
-    """Compute workspace size matching the engine's layout."""
-    # rs
-    ws = rows * 4  # sizeof(float)
+    """Compute workspace size matching the kernel's layout."""
+    if ctas_per_row <= 1 or rows == 0:
+        return 0
+    ctas_per_col_max = (rows + warps_m - 1) // warps_m
+    if kernel_cfg == 2:
+        ctas_per_col = ctas_per_col_max
+    else:
+        ctas_per_col = min(sm_count * occupancy // ctas_per_row, ctas_per_col_max)
+    ctas_per_col = max(ctas_per_col, 1)
+    # cooperative workspace + barriers (multi-CTA only)
+    ws = ctas_per_col * warps_m * ctas_per_row * 8 * 2  # sizeof(float2) * 2
     ws = ((ws + 127) // 128) * 128
-    # fp8_scale
-    ws += 4
+    ws += 2 * ctas_per_col * 4  # sizeof(int32_t)
     ws = ((ws + 127) // 128) * 128
-    # cooperative workspace (multi-CTA)
-    if ctas_per_row > 1:
-        ctas_per_col_max = (rows + warps_m - 1) // warps_m
-        if kernel_cfg == 2:
-            ctas_per_col = ctas_per_col_max
-        else:
-            ctas_per_col = min(sm_count * occupancy // ctas_per_row, ctas_per_col_max)
-        ctas_per_col = max(ctas_per_col, 1)
-        ws += ctas_per_col * warps_m * ctas_per_row * 8 * 2  # sizeof(float2) * 2
-        ws = ((ws + 127) // 128) * 128
-        ws += 2 * ctas_per_col * 4  # sizeof(int32_t)
-        ws = ((ws + 127) // 128) * 128
-    ws += 128  # final alignment padding
     return ws
 
 
@@ -2190,37 +2213,6 @@ def fused_rmsnorm_silu(
     if output_dtype_str == "nvfp4" and sm_version < 100:
         raise RuntimeError("NVFP4 output requires SM100+ (Blackwell)")
 
-    knobs = select_knobs(C, num_tokens, output_dtype_str, sm_version)
-    if knobs is None:
-        raise ValueError(
-            f"Unsupported problem size for fused_rmsnorm_silu: "
-            f"C={C}, num_tokens={num_tokens}, dtype={output_dtype_str}"
-        )
-
-    warps_m, split_cols, kernel_cfg, occupancy, bytes_per_ldg = knobs
-    # The LUT is tuned for 2048 threads/SM; cap occupancy on SM107 (1024).
-    max_threads_per_sm = _get_rmsnorm_silu_max_threads_per_sm(input.device.index)
-    if max_threads_per_sm <= 1024:
-        occupancy = max(1, min(occupancy, max_threads_per_sm // (warps_m * 32)))
-    ctas_per_row = _estimate_ctas_per_row(C, split_cols, kernel_cfg, bytes_per_ldg)
-    sm_count = _get_rmsnorm_silu_sm_count(input.device.index)
-
-    module = _get_rmsnorm_silu_module(
-        C, output_dtype_str, warps_m, ctas_per_row, bytes_per_ldg, kernel_cfg, occupancy
-    )
-
-    ws_size = _compute_rmsnorm_silu_workspace_size(
-        num_tokens,
-        C,
-        output_dtype_str,
-        warps_m,
-        ctas_per_row,
-        kernel_cfg,
-        occupancy,
-        sm_count,
-    )
-    workspace = torch.empty(ws_size, dtype=torch.uint8, device=input.device)
-
     if output_dtype_str == "nvfp4":
         num_blocks = C // 16
         if block_scale is None:
@@ -2238,11 +2230,118 @@ def fused_rmsnorm_silu(
                 raise ValueError(
                     f"block_scale must be float8_e4m3fn, got {block_scale.dtype}"
                 )
-        scale_row_out = block_scale
-    else:
-        scale_row_out = torch.empty(0, dtype=torch.uint8, device=input.device)
+            if block_scale.device != input.device:
+                raise ValueError("block_scale must be on the same device as input")
 
-    module.rmsnorm_silu(out, input, weight, eps, workspace, scale_row_out, sm_count)
+    if num_tokens == 0:
+        if output_dtype_str == "nvfp4":
+            return out, block_scale
+        return out
+
+    knobs, is_lut = select_knobs(C, num_tokens, output_dtype_str, sm_version)
+    if knobs is None:
+        raise ValueError(
+            f"Unsupported problem size for fused_rmsnorm_silu: "
+            f"C={C}, num_tokens={num_tokens}, dtype={output_dtype_str}"
+        )
+
+    warps_m, split_cols, kernel_cfg, occupancy, bytes_per_ldg = knobs
+    max_threads_per_sm = _get_rmsnorm_silu_max_threads_per_sm(input.device.index)
+    if is_lut:
+        warps_n = 1
+        # The LUT is tuned for 2048 threads/SM; cap occupancy on SM107 (1024).
+        if max_threads_per_sm <= 1024:
+            occupancy = max(1, min(occupancy, max_threads_per_sm // (warps_m * 32)))
+    else:
+        warps_n = _compute_default_warps_n(C, bytes_per_ldg, output_dtype_str)
+        # Clamp fallback occupancy to hardware resident-CTA limit per SM.
+        threads_per_cta = warps_m * warps_n * 32
+        occupancy = max(1, min(occupancy, max_threads_per_sm // threads_per_cta))
+    ctas_per_row = _estimate_ctas_per_row(
+        C, split_cols, kernel_cfg, bytes_per_ldg, warps_n=warps_n
+    )
+    sm_count = _get_rmsnorm_silu_sm_count(input.device.index)
+
+    module = _get_rmsnorm_silu_module(
+        C,
+        output_dtype_str,
+        warps_m,
+        ctas_per_row,
+        bytes_per_ldg,
+        kernel_cfg,
+        occupancy,
+        warps_n,
+    )
+
+    ws_size = _compute_rmsnorm_silu_workspace_size(
+        num_tokens,
+        C,
+        output_dtype_str,
+        warps_m,
+        ctas_per_row,
+        kernel_cfg,
+        occupancy,
+        sm_count,
+        warps_n=warps_n,
+    )
+    empty_u8 = _get_rmsnorm_silu_empty_u8(input.device)
+    workspace = (
+        empty_u8
+        if ws_size == 0
+        else torch.empty(ws_size, dtype=torch.uint8, device=input.device)
+    )
+
+    # Ensure pointer and row-stride alignment for vectorized loads/stores.
+    num_elts = bytes_per_ldg // 2
+    out_vec_bytes = (
+        num_elts
+        if output_dtype_str == "nvfp4"
+        else (num_elts * 2 if output_dtype_str == "bf16" else num_elts)
+    )
+    expected_out_cols = C // 2 if output_dtype_str == "nvfp4" else C
+
+    if output_dtype_str == "nvfp4":
+        sf_vec_bytes = 2 * num_elts
+        need_scale_copy_back = (
+            not block_scale.is_contiguous()
+            or block_scale.data_ptr() % sf_vec_bytes != 0
+        )
+        scale_row_out = (
+            torch.empty(block_scale.shape, dtype=torch.uint8, device=block_scale.device)
+            if need_scale_copy_back
+            else block_scale.view(torch.uint8)
+        )
+    else:
+        need_scale_copy_back = False
+        scale_row_out = empty_u8
+
+    x_in = input
+    if x_in.data_ptr() % bytes_per_ldg != 0 or (
+        num_tokens > 1 and (x_in.stride(0) < C or x_in.stride(0) % num_elts != 0)
+    ):
+        x_in = x_in.clone(memory_format=torch.contiguous_format)
+
+    w_in = weight
+    if w_in.data_ptr() % bytes_per_ldg != 0:
+        w_in = w_in.clone(memory_format=torch.contiguous_format)
+
+    out_work = out
+    need_copy_back = out.data_ptr() % out_vec_bytes != 0 or (
+        num_tokens > 1
+        and (out.stride(0) < expected_out_cols or out.stride(0) % num_elts != 0)
+    )
+    if need_copy_back:
+        out_work = torch.empty(out.shape, dtype=out.dtype, device=out.device)
+
+    out_arg = out_work.view(torch.uint8) if output_dtype_str == "fp8" else out_work
+    module.rmsnorm_silu(out_arg, x_in, w_in, eps, workspace, scale_row_out, sm_count)
+    if need_copy_back:
+        if output_dtype_str == "nvfp4":
+            out.view(torch.uint8).copy_(out_work.view(torch.uint8))
+        else:
+            out.copy_(out_work)
+    if need_scale_copy_back:
+        block_scale.view(torch.uint8).copy_(scale_row_out)
 
     if output_dtype_str == "nvfp4":
         return out, block_scale

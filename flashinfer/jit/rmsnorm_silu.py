@@ -225,24 +225,46 @@ def _lookup_range_lut(C: int, num_tokens: int, dtype: str, range_lut: dict):
     return None
 
 
-def _compute_default_knobs(C: int, dtype: str):
-    """Conservative fallback knobs for non-LUT sizes."""
-    input_size = 2  # bf16
-    warps_m = 32 if dtype == "nvfp4" else 1
-    warps_n = 1
-    cpr = 1
+def _compute_default_warps_n(C: int, bytes_per_ldg: int, dtype: str) -> int:
+    """Choose intra-CTA WARPS_N to keep per-thread register footprint <= ~32 floats.
 
+    For bf16/fp8 fallback shapes, widening WARPS_N (2, 4, 8) keeps LDGS <= 4
+    without inter-CTA global workspace or barriers, avoiding register spills
+    for C >= 1024 while keeping C <= 512 at WARPS_N = 1 (pure warp shuffle,
+    zero __syncthreads). NVFP4 keeps WARPS_N = 1 to preserve block-scale paths.
+    """
+    if dtype == "nvfp4":
+        return 1
+    num_elts = bytes_per_ldg // 2
+    if num_elts <= 0:
+        return 1
+    vec_cols = C // num_elts
+    if vec_cols <= 64:
+        return 1
+    if vec_cols <= 256:
+        return 2
+    if vec_cols <= 512:
+        return 4
+    return 8
+
+
+def _compute_default_knobs(C: int, dtype: str):
+    """Hardware-principled fallback knobs for non-LUT sizes and SM80/SM89+ GPUs."""
+    input_size = 2  # bf16
     if dtype == "nvfp4" and C % 32 != 0:
         return None
 
-    for bpl in [4, 8, 16, 2]:
+    # Prefer widest vectorized loads (16B -> 8B -> 4B -> 2B) that fill at least
+    # one 32-lane warp (vec_cols >= 32), maximizing DRAM transaction efficiency.
+    for bpl in [16, 8, 4, 2]:
         num_elts = bpl // input_size
         if num_elts <= 0 or C % num_elts != 0:
             continue
         vec_cols = C // num_elts
-        vec_cols_per_ldg = cpr * warps_n * 32
-        if vec_cols_per_ldg <= 0:
+        if vec_cols < 32:
             continue
+        warps_n = _compute_default_warps_n(C, bpl, dtype)
+        vec_cols_per_ldg = warps_n * 32
         # nvfp4 BlockScale path can't tolerate a partial tail LDG; bf16/fp8
         # can (kernel predicates per-lane).
         if dtype == "nvfp4" and vec_cols % vec_cols_per_ldg != 0:
@@ -250,13 +272,25 @@ def _compute_default_knobs(C: int, dtype: str):
         ldgs = (vec_cols + vec_cols_per_ldg - 1) // vec_cols_per_ldg
         if ldgs > 1024:
             continue
-        return (warps_m, 0, 0, 1, bpl)
+        if dtype == "nvfp4":
+            return (32, 0, 0, 1, bpl)
+        # Use non-persistent GAMMA_ON_DEMAND (kernel_cfg=2) to avoid persistent
+        # gamma_regs pressure and tail-wave load imbalance across small/large M.
+        if warps_n == 1:
+            return (4, 0, 2, 12, bpl)
+        return (1, 0, 2, 24 // warps_n, bpl)
 
+    # Secondary fallback for small C (< 64) where vec_cols < 32 even at bpl=2.
+    if dtype != "nvfp4" and C > 0:
+        return (4, 0, 2, 12, 2)
     return None
 
 
 def select_knobs(C: int, num_tokens: int, dtype: str, sm_version: int = 100):
     """Select knobs from LUT or fallback heuristic.
+
+    Returns ``(knobs, is_lut)`` from a single lookup so callers never have to
+    repeat LUT membership checks.
 
     Lookup priority:
     - SM100+: exact ``_KNOB_LUT`` first; on miss, the
@@ -267,15 +301,15 @@ def select_knobs(C: int, num_tokens: int, dtype: str, sm_version: int = 100):
     if sm_version >= 100:
         key = (C, num_tokens, dtype)
         if key in _KNOB_LUT:
-            return _KNOB_LUT[key]
+            return _KNOB_LUT[key], True
         knobs = _lookup_range_lut(C, num_tokens, dtype, _KNOB_RANGE_LUT_SM100PLUS)
         if knobs is not None:
-            return knobs
+            return knobs, True
     elif sm_version == 90:
         knobs = _lookup_range_lut(C, num_tokens, dtype, _KNOB_RANGE_LUT_SM90)
         if knobs is not None:
-            return knobs
-    return _compute_default_knobs(C, dtype)
+            return knobs, True
+    return _compute_default_knobs(C, dtype), False
 
 
 def _estimate_ctas_per_row(
@@ -307,6 +341,7 @@ def _generate_config(
     bytes_per_ldg: int,
     kernel_cfg: int,
     occupancy: int,
+    warps_n: int = 1,
 ) -> str:
     """Generate the constexpr config .inc file content."""
     lines = [
@@ -336,7 +371,7 @@ def _generate_config(
         "constexpr int BATCH_SIZE = 1;",
         f"constexpr int CTAS_PER_ROW = {ctas_per_row};",
         f"constexpr int WARPS_M = {warps_m};",
-        "constexpr int WARPS_N = 1;",
+        f"constexpr int WARPS_N = {warps_n};",
         f"constexpr int BYTES_PER_LDG = {bytes_per_ldg};",
         f"constexpr int KERNEL_CFG = {kernel_cfg};",
         "constexpr bool isRMSNorm = true;",
@@ -385,10 +420,12 @@ def _get_uri(
     bytes_per_ldg: int,
     kernel_cfg: int,
     occupancy: int,
+    warps_n: int = 1,
 ) -> str:
+    wn_part = "" if warps_n == 1 else f"_wn{warps_n}"
     return (
         f"rmsnorm_silu_C{C}_{output_dtype}"
-        f"_wm{warps_m}_cpr{ctas_per_row}_bpl{bytes_per_ldg}"
+        f"_wm{warps_m}{wn_part}_cpr{ctas_per_row}_bpl{bytes_per_ldg}"
         f"_cfg{kernel_cfg}_occ{occupancy}"
     )
 
@@ -401,16 +438,31 @@ def gen_rmsnorm_silu_module(
     bytes_per_ldg: int,
     kernel_cfg: int,
     occupancy: int,
+    warps_n: int = 1,
 ) -> JitSpec:
     uri = _get_uri(
-        C, output_dtype, warps_m, ctas_per_row, bytes_per_ldg, kernel_cfg, occupancy
+        C,
+        output_dtype,
+        warps_m,
+        ctas_per_row,
+        bytes_per_ldg,
+        kernel_cfg,
+        occupancy,
+        warps_n,
     )
 
     gen_directory = jit_env.FLASHINFER_GEN_SRC_DIR / uri
     gen_directory.mkdir(parents=True, exist_ok=True)
 
     config_content = _generate_config(
-        C, output_dtype, warps_m, ctas_per_row, bytes_per_ldg, kernel_cfg, occupancy
+        C,
+        output_dtype,
+        warps_m,
+        ctas_per_row,
+        bytes_per_ldg,
+        kernel_cfg,
+        occupancy,
+        warps_n,
     )
     write_if_different(gen_directory / "rmsnorm_silu_config.inc", config_content)
 

@@ -602,6 +602,10 @@ struct PersistentLnFwdParams : public PersistentLnParamsBase {
   void* scale_col = nullptr;  // only used in 1d2x2x
   void* z_col = nullptr;      // only used in 1d2x2x
   void* z_math = nullptr;     // only used when enabling the 1d2x2x colwise kernel
+
+  // Optional 64-bit row strides in units of Ivec/Ovec (0 defaults to VEC_COLS).
+  int64_t x_row_stride_vecs = 0;
+  int64_t z_row_stride_vecs = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -695,6 +699,7 @@ struct Reducer : public Reducer<T, 1, WARPS_M, WARPS_N, USE_CLUSTER, WHOLE_CTA> 
   inline __device__ T allreduce(T data, Op& op, int32_t warps_m) {
     data = Base::reduce(data, op, warps_m);
 
+#if defined(LN_USE_CLUSTER) && LN_USE_CLUSTER
     if constexpr (USE_CLUSTER) {
 #if (__CUDA_ARCH__ >= 900) && (CUDART_VERSION >= 12080) && !defined(_MSC_VER)
       auto cluster = cooperative_groups::this_cluster();
@@ -767,9 +772,11 @@ struct Reducer : public Reducer<T, 1, WARPS_M, WARPS_N, USE_CLUSTER, WHOLE_CTA> 
 
       return total;
 #else
-      static_assert(true, "Cluster enabled on host side but not available on device");
+      static_assert(!USE_CLUSTER, "Cluster enabled on host side but not available on device");
 #endif
-    } else {
+    } else
+#endif
+    {
       // We switch workspace every iteration.
       T* workspace = inter_cta_.phase_counter_ & 0x1 ? w1_ : w0_;
 
@@ -1022,6 +1029,7 @@ struct Stats {
     stats_t block_stats =
         block_stats_.template compute<isRMSNorm, LDGS, NUM_ELTS>(elts, block_rn, warps_m);
 
+#if defined(LN_USE_CLUSTER) && LN_USE_CLUSTER
     if constexpr (USE_CLUSTER) {
 #if (__CUDA_ARCH__ >= 900) && (CUDART_VERSION >= 12080) && !defined(_MSC_VER)
       auto cluster = cooperative_groups::this_cluster();
@@ -1094,9 +1102,11 @@ struct Stats {
 
       return {m, m2};
 #else
-      static_assert(true, "Cluster enabled on host side but not available on device");
+      static_assert(!USE_CLUSTER, "Cluster enabled on host side but not available on device");
 #endif
-    } else {
+    } else
+#endif
+    {
       // We switch workspace every iteration.
       stats_t* workspace = inter_cta_.phase_counter_ & 0x1 ? w1_ : w0_;
 
@@ -1212,18 +1222,24 @@ struct Stats<T, 1, WARPS_M, WARPS_N, USE_CLUSTER, WHOLE_CTA> {
     }
     utils::namedBarrierSync(0, warps_m * WARPS_N * 32);
 
-    T n = Zeros<T>::get();
     T m = Zeros<T>::get();
     T m2 = Zeros<T>::get();
 
-    if (lane < WARPS_N) {
-      stats_t result = smem[lane];
-      n = N * THREADS_PER_WARP;
-      m = Get<0>::of<stats_t, T>(result);  // should be 0 for RMSNorm
-      m2 = Get<1>::of<stats_t, T>(result);
+    if constexpr (!isRMSNorm) {
+      T n = Zeros<T>::get();
+      if (lane < WARPS_N) {
+        stats_t result = smem[lane];
+        n = N * THREADS_PER_WARP;
+        m = Get<0>::of<stats_t, T>(result);
+        m2 = Get<1>::of<stats_t, T>(result);
+      }
+      warp_chan_upd_dynamic<isRMSNorm>(m, m2, n, WARPS_N);
+    } else {
+#pragma unroll
+      for (int it = 0; it < WARPS_N; it++) {
+        m2 += Get<1>::of<stats_t, T>(smem[it]);
+      }
     }
-
-    warp_chan_upd_dynamic<isRMSNorm>(m, m2, n, WARPS_N);
 
     return {m, m2};
   }
@@ -1589,8 +1605,8 @@ class BlockScaleRowHelper<Cvec, Ovec, 32> : private BlockScaleHelperBase<Cvec, O
   __device__ BlockScaleRowHelper() = default;
 
   template <typename IOvec>
-  __device__ void blockQuantizeStore(const IOvec& z_math, void* sf_ptr, index_t sf_idx, void* z_ptr,
-                                     index_t z_idx) {
+  __device__ void blockQuantizeStore(const IOvec& z_math, void* sf_ptr, size_t sf_idx,
+                                     void* z_ptr, size_t z_idx) {
     const index_t group_id = lane / GROUP_SIZE;
 
     // 1. compute scaling factor
@@ -1858,8 +1874,8 @@ class BlockScaleRowHelper<Cvec, Ovec, 16> : private BlockScaleHelperBase<Cvec, O
  public:
   __device__ BlockScaleRowHelper() = default;
 
-  __device__ void blockQuantizeStore(const Cvec& z_math, void* sf_ptr, index_t sf_idx, void* z_ptr,
-                                     index_t z_idx) {
+  __device__ void blockQuantizeStore(const Cvec& z_math, void* sf_ptr, size_t sf_idx,
+                                     void* z_ptr, size_t z_idx) {
     // 1. compute scaling factor
     compute_t sf = 0;
 #pragma unroll
