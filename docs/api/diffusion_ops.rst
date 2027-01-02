@@ -100,6 +100,7 @@ benchmark requires torch.distributed.
 
 .. code-block:: bash
 
+    export SINKS_JSON=/path/to/magi2-sinks.json
     python benchmarks/bench_sol_attn2.py
     python benchmarks/bench_sol_attn2.py --compare-upstream
     python benchmarks/bench_sol_attn2.py --compare-upstream --no-sinks
@@ -123,9 +124,10 @@ on the import path. The benchmark checks the reference saved-state kernel
 hash. SM107a requires an explicitly matched reference port and
 ``--fp4-format e2m1 --compare-e2m1-port``. Report those results separately.
 
-The default shape uses 227,250 valid tokens, 450 suffix tokens, beta 0.85
-and zero-valued sink logits. Pass ``--sinks-json PATH`` for a JSON array of
-64 model logits. A single shard uses the first eight. The reference expands
+The default shape uses 227,250 valid tokens, 450 suffix tokens and beta 0.85.
+By default the benchmark reads a JSON array of 64 learned model logits
+from the file named by ``SINKS_JSON``. Pass ``--sinks-json PATH`` to override
+the file or ``--no-sinks`` to run without it. A single shard uses the first eight. The reference expands
 KV and uses a row-scaling kernel after the attention call. The sink logits
 are converted to the reference grid before timing. With ``--no-sinks``,
 the timed reference uses its deployment kernel without saved state.

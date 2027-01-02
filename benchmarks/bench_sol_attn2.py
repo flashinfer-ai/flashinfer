@@ -2,7 +2,7 @@
 """Sparse4 microbenchmark for one local shard or eight Ulysses ranks.
 
 See docs/api/diffusion_ops.rst for the reference revision and timing scope.
-Run with torchrun for the eight-rank benchmark. No model weights are required.
+Run with torchrun for the eight-rank benchmark. Set SINKS_JSON or pass --no-sinks.
 """
 
 import argparse
@@ -233,14 +233,9 @@ def _run(args, rank):
         inputs = [qkv, tuple(x.clone() for x in qkv)]
 
     sinks = None
-    if not args.no_sinks:
-        logits = (
-            json.loads(args.sinks_json.read_text()) if args.sinks_json else [0.0] * 64
-        )
-        if len(logits) != 64 or not all(math.isfinite(x) for x in logits):
-            raise ValueError("Expected 64 finite FP32 sink logits")
+    if args.logits is not None:
         sinks = torch.tensor(
-            logits[8 * rank : 8 * rank + 8], dtype=torch.float32, device="cuda"
+            args.logits[8 * rank : 8 * rank + 8], dtype=torch.float32, device="cuda"
         )
     functions = {}
     routes = None
@@ -342,7 +337,9 @@ def main():
     compare.add_argument("--compare-e2m1-port", action="store_true")
     sink = parser.add_mutually_exclusive_group()
     sink.add_argument("--no-sinks", action="store_true")
-    sink.add_argument("--sinks-json", type=Path, help="JSON array of 64 FP32 logits")
+    sink.add_argument(
+        "--sinks-json", type=Path, help="64 model logits (default: $SINKS_JSON)"
+    )
     args = parser.parse_args()
     # Slurm may set WORLD_SIZE for the parent tasks before torchrun starts.
     distributed = "TORCHELASTIC_RUN_ID" in os.environ
@@ -358,6 +355,25 @@ def main():
         parser.error("Upstream requires the SM103 INT4 implementation")
     if args.compare_e2m1_port and args.fp4_format != "e2m1":
         parser.error("A matched SM107 port requires e2m1")
+    args.logits = None
+    if not args.no_sinks:
+        path = args.sinks_json or os.getenv("SINKS_JSON")
+        if not path:
+            parser.error("Set SINKS_JSON, pass --sinks-json PATH, or use --no-sinks")
+        try:
+            logits = json.loads(Path(path).read_text())
+        except (OSError, ValueError) as exc:
+            parser.error(f"Cannot read sink logits: {exc}")
+        if (
+            not isinstance(logits, list)
+            or len(logits) != 64
+            or not all(
+                type(x) in (int, float) and abs(x) <= torch.finfo(torch.float32).max
+                for x in logits
+            )
+        ):
+            parser.error("Expected 64 finite FP32 sink logits")
+        args.logits = logits
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]) if distributed else 0)
     if args.world > 1:
         dist.init_process_group(
