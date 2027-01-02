@@ -8,6 +8,7 @@ plan is chosen in ``flashinfer.megamoe.heuristics`` and rendered into
 """
 
 import os
+import re
 from pathlib import Path
 
 import jinja2
@@ -348,11 +349,53 @@ def gen_megamoe_sm90_mxfp4_module(
     )
 
 
-def _sm120_nccl():
-    # NCCL 2.30.7 headers + library (the Device API GIN), located as for the moe_ep cake backend
-    from flashinfer.moe_ep.shims.sm120.cake_mxfp4.cake_jit import nccl_installation
+_SM120_MIN_NCCL_VERSION = (
+    23007  # NCCL >= 2.30.7 (2.32.7+ recommended for multi-conn GIN)
+)
 
-    return nccl_installation()
+
+def _sm120_nccl() -> tuple[Path, Path, int]:
+    """Locate NCCL >= 2.30.7 headers (nccl.h + nccl_device.h) and libnccl.so.2.
+
+    Search order: ``NCCL_HOME``, then the ``nvidia.nccl`` Python package.
+    Returns ``(include_dir, library_path, nccl_version_code)``.
+    """
+    roots: list[Path] = []
+    nccl_home = os.environ.get("NCCL_HOME")
+    if nccl_home:
+        roots.append(Path(nccl_home).expanduser())
+    try:
+        import nvidia.nccl  # type: ignore[import-not-found]
+
+        roots.append(Path(nvidia.nccl.__path__[0]))
+    except (ImportError, AttributeError, IndexError):
+        pass
+    for root in roots:
+        include = root / "include"
+        header = include / "nccl.h"
+        if header.is_file() and (include / "nccl_device.h").is_file():
+            match = re.search(
+                r"#define\s+NCCL_VERSION_CODE\s+(\d+)", header.read_text()
+            )
+            version = int(match.group(1)) if match else 0
+            if version < _SM120_MIN_NCCL_VERSION:
+                raise RuntimeError(
+                    f"SM120 MegaMoE requires NCCL >= {_SM120_MIN_NCCL_VERSION} headers, "
+                    f"{header} reports {version}"
+                )
+            for lib_dir in (
+                root / "lib",
+                root / "lib64",
+                root / "lib" / "x86_64-linux-gnu",
+                root / "lib" / "aarch64-linux-gnu",
+            ):
+                library = lib_dir / "libnccl.so.2"
+                if library.is_file():
+                    return include.resolve(), library.resolve(), version
+    raise RuntimeError(
+        "NCCL >= 2.30.7 development files (nccl.h, nccl_device.h, libnccl.so.2) were not found; "
+        "set NCCL_HOME or install nvidia-nccl-cu13>=2.30.7"
+    )
 
 
 # Groups of up to 8 ranks (one host) load the default build; larger groups, up to 32 ranks across
@@ -372,6 +415,9 @@ SM120_ACT_FORMATS = (
     "mxfp4",
     "nvfp4",
 )  # FLASHINFER_MEGAMOE_SM120_ACT = the index
+SM120_COMBINE_DTYPES = ("bf16", "fp8")
+SM120_COMB_DTYPES = SM120_COMBINE_DTYPES
+_SM120_COMB_CODES = {"bf16": 0, "fp8": 2}
 
 
 def gen_megamoe_sm120_mxfp4_module(
@@ -379,22 +425,37 @@ def gen_megamoe_sm120_mxfp4_module(
     gin_type: int | None = None,
     wide: bool = False,
     act_format: str = "mxfp8",
+    combine_dtype: str = "bf16",
 ) -> JitSpec:
     """SM120 MXFP4 nosync MegaMoE. Shapes are runtime arguments: one module per fast-math policy,
     P2P only (``gin_type`` None) or with NIC (GIN) pairs built for one NCCL GIN backend, so that
     the kernel inlines only that backend's put / signal code. ``wide``: the build for groups of 9
     to 32 ranks. ``act_format``: the activation format the kernel quantizes to and multiplies in
-    (one of ``SM120_ACT_FORMATS``; the weights are MXFP4 / NVFP4 E2M1)."""
+    (one of ``SM120_ACT_FORMATS``; the weights are MXFP4 / NVFP4 E2M1). ``combine_dtype``: the
+    FC2 combine partial format (``"bf16"`` default, or ``"fp8"`` per-128-col E4M3 + fp32 scale)."""
     csrc = _csrc_dir()
     tag, world_flags = _sm120_world_flags(wide)
     if act_format not in SM120_ACT_FORMATS:
         raise ValueError(
             f"act_format must be one of {SM120_ACT_FORMATS}, got {act_format!r}"
         )
-    uri = "megamoe_sm120_mxfp4" + ("" if act_format == "mxfp8" else f"_a_{act_format}")
+    if combine_dtype not in SM120_COMBINE_DTYPES:
+        raise ValueError(
+            f"combine_dtype must be one of {SM120_COMBINE_DTYPES}, got {combine_dtype!r}"
+        )
+    uri = (
+        "megamoe_sm120_mxfp4"
+        + ("" if act_format == "mxfp8" else f"_a_{act_format}")
+        + ("" if combine_dtype == "bf16" else f"_c_{combine_dtype}")
+    )
     cflags = [
         "-std=c++17",
         f"-DFLASHINFER_MEGAMOE_SM120_ACT={SM120_ACT_FORMATS.index(act_format)}",
+        *(
+            []
+            if combine_dtype == "bf16"
+            else [f"-DFLASHINFER_MEGAMOE_SM120_COMB={_SM120_COMB_CODES[combine_dtype]}"]
+        ),
         *world_flags,
     ]
     ldflags: list[str] = []
@@ -406,8 +467,9 @@ def gen_megamoe_sm120_mxfp4_module(
         if gin_type not in names:
             raise ValueError(f"unsupported NCCL GIN type {gin_type}")
         backend, backend_flags = names[gin_type]
-        include, library = _sm120_nccl()
-        uri += f"_gin_{backend}"
+        include, library, nccl_ver = _sm120_nccl()
+        nccl_tag = "" if nccl_ver == _SM120_MIN_NCCL_VERSION else f"_nccl{nccl_ver}"
+        uri += f"_gin_{backend}{nccl_tag}"
         cflags += [
             "-DFLASHINFER_MEGAMOE_SM120_GIN=1",
             "-D_CCCL_ATOMIC_UNSAFE_AUTOMATIC_STORAGE",
@@ -433,9 +495,10 @@ def gen_megamoe_sm120_mxfp4_module(
 def gen_megamoe_sm120_gin_session_module(wide: bool = False) -> JitSpec:
     """SM120 MegaMoE NIC transport session: NCCL window, LSA peer pointers, device communicator.
     ``wide``: the session of the 32-rank kernel build (it asks NCCL for 3 * 32 GIN signals)."""
-    include, library = _sm120_nccl()
+    include, library, nccl_ver = _sm120_nccl()
     tag, world_flags = _sm120_world_flags(wide)
-    uri = "megamoe_sm120_gin_session" + tag
+    nccl_tag = "" if nccl_ver == _SM120_MIN_NCCL_VERSION else f"_nccl{nccl_ver}"
+    uri = "megamoe_sm120_gin_session" + tag + nccl_tag
     directory = jit_env.FLASHINFER_GEN_SRC_DIR / uri
     directory.mkdir(parents=True, exist_ok=True)
     source = directory / "megamoe_sm120_gin_session.cu"

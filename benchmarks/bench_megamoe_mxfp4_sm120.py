@@ -156,6 +156,7 @@ def _moe_ep(args, h, ih, experts, topk, generator, raw):
             transport=args.nosync_transport or "p2p",
             tokens_per_item=args.tokens_per_item,
             activation=args.nosync_activation,
+            combine_dtype=args.combine_dtype,
         )
     else:
         cfg = fallback_config()
@@ -168,6 +169,7 @@ def _moe_ep(args, h, ih, experts, topk, generator, raw):
             tokens_per_item=args.tokens_per_item,
             max_tokens_per_expert=args.max_tokens_per_expert,
             activation=args.nosync_activation,
+            combine_dtype=args.combine_dtype,
         )
     layer = MoEEpLayer(
         bootstrap=BootstrapConfig(
@@ -351,7 +353,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--tokens", type=int, nargs="+", default=[1, 2, 8, 16, 20, 32, 64]
     )
-    parser.add_argument("--capacity", type=int, default=224)
+    parser.add_argument("--capacity", type=int, default=256)
     parser.add_argument("--routing", choices=["random", "balanced"], default="random")
     parser.add_argument("--cold-l2", action="store_true")
     parser.add_argument("--repeats", type=int, default=40)
@@ -371,7 +373,7 @@ if __name__ == "__main__":
         choices=["nosync", "nosync-only", "cutedsl", "cake"],
         default="nosync",
         help="cutedsl / cake: that moe_ep backend; nosync: the --fallback backend with "
-        "MoEEpLayer(nosync=NosyncOptions()), so calls up to 224 tokens per rank run "
+        "MoEEpLayer(nosync=NosyncOptions()), so calls up to 256 tokens per rank run "
         "sm120_mxfp4_mxfp8_bf16_nosync; nosync-only: that kernel alone (--nosync-transport)",
     )
     parser.add_argument(
@@ -388,6 +390,13 @@ if __name__ == "__main__":
         default="mxfp8",
         help="nosync: the kernel's activation format (W4A8, or W4A4 as MXFP4 / NVFP4; nvfp4 "
         "only with --backend nosync-only: the cake and cutedsl weights are MXFP4)",
+    )
+    parser.add_argument(
+        "--combine-dtype",
+        choices=["bf16", "fp8", "auto"],
+        default="bf16",
+        help="nosync: FC2 combine partial format (bf16 default, fp8 per-128-col E4M3, or "
+        "auto dynamic switching between lossless bf16 at small T and fp8 at large T)",
     )
     parser.add_argument(
         "--transport",
@@ -420,6 +429,10 @@ if __name__ == "__main__":
     if args.backend in ("cake", "cutedsl") and args.nosync_activation != "mxfp8":
         parser.error(
             f"--nosync-activation {args.nosync_activation!r} is not used with --backend {args.backend}"
+        )
+    if args.backend in ("cake", "cutedsl") and args.combine_dtype != "bf16":
+        parser.error(
+            f"--combine-dtype {args.combine_dtype!r} is not used with --backend {args.backend}"
         )
     if args.backend == "nosync" and args.nosync_activation == "nvfp4":
         parser.error(

@@ -19,21 +19,30 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from flashinfer.moe_ep._compat import deprecated_aliases
+
 TRANSPORTS = ("p2p", "auto", "nic")
 TOKENS_PER_ITEM = (8, 16, 24, 32, 64)
 # What the kernel multiplies the E2M1 weights with: MXFP8 (E4M3, UE8M0 per 32; the default), or
 # MXFP4 (E2M1, UE8M0 per 32; the mma runs k64 on packed nibbles), or NVFP4 (E2M1, UE4M3 per 16
 # and a per-tensor scale; the weights are NVFP4 too)
 ACTIVATIONS = ("mxfp8", "mxfp4", "nvfp4")
-# Up to 224 tokens per rank the kernel is measured no slower than cake (RTX 6000D, EP8 on one CX8
-# host and EP16 across two, DeepSeek-V4.1-Flash and GLM-5.3-Flash MoE shapes, balanced routing);
-# from 256 cake wins. Its pools hold max_tokens_per_rank rows per source rank and route slot.
-MAX_TOKENS_PER_RANK = 224
+# Format of the FC2 combine partials written back to source ranks:
+# - "bf16": lossless BF16 (default).
+# - "fp8": FP8 E4M3 with one fp32 scale per 128 hidden columns (~48% smaller combine payload).
+# - "auto": dynamically selects lossless BF16 for weight-bound small calls and FP8 once
+#   bf16_comb_bytes / weight_bytes >= 0.008 on the same workspace (zero extra windows/barriers).
+COMBINE_DTYPES = ("bf16", "fp8", "auto")
+COMB_DTYPES = COMBINE_DTYPES
+# Up to 256 tokens per rank (e.g. M=2048 on EP8). Its pools hold max_tokens_per_rank rows per
+# source rank and route slot.
+MAX_TOKENS_PER_RANK = 256
 
 
+@deprecated_aliases(comb_dtype="combine_dtype")
 @dataclass
 class Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig:
-    """Static parameters of the nosync kernel (at most 224 tokens per rank).
+    """Static parameters of the nosync kernel (at most 256 tokens per rank).
 
     Deployments normally reach it through :class:`NosyncSwitchConfig`, which runs it for
     small batches and the deployment's own backend for the rest.
@@ -81,6 +90,16 @@ class Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig:
     below 5120, 32 only above 32 (up to 16 ranks) or from 48 (W4A8) / 80 (W4A4) beyond 16
     ranks. It is an empirical default from cold-L2 sweeps on RTX 6000D, not the optimum: set it
     explicitly after sweeping a deployment's shapes.
+    ``combine_dtype`` selects the wire format of FC2 combine partials returned to each token's
+    source rank (the final layer output is always BF16):
+
+    * ``"bf16"`` (default): lossless BF16 partials.
+    * ``"fp8"``: FP8 E4M3 with one fp32 scale (``amax / 448``) per 128 hidden columns (~48%
+      smaller combine payload, slight quantization vs BF16).
+    * ``"auto"``: dynamically switches per call on the same symmetric workspace (zero extra
+      windows, zero host sync, CUDA-graph safe) — lossless ``"bf16"`` while
+      ``bf16_comb_bytes / weight_bytes < 0.008`` (weight-bound small decode batches), and
+      ``"fp8"`` once combine traffic rises out of the HBM weight-streaming shadow.
     """
 
     intermediate_size: int
@@ -91,6 +110,7 @@ class Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig:
     tokens_per_item: int | None = None
     fast_math: bool = True
     activation: str = "mxfp8"
+    combine_dtype: str = "bf16"
     input_scale: float = 1.0
     inter_scale: float = 1.0
 
@@ -121,6 +141,10 @@ class Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig:
         if self.activation not in ACTIVATIONS:
             raise ValueError(
                 f"activation must be one of {ACTIVATIONS}, got {self.activation!r}"
+            )
+        if self.combine_dtype not in COMBINE_DTYPES:
+            raise ValueError(
+                f"combine_dtype must be one of {COMBINE_DTYPES}, got {self.combine_dtype!r}"
             )
         if not (self.input_scale > 0 and self.inter_scale > 0):
             raise ValueError("input_scale and inter_scale must be positive")
