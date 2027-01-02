@@ -58,8 +58,9 @@ struct LoopUnroller<kEnd, kEnd, kNumExperts, kHiddenDim> {
 template <typename Tout, int64_t tout_code, int kNumExperts, int kHiddenDim, int kBegin, int kEnd>
 void generic_router_gemm_op(TensorView mat_a, TensorView mat_b, TensorView out,
                             bool launch_with_pdl) {
-  // Kernel processes VPT(=8 for bf16) * kBlockSize(=128) = 1024 elements of K per iteration.
-  static_assert(kHiddenDim % 1024 == 0, "kHiddenDim must be a multiple of 1024");
+  // Kernel processes VPT(=8 for bf16) * kCfg.sub_threads elements of K per full iteration
+  // (1024 for 128 sub-threads, 2048 for 256 sub-threads) and handles any remainder in a tail path.
+  static_assert(kHiddenDim % 8 == 0, "kHiddenDim must be a multiple of 8");
   int const num_tokens = mat_a.sizes()[0];
   int const num_experts = mat_b.sizes()[1];
   int const hidden_dim = mat_a.sizes()[1];
