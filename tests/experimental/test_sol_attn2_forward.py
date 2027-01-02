@@ -1,0 +1,182 @@
+"""Exercise the experimental MAGI-2 forward path on contiguous and packed QKV."""
+
+import math
+
+import pytest
+import torch
+
+from flashinfer.diffusion_ops import sol_attn2
+from flashinfer.utils import get_compute_capability
+
+
+_CC = (
+    get_compute_capability(torch.device("cuda")) if torch.cuda.is_available() else None
+)
+_FORMAT = "e2m1" if _CC == (10, 7) else "int4"
+pytestmark = pytest.mark.skipif(
+    _CC not in ((10, 3), (10, 7)), reason="Requires SM103a or SM107a"
+)
+
+
+def _inputs(tokens, seed=42):
+    rng = torch.Generator(device="cuda").manual_seed(seed)
+    buf = torch.randn(
+        tokens, 10, 128, generator=rng, device="cuda", dtype=torch.bfloat16
+    )
+    sinks = torch.linspace(math.log(tokens), 0, 8, device="cuda")
+    return buf, sinks
+
+
+@pytest.mark.parametrize("prefix", [0, 65, 513])
+def test_packed_forward_and_state(prefix):
+    tokens, padded = 513, 648
+    packed, sinks = _inputs(tokens)
+    views = packed.split([8, 1, 1], dim=1)
+    options = dict(prefix=prefix, fp4_format=_FORMAT, return_state=True)
+    raw, state = sol_attn2(*(x.contiguous() for x in views), **options)
+    out, actual = sol_attn2(*views, sinks=sinks, padded_tokens=padded, **options)
+
+    assert raw.shape == (tokens, 8, 128)
+    assert out.shape == (padded, 8, 128)
+    assert out.is_contiguous() and out.dtype == torch.bfloat16
+    assert torch.count_nonzero(out[tokens:]).item() == 0
+    assert state.basis.shape == state.denominator.shape == (8, tokens)
+    assert state.basis.dtype == state.denominator.dtype == torch.float32
+    assert torch.equal(state.words, actual.words)
+    assert torch.equal(state.basis, actual.basis)
+    assert torch.equal(state.denominator, actual.denominator)
+
+    # The saved state is in provider order. The returned output is already restored.
+    log_mass = state.denominator.log() + math.log(2) * state.basis
+    scale = torch.sigmoid(log_mass - sinks[:, None]).roll(-prefix, dims=1)
+    expected = (raw.float() * scale.T.unsqueeze(-1)).bfloat16()
+    torch.testing.assert_close(out[:tokens], expected, rtol=2**-7, atol=1e-7)
+
+
+def test_dense4_with_zero_value_sink():
+    tokens = 256
+    packed, sinks = _inputs(tokens)
+    q, k, v = packed.split([8, 1, 1], dim=1)
+    q[:, 0].zero_()  # Zero logits and a log(T) sink give the sink half the mass.
+    out, state = sol_attn2(
+        q, k, v, prefix=tokens, sinks=sinks, fp4_format=_FORMAT, return_state=True
+    )
+    mass = (state.basis[0] * math.log(2)).exp() * state.denominator[0]
+    torch.testing.assert_close(mass, torch.full_like(mass, tokens), rtol=1e-5, atol=0)
+
+    # FP32 reference includes the extra softmax entry independently of saved state.
+    scores = (q.float().transpose(0, 1) @ k[:, 0].float().T) / math.sqrt(128)
+    logits = torch.cat([scores, sinks[:, None, None].expand(-1, tokens, 1)], dim=-1)
+    ref = (logits.softmax(-1)[..., :-1] @ v[:, 0].float()).transpose(0, 1)
+    delta = out.float() - ref
+    # The dense path still quantizes Q/K, probabilities and V to four bits.
+    assert delta.norm() < 0.4 * ref.norm()
+    assert delta[:, 0].norm() < 0.2 * ref[:, 0].norm()
+
+
+def test_forward_cuda_graph_changed_inputs():
+    packed, sinks = _inputs(1025)
+
+    def run():
+        return sol_attn2(
+            *packed.split([8, 1, 1], dim=1), prefix=63, sinks=sinks, fp4_format=_FORMAT
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = run()
+
+    for seed in (11, 29):
+        packed.copy_(_inputs(1025, seed)[0])
+        sinks.add_(0.5)
+        graph.replay()
+        torch.testing.assert_close(captured, run(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"prefix": -1},
+        {"prefix": 257},
+        {"padded_tokens": 255},
+        {"beta": math.nan},
+        {"fp4_format": "unknown"},
+    ],
+)
+def test_invalid_options(invalid):
+    packed, _ = _inputs(256)
+    options = {"fp4_format": _FORMAT, **invalid}
+    with pytest.raises(ValueError):
+        sol_attn2(*packed.split([8, 1, 1], dim=1), **options)
+
+
+@pytest.mark.parametrize(
+    "invalid", ["heads", "length", "stride", "dtype", "sink", "grad"]
+)
+def test_invalid_inputs(invalid):
+    packed, sinks = _inputs(256)
+    q, k, v = packed.split([8, 1, 1], dim=1)
+    if invalid == "heads":
+        q = q[:, :7]
+    elif invalid == "length":
+        k = k[:-1]
+    elif invalid == "stride":
+        v = torch.stack([v, v], dim=-1)[..., 0]
+    elif invalid == "dtype":
+        q = q.half()
+    elif invalid == "sink":
+        sinks = sinks[:-1]
+    else:
+        q = q.contiguous().requires_grad_()
+    with pytest.raises(ValueError):
+        sol_attn2(q, k, v, sinks=sinks, fp4_format=_FORMAT)
+
+
+@pytest.mark.parametrize("rows", [1, 3, 65, 513])
+def test_qkv_exchange_layout(rows):
+    from flashinfer.experimental.sol_attn2.cute_kernels import (
+        pack_qkv,
+        restore_output,
+        scale_output,
+    )
+
+    rng = torch.Generator(device="cuda").manual_seed(8653)
+    q, k, v = [
+        torch.randn(rows, h, 128, generator=rng, device="cuda", dtype=torch.bfloat16)
+        for h in (64, 8, 8)
+    ]
+    q[0, 0, 0] = -0.0
+    expected = torch.cat(
+        [x.view(rows, 8, -1, 128).transpose(0, 1) for x in (q, k, v)], dim=2
+    ).flatten(0, 1)
+    send = pack_qkv(q, k, v)
+    assert send.shape == (8 * rows, 10, 128) and send.is_contiguous()
+    assert torch.equal(send.view(torch.uint8), expected.view(torch.uint8))
+    recv = send[:, :8].contiguous()
+    result = restore_output(recv)
+    assert result.is_contiguous()
+    assert torch.equal(result.view(torch.uint8), q.view(torch.uint8))
+    weights = torch.randn(8, rows * 8, device="cuda", generator=rng).T
+    scaled = torch.empty_like(recv)
+    scale_output(recv, weights, scaled)
+    ref = (recv.float() * weights[:, :, None]).bfloat16()
+    assert torch.equal(scaled.view(torch.uint8), ref.view(torch.uint8))
+
+
+def test_sink_unaligned_contiguous_view():
+    from flashinfer.diffusion_ops import sol_attn2_apply_sinks
+
+    x = torch.randn(8 * 128 + 1, device="cuda", dtype=torch.bfloat16)[1:].view(
+        8, 1, 128
+    )
+    basis = torch.zeros(1, 8, device="cuda")
+    denom = torch.ones_like(basis)
+    sinks = torch.zeros(1, device="cuda")
+    actual = sol_attn2_apply_sinks(x, basis, denom, sinks, prefix=3, padded_tokens=11)
+    assert torch.equal(actual[:8], x.roll(-3, dims=0) * 0.5)
+    assert actual[8:].count_nonzero() == 0
