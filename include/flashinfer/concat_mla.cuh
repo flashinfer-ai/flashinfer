@@ -74,8 +74,8 @@ struct ConcatMLAVec16Traits;
 
 template <>
 struct ConcatMLAVec16Traits<nv_half> {
-  static constexpr int kHeadShift = 1;      // 2 heads per warp
-  static constexpr int kTokenShift = 6;     // 64 warps per token
+  static constexpr int kHeadShift = 1;   // 2 heads per warp
+  static constexpr int kTokenShift = 6;  // 64 warps per token
   static constexpr int kChunkMask = 63;
   static constexpr int kNopeLaneMask = 15;  // 16 uint4 per head
   static constexpr int kNopeHeadShift = 4;  // 2 heads per 32-lane warp
@@ -98,8 +98,8 @@ struct ConcatMLAVec16Traits<nv_bfloat16> {
 
 template <>
 struct ConcatMLAVec16Traits<__nv_fp8_e4m3> {
-  static constexpr int kHeadShift = 2;      // 4 heads per warp
-  static constexpr int kTokenShift = 5;     // 32 warps per token
+  static constexpr int kHeadShift = 2;   // 4 heads per warp
+  static constexpr int kTokenShift = 5;  // 32 warps per token
   static constexpr int kChunkMask = 31;
   static constexpr int kNopeLaneMask = 7;   // 8 uint4 per head
   static constexpr int kNopeHeadShift = 3;  // 4 heads per 32-lane warp
@@ -139,28 +139,29 @@ __global__ __launch_bounds__(WARPS_PER_BLOCK * 32) void ConcatMLAKKernel(
     const int64_t k_nope_stride_0, const int k_nope_stride_1, const int64_t k_rope_stride_0) {
   using Traits = ConcatMLAVec16Traits<DType>;
 
-  const int flat_warp_id = blockIdx.x * WARPS_PER_BLOCK + (threadIdx.x >> 5);
-  const int token_id = flat_warp_id >> Traits::kTokenShift;
-  const int chunk_id = flat_warp_id & Traits::kChunkMask;
+  const int64_t flat_warp_id =
+      static_cast<int64_t>(blockIdx.x) * WARPS_PER_BLOCK + (threadIdx.x >> 5);
+  const int64_t token_id = flat_warp_id >> Traits::kTokenShift;
+  const int chunk_id = static_cast<int>(flat_warp_id & Traits::kChunkMask);
   if (token_id >= num_tokens) return;
 
   const int lane_id = threadIdx.x & 31;
   const int head_row0 = chunk_id << Traits::kHeadShift;
   const int nope_lane = lane_id & Traits::kNopeLaneMask;
-  const int nope_head_off = lane_id >> Traits::kNopeHeadShift;
+  const int64_t nope_head = static_cast<int64_t>(head_row0 + (lane_id >> Traits::kNopeHeadShift));
   const int rope_lane = lane_id & Traits::kRopeLaneMask;
-  const int rope_head_off = lane_id >> Traits::kRopeHeadShift;
+  const int64_t rope_head = static_cast<int64_t>(head_row0 + (lane_id >> Traits::kRopeHeadShift));
 
   const uint4 rope_val =
       ld_mla_v4_nc(reinterpret_cast<const uint4*>(k_rope + token_id * k_rope_stride_0) + rope_lane);
 
   const uint4* __restrict__ nope_src =
       reinterpret_cast<const uint4*>(k_nope + token_id * k_nope_stride_0 +
-                                     (head_row0 + nope_head_off) * k_nope_stride_1) +
+                                     nope_head * static_cast<int64_t>(k_nope_stride_1)) +
       nope_lane;
   uint4* __restrict__ nope_dst =
       reinterpret_cast<uint4*>(k + token_id * k_stride_0 +
-                               (head_row0 + nope_head_off) * k_stride_1) +
+                               nope_head * static_cast<int64_t>(k_stride_1)) +
       nope_lane;
 
   const uint4 nope_val = ld_mla_v4_cs(nope_src);
@@ -169,7 +170,8 @@ __global__ __launch_bounds__(WARPS_PER_BLOCK * 32) void ConcatMLAKKernel(
   if (lane_id < 16) {
     uint4* __restrict__ rope_dst =
         reinterpret_cast<uint4*>(k + token_id * k_stride_0 +
-                                 (head_row0 + rope_head_off) * k_stride_1 + MLA_QK_NOPE_HEAD_DIM) +
+                                 rope_head * static_cast<int64_t>(k_stride_1) +
+                                 MLA_QK_NOPE_HEAD_DIM) +
         rope_lane;
     st_mla_v4_wb(rope_dst, rope_val);
   }
@@ -182,9 +184,9 @@ __global__ __launch_bounds__(256) void ConcatMLAKUnalignedKernel(
     DType* __restrict__ k, const DType* __restrict__ k_nope, const DType* __restrict__ k_rope,
     const int num_tokens, const int64_t k_stride_0, const int k_stride_1,
     const int64_t k_nope_stride_0, const int k_nope_stride_1, const int64_t k_rope_stride_0) {
-  const int flat_warp_id = blockIdx.x * 8 + (threadIdx.x >> 5);
-  const int token_id = flat_warp_id >> 3;
-  const int chunk_id = flat_warp_id & 7;
+  const int64_t flat_warp_id = static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+  const int64_t token_id = flat_warp_id >> 3;
+  const int chunk_id = static_cast<int>(flat_warp_id & 7);
   const int lane_id = threadIdx.x & 31;
   if (token_id >= num_tokens) return;
 
@@ -194,9 +196,10 @@ __global__ __launch_bounds__(256) void ConcatMLAKUnalignedKernel(
   const DType r1 = rope_src[lane_id + 32];
 
   for (int h = 0; h < 16; ++h) {
-    const int head = head_row0 + h;
-    const DType* __restrict__ nsrc = k_nope + token_id * k_nope_stride_0 + head * k_nope_stride_1;
-    DType* __restrict__ dst = k + token_id * k_stride_0 + head * k_stride_1;
+    const int64_t head = static_cast<int64_t>(head_row0 + h);
+    const DType* __restrict__ nsrc =
+        k_nope + token_id * k_nope_stride_0 + head * static_cast<int64_t>(k_nope_stride_1);
+    DType* __restrict__ dst = k + token_id * k_stride_0 + head * static_cast<int64_t>(k_stride_1);
     dst[lane_id] = nsrc[lane_id];
     dst[lane_id + 32] = nsrc[lane_id + 32];
     dst[lane_id + 64] = nsrc[lane_id + 64];

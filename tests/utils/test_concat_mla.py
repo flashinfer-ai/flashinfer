@@ -324,6 +324,28 @@ def test_concat_mla_k_unaligned_views(dtype):
         assert torch.equal(k, ref)
 
 
+@pytest.mark.parametrize("head_stride", [17_000_000, 17_000_008])
+def test_concat_mla_k_large_head_stride(head_stride):
+    """Verify 64-bit head-offset indexing when head * stride exceeds INT_MAX."""
+    free_bytes, _ = torch.cuda.mem_get_info()
+    required_bytes = NUM_LOCAL_HEADS * head_stride * 2 * 2 + (1 << 30)
+    if free_bytes < required_bytes:
+        pytest.skip("Insufficient free GPU memory for >2GiB stride regression test")
+
+    torch.manual_seed(29)
+    k_nope = torch.randn(
+        1, NUM_LOCAL_HEADS, QK_NOPE_HEAD_DIM, device="cuda", dtype=torch.bfloat16
+    )
+    k_rope = torch.randn(1, 1, QK_ROPE_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    k_buf = torch.empty(
+        1, NUM_LOCAL_HEADS, head_stride, device="cuda", dtype=torch.bfloat16
+    )
+    k = k_buf[:, :, :K_HEAD_DIM]
+    concat_mla_k(k, k_nope, k_rope)
+    ref = _reference_concat(k_nope, k_rope)
+    assert torch.equal(k, ref)
+
+
 # ────────────────────────── Cross-dtype guard ──────────────────────────
 
 
