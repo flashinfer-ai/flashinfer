@@ -52,6 +52,7 @@ Example (Wrapper API with CUDA Graph):
 
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
+import threading
 import warnings
 import weakref
 
@@ -2219,6 +2220,7 @@ def _cute_dsl_recipe_kwargs(
 _DEFAULT_CUTE_DSL_MOE_RUNNER = CuteDslFusedMoERunner
 _DEFAULT_CUTE_DSL_W4A16_RUNNER = CuteDslFusedMoEW4A16Runner
 _RUNNER_CACHE_MAX_SIZE = 64
+_RUNNER_CACHE_LOCK = threading.Lock()
 _SWAP_AB_RUNNER_CACHE: Dict[Tuple, CuteDslFusedMoERunner] = {}
 _W4A16_RUNNER_CACHE: Dict[Tuple, CuteDslFusedMoEW4A16Runner] = {}
 
@@ -2229,13 +2231,14 @@ def _get_cached_runner(cache, cls, default_cls, kwargs):
     ):
         return cls(**kwargs)
     key = tuple(kwargs.values())
-    runner = cache.get(key)
-    if runner is None:
-        runner = cls(**kwargs)
-        if len(cache) >= _RUNNER_CACHE_MAX_SIZE:
-            cache.pop(next(iter(cache)))
-        cache[key] = runner
-    return runner
+    with _RUNNER_CACHE_LOCK:
+        runner = cache.get(key)
+        if runner is None:
+            runner = cls(**kwargs)
+            if len(cache) >= _RUNNER_CACHE_MAX_SIZE:
+                cache.pop(next(iter(cache)))
+            cache[key] = runner
+        return runner
 
 
 def _cute_dsl_fused_moe_impl(
