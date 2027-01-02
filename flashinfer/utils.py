@@ -2063,9 +2063,28 @@ def backend_requirement(
 
 
 @functools.cache
-def get_default_generators(device: torch.device):
+def _get_default_generator_by_index(device_index: int) -> torch.Generator:
+    return torch.cuda.default_generators[device_index]
+
+
+def get_default_generators(
+    device: Optional[Union[torch.device, str]] = None,
+) -> torch.Generator:
+    if device is None:
+        torch.cuda.init()
+        return _get_default_generator_by_index(torch.cuda.current_device())
+    if not isinstance(device, (torch.device, str)):
+        raise TypeError(
+            f"device must be a torch.device, str, or None, got {type(device).__name__}"
+        )
+    resolved = device if isinstance(device, torch.device) else torch.device(device)
+    if resolved.type != "cuda":
+        raise ValueError(f"Device must be a CUDA device, got {resolved}")
     torch.cuda.init()
-    return torch.cuda.default_generators[device.index]
+    device_index = (
+        torch.cuda.current_device() if resolved.index is None else resolved.index
+    )
+    return _get_default_generator_by_index(device_index)
 
 
 def prepare_jit_additional_args(
