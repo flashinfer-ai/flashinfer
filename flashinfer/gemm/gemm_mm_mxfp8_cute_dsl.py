@@ -25,6 +25,7 @@ from ..jit.cpp_ext import get_cuda_version
 from ..utils import (
     get_device_index,
     get_device_sm_count,
+    get_sm_budget,
     sm_budget_cache_key,
     supported_compute_capability,
 )
@@ -143,6 +144,22 @@ def _b12x_gemm_mxfp8_runner(
             expected_m=m,
         )
 
+    def _sm120_projection_tile(m, n, real_k, device):
+        # A 32-column tile exposes four times as many CTAs as the 128-column
+        # default. Keep the grid to one wave and require complete BK256 tiles.
+        if (
+            (sm_major, sm_minor) == (12, 0)
+            and 1 < m <= 32
+            and _MXFP8_NARROW_N_MAX < n <= 2048
+            and n % 128 == 0
+            and real_k >= 1024
+            and real_k % 256 == 0
+        ):
+            sm_count = get_device_sm_count(device)
+            if n <= 32 * min(sm_count, get_sm_budget() or sm_count):
+                return (16 if m <= 16 else 32, 32)
+        return None
+
     class B12xMxfp8GemmRunner(TunableRunner):
         """TunableRunner for b12x block-scaled MXFP8 dense GEMM on SM12x."""
 
@@ -211,6 +228,9 @@ def _b12x_gemm_mxfp8_runner(
             if m <= 32 and n <= _MXFP8_NARROW_N_MAX:
                 tile_m = 16 if m <= 16 else 32
                 _add((tile_m, 32), swap_ab=False, prefetch_options=(False,))
+            tile = _sm120_projection_tile(m, n, real_k, a.device)
+            if tile is not None:
+                _add(tile, swap_ab=False, prefetch_options=(False,))
             return valid_tactics
 
         def forward(
@@ -230,11 +250,16 @@ def _b12x_gemm_mxfp8_runner(
             batch_size = 1
 
             if tactic is None or tactic == -1:
-                plan = _default_dense_plan(m, n, real_k, a.device)
+                tile = _sm120_projection_tile(m, n, real_k, a.device)
+                if tile is None:
+                    plan = _default_dense_plan(m, n, real_k, a.device)
+                    tile, swap_ab = plan.mma_tiler_mn, plan.swap_ab
+                else:
+                    swap_ab = False
                 tactic = (
-                    plan.mma_tiler_mn,
+                    tile,
                     (1, 1),
-                    plan.swap_ab,
+                    swap_ab,
                     False,
                     "sm120",
                     None,
