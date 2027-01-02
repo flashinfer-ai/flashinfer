@@ -694,6 +694,81 @@ def _get_num_workers() -> Optional[int]:
     return None
 
 
+def _summarize_ninja_failure(output: str) -> tuple[Optional[str], Optional[str]]:
+    """Extract the first useful diagnostic and a targeted recovery hint."""
+    first_diagnostic = None
+    error_code_pattern = r"(?:#\d+(?:-D)?|[A-Z][A-Z0-9]*\d+)"
+    diagnostic_patterns = (
+        re.compile(
+            rf"^.+:\d+(?::\d+)?:\s*(?:fatal )?error(?:\s+{error_code_pattern})?\s*:.*$"
+        ),
+        re.compile(
+            rf"^.+\(\d+(?:,\d+)?\):\s*(?:fatal )?error(?:\s+{error_code_pattern})?\s*:.*$"
+        ),
+        re.compile(
+            rf"^(?:(?:.*[\\/])?(?:c\+\+|g\+\+|gcc|clang(?:\+\+)?|nvcc|cl|LINK|collect2)\s*:\s*)?"
+            rf"(?:fatal error(?:\s+{error_code_pattern})?|error(?:\s+{error_code_pattern})?|"
+            rf"nvcc (?:fatal|error)(?:\s+{error_code_pattern}|\s*)|(?:.*[\\/])?ld(?:\.exe)?)\s*:.*?$"
+        ),
+    )
+    ansi_escape = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+    for raw_line in output.splitlines():
+        line = ansi_escape.sub("", raw_line).strip()
+        if not line or line.startswith(("[", "ninja:", "sh -c ")):
+            continue
+        ld_match = re.match(
+            r"^(?:.*[\\/])?ld(?:\.exe)?:\s*(.*)$",
+            line,
+            re.IGNORECASE,
+        )
+        if ld_match and re.match(
+            r"(?:warning\s*:|skipping incompatible\b)",
+            ld_match.group(1),
+            re.IGNORECASE,
+        ):
+            continue
+        if any(pattern.match(line) for pattern in diagnostic_patterns):
+            first_diagnostic = line
+            break
+
+    hint = None
+    if re.search(
+        r"\b(?:exit(?:\s+status)?|code)\s*(?:=|:|\s)\s*137\b", output, re.IGNORECASE
+    ):
+        hint = (
+            "the compiler was killed with exit 137, which usually means an out-of-memory "
+            "build; try setting FLASHINFER_JIT_PREBUILD_MAX_JOBS (for JIT prebuilds) or "
+            "MAX_JOBS to a smaller value."
+        )
+    elif re.search(
+        r"\bkilled\s+signal\s+terminated\s+program\b", output, re.IGNORECASE
+    ):
+        hint = (
+            "the compiler was killed by a signal, which usually means an out-of-memory "
+            "build; try setting FLASHINFER_JIT_PREBUILD_MAX_JOBS (for JIT prebuilds) or "
+            "MAX_JOBS to a smaller value."
+        )
+    elif re.search(
+        r"(?im)^[^\n]*(?:fatal )?error(?:\s+[A-Z][A-Z0-9]*\d+)?\s*:[^\n]*"
+        r"['\"]?[^'\"\s]+?\.(?:h|hh|hpp|cuh)\b[^\n]*"
+        r"(?:No such file or directory|file not found)",
+        output,
+        re.IGNORECASE,
+    ):
+        hint = (
+            "a header file is missing; check the CUDA include path, including "
+            "site-packages/nvidia/*/include for pip-installed CUDA wheels, or set "
+            "FLASHINFER_EXTRA_CUDAFLAGS or FLASHINFER_EXTRA_CFLAGS to add its include "
+            "directory."
+        )
+    elif re.search(
+        r"\bld(?:\.exe)?:\s+cannot find -l(?:cuda|cudart)\b", output, re.IGNORECASE
+    ):
+        hint = "the CUDA driver/runtime library is missing from the linker search path; check LIBRARY_PATH or set FLASHINFER_EXTRA_LDFLAGS."
+
+    return first_diagnostic, hint
+
+
 def run_ninja(
     workdir: Path,
     ninja_file: Path,
@@ -725,7 +800,13 @@ def run_ninja(
             text=True,
         )
     except subprocess.CalledProcessError as e:
+        output = e.output if isinstance(e.output, str) else str(e.output or "")
+        first_diagnostic, hint = _summarize_ninja_failure(output)
         msg = "Ninja build failed."
-        if e.output:
-            msg += " Ninja output:\n" + e.output
+        if first_diagnostic:
+            msg += f" First diagnostic: {first_diagnostic}"
+        if hint:
+            msg += f" Hint: {hint}"
+        if output:
+            msg += " Full Ninja output:\n" + output
         raise RuntimeError(msg) from e

@@ -239,6 +239,266 @@ def test_run_ninja_uses_max_jobs(monkeypatch, tmp_path):
     ]
 
 
+@pytest.mark.cpu_only
+def test_run_ninja_surfaces_first_diagnostic_and_header_hint(monkeypatch, tmp_path):
+    output = (
+        "ninja: Entering directory `build`\n"
+        "[1/1] nvcc kernel.cu\n"
+        "\x1b[31mkernel.cu:12:10: fatal error: curand_kernel.h: No such file or directory\x1b[0m\n"
+        "ninja: build stopped: subcommand failed.\n"
+    )
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    message = str(exc_info.value)
+    assert "First diagnostic: kernel.cu:12:10: fatal error: curand_kernel.h" in message
+    assert "FLASHINFER_EXTRA_CUDAFLAGS" in message
+    assert "site-packages/nvidia/*/include" in message
+    assert f"Full Ninja output:\n{output}" in message
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_surfaces_oom_hint(monkeypatch, tmp_path):
+    output = "FAILED: kernel.o\n/bin/sh: killed (code=137)\nninja: build stopped"
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(
+        RuntimeError, match=r"(?<![A-Z0-9_])MAX_JOBS(?![A-Z0-9_])"
+    ) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    assert "FLASHINFER_JIT_PREBUILD_MAX_JOBS" in str(exc_info.value)
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_surfaces_signal_oom_hint(monkeypatch, tmp_path):
+    output = "cc1plus: Killed signal terminated program cc1plus\n"
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(
+        RuntimeError, match=r"(?<![A-Z0-9_])MAX_JOBS(?![A-Z0-9_])"
+    ) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    assert "killed by a signal" in str(exc_info.value)
+    assert "FLASHINFER_JIT_PREBUILD_MAX_JOBS" in str(exc_info.value)
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_surfaces_cuda_linker_hint(monkeypatch, tmp_path):
+    output = "/usr/bin/ld: cannot find -lcuda\nninja: build stopped: subcommand failed"
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    assert "First diagnostic: /usr/bin/ld: cannot find -lcuda" in str(exc_info.value)
+    assert "FLASHINFER_EXTRA_LDFLAGS" in str(exc_info.value)
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_ignores_compiler_command_echo(monkeypatch, tmp_path):
+    output = (
+        "FAILED: kernel.o\n"
+        "c++ -DMSG='\"prefix: error: not a diagnostic\"' -c kernel.cc\n"
+        "kernel.cc:3:5: error: real compiler failure\n"
+    )
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    message = str(exc_info.value)
+    assert "First diagnostic: kernel.cc:3:5: error: real compiler failure" in message
+    assert f"Full Ninja output:\n{output}" in message
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        "kernel.cu:12:10: error #177-D: some nvcc error",
+        "nvcc error #177-D: some nvcc error",
+    ],
+)
+def test_run_ninja_surfaces_numbered_nvcc_diagnostic(monkeypatch, tmp_path, diagnostic):
+    output = diagnostic + "\n"
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    assert f"First diagnostic: {diagnostic}" in str(exc_info.value)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("prefix", ["nvcc fatal :", "nvcc error :"])
+def test_run_ninja_surfaces_padded_nvcc_diagnostic(monkeypatch, tmp_path, prefix):
+    output = f"{prefix} unsupported gpu architecture\n"
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    assert f"First diagnostic: {prefix} unsupported gpu architecture" in str(
+        exc_info.value
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (
+            "cl : error C2065: 'foo': undeclared identifier\n",
+            "cl : error C2065: 'foo': undeclared identifier",
+        ),
+        (
+            "LINK : fatal error LNK1181: cannot open input file 'foo.obj'\n",
+            "LINK : fatal error LNK1181: cannot open input file 'foo.obj'",
+        ),
+    ],
+)
+def test_run_ninja_surfaces_msvc_diagnostic(monkeypatch, tmp_path, output, expected):
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    assert f"First diagnostic: {expected}" in str(exc_info.value)
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_surfaces_msvc_missing_header_hint(monkeypatch, tmp_path):
+    output = (
+        "kernel.cu(12): fatal error C1083: Cannot open include file: "
+        "'curand_kernel.h': No such file or directory\n"
+    )
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    message = str(exc_info.value)
+    assert "First diagnostic: kernel.cu(12): fatal error C1083" in message
+    assert "FLASHINFER_EXTRA_CUDAFLAGS" in message
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_skips_ld_warning_before_linker_error(monkeypatch, tmp_path):
+    output = (
+        "/usr/bin/ld: warning: skipping incompatible /usr/local/cuda/lib64/libcudart.so\n"
+        "/usr/bin/ld: cannot find -lcudart\n"
+    )
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    message = str(exc_info.value)
+    assert "First diagnostic: /usr/bin/ld: cannot find -lcudart" in message
+    assert "FLASHINFER_EXTRA_LDFLAGS" in message
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_keeps_linker_error_with_warning_symbol(monkeypatch, tmp_path):
+    output = (
+        "/usr/bin/ld: /tmp/kernel.o: in function `warning::value()': "
+        "undefined reference to `missing_symbol'\n"
+        "collect2: error: ld returned 1 exit status\n"
+    )
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    assert "First diagnostic: /usr/bin/ld: /tmp/kernel.o" in str(exc_info.value)
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_does_not_misclassify_code_identifier_as_oom(monkeypatch, tmp_path):
+    output = "kernel.cu:1:1: error: 'code137' was not declared in this scope"
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    message = str(exc_info.value)
+    assert "First diagnostic: kernel.cu:1:1: error: 'code137'" in message
+    assert "MAX_JOBS" not in message
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_does_not_misclassify_missing_compiler_as_missing_header(
+    monkeypatch, tmp_path
+):
+    output = (
+        "[1/1] c++ -include prelude.h kernel.cc\n"
+        "c++: fatal error: cannot execute 'cc1plus': execvp: No such file or directory\n"
+    )
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    message = str(exc_info.value)
+    assert "First diagnostic: c++: fatal error: cannot execute" in message
+    assert "FLASHINFER_EXTRA_CUDAFLAGS" not in message
+
+
 def _read_coff_object(obj):
     machine, sections, _, symbol_table, symbol_count, _, _ = struct.unpack_from(
         "<HHIIIHH", obj, 0
