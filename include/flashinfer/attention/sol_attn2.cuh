@@ -685,7 +685,14 @@ __device__ __forceinline__ float2 t16_muladd(float2 a, float x, float2 b) {
 
 __device__ __forceinline__ float grid_index(float t, float y, float& sf) {
   (void)t;
-  const uint32_t code = uint32_t(min(0x4740009e, max(0x47400010, __float_as_int(y))));
+  // Only used after the exact row update. For D=128, |Q,K| <= 7*448, so
+  // each scaled dot (even a BF16 center) has magnitude < 2.6e6. The peak M
+  // is at most 5.2e6 and the initial basis is >= -2.6e6. A positive gap
+  // is below 2^23. The upward shift covers RN(M - basis) - 12, leaving
+  // M - new_basis <= 12.5 including both rounding errors (<= 0.25 each).
+  // With <= 1/128 rounding in row_n, 256*t <= 8*12.5 + 52.321 + 2 < 155.
+  // The upper cap at 158 cannot bind. Masked lanes still need the floor.
+  const uint32_t code = uint32_t(max(0x47400010, __float_as_int(y)));
   const uint32_t raw = (code + 928u) << 20;
   sf = __uint_as_float(raw);
   float offset;
