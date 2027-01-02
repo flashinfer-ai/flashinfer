@@ -706,7 +706,8 @@ def _summarize_ninja_failure(output: str) -> tuple[Optional[str], Optional[str]]
             rf"^.+\(\d+(?:,\d+)?\):\s*(?:fatal )?error(?:\s+{error_code_pattern})?\s*:.*$"
         ),
         re.compile(
-            rf"^(?:.*:\s+)?(?:fatal error(?:\s+{error_code_pattern})?|error(?:\s+{error_code_pattern})?|"
+            rf"^(?:(?:.*[\\/])?(?:c\+\+|g\+\+|gcc|clang(?:\+\+)?|nvcc|cl|LINK|collect2)\s*:\s*)?"
+            rf"(?:fatal error(?:\s+{error_code_pattern})?|error(?:\s+{error_code_pattern})?|"
             rf"nvcc (?:fatal|error)(?:\s+{error_code_pattern}|\s*)|(?:.*[\\/])?ld(?:\.exe)?)\s*:.*?$"
         ),
     )

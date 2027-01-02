@@ -315,6 +315,27 @@ def test_run_ninja_surfaces_cuda_linker_hint(monkeypatch, tmp_path):
 
 
 @pytest.mark.cpu_only
+def test_run_ninja_ignores_compiler_command_echo(monkeypatch, tmp_path):
+    output = (
+        "FAILED: kernel.o\n"
+        "c++ -DMSG='\"prefix: error: not a diagnostic\"' -c kernel.cc\n"
+        "kernel.cc:3:5: error: real compiler failure\n"
+    )
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    message = str(exc_info.value)
+    assert "First diagnostic: kernel.cc:3:5: error: real compiler failure" in message
+    assert f"Full Ninja output:\n{output}" in message
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "diagnostic",
     [
