@@ -3976,6 +3976,62 @@ def test_topk_clusters_exact_two_clusters_repeated(batch_size):
         )
 
 
+@pytest.mark.parametrize(
+    "seq_len,k,rows",
+    [
+        (36864, 16384, 8),
+        (40000, 16384, 8),
+        (70000, 16384, 8),
+        (32767, "max", 8),
+        # 4 and 2 CTAs per cluster
+        (20483, 16384, 40),
+        (36863, "max", 130),
+    ],
+)
+def test_topk_clusters_large_k_uneven_split(seq_len, k, rows):
+    """Large k with every score in one radix bin: candidates spill to the global
+    overflow buffer, and the CTA that gets the extra 4096-element chunk (plus
+    the scalar tail of a row whose length is not a multiple of 4) must not run
+    out of room."""
+    _require_sm100_or_sm103()
+
+    if k == "max":
+        # Largest k that still leaves shared-memory cache space, so almost
+        # everything goes through the overflow buffer.
+        device = torch.device("cuda")
+        k = 16384
+        while flashinfer.topk.get_num_cached_for_topk(device, k + 1) >= 0:
+            k += 1
+
+    torch.manual_seed(0)
+    scores = torch.rand(rows, seq_len, device="cuda") + 0.5
+    ref_values = torch.topk(scores, k, dim=-1).values
+
+    def check(indices):
+        indices = indices.long()
+        assert ((indices >= 0) & (indices < seq_len)).all()
+        sorted_indices = indices.sort(dim=-1).values
+        assert (sorted_indices[:, 1:] != sorted_indices[:, :-1]).all()
+        got = scores.gather(1, indices).sort(dim=-1, descending=True).values
+        torch.testing.assert_close(got, ref_values, rtol=0, atol=0)
+
+    indices, values = flashinfer.topk.topk_clusters_exact(
+        scores, k, output_values=True, out_dtype=torch.int64
+    )
+    check(indices)
+    torch.testing.assert_close(values, scores.gather(1, indices), rtol=0, atol=0)
+
+    lengths = torch.full((rows,), seq_len, device="cuda", dtype=torch.int32)
+    offsets = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    check(flashinfer.topk.topk_clusters_ragged_transform(scores, lengths, offsets, k))
+    pages = torch.arange(seq_len, device="cuda", dtype=torch.int32).expand(rows, -1)
+    check(
+        flashinfer.topk.topk_clusters_page_table_transform(
+            scores, lengths, pages.contiguous(), k
+        )
+    )
+
+
 @pytest.mark.parametrize("batch_size", [1, 16])
 @pytest.mark.parametrize("seq_len", [4096, 16384])
 @pytest.mark.parametrize("k", [256, 2048])

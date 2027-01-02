@@ -576,6 +576,16 @@ def get_fast_topk_clusters(batch_size: int) -> int:
         return 1
 
 
+def _clusters_overflow_stride(max_model_len: int, num_clusters: int) -> int:
+    # Phase 1 deals the row out to the CTAs of a cluster in 4096-element chunks,
+    # so one CTA can see up to a full chunk more than max_model_len // num_clusters.
+    # CTA 0 also takes the scalar tail (up to 3 entries) of a row whose length is
+    # not a multiple of 4. Size each CTA's overflow for its largest possible share,
+    # which is never more than the whole row.
+    chunk = 4096 * num_clusters
+    return min((max_model_len + chunk - 1) // chunk * 4096 + 3, max_model_len)
+
+
 def topk_clusters_exact(
     logits, top_k, output_values=False, out_dtype=torch.int32, pdl=False
 ):
@@ -587,7 +597,7 @@ def topk_clusters_exact(
     num_clusters = get_fast_topk_clusters(batch_size)
     if max_model_len < 8192:
         num_clusters = 1
-    topk_global_overflow = max_model_len // num_clusters
+    topk_global_overflow = _clusters_overflow_stride(max_model_len, num_clusters)
     overflow_buf = torch.empty(
         batch_size,
         4 * topk_global_overflow * num_clusters,
@@ -623,7 +633,7 @@ def topk_clusters_page_table_transform(
     num_clusters = get_fast_topk_clusters(batch_size)
     if max_model_len < 8192:
         num_clusters = 1
-    topk_global_overflow = max_model_len // num_clusters
+    topk_global_overflow = _clusters_overflow_stride(max_model_len, num_clusters)
     overflow_buf = torch.empty(
         batch_size,
         4 * topk_global_overflow * num_clusters,
@@ -652,7 +662,7 @@ def topk_clusters_ragged_transform(logits, seq_lens, offsets, top_k, pdl=False):
     num_clusters = get_fast_topk_clusters(batch_size)
     if max_model_len < 8192:
         num_clusters = 1
-    topk_global_overflow = max_model_len // num_clusters
+    topk_global_overflow = _clusters_overflow_stride(max_model_len, num_clusters)
     overflow_buf = torch.empty(
         batch_size,
         4 * topk_global_overflow * num_clusters,
