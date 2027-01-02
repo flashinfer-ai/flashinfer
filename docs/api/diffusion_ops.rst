@@ -41,8 +41,10 @@ Experimental Sol-Attn2 for MAGI-2
 Calling :func:`sol_attn2` explicitly opts in to a JIT-only, inference-only
 backend. It includes four-bit QKV packing, routing, attention, normalization,
 and optional learned sinks. It does not load a separate Sol-Attn2 package.
-Use PyTorch with a matching CUDA toolchain, a host compiler and Ninja. Warm
-up on the target device before capturing a CUDA graph.
+Use a FlashInfer nightly wheel or a source installation that includes the
+experimental CUDA sources. JIT compilation requires PyTorch with a matching
+CUDA toolchain, a host compiler and Ninja. Warm up on the target device
+before capturing a CUDA graph.
 
 The API consumes one local GQA shard after RoPE and the input all-to-all.
 The caller owns both collectives. Here is an example for SM103a with 227,250
@@ -81,6 +83,11 @@ the example sinks.
   normalized, rotated, pre-sink output. When passing the raw denominator
   from Sana b7eae64b to this separate helper, multiply it by 32/9 first.
   Do not apply this conversion to the state returned by :func:`sol_attn2`.
+* A partial group of 256 key centers uses zero-filled entries in the
+  initial row maximum, matching the pinned upstream implementation.
+  When all valid scores are sufficiently negative the four-bit probabilities
+  can round to zero. The row then has zero output and denominator, with
+  log mass equal to negative infinity.
 * SM103a uses ``fp4_format="int4"``. SM107a requires the explicit experimental
   ``fp4_format="e2m1"`` port and a toolkit supporting that target. Its QKV
   codebook differs. Compare against a matched E2M1 baseline on that device.
@@ -127,9 +134,10 @@ hash. SM107a requires an explicitly matched reference port and
 The default shape uses 227,250 valid tokens, 450 suffix tokens and beta 0.85.
 By default the benchmark reads a JSON array of 64 learned model logits
 from the file named by ``SINKS_JSON``. Pass ``--sinks-json PATH`` to override
-the file or ``--no-sinks`` to run without it. A single shard uses the first eight. The reference expands
-KV and uses a row-scaling kernel after the attention call. The sink logits
-are converted to the reference grid before timing. With ``--no-sinks``,
+the file or ``--no-sinks`` to run without it. A single shard uses the first
+eight. The reference expands KV and uses a row-scaling kernel after the
+attention call. The benchmark converts the sink logits to the reference
+grid before timing. With ``--no-sinks``,
 the timed reference uses its deployment kernel without saved state.
 
 Before timing a comparison, check the raw attention output, route words,

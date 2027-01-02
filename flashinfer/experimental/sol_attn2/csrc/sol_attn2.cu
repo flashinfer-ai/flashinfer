@@ -10,9 +10,10 @@
 
 #include <cmath>
 #include <cstdint>
-#include <flashinfer/attention/sol_attn2.cuh>
 #include <mutex>
 #include <unordered_map>
+
+#include "sol_attn2.cuh"
 
 namespace {
 struct DevStateTrueV3 {

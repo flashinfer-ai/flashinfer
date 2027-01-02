@@ -83,8 +83,8 @@ Source: https://github.com/sgl-project/DeepGEMM/tree/1ff3932f0f9d9187b92afb476da
 
 Sol-Attn2 for MAGI-2
 --------------------
-include/flashinfer/attention/sol_attn2.cuh, csrc/sol_attn2.cu and
-flashinfer/experimental/sol_attn2/forward.py adapt the Sol-Attn2 SM103a
+The files csrc/sol_attn2.cuh, csrc/sol_attn2.cu and forward.py in
+flashinfer/experimental/sol_attn2/ adapt the Sol-Attn2 SM103a
 implementation from NVlabs/Sana (Apache License 2.0). Modifications include
 shared KV packing, fused input and output rotation, learned sinks and the
 experimental E2M1 port. PyTorch, CUDA and Ninja are separate dependencies.

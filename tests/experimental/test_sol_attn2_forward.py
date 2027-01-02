@@ -57,7 +57,8 @@ def test_short_schedule_matches_head_order_at_cutoff():
     # At the two-wave cutoff, leave exactly one K64 outside the prefix.
     # Every 128-row query tile still starts inside it, so both schedules
     # visit every KV block in the same order for a given query.
-    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    device = torch.cuda.current_device()
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
     tokens = 2 * sms * 128
     prefix = tokens - 64
     packed, sinks = _inputs(tokens)
@@ -74,6 +75,33 @@ def test_short_schedule_matches_head_order_at_cutoff():
     assert torch.equal(
         state.denominator.view(torch.uint8), ref.denominator.view(torch.uint8)
     )
+
+
+@pytest.mark.parametrize("magnitude", [0.25, 1.0])
+def test_negative_scores_with_partial_center_group(magnitude):
+    # The reference includes zero-filled centers when initializing the basis.
+    # Both real K64 blocks have negative scores. Only the larger magnitude
+    # underflows the four-bit probability grid.
+    q = torch.full((128, 8, 128), magnitude, dtype=torch.bfloat16, device="cuda")
+    v = torch.ones((128, 1, 128), dtype=q.dtype, device=q.device)
+    k = -v * magnitude
+    kwargs = dict(return_state=True, fp4_format=_FORMAT)
+    raw, state = sol_attn2(q, k, v, **kwargs)
+    sinks = torch.zeros(8, dtype=torch.float32, device=q.device)
+    out, saved = sol_attn2(q, k, v, sinks=sinks, **kwargs)
+    assert torch.equal(state.words, saved.words)
+    assert torch.equal(state.basis, saved.basis)
+    assert torch.equal(state.denominator, saved.denominator)
+    assert state.basis.count_nonzero() == 0
+    assert torch.isfinite(out).all()
+    if magnitude == 1.0:
+        assert state.denominator.count_nonzero() == 0
+        assert raw.count_nonzero() == 0
+        assert out.count_nonzero() == 0
+    else:
+        assert (state.denominator > 0).all()
+        assert (raw > 0).all()
+        assert (out > 0).all()
 
 
 def test_dense4_with_zero_value_sink():

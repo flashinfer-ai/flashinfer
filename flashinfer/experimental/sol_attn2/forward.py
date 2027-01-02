@@ -23,13 +23,14 @@ def _load(arch):
             "Sol-Attn2 requires JIT compilation, disabled by FLASHINFER_DISABLE_JIT"
         )
 
-    source = jit_env.FLASHINFER_CSRC_DIR / "sol_attn2.cu"
-    include = jit_env.FLASHINFER_INCLUDE_DIR
-    if not source.exists():
-        # A raw source checkout has no wheel data symlinks.
-        root = Path(__file__).resolve().parents[3]
-        source, include = root / "csrc/sol_attn2.cu", root / "include"
-    header = include / "flashinfer/attention/sol_attn2.cuh"
+    csrc = Path(__file__).resolve().parent / "csrc"
+    source = csrc / "sol_attn2.cu"
+    header = csrc / "sol_attn2.cuh"
+    if not source.is_file() or not header.is_file():
+        raise FileNotFoundError(
+            "Sol-Attn2 requires experimental CUDA sources. "
+            "Install a FlashInfer nightly wheel or build from source."
+        )
     flags = ["-O3", "--use_fast_math", f"-gencode=arch=compute_{arch},code=sm_{arch}"]
     if arch == "107a":
         flags.append("-DSOL_ATTN2_E2M1")
@@ -44,7 +45,6 @@ def _load(arch):
         name,
         [str(source)],
         extra_cuda_cflags=flags,
-        extra_include_paths=[str(include)],
         build_directory=str(cache),
     )
 
