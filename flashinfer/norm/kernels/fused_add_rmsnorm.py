@@ -1052,6 +1052,8 @@ def fused_add_rmsnorm_cute(
     shape = input.shape
     H = shape[-1]
     M = shape[0]
+    if M == 0:
+        return
 
     is_contiguous = input.is_contiguous() and residual.is_contiguous()
     # When M*H exceeds INT32_MAX, fall back to the strided path so its dynamic
@@ -1090,6 +1092,8 @@ def fused_add_rmsnorm_quant_cute(
     shape = input.shape
     H = shape[-1]
     M = shape[0]
+    if M == 0:
+        return
 
     is_contiguous = (
         input.is_contiguous() and residual.is_contiguous() and out.is_contiguous()

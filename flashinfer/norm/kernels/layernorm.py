@@ -964,6 +964,8 @@ def layernorm_cute(
     shape = input.shape
     H = shape[-1]
     M = shape[0]
+    if M == 0:
+        return
 
     dtype_str = _torch_dtype_to_str(input.dtype)
     gamma_dtype_str = _torch_dtype_to_str(gamma.dtype)
@@ -987,6 +989,8 @@ def layernorm_quant_cute(
     shape = input.shape
     H = shape[-1]
     M = shape[0]
+    if M == 0:
+        return
 
     # The contiguous compile path bakes the row stride in as a constexpr int
     # and computes row*H in int32; switch to symbolic int64 strides when the
