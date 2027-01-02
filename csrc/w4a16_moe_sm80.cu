@@ -4554,6 +4554,10 @@ void w4a16_moe_sm80_row_mx(TensorView y, TensorView meta, int64_t row_tile, int6
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(row_mx, w4a16_moe_sm80_row_mx);
 #endif
 
+#ifdef W4A16_SM80_OW
+#include "flashinfer/gemm/fp8_gemm_sm8x_routing.cuh"
+#endif
+
 // out = the top-k weighted sum of y: see the finalize kernel. topk_weights: float32 or XT.
 void w4a16_moe_sm80_finalize(TensorView y, TensorView topk_weights, TensorView topk_ids,
                              TensorView out, int64_t top_k, int64_t id_end) {
@@ -4602,4 +4606,9 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(gemm_fp4_split_k, w4a16_moe_sm80_gemm_fp4_split_k)
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mm_fp4, w4a16_moe_sm80_mm_fp4);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(prep_fp8, w4a16_moe_sm80_prep_fp8);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(gemm_fp8, w4a16_moe_sm80_gemm_fp8);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(group_rows, flashinfer::fp8_gemm_sm8x_routing::group_rows);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(indptr_ids, flashinfer::fp8_gemm_sm8x_routing::indptr_ids);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(masked_ids, flashinfer::fp8_gemm_sm8x_routing::masked_ids);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(span_ids, flashinfer::fp8_gemm_sm8x_routing::span_ids);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(clamp_ids, flashinfer::fp8_gemm_sm8x_routing::clamp_ids);
 #endif

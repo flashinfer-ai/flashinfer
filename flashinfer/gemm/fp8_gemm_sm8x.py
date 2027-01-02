@@ -123,6 +123,13 @@ def _prep_routes(groups: int, r: int, device: torch.device) -> bool:
     return (3 if r < 64 else 2) * groups <= ints
 
 
+_FUSED_ROUTING_MAX_GROUPS = 4096
+
+
+def _contig_1d(t: torch.Tensor) -> torch.Tensor:
+    return t if t.is_contiguous() else t.contiguous()
+
+
 def _group_rows(
     starts: torch.Tensor,
     ends: torch.Tensor,
@@ -132,11 +139,47 @@ def _group_rows(
     meta: torch.Tensor,
     rowmap: torch.Tensor,
     perm: Optional[torch.Tensor] = None,
+    module=None,
 ) -> None:
     """``meta`` and ``rowmap`` of ``gemm_fp8`` routing rows ``starts[i] .. ends[i]`` (disjoint,
     clamped to ``0 .. rows``; ``perm``: rows ``perm[starts[i]] .. perm[ends[i] - 1]``) to batch
     ``i`` in blocks of ``r`` rows, on the device (no host sync)."""
     groups = int(starts.shape[0])
+    if (
+        1 <= groups <= _FUSED_ROUTING_MAX_GROUPS
+        and rows <= _I32_MAX
+        and r <= _I32_MAX
+        and max_blocks <= _I32_MAX
+        and starts.ndim == 1
+        and ends.ndim == 1
+        and int(ends.shape[0]) == groups
+        and starts.is_cuda
+        and ends.is_cuda
+        and (starts.dtype == torch.int32 or starts.dtype == torch.int64)
+        and ends.dtype == starts.dtype
+        and (
+            perm is None
+            or (
+                perm.ndim == 1
+                and int(perm.shape[0]) >= rows
+                and perm.is_cuda
+                and (perm.dtype == torch.int32 or perm.dtype == torch.int64)
+            )
+        )
+    ):
+        if module is None:
+            module = _w4a16_moe_sm80_module(None, False, None, False)
+        module.group_rows(
+            _contig_1d(starts),
+            _contig_1d(ends),
+            rows,
+            r,
+            max_blocks,
+            meta,
+            rowmap,
+            None if perm is None else _contig_1d(perm),
+        )
+        return
     s = starts.clamp(0, rows)
     sizes = (ends.clamp(0, rows) - s).clamp_(min=0)
     nbg = (sizes + r - 1) // r
@@ -163,6 +206,7 @@ def _route_rows(
     meta: torch.Tensor,
     rowmap: torch.Tensor,
     workspace: torch.Tensor,
+    module=None,
 ) -> None:
     """``meta`` and ``rowmap`` of ``gemm_fp8`` / ``gemm_fp4`` routing row ``f`` to group
     ``ids[f]`` (int32; -1 or from ``groups``: nowhere) in blocks of ``r`` rows, the groups in
@@ -170,8 +214,10 @@ def _route_rows(
     routing, past its shared table (``_prep_routes``) the rows sorted by group. ``max_blocks``:
     at least ``q + (rows - q) // r``, ``q = min(groups, rows)``; the blocks past the routed
     ones are left unwritten (the GEMMs stop at ``meta[0]``)."""
+    if module is None:
+        module = _w4a16_moe_sm80_module(None, False, None, False)
     if _prep_routes(groups, r, ids.device):
-        _w4a16_moe_sm80_module(None, False, None, False).prep(
+        module.prep(
             ids, meta, rowmap, workspace, groups, r, max_blocks, None, None, None, False,
             None, None, 0, None, None, None, None, None,
         )  # fmt: skip
@@ -180,19 +226,135 @@ def _route_rows(
     keys = torch.where((ids >= 0) & (ids < groups), ids, groups).long()
     sk, perm = torch.sort(keys, stable=True)
     ip = torch.searchsorted(sk, torch.arange(groups + 1, device=ids.device))
-    _group_rows(ip[:-1], ip[1:], int(ids.shape[0]), r, max_blocks, meta, rowmap, perm)
+    _group_rows(
+        ip[:-1],
+        ip[1:],
+        int(ids.shape[0]),
+        r,
+        max_blocks,
+        meta,
+        rowmap,
+        perm,
+        module=module,
+    )
+
+
+def _m_indptr_ids(
+    m_indptr: torch.Tensor,
+    rows: int,
+    out: Optional[torch.Tensor] = None,
+    module=None,
+) -> torch.Tensor:
+    """Fused ``_indptr_ids(torch.cummax(m_indptr.clamp(0, rows), 0).values, rows)``."""
+    if (
+        m_indptr.ndim == 1
+        and m_indptr.is_cuda
+        and (m_indptr.dtype == torch.int32 or m_indptr.dtype == torch.int64)
+        and 1 <= int(m_indptr.shape[0]) <= _FUSED_ROUTING_MAX_GROUPS
+        and rows <= _I32_MAX
+    ):
+        if out is None:
+            out = torch.empty(rows, dtype=torch.int32, device=m_indptr.device)
+        if module is None:
+            module = _w4a16_moe_sm80_module(None, False, None, False)
+        module.indptr_ids(_contig_1d(m_indptr), rows, out)
+        return out
+    ip = torch.cummax(m_indptr.clamp(0, rows), 0).values
+    return _indptr_ids(ip, rows)
 
 
 def _indptr_ids(ip: torch.Tensor, rows: int) -> torch.Tensor:
     """Row ``t``'s group ``i`` (``ip[i] <= t < ip[i + 1]``, ``ip`` nondecreasing), the rows
     outside ``ip[0] .. ip[-1]`` routed nowhere: ``_route_rows``' ``ids``."""
+    if (
+        ip.ndim == 1
+        and ip.is_cuda
+        and (ip.dtype == torch.int32 or ip.dtype == torch.int64)
+        and 1 <= int(ip.shape[0]) <= _FUSED_ROUTING_MAX_GROUPS
+        and rows <= _I32_MAX
+    ):
+        out = torch.empty(rows, dtype=torch.int32, device=ip.device)
+        _w4a16_moe_sm80_module(None, False, None, False).indptr_ids(
+            _contig_1d(ip), rows, out
+        )
+        return out
     t = torch.arange(rows, dtype=ip.dtype, device=ip.device)
     return torch.searchsorted(ip, t, right=True, out_int32=True).sub_(1)
 
 
-def _span_ids(starts: torch.Tensor, ends: torch.Tensor, rows: int) -> torch.Tensor:
+def _masked_ids(
+    masked_m: torch.Tensor,
+    batches: int,
+    m: int,
+    out: Optional[torch.Tensor] = None,
+    module=None,
+) -> torch.Tensor:
+    """Fused ``torch.where(t < masked_m[:, None], i[:, None], -1).view(-1)``."""
+    if (
+        masked_m.ndim == 1
+        and int(masked_m.shape[0]) == batches
+        and masked_m.is_cuda
+        and (masked_m.dtype == torch.int32 or masked_m.dtype == torch.int64)
+        and batches <= _I32_MAX
+    ):
+        if out is None:
+            out = torch.empty(batches * m, dtype=torch.int32, device=masked_m.device)
+        if module is None:
+            module = _w4a16_moe_sm80_module(None, False, None, False)
+        module.masked_ids(_contig_1d(masked_m), m, out)
+        return out
+    t = torch.arange(m, dtype=torch.int32, device=masked_m.device)
+    i = torch.arange(batches, dtype=torch.int32, device=masked_m.device)
+    return torch.where(t < masked_m[:, None], i[:, None], -1).view(-1)
+
+
+def _clamp_m_keys_ids(
+    m_keys: torch.Tensor,
+    groups: int,
+    out: Optional[torch.Tensor] = None,
+    module=None,
+) -> torch.Tensor:
+    """Fused ``m_keys.clamp(-1, groups).int()`` for int64; direct ``clamp`` for int32."""
+    if m_keys.dtype == torch.int64 and m_keys.is_cuda and groups <= _I32_MAX:
+        flat = m_keys.reshape(-1)
+        if out is None:
+            out = torch.empty(flat.numel(), dtype=torch.int32, device=m_keys.device)
+        if module is None:
+            module = _w4a16_moe_sm80_module(None, False, None, False)
+        module.clamp_ids(_contig_1d(flat), groups, out)
+        return out
+    clamped = m_keys.clamp(-1, groups)
+    if clamped.dtype != torch.int32:
+        clamped = clamped.int()
+    return clamped.reshape(-1)
+
+
+def _span_ids(
+    starts: torch.Tensor,
+    ends: torch.Tensor,
+    rows: int,
+    out: Optional[torch.Tensor] = None,
+    module=None,
+) -> torch.Tensor:
     """Row ``t``'s group ``i`` (``starts[i] <= t < ends[i]``; ``starts`` nondecreasing, each
     range ending by the next one's start), else -1: ``_route_rows``' ``ids``."""
+    groups = int(starts.shape[0])
+    if (
+        starts.ndim == 1
+        and ends.ndim == 1
+        and int(ends.shape[0]) == groups
+        and starts.is_cuda
+        and ends.is_cuda
+        and (starts.dtype == torch.int32 or starts.dtype == torch.int64)
+        and ends.dtype == starts.dtype
+        and 1 <= groups <= _FUSED_ROUTING_MAX_GROUPS
+    ):
+        if out is None:
+            out = torch.empty(rows, dtype=torch.int32, device=starts.device)
+        if module is None:
+            module = _w4a16_moe_sm80_module(None, False, None, False)
+        module.span_ids(_contig_1d(starts), _contig_1d(ends), rows, out)
+        return out
     t = torch.arange(rows, dtype=starts.dtype, device=starts.device)
     g = torch.searchsorted(starts, t, right=True).sub_(1)
     return torch.where(t < ends[g], g, -1).int()
@@ -286,15 +448,13 @@ def _run_fp8(
     )
     ids = None
     if m_indptr is not None:  # the offsets made nondecreasing: disjoint groups
-        ids = _indptr_ids(torch.cummax(m_indptr.clamp(0, m), 0).values, m)
+        ids = _m_indptr_ids(m_indptr, m, module=module)
     elif m_keys is not None:  # keys outside 0 .. groups - 1 routed nowhere
-        ids = m_keys.clamp(-1, groups).int()
+        ids = _clamp_m_keys_ids(m_keys, groups, module=module)
     elif masked_m is not None:  # batch i's first masked_m[i] rows
-        t = torch.arange(m, dtype=torch.int32, device=a.device)
-        i = torch.arange(batches, dtype=torch.int32, device=a.device)
-        ids = torch.where(t < masked_m[:, None], i[:, None], -1).view(-1)
+        ids = _masked_ids(masked_m, batches, m, module=module)
     if ids is not None:
-        _route_rows(ids, groups, r, max_blocks, meta, rowmap, workspace)
+        _route_rows(ids, groups, r, max_blocks, meta, rowmap, workspace, module=module)
     # with a bias the GEMM writes FP32 and the bias joins it before the one rounding
     tdtype = out.dtype if bias is None else torch.float32
     direct = (
@@ -924,7 +1084,7 @@ def _run_rows_fp4(
     rowmap.fill_(-1)  # gathered whole below: the unrouted blocks' rows too
     module = _w4a16_moe_sm80_module(None, False, None, False)
     asf = _aligned(a_scale.view(torch.uint8), 4)
-    ids = _span_ids(starts, ends, rows)
+    ids = _span_ids(starts, ends, rows, module=module)
     if fmt is not None:
         # restored in token order by the prep, routing the rows if it can
         tok = torch.empty((rows, k), dtype=torch.bfloat16, device=a.device)
@@ -935,7 +1095,7 @@ def _run_rows_fp4(
             fmt, None, None, None, None, None,
         )  # fmt: skip
     if fmt is None or not fits:
-        _route_rows(ids, groups, r, max_blocks, meta, rowmap, workspace)
+        _route_rows(ids, groups, r, max_blocks, meta, rowmap, workspace, module=module)
     idx, e5 = rowmap.clamp(min=0), a.dtype == torch.float8_e5m2
     if fmt is None:
         act = a.view(torch.uint8).index_select(0, idx).view(a.dtype)
@@ -985,8 +1145,9 @@ def _rows_tuning_config(sf_div: int) -> TuningConfig:
         ConstraintSpec(
             2,
             0,
-            lambda s: round_up(s[0][0] + 127 * s[1][0], 128)
-            * round_up(s[0][1] // sf_div, 4),
+            lambda s: (
+                round_up(s[0][0] + 127 * s[1][0], 128) * round_up(s[0][1] // sf_div, 4)
+            ),
         ),
         ConstraintSpec(8, 0, lambda s: s[0][0]),
     )
