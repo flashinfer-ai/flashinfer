@@ -331,6 +331,20 @@ def force_route(mode: Optional[str]) -> Iterator[None]:
         _ROUTE_MODE.reset(token)
 
 
+def _state_tensors_32b_aligned(*tensors: Optional[torch.Tensor]) -> bool:
+    """Return whether every non-None state tensor satisfies 32-byte alignment
+    for Blackwell 256-bit global state loads/stores."""
+    for tensor in tensors:
+        if tensor is None:
+            continue
+        if (
+            tensor.data_ptr() % 32 != 0
+            or (tensor.stride(0) * tensor.element_size()) % 32 != 0
+        ):
+            return False
+    return True
+
+
 def _get_compiled_cute_dsl_kda(
     *,
     mode: Optional[str] = None,
@@ -342,6 +356,7 @@ def _get_compiled_cute_dsl_kda(
     has_state_indices: bool,
     has_checkpoint_state_indices: bool,
     strided_beta: bool,
+    state_align_32: bool = True,
 ):
     # Keep the large CuTe DSL module lazy so normal Cake and decode imports do
     # not initialize its compilation stack.
@@ -366,6 +381,7 @@ def _get_compiled_cute_dsl_kda(
         has_checkpoint_state_indices=has_checkpoint_state_indices,
         mode=mode,
         strided_beta=strided_beta,
+        state_align_32=state_align_32,
     )
 
 
@@ -492,6 +508,9 @@ def _run_cute_dsl_kda_prefill(
         register_cu_seqlens_cast(cu_seqlens, source)
 
     route = _ROUTE_MODE.get()
+    state_align_32 = _state_tensors_32b_aligned(
+        initial_state, final_state, state_checkpoints
+    )
     compiled = _get_compiled_cute_dsl_kda(
         **({} if route is None else {"mode": route}),
         lower_bound=float(lower_bound),
@@ -502,6 +521,7 @@ def _run_cute_dsl_kda_prefill(
         has_state_indices=state_indices is not None,
         has_checkpoint_state_indices=checkpoint_state_indices is not None,
         strided_beta=not beta.is_contiguous(),
+        state_align_32=state_align_32,
     )
     planned_cu_chunks = (
         getattr(prefill_workspace, "_cute_dsl_cu_chunks", None)

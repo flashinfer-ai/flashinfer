@@ -21,7 +21,9 @@ state layouts of ``recurrent_kda(backend="cute-dsl")`` and
 ``RecurrentKDAPrefillWrapper`` (pooled state with indices, plain in/out state,
 no state), with and without prefix-cache checkpoints, both state dtypes and
 both beta layouts, for the default route. The gate lower bound is a runtime
-argument, so one kernel serves every bound.
+argument, so one kernel serves every bound. Prebuilt kernels target the default
+32-byte-aligned 256-bit state I/O path; the 16-byte-aligned fallback variant is
+JIT-only.
 """
 
 import itertools
