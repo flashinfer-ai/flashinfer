@@ -14,7 +14,7 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import Dict, List, Optional, Union
 
 
 @dataclass
@@ -44,6 +44,16 @@ class XFailCollector(ast.NodeVisitor):
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
         """Visit function definitions to check for xfail decorators."""
+        self._visit_function_def(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
+        """Visit async function definitions to check for xfail decorators."""
+        self._visit_function_def(node)
+
+    def _visit_function_def(
+        self, node: Union[ast.FunctionDef, ast.AsyncFunctionDef]
+    ) -> None:
+        """Inspect sync or async function definitions for xfail markers."""
         # Save the current function name for context
         old_function_name = self.current_function_name
         old_in_test_function = self.in_test_function
@@ -110,14 +120,16 @@ class XFailCollector(ast.NodeVisitor):
             return self._has_pytest_mark(node.func)
         return False
 
-    def _check_decorator(self, decorator, test_name: str, lineno: int):
-        """Check if a decorator is an xfail marker."""
-        # Handle @pytest.mark.xfail(...)
-        if isinstance(decorator, ast.Call):
-            if self._is_xfail_marker(decorator.func):
-                self._extract_xfail_info(decorator, test_name, lineno, "decorator")
-        # Handle @pytest.mark.xfail (without parentheses)
-        elif self._is_xfail_marker(decorator):
+    def _check_mark_node(
+        self, mark_node, test_name: str, lineno: int, xfail_type: str
+    ) -> None:
+        """Check if a mark node is an xfail marker (with or without parentheses)."""
+        # Handle pytest.mark.xfail(...)
+        if isinstance(mark_node, ast.Call):
+            if self._is_xfail_marker(mark_node.func):
+                self._extract_xfail_info(mark_node, test_name, lineno, xfail_type)
+        # Handle pytest.mark.xfail (without parentheses)
+        elif self._is_xfail_marker(mark_node):
             self.xfails.append(
                 XFailInfo(
                     file_path=self.file_path,
@@ -126,21 +138,23 @@ class XFailCollector(ast.NodeVisitor):
                     reason="No reason provided",
                     condition=None,
                     strict=None,
-                    xfail_type="decorator",
+                    xfail_type=xfail_type,
                 )
             )
 
+    def _check_decorator(self, decorator, test_name: str, lineno: int):
+        """Check if a decorator is an xfail marker."""
+        self._check_mark_node(decorator, test_name, lineno, "decorator")
+
     def _check_marks_argument(self, marks_node, lineno: int):
         """Check the marks argument in pytest.param for xfail markers."""
-        # marks can be a single marker or a list of markers
-        if isinstance(marks_node, ast.Call) and self._is_xfail_marker(marks_node.func):
-            test_name = self.current_function_name or "unknown"
-            self._extract_xfail_info(marks_node, test_name, lineno, "parameter")
-        elif isinstance(marks_node, (ast.List, ast.Tuple)):
+        # marks can be a single marker or a list/tuple of markers
+        test_name = self.current_function_name or "unknown"
+        if isinstance(marks_node, (ast.List, ast.Tuple)):
             for mark in marks_node.elts:
-                if isinstance(mark, ast.Call) and self._is_xfail_marker(mark.func):
-                    test_name = self.current_function_name or "unknown"
-                    self._extract_xfail_info(mark, test_name, lineno, "parameter")
+                self._check_mark_node(mark, test_name, lineno, "parameter")
+        else:
+            self._check_mark_node(marks_node, test_name, lineno, "parameter")
 
     def _is_xfail_marker(self, node) -> bool:
         """Check if a node represents pytest.mark.xfail."""
@@ -168,7 +182,9 @@ class XFailCollector(ast.NodeVisitor):
 
         # Check keyword arguments
         for keyword in call_node.keywords:
-            if keyword.arg == "reason":
+            if keyword.arg == "condition":
+                condition = self._ast_to_string(keyword.value)
+            elif keyword.arg == "reason":
                 reason = self._get_string_value(keyword.value)
             elif keyword.arg == "strict":
                 strict = self._get_bool_value(keyword.value)
