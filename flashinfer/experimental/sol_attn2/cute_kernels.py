@@ -31,14 +31,23 @@ def _pack_qkv(
     send: cute.Tensor,
     rows: cutlass.Int32,
 ):
-    row, peer, _ = cute.arch.block_idx()
+    # Consecutive CTAs read adjacent head groups in token-major order.
+    flat = cute.arch.block_idx()[0]
+    row, peer = flat // 8, flat % 8
     tid = cute.arch.thread_idx()[0]
-    src = cutlass.Int64(row) * 8 + peer
+    src = cutlass.Int64(flat)
     dst = (cutlass.Int64(peer) * rows + row) * 1280 + tid * 8
-    _move(q, send, src * 1024 + tid * 8, dst)
+    # Keep Q in registers until the first half warp has issued both KV reads.
+    rq = cute.make_rmem_tensor(8, cutlass.BFloat16)
+    cute.autovec_copy(_vector(q, src * 1024 + tid * 8), rq)
     if tid < 16:
-        _move(k, send, src * 128 + tid * 8, dst + 1024)
-        _move(v, send, src * 128 + tid * 8, dst + 1152)
+        rk = cute.make_rmem_tensor(8, cutlass.BFloat16)
+        rv = cute.make_rmem_tensor(8, cutlass.BFloat16)
+        cute.autovec_copy(_vector(k, src * 128 + tid * 8), rk)
+        cute.autovec_copy(_vector(v, src * 128 + tid * 8), rv)
+        cute.autovec_copy(rk, _vector(send, dst + 1024))
+        cute.autovec_copy(rv, _vector(send, dst + 1152))
+    cute.autovec_copy(rq, _vector(send, dst))
 
 
 @cute.kernel
@@ -120,7 +129,7 @@ def pack_qkv(q, k, v):
     """Pack contiguous [rows, 64/8/8, 128] BF16 shards in destination-rank order."""
     rows = q.shape[0]
     send = q.new_empty((8 * rows, 10, 128))
-    _run(_pack_qkv, (rows, 8), (q, k, v, send, rows))
+    _run(_pack_qkv, (rows * 8, 1), (q, k, v, send, rows))
     return send
 
 
