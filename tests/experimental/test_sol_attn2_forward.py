@@ -53,6 +53,55 @@ def test_packed_forward_and_state(prefix):
     torch.testing.assert_close(out[:tokens], expected, rtol=2**-7, atol=1e-7)
 
 
+@pytest.mark.skipif(_CC != (10, 3), reason="Fused key centering requires SM103")
+@pytest.mark.parametrize(
+    "blocks", [640, 641, 734, 1020, 1021, 1536, 1537, 2049, 10596, 12288]
+)
+def test_center_keys_matches_torch_reduction(blocks):
+    from flashinfer.experimental.sol_attn2.forward import _load
+
+    # Cover both register tiles, the two split paths, and the 46,968- and
+    # 678,120-token workloads (734 and 10,596 K64 blocks, respectively).
+    rng = torch.Generator(device="cuda").manual_seed(67)
+    keys = torch.randn(
+        8, blocks, 128, generator=rng, device="cuda", dtype=torch.float32
+    )
+    expected_mean = keys.mean(dim=1, keepdim=True)
+    expected_keys = keys - expected_mean
+    mean = torch.empty_like(expected_mean)
+    if blocks >= 1021:
+        props = torch.cuda.get_device_properties(keys.device)
+        target = props.multi_processor_count * (
+            props.max_threads_per_multi_processor // 128
+        )
+        if (target + 7) // 8 < (blocks + 63) // 64:
+            pytest.skip("Split reduction unavailable on small GPU partitions")
+    assert _load("103a").center_keys(keys, mean)
+    assert torch.equal(mean.view(torch.uint8), expected_mean.view(torch.uint8))
+    assert torch.equal(keys.view(torch.uint8), expected_keys.view(torch.uint8))
+
+
+def test_zero_scores_route_across_ballot_batches():
+    # Five 256-key groups fill a ballot batch. Leave a partial group and
+    # a partial word in the next batch, including a short last K64 block.
+    blocks = 5 * 256 + 35
+    tokens = blocks * 64 - 7
+    q = torch.zeros(tokens, 8, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(tokens, 1, 128, device=q.device, dtype=q.dtype)
+    _, state = sol_attn2(q, k, k, prefix=65, fp4_format=_FORMAT, return_state=True)
+
+    # All scores equal their threshold. Only the two prefix blocks and
+    # the four-block diagonal window are selected outside the first tile.
+    words = state.words.view(torch.int32)
+    lane = torch.arange(32, device=q.device, dtype=torch.int32)
+    actual = ((words.unsqueeze(-1) >> lane) & 1).bool().flatten(-2)
+    key = torch.arange(actual.size(-1), device=q.device)
+    start = 2 * torch.arange(actual.size(1), device=q.device)[:, None]
+    diagonal = (key >= start - 1) & (key <= start + 2)
+    expected = (key < blocks) & ((start < 2) | (key < 2) | diagonal)
+    assert torch.equal(actual, expected.expand_as(actual))
+
+
 def test_short_schedule_matches_head_order_at_cutoff():
     # At the two-wave cutoff, leave exactly one K64 outside the prefix.
     # Every 128-row query tile still starts inside it, so both schedules

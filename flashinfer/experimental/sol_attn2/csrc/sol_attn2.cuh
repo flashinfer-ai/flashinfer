@@ -1656,7 +1656,7 @@ struct alignas(1024) SmemTrueV3 {
   int32_t sExHalfCnt[8][2];
   uint32_t sRouteMeta[8];  // Sparse ring: bits0..8=n_ex_g, bit9=do_fl, bits10..18=n_fl
   uint8_t sKPreSf[STG_K];
-  int32_t sTileId[2], sRbFlag[2], sWcnt[2][4];
+  int32_t sTileId[2], sRbFlag[2];
   alignas(8) uint64_t mb_qf[2], mb_qe[2], mb_trdy[2], mb_tfree[2];
   alignas(8) uint64_t mb_kf[STG_K], mb_ke[STG_K], mb_sfk_rdy[STG_K], mb_vf[STG_V], mb_ve[STG_V];
   alignas(8) uint64_t mb_sf, mb_se, mb_pf[2], mb_pe[2], mb_br, mb_apx_rdy;
@@ -1889,6 +1889,8 @@ __device__ __forceinline__ void wg_run_exact_v3(SmemT& sm, uint32_t tbase, int s
       shift = fmaxf(8388608.f, fmaxf(mine, sm.sPairMax[br_ph ^ (ep & 1)][1 - st][row])) - 8388608.f;
       basis += shift;
     }
+    // The warp vote depends only on the shift. Issue it before packing P.
+    const bool changes = __any_sync(0xffffffffu, shift > 0.f);
     const float row_n = fmaf(basis, -0.03125f, 52.320300f / 256.f);
     const float row_c = fmaf(basis, -1.700000f / 512.f, 18.06806375f / 512.f);
     auto ready = [](uint32_t a, uint32_t p) {
@@ -1981,7 +1983,6 @@ __device__ __forceinline__ void wg_run_exact_v3(SmemT& sm, uint32_t tbase, int s
     mbar_wait(mb_pe, pe_ph);
     pe_ph ^= 1u;
     // W15 issues PV0 followed by PV1. Both must be done before O/L reads.
-    const bool changes = __any_sync(0xffffffffu, shift > 0.f);
     asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
     tmem_st1(addr_sfa_col, sbL4);
     tmem_st1(addr_sfa_col + 4u, sbR4);
@@ -2557,13 +2558,13 @@ __global__ void __launch_bounds__(512, 1) f4_sol_aas_true512_kernel(
           }
           const int blk0 = g * 256 + row, blk1 = blk0 + 128;
           const bool val0 = blk0 < NB64, val1 = blk1 < NB64;
-          const bool hit0 = (sm.sBits[cg + 5 - next_batch][0][lw] >> lane) & 1u;
-          const bool hit1 = (sm.sBits[cg + 5 - next_batch][1][lw] >> lane) & 1u;
-          // Publish both sets of warp counts before computing their prefixes.
-          uint32_t bm0 = __ballot_sync(0xffffffffu, hit0),
-                   km0 = __ballot_sync(0xffffffffu, val0 && !hit0);
-          uint32_t bm1 = __ballot_sync(0xffffffffu, hit1),
-                   km1 = __ballot_sync(0xffffffffu, val1 && !hit1);
+          // The score warps already masked invalid keys in these ballots.
+          const auto& bits = sm.sBits[cg + 5 - next_batch];
+          const uint32_t bm0 = bits[0][lw], bm1 = bits[1][lw];
+          const bool hit0 = (bm0 >> lane) & 1u;
+          const bool hit1 = (bm1 >> lane) & 1u;
+          const uint32_t km0 = __ballot_sync(0xffffffffu, val0) & ~bm0;
+          const uint32_t km1 = __ballot_sync(0xffffffffu, val1) & ~bm1;
           if constexpr (DUMP_ROUTE) {
             if (lane == 0) {
               const int stride = (NB64 + 31) >> 5;
@@ -2577,22 +2578,20 @@ __global__ void __launch_bounds__(512, 1) f4_sol_aas_true512_kernel(
             sm.sKeepNib[rb][0][lw * 4 + lane] = bit8_to_nibblemask((km0 >> (lane * 8)) & 0xFFu);
             sm.sKeepNib[rb][1][lw * 4 + lane] = bit8_to_nibblemask((km1 >> (lane * 8)) & 0xFFu);
           }
-          if (lane == 0) {
-            sm.sWcnt[0][lw] = __popc(bm0);
-            sm.sWcnt[1][lw] = __popc(bm1);
-          }
-          asm volatile("barrier.cta.sync 4, 128;" ::: "memory");
-          int wpre0 = 0, wpre1 = 0;
+          // Count directly from those ballots, keeping each half in key order.
+          int n_h0 = 0, n_h1 = 0;
 #pragma unroll
-          for (int w = 0; w < 4; ++w)
+          for (int w = 0; w < 4; ++w) {
+            const int c0 = __popc(bits[0][w]), c1 = __popc(bits[1][w]);
             if (w < lw) {
-              wpre0 += sm.sWcnt[0][w];
-              wpre1 += sm.sWcnt[1][w];
+              r0 += c0;
+              r1 += c1;
             }
-          const int n_h0 = sm.sWcnt[0][0] + sm.sWcnt[0][1] + sm.sWcnt[0][2] + sm.sWcnt[0][3];
-          const int n_h1 = sm.sWcnt[1][0] + sm.sWcnt[1][1] + sm.sWcnt[1][2] + sm.sWcnt[1][3];
-          r0 += wpre0;
-          r1 += wpre1;
+            n_h0 += c0;
+            n_h1 += c1;
+          }
+          // Finish the preceding group's padding stores before reusing its slots.
+          asm volatile("barrier.cta.sync 4, 128;" ::: "memory");
           const int n_ex_g = n_h0 + n_h1;
           const int do_fl = (n_ex_buf > 0 && n_ex_buf + n_ex_g > 256) ? 1 : 0;
           const int dst_eb = do_fl ? (eb ^ 1) : eb;

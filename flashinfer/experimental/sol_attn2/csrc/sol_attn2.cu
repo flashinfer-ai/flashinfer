@@ -266,8 +266,7 @@ namespace {
 // FP32 K mean on a private [heads, blocks, 128] contiguous tensor.
 // Matches PyTorch CUDA Reduce.cuh: 4 accumulators per y lane, then block-y
 // offsets 2 and 1. For a split reduction reproduce the staging order
-// using one warp per original partial block. Keep K resident until
-// the mean is available to subtract, without changing the two BMMs.
+// using one warp per original partial block, without changing the two BMMs.
 __device__ __forceinline__ float prep_sub32(float a, float b) {
   float out;
   asm("sub.rn.f32 %0,%1,%2;" : "=f"(out) : "f"(a), "f"(b));
@@ -279,59 +278,86 @@ __device__ __forceinline__ float prep_four_sums(float value) {
   return prep_add32(value, __shfl_down_sync(0xffffffffu, value, 8));
 }
 
-template <bool split>
-__global__ void __launch_bounds__(split ? 768 : 128, split ? 1 : 4)
+// Each y lane follows one of the 16 independent accumulator chains.
+// The two reduction levels must keep PyTorch's FP32 addition order.
+template <int count>
+__global__ void __launch_bounds__(128, 4)
     prep_center_keys(float* __restrict__ k, float* __restrict__ mu, int nb, float factor) {
-  __shared__ float partial[split ? 24 : 16][8], mean[8];
+  __shared__ float partial[16][8], mean[8];
   const int x = threadIdx.x, y = threadIdx.y, h = blockIdx.y;
   const int d = blockIdx.x * 8 + x;
-  const int stride = split ? blockDim.y : 16;
-  constexpr int count = split ? 16 : 40;
-  float values[count];
-  float sums[4] = {};
   k += (h * nb) * 128 + d;
+  float values[count], sum = 0.f;
 #pragma unroll
   for (int i = 0; i < count; ++i) {
-    const int row = y + i * stride;
-    const float v = row < nb ? k[row * 128] : 0.f;
-    values[i] = v;
-    constexpr int mask = split ? 3 : 0;
-    sums[i & mask] = prep_add32(sums[i & mask], v);
+    const int row = y + i * 16;
+    values[i] = row < nb ? k[row * 128] : 0.f;
+    sum = prep_add32(sum, values[i]);
   }
-  if constexpr (split) {
-    float p =
-        prep_four_sums(prep_add32(prep_add32(prep_add32(sums[0], sums[1]), sums[2]), sums[3]));
-    if ((y & 3) == 0) partial[y / 4][x] = p;
-  } else {
-    partial[y][x] = sums[0];
-  }
+  partial[y][x] = sum;
   __syncthreads();
   if (y < 4) {
-    float total;
-    if constexpr (split) {
-      total = 0.f;
+    float total = partial[y][x];
 #pragma unroll
-      for (int i = 0; i < 6; ++i) {
-        const int p = y + 4 * i;
-        if (4 * p < stride) total = prep_add32(total, partial[p][x]);
-      }
-    } else {
-      total = partial[y][x];
-#pragma unroll
-      for (int i = 1; i < 4; ++i) total = prep_add32(total, partial[y + 4 * i][x]);
-    }
+    for (int i = 1; i < 4; ++i) total = prep_add32(total, partial[y + 4 * i][x]);
     const float result = prep_mul32(prep_four_sums(total), factor);
-    if (!y) {
-      mean[x] = result;
-      mu[h * 128 + d] = result;
-    }
+    if (!y) mean[x] = mu[h * 128 + d] = result;
   }
   __syncthreads();
   const float m = mean[x];
 #pragma unroll
   for (int i = 0; i < count; ++i) {
-    const int row = y + i * stride;
+    const int row = y + i * 16;
     if (row < nb) k[row * 128] = prep_sub32(values[i], m);
+  }
+}
+
+constexpr int kResidentParts = 24;
+constexpr int kMaxParts = 192;
+
+// A warp computes a partial for eight channels. With more than one wave
+// of partials, reuse the warps and reload K after the mean is available.
+template <bool resident>
+__global__ void __launch_bounds__(resident ? kResidentParts * 32 : 1024, 1)
+    prep_center_keys_split(float* __restrict__ k, float* __restrict__ mu, int nb, float factor) {
+  __shared__ float partial[resident ? kResidentParts : kMaxParts][8], mean[8];
+  const int x = threadIdx.x, y = threadIdx.y, h = blockIdx.y;
+  const int d = blockIdx.x * 8 + x;
+  const int parts = (nb + 63) / 64, stride = parts * 4;
+  k += (h * nb) * 128 + d;
+  float values[16];
+  for (int r = y; r < stride; r += blockDim.y) {
+    float sums[4] = {};
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int row = r + i * stride;
+      const float v = row < nb ? k[row * 128] : 0.f;
+      if constexpr (resident) values[i] = v;
+      sums[i & 3] = prep_add32(sums[i & 3], v);
+    }
+    const float p =
+        prep_four_sums(prep_add32(prep_add32(prep_add32(sums[0], sums[1]), sums[2]), sums[3]));
+    if ((r & 3) == 0) partial[r / 4][x] = p;
+  }
+  __syncthreads();
+  if (y < 4) {
+    float total = 0.f;
+#pragma unroll 4
+    for (int i = y; i < parts; i += 4) total = prep_add32(total, partial[i][x]);
+    const float result = prep_mul32(prep_four_sums(total), factor);
+    if (!y) mean[x] = mu[h * 128 + d] = result;
+  }
+  __syncthreads();
+  const float m = mean[x];
+  if constexpr (resident) {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int row = y + i * stride;
+      if (row < nb) k[row * 128] = prep_sub32(values[i], m);
+    }
+  } else {
+#pragma unroll 8
+    for (int row = y; row < nb; row += blockDim.y) k[row * 128] = prep_sub32(k[row * 128], m);
   }
 }
 
@@ -342,14 +368,19 @@ bool center_keys(torch::Tensor k, torch::Tensor mu) {
   TORCH_CHECK(k.device() == mu.device() && k.is_contiguous() && mu.is_contiguous());
   TORCH_CHECK(!(uintptr_t(k.data_ptr()) & 15) && !(uintptr_t(mu.data_ptr()) & 15));
   TORCH_CHECK(k.data_ptr() != mu.data_ptr());
-  if (!(h > 0 && h <= 64 && ((nb >= 64 && nb <= 640) || (nb >= 1021 && nb <= 1536)))) return false;
+  if (!(h > 0 && h <= 64 && nb >= 64 && nb <= kMaxParts * 64)) return false;
   c10::cuda::CUDAGuard guard(k.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
   if (props->major != 10 || props->minor != 3) return false;
   const float factor = float(h * 128) / float(h * 128 * nb);
   const dim3 grid(16, h);
   if (nb <= 640) {
-    prep_center_keys<false><<<grid, dim3(8, 16), 0, at::cuda::getCurrentCUDAStream()>>>(
+    prep_center_keys<40><<<grid, dim3(8, 16), 0, at::cuda::getCurrentCUDAStream()>>>(
+        k.data_ptr<float>(), mu.data_ptr<float>(), int(nb), factor);
+  } else if (nb <= 1020) {
+    // Keep the same 16 reduction lanes with a larger register tile. Reduce.cuh
+    // switches to split reduction when ceil(nb / 4) reaches 256, at nb = 1021.
+    prep_center_keys<64><<<grid, dim3(8, 16), 0, at::cuda::getCurrentCUDAStream()>>>(
         k.data_ptr<float>(), mu.data_ptr<float>(), int(nb), factor);
   } else {
     // Reduce.cuh chooses ceil(nb/64) partial blocks only when the
@@ -357,8 +388,14 @@ bool center_keys(torch::Tensor k, torch::Tensor mu) {
     const int parts = int((nb + 63) / 64);
     const int target = props->multiProcessorCount * (props->maxThreadsPerMultiProcessor / 128);
     if ((target + h - 1) / h < parts) return false;
-    prep_center_keys<true><<<grid, dim3(8, 4 * parts), 0, at::cuda::getCurrentCUDAStream()>>>(
-        k.data_ptr<float>(), mu.data_ptr<float>(), int(nb), factor);
+    if (parts <= kResidentParts) {
+      prep_center_keys_split<true>
+          <<<grid, dim3(8, 4 * parts), 0, at::cuda::getCurrentCUDAStream()>>>(
+              k.data_ptr<float>(), mu.data_ptr<float>(), int(nb), factor);
+    } else {
+      prep_center_keys_split<false><<<grid, dim3(8, 128), 0, at::cuda::getCurrentCUDAStream()>>>(
+          k.data_ptr<float>(), mu.data_ptr<float>(), int(nb), factor);
+    }
   }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
   return true;
